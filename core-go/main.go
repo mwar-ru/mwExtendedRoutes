@@ -2,7 +2,11 @@ package main
 
 /*
 #include <stdlib.h>
-#include "jni_bridge.h"
+#include <stdbool.h>
+
+extern bool mw_jni_protect_fd(int fd);
+extern char* mw_jni_resolve_uid_pkg(int proto, const char* srcIp, int srcPort, const char* dstIp, int dstPort);
+extern void mw_jni_log(const char* level, const char* message);
 */
 import "C"
 

@@ -2,7 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
-#include "jni_bridge.h"
 
 extern char* mwStartCore(int tunFd, char* homeDir, char* configYaml);
 extern void  mwStopCore(void);

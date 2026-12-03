@@ -6,6 +6,7 @@ TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 OUT_DIR="../app/src/main/jniLibs"
 
 cd core-go
+rm -f jni_bridge.h
 
 echo "[0/2] Разрешение зависимостей Go (go mod tidy)..."
 go mod tidy

@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
@@ -81,7 +82,6 @@ class MwVpnService : VpnService() {
             val pfd = builder.establish() ?: error("VpnService.Builder.establish() вернул null")
             tunInterface = pfd
 
-            // Передаём отдельный dup fd в mihomo, чтобы избежать двойного close()
             val coreTunFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
 
             CoreBridge.setProtectCallback { fd ->
@@ -229,7 +229,13 @@ class MwVpnService : VpnService() {
             .setContentTitle("mwExtendedRoutes")
             .setContentText(text)
             .setContentIntent(openIntent)
-            .addAction(Notification.Action.Builder(null, "Остановить", stopIntent).build())
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_vpn_tile),
+                    "Остановить",
+                    stopIntent
+                ).build()
+            )
             .setOngoing(true)
             .build()
     }

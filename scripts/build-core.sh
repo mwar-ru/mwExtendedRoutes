@@ -8,15 +8,19 @@ OUT_DIR="../app/src/main/jniLibs"
 cd core-go
 rm -f jni_bridge.h
 
-echo "[0/2] Разрешение зависимостей Go (go mod tidy)..."
+echo "[0/2] Обновление MetaCubeX/mihomo до последней стабильной версии (поддержка AmneziaWG 2.0)..."
+go get github.com/metacubex/mihomo@latest
 go mod tidy
+MIHOMO_VER=$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)
+echo "Используется MetaCubeX/mihomo: $MIHOMO_VER (Go: $(go version))"
+LDFLAGS="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=$MIHOMO_VER"
 
 echo "[1/2] Сборка libmwcore.so для arm64-v8a (with_gvisor)..."
 mkdir -p "$OUT_DIR/arm64-v8a"
 CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
   CC="$TOOLCHAIN/aarch64-linux-android26-clang" \
   go build -tags="with_gvisor" -buildmode=c-shared -trimpath \
-  -ldflags="-s -w -buildid=" \
+  -ldflags="$LDFLAGS" \
   -o "$OUT_DIR/arm64-v8a/libmwcore.so" .
 rm -f "$OUT_DIR/arm64-v8a/libmwcore.h"
 
@@ -25,7 +29,7 @@ mkdir -p "$OUT_DIR/x86_64"
 CGO_ENABLED=1 GOOS=android GOARCH=amd64 \
   CC="$TOOLCHAIN/x86_64-linux-android26-clang" \
   go build -tags="with_gvisor" -buildmode=c-shared -trimpath \
-  -ldflags="-s -w -buildid=" \
+  -ldflags="$LDFLAGS" \
   -o "$OUT_DIR/x86_64/libmwcore.so" .
 rm -f "$OUT_DIR/x86_64/libmwcore.h"
 

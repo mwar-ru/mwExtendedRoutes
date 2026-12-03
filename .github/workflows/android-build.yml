@@ -55,10 +55,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Go 1.24
+      - name: Setup Go (latest stable)
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version: 'stable'
           cache-dependency-path: core-go/go.mod
 
       - name: Setup Android SDK & NDK r26d

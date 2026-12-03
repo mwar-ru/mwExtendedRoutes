@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
@@ -11,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import android.system.OsConstants
 import ru.mwar.extendedroutes.MainActivity
 import ru.mwar.extendedroutes.R
@@ -38,9 +40,8 @@ class MwVpnService : VpnService() {
         when (intent?.action) {
             ACTION_STOP -> {
                 executor.execute {
-                    stopEngine()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    stopEngine("Остановлен")
+                    teardownForeground()
                 }
                 return START_NOT_STICKY
             }
@@ -59,12 +60,13 @@ class MwVpnService : VpnService() {
     private fun startEngine() {
         if (!CoreBridge.isNativeLoaded()) {
             CoreState.appendLog("ERROR", "VpnService", "Библиотека libmwcore.so не загружена")
-            CoreState.setRunning(false, "Ошибка: libmwcore.so не найден")
+            stopEngine("Ошибка: libmwcore.so не найден")
+            teardownForeground()
             return
         }
 
         try {
-            stopEngine()
+            stopEngine("Перезапуск...", silent = true)
 
             val configFile = ensureConfigFile()
             val yamlText = configFile.readText()
@@ -99,21 +101,25 @@ class MwVpnService : VpnService() {
             CoreState.setCoreInfo(CoreBridge.nativeGetCoreInfo())
             CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, MTU=9000, 198.18.0.1/16)")
 
+            // При ошибке парсинга Go сам закрывает coreTunFd (syscall.Close),
+            // а здесь мы закрываем tunInterface и полностью завершаем foreground-сервис,
+            // чтобы значок VPN (ключик) в статус-баре Android сразу исчезал.
             val err = CoreBridge.nativeStartCore(coreTunFd, filesDir.absolutePath, yamlText)
             if (err.isNotEmpty()) {
                 CoreState.appendLog("ERROR", "mihomo", "Ошибка запуска: $err")
-                stopEngine()
-                CoreState.setRunning(false, "Ошибка YAML / ядра")
+                stopEngine("Ошибка YAML / ядра")
+                teardownForeground()
                 return
             }
 
             CoreState.setRunning(true, "Активен · tun0 198.18.0.1/16")
             CoreState.appendLog("INFO", "VpnService", "Ядро mihomo успешно запущено")
             updateNotification("Активен · mihomo + PROCESS-NAME")
+            requestTileSync()
         } catch (t: Throwable) {
             CoreState.appendLog("ERROR", "VpnService", "Сбой запуска: ${t.message}")
-            stopEngine()
-            CoreState.setRunning(false, "Ошибка: ${t.message}")
+            stopEngine("Ошибка: ${t.message}")
+            teardownForeground()
         }
     }
 
@@ -127,7 +133,7 @@ class MwVpnService : VpnService() {
         }
     }
 
-    private fun stopEngine() {
+    private fun stopEngine(finalStatus: String = "Остановлен", silent: Boolean = false) {
         if (CoreBridge.isNativeLoaded()) {
             runCatching { CoreBridge.nativeStopCore() }
         }
@@ -135,8 +141,26 @@ class MwVpnService : VpnService() {
         tunInterface = null
         uidPackageCache.clear()
         CoreState.setCachedPackages(0)
-        CoreState.setRunning(false, "Остановлен")
-        CoreState.appendLog("INFO", "VpnService", "Служба VPN остановлена, tun0 закрыт")
+        CoreState.setRunning(false, finalStatus)
+        if (!silent) {
+            CoreState.appendLog("INFO", "VpnService", "Служба VPN остановлена, tun0 закрыт")
+        }
+        requestTileSync()
+    }
+
+    private fun teardownForeground() {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+        requestTileSync()
+    }
+
+    private fun requestTileSync() {
+        runCatching {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, MwTileService::class.java)
+            )
+        }
     }
 
     private fun resolvePackageName(
@@ -175,15 +199,14 @@ class MwVpnService : VpnService() {
 
     override fun onRevoke() {
         executor.execute {
-            stopEngine()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopEngine("Отключено системой")
+            teardownForeground()
         }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        executor.execute { stopEngine() }
+        executor.execute { stopEngine("Остановлен", silent = true) }
         executor.shutdown()
         super.onDestroy()
     }

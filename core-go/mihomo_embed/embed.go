@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -44,13 +45,17 @@ func Start(tunFd int, homeDir string, configYaml string) error {
 	defer mu.Unlock()
 
 	constant.SetHomeDir(homeDir)
-	activeTunFd = tunFd
 
 	patched := injectAndroidTunBlock(configYaml, tunFd)
 	cfg, err := executor.ParseWithBytes([]byte(patched))
 	if err != nil {
+		// Закрываем дублированный tunFd при ошибке парсинга, чтобы не оставлять висячий VPN-интерфейс
+		if tunFd > 0 {
+			_ = syscall.Close(tunFd)
+		}
 		return fmt.Errorf("parse config.yaml: %w", err)
 	}
+	activeTunFd = tunFd
 	executor.ApplyConfig(cfg, true)
 	return nil
 }

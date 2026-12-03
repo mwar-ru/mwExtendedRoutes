@@ -21,6 +21,8 @@ data class CoreUiState(
     val coreInfo: String = "libmwcore.so (MetaCubeX/mihomo)",
     val protectedSockets: Long = 0,
     val cachedPackages: Int = 0,
+    val byeDpiRunning: Boolean = false,
+    val byeDpiStatus: String = "Остановлен",
     val logs: List<CoreLogItem> = emptyList()
 )
 
@@ -32,6 +34,10 @@ object CoreState {
 
     fun setRunning(running: Boolean, status: String) {
         _state.update { it.copy(running = running, statusText = status) }
+    }
+
+    fun setByeDpiState(running: Boolean, status: String) {
+        _state.update { it.copy(byeDpiRunning = running, byeDpiStatus = status) }
     }
 
     fun setCoreInfo(info: String) {

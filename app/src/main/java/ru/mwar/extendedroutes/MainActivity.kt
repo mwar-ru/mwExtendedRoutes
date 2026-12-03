@@ -44,6 +44,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -80,6 +81,8 @@ import ru.mwar.extendedroutes.data.ConfigHistoryManager
 import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.ConfigVersion
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.service.ByeDpiPrefs
+import ru.mwar.extendedroutes.service.ByeDpiSettings
 import ru.mwar.extendedroutes.service.MwVpnService
 import ru.mwar.extendedroutes.ui.YamlSyntaxVisualTransformation
 import ru.mwar.extendedroutes.ui.findAllMatches
@@ -508,6 +511,24 @@ private fun DashboardTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var byeDpiSettings by remember { mutableStateOf(ByeDpiPrefs.load(context)) }
+    var byeDpiArgsDraft by remember { mutableStateOf(byeDpiSettings.args) }
+    var byeDpiSavedHint by remember { mutableStateOf<String?>(null) }
+    var showByeDpiPresets by remember { mutableStateOf(false) }
+
+    fun applyByeDpiSettings(next: ByeDpiSettings, hint: String) {
+        byeDpiSettings = next
+        byeDpiArgsDraft = next.args
+        ByeDpiPrefs.save(context, next)
+        byeDpiSavedHint = hint
+        if (state.running) {
+            context.startService(
+                Intent(context, MwVpnService::class.java)
+                    .setAction(MwVpnService.ACTION_RESTART_BYEDPI)
+            )
+        }
+    }
+
     var updateChecking by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var updateStatus by remember { mutableStateOf("Проверка обновлений не выполнялась") }
@@ -565,7 +586,7 @@ private fun DashboardTab(
                 color = Color(0xFFF8FAFC)
             )
             Text(
-                text = "v${BuildConfig.VERSION_NAME} · Non-Root mihomo + PROCESS-NAME",
+                text = "v${BuildConfig.VERSION_NAME} · mihomo + ByeDPI + PROCESS-NAME",
                 fontSize = 12.sp,
                 color = Color(0xFF94A3B8)
             )
@@ -614,6 +635,171 @@ private fun DashboardTab(
             ) {
                 Text(if (state.running) "Остановить VPN" else "Запустить VPN")
             }
+        }
+
+        // Built-in ByeDPI Card (Stage 3 · libciadpi.so on 127.0.0.1:10809)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF111827), RoundedCornerShape(10.dp))
+                .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "ByeDPI (обход DPI · :10809)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFF8FAFC)
+                    )
+                    Text(
+                        text = state.byeDpiStatus,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = when {
+                            state.byeDpiRunning -> Color(0xFF22C55E)
+                            state.byeDpiStatus.contains("Ошибка", ignoreCase = true) -> Color(0xFFF87171)
+                            else -> Color(0xFF94A3B8)
+                        }
+                    )
+                }
+                Switch(
+                    checked = byeDpiSettings.enabled,
+                    onCheckedChange = { enabled ->
+                        applyByeDpiSettings(
+                            byeDpiSettings.copy(enabled = enabled, args = byeDpiArgsDraft.trim().ifEmpty { ByeDpiSettings.DEFAULT_ARGS }),
+                            if (enabled) "ByeDPI включён (127.0.0.1:10809)" else "ByeDPI отключён"
+                        )
+                    }
+                )
+            }
+
+            OutlinedTextField(
+                value = byeDpiArgsDraft,
+                onValueChange = {
+                    byeDpiArgsDraft = it
+                    byeDpiSavedHint = null
+                },
+                singleLine = true,
+                label = { Text("Аргументы ciadpi (без --ip / --port)", fontSize = 11.sp) },
+                textStyle = TextStyle(fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = Color(0xFFE2E8F0)),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            byeDpiSavedHint?.let { hint ->
+                Text(
+                    text = hint,
+                    fontSize = 11.sp,
+                    color = Color(0xFF34D399)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { showByeDpiPresets = true },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text("Пресеты ▾", fontSize = 12.sp, maxLines = 1)
+                }
+                Button(
+                    onClick = {
+                        val cleaned = byeDpiArgsDraft.trim().ifEmpty { ByeDpiSettings.DEFAULT_ARGS }
+                        applyByeDpiSettings(
+                            byeDpiSettings.copy(args = cleaned),
+                            if (state.running) "Стратегия применена (ByeDPI перезапущен без разрыва VPN)" else "Стратегия сохранена"
+                        )
+                    },
+                    modifier = Modifier.weight(1.3f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text("Применить", fontSize = 12.sp, maxLines = 1)
+                }
+            }
+        }
+
+        if (showByeDpiPresets) {
+            AlertDialog(
+                onDismissRequest = { showByeDpiPresets = false },
+                containerColor = Color(0xFF111827),
+                title = {
+                    Text(
+                        "Стратегии ByeDPI",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFF8FAFC)
+                    )
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ByeDpiSettings.PRESETS.forEach { preset ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF0B101B), RoundedCornerShape(8.dp))
+                                    .border(
+                                        1.dp,
+                                        if (byeDpiArgsDraft.trim() == preset.args) Color(0xFF2563EB) else Color(0xFF1E293B),
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = preset.title,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFF8FAFC)
+                                )
+                                Text(
+                                    text = preset.description,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF94A3B8)
+                                )
+                                Text(
+                                    text = preset.args,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFF60A5FA)
+                                )
+                                Button(
+                                    onClick = {
+                                        showByeDpiPresets = false
+                                        applyByeDpiSettings(
+                                            byeDpiSettings.copy(enabled = true, args = preset.args),
+                                            if (state.running) "Пресет «${preset.title}» применён на лету" else "Выбран пресет «${preset.title}»"
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Выбрать и применить", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showByeDpiPresets = false }) {
+                        Text("Закрыть")
+                    }
+                }
+            )
         }
 
         // GitHub Auto-Update Card

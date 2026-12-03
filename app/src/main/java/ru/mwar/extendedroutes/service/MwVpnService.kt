@@ -29,6 +29,7 @@ class MwVpnService : VpnService() {
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var connectivityManager: ConnectivityManager
+    private val byeDpiManager by lazy { ByeDpiManager(this) }
 
     override fun onCreate() {
         super.onCreate()
@@ -49,8 +50,12 @@ class MwVpnService : VpnService() {
                 executor.execute { reloadYaml() }
                 return START_STICKY
             }
+            ACTION_RESTART_BYEDPI -> {
+                executor.execute { restartByeDpiOnly() }
+                return START_STICKY
+            }
             else -> {
-                startInForeground("Запуск libmwcore.so (mihomo)...")
+                startInForeground("Запуск mihomo + ByeDPI...")
                 executor.execute { startEngine() }
                 return START_STICKY
             }
@@ -79,6 +84,8 @@ class MwVpnService : VpnService() {
                 .addRoute("0.0.0.0", 0)
                 .setBlocking(false)
 
+            // Исключаем собственное приложение из tun0 — дочерние процессы (libciadpi.so)
+            // наследуют UID приложения и автоматически ходят напрямую в физическую сеть без петель.
             runCatching { builder.addDisallowedApplication(packageName) }
 
             val pfd = builder.establish() ?: error("VpnService.Builder.establish() вернул null")
@@ -98,6 +105,10 @@ class MwVpnService : VpnService() {
                 CoreState.appendLog(level, "mihomo", msg)
             }
 
+            // Сначала поднимаем локальный ByeDPI (127.0.0.1:10809), чтобы к старту mihomo порт уже слушал
+            val byeDpiSettings = ByeDpiPrefs.load(this)
+            val byeDpiOk = byeDpiManager.start(byeDpiSettings)
+
             CoreState.setCoreInfo(CoreBridge.nativeGetCoreInfo())
             CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, MTU=9000, 198.18.0.1/16)")
 
@@ -114,13 +125,37 @@ class MwVpnService : VpnService() {
 
             CoreState.setRunning(true, "Активен · tun0 198.18.0.1/16")
             CoreState.appendLog("INFO", "VpnService", "Ядро mihomo успешно запущено")
-            updateNotification("Активен · mihomo + PROCESS-NAME")
+            val notifText = if (byeDpiOk) {
+                "Активен · mihomo + ByeDPI :10809"
+            } else {
+                "Активен · mihomo + PROCESS-NAME"
+            }
+            updateNotification(notifText)
             requestTileSync()
         } catch (t: Throwable) {
             CoreState.appendLog("ERROR", "VpnService", "Сбой запуска: ${t.message}")
             stopEngine("Ошибка: ${t.message}")
             teardownForeground()
         }
+    }
+
+    private fun restartByeDpiOnly() {
+        if (!CoreState.state.value.running) {
+            val settings = ByeDpiPrefs.load(this)
+            CoreState.setByeDpiState(
+                false,
+                if (settings.enabled) "Ожидает запуска VPN" else "Отключён в настройках"
+            )
+            return
+        }
+        val settings = ByeDpiPrefs.load(this)
+        val ok = byeDpiManager.start(settings)
+        val notifText = if (ok) {
+            "Активен · mihomo + ByeDPI :10809"
+        } else {
+            "Активен · mihomo + PROCESS-NAME"
+        }
+        updateNotification(notifText)
     }
 
     private fun reloadYaml() {
@@ -134,6 +169,7 @@ class MwVpnService : VpnService() {
     }
 
     private fun stopEngine(finalStatus: String = "Остановлен", silent: Boolean = false) {
+        byeDpiManager.stop(silent = silent)
         if (CoreBridge.isNativeLoaded()) {
             runCatching { CoreBridge.nativeStopCore() }
         }
@@ -267,6 +303,7 @@ class MwVpnService : VpnService() {
         const val ACTION_START = "ru.mwar.extendedroutes.START"
         const val ACTION_STOP = "ru.mwar.extendedroutes.STOP"
         const val ACTION_RELOAD = "ru.mwar.extendedroutes.RELOAD"
+        const val ACTION_RESTART_BYEDPI = "ru.mwar.extendedroutes.RESTART_BYEDPI"
         const val CONFIG_FILE_NAME = "config.yaml"
         private const val CHANNEL_ID = "mw_vpn_channel"
         private const val NOTIFICATION_ID = 1001

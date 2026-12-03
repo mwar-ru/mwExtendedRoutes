@@ -1,6 +1,8 @@
 package ru.mwar.extendedroutes.service
 
 import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
 import ru.mwar.extendedroutes.data.CoreState
 import java.io.BufferedReader
 import java.io.File
@@ -12,7 +14,8 @@ import java.util.concurrent.TimeUnit
 data class ByeDpiPreset(
     val title: String,
     val description: String,
-    val args: String
+    val args: String,
+    val isCustom: Boolean = false
 )
 
 data class ByeDpiSettings(
@@ -58,6 +61,7 @@ object ByeDpiPrefs {
     private const val PREF_NAME = "mw_byedpi_prefs"
     private const val KEY_ENABLED = "enabled"
     private const val KEY_ARGS = "args"
+    private const val KEY_CUSTOM_PRESETS = "custom_presets_json"
 
     fun load(context: Context): ByeDpiSettings {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -74,6 +78,68 @@ object ByeDpiPrefs {
         prefs.edit()
             .putBoolean(KEY_ENABLED, settings.enabled)
             .putString(KEY_ARGS, settings.args.trim().ifEmpty { ByeDpiSettings.DEFAULT_ARGS })
+            .apply()
+    }
+
+    fun loadCustomPresets(context: Context): List<ByeDpiPreset> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_CUSTOM_PRESETS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<ByeDpiPreset>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val title = obj.optString("title").trim()
+                val args = obj.optString("args").trim()
+                if (title.isNotEmpty() && args.isNotEmpty()) {
+                    list.add(
+                        ByeDpiPreset(
+                            title = title,
+                            description = "Пользовательский пресет",
+                            args = args,
+                            isCustom = true
+                        )
+                    )
+                }
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveCustomPreset(context: Context, title: String, args: String): List<ByeDpiPreset> {
+        val cleanTitle = title.trim().take(48)
+        val cleanArgs = args.trim()
+        if (cleanTitle.isEmpty() || cleanArgs.isEmpty()) return loadCustomPresets(context)
+        val current = loadCustomPresets(context).filterNot { it.title.equals(cleanTitle, ignoreCase = true) }
+        val updated = listOf(
+            ByeDpiPreset(
+                title = cleanTitle,
+                description = "Пользовательский пресет",
+                args = cleanArgs,
+                isCustom = true
+            )
+        ) + current
+        persistCustomPresets(context, updated)
+        return updated
+    }
+
+    fun deleteCustomPreset(context: Context, title: String): List<ByeDpiPreset> {
+        val updated = loadCustomPresets(context).filterNot { it.title == title }
+        persistCustomPresets(context, updated)
+        return updated
+    }
+
+    private fun persistCustomPresets(context: Context, presets: List<ByeDpiPreset>) {
+        val arr = JSONArray()
+        for (p in presets) {
+            val obj = JSONObject()
+            obj.put("title", p.title)
+            obj.put("args", p.args)
+            arr.put(obj)
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CUSTOM_PRESETS, arr.toString())
             .apply()
     }
 }

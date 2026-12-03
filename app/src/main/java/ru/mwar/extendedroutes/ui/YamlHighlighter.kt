@@ -24,19 +24,48 @@ fun findAllMatches(text: String, query: String): List<TextRange> {
 
 class YamlSyntaxVisualTransformation(
     private val searchQuery: String,
-    private val activeMatchRange: TextRange?
+    private val activeMatchRange: TextRange?,
+    private val isDark: Boolean = true
 ) : VisualTransformation {
 
-    private val commentStyle = SpanStyle(color = Color(0xFF64748B), fontStyle = FontStyle.Italic)
-    private val sectionKeyStyle = SpanStyle(color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold)
-    private val keyStyle = SpanStyle(color = Color(0xFF60A5FA), fontWeight = FontWeight.Medium)
-    private val stringStyle = SpanStyle(color = Color(0xFF86EFAC))
-    private val numberBoolStyle = SpanStyle(color = Color(0xFFFCD34D))
-    private val ruleTypeStyle = SpanStyle(color = Color(0xFFC084FC), fontWeight = FontWeight.SemiBold)
-    private val directStyle = SpanStyle(color = Color(0xFF34D399), fontWeight = FontWeight.SemiBold)
-    private val rejectStyle = SpanStyle(color = Color(0xFFF87171), fontWeight = FontWeight.SemiBold)
-    private val dashStyle = SpanStyle(color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
-    private val matchBgStyle = SpanStyle(background = Color(0x55F59E0B), color = Color(0xFFFEF3C7))
+    private val commentStyle = SpanStyle(
+        color = if (isDark) Color(0xFF64748B) else Color(0xFF64748B),
+        fontStyle = FontStyle.Italic
+    )
+    private val sectionKeyStyle = SpanStyle(
+        color = if (isDark) Color(0xFF38BDF8) else Color(0xFF0369A1),
+        fontWeight = FontWeight.Bold
+    )
+    private val keyStyle = SpanStyle(
+        color = if (isDark) Color(0xFF60A5FA) else Color(0xFF1D4ED8),
+        fontWeight = FontWeight.Medium
+    )
+    private val stringStyle = SpanStyle(
+        color = if (isDark) Color(0xFF86EFAC) else Color(0xFF15803D)
+    )
+    private val numberBoolStyle = SpanStyle(
+        color = if (isDark) Color(0xFFFCD34D) else Color(0xFFB45309)
+    )
+    private val ruleTypeStyle = SpanStyle(
+        color = if (isDark) Color(0xFFC084FC) else Color(0xFF7E22CE),
+        fontWeight = FontWeight.SemiBold
+    )
+    private val directStyle = SpanStyle(
+        color = if (isDark) Color(0xFF34D399) else Color(0xFF047857),
+        fontWeight = FontWeight.SemiBold
+    )
+    private val rejectStyle = SpanStyle(
+        color = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626),
+        fontWeight = FontWeight.SemiBold
+    )
+    private val dashStyle = SpanStyle(
+        color = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569),
+        fontWeight = FontWeight.Bold
+    )
+    private val matchBgStyle = SpanStyle(
+        background = if (isDark) Color(0x55F59E0B) else Color(0x66F59E0B),
+        color = if (isDark) Color(0xFFFEF3C7) else Color(0xFF1E293B)
+    )
     private val activeMatchBgStyle = SpanStyle(
         background = Color(0xE6EA580C),
         color = Color(0xFFFFFFFF),

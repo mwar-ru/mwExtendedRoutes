@@ -33,6 +33,7 @@ class MwVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        CoreState.initPrefs(this)
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         ensureNotificationChannel()
     }

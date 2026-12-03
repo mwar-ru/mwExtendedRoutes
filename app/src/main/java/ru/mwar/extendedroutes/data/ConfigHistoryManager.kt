@@ -30,6 +30,7 @@ data class ConfigVersion(
     val sizeBytes: Int,
     val lineCount: Int,
     val note: String,
+    val isNamed: Boolean,
     val file: File
 )
 
@@ -41,12 +42,13 @@ object ConfigHistoryManager {
     private const val FILE_MIGRATION_FLAG = "config_migration_notice.flag"
 
     private const val MARKER_TITLE_PREFIX = "### === MW_VERSION_TITLE:"
+    private const val MARKER_NAMED_PREFIX = "### === MW_VERSION_NAMED:"
     private const val MARKER_TITLE_SUFFIX = "==="
     private const val MARKER_BASE = "### === MW_PART_1_BASE ==="
     private const val MARKER_PROXIES = "### === MW_PART_2_PROXIES ==="
     private const val MARKER_RULES = "### === MW_PART_3_RULES ==="
 
-    const val MAX_VERSIONS = 20
+    const val MAX_UNNAMED_VERSIONS = 20
 
     private val displayFmt = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault())
 
@@ -75,12 +77,11 @@ object ConfigHistoryManager {
                 mergedFile.writeText(parts.combineToConfigYaml())
             }
             if (listVersions(filesDir).isEmpty()) {
-                saveVersionSnapshot(filesDir, parts, "Исходная")
+                saveVersionSnapshot(filesDir, parts, note = "Исходная", isNamed = false)
             }
             return ConfigLoadResult(parts, flagFile.exists())
         }
 
-        // Проверяем, был ли у пользователя конфиг из предыдущей версии (v0.2.0 - v0.2.3)
         if (mergedFile.exists()) {
             val legacyYaml = mergedFile.readText()
             if (legacyYaml.isNotBlank()) {
@@ -93,14 +94,11 @@ object ConfigHistoryManager {
                 proxiesFile.writeText(migratedParts.proxies)
                 rulesFile.writeText(migratedParts.rules)
                 flagFile.writeText("pending")
-                // Важно: mergedFile (config.yaml) НЕ перезаписываем до нажатия «Сохранить»,
-                // чтобы VPN продолжал работать со старым конфигом, пока пользователь разбивает его по 3 вкладкам.
-                saveVersionSnapshot(filesDir, migratedParts, "Миграция v0.2.4")
+                saveVersionSnapshot(filesDir, migratedParts, note = "Миграция v0.2.4", isNamed = true)
                 return ConfigLoadResult(migratedParts, migrationWarningPending = true)
             }
         }
 
-        // Чистая установка: создаём 3 дефолтных раздела и единый config.yaml
         val defaults = ConfigParts(
             base = CoreState.defaultBaseConfigYaml,
             proxies = CoreState.defaultProxiesConfigYaml,
@@ -110,7 +108,7 @@ object ConfigHistoryManager {
         proxiesFile.writeText(defaults.proxies)
         rulesFile.writeText(defaults.rules)
         mergedFile.writeText(defaults.combineToConfigYaml())
-        saveVersionSnapshot(filesDir, defaults, "Исходная")
+        saveVersionSnapshot(filesDir, defaults, note = "Исходная", isNamed = false)
         return ConfigLoadResult(defaults, migrationWarningPending = false)
     }
 
@@ -121,25 +119,35 @@ object ConfigHistoryManager {
         }
     }
 
-    fun saveParts(filesDir: File, parts: ConfigParts, note: String = "Сохранено"): List<ConfigVersion> {
+    fun saveParts(
+        filesDir: File,
+        parts: ConfigParts,
+        note: String = "Сохранено",
+        isNamed: Boolean = false
+    ): List<ConfigVersion> {
         File(filesDir, FILE_BASE).writeText(parts.base)
         File(filesDir, FILE_PROXIES).writeText(parts.proxies)
         File(filesDir, FILE_RULES).writeText(parts.rules)
         File(filesDir, MwVpnService.CONFIG_FILE_NAME).writeText(parts.combineToConfigYaml())
         dismissMigrationNotice(filesDir)
-        saveVersionSnapshot(filesDir, parts, note)
+        saveVersionSnapshot(filesDir, parts, note, isNamed)
         return listVersions(filesDir)
     }
 
-    fun saveVersionSnapshot(filesDir: File, parts: ConfigParts, note: String = "Сохранено"): ConfigVersion {
+    fun saveVersionSnapshot(
+        filesDir: File,
+        parts: ConfigParts,
+        note: String = "Сохранено",
+        isNamed: Boolean = false
+    ): ConfigVersion {
         val dir = getHistoryDir(filesDir)
         val cleanTitle = sanitizeTitle(note)
-        val serialized = serializeSnapshot(parts, cleanTitle)
+        val serialized = serializeSnapshot(parts, cleanTitle, isNamed)
         val existing = listVersions(filesDir)
         val latest = existing.firstOrNull()
-        if (latest != null) {
-            val latestContent = runCatching { latest.file.readText() }.getOrNull()
-            if (latestContent == serialized) {
+        if (latest != null && !isNamed && !latest.isNamed) {
+            val latestParts = readVersionParts(latest)
+            if (latestParts == parts) {
                 return latest
             }
         }
@@ -150,7 +158,7 @@ object ConfigHistoryManager {
         val outFile = File(dir, fileName)
         outFile.writeText(serialized)
 
-        pruneOldVersions(dir)
+        pruneOldUnnamedVersions(dir)
 
         val combined = parts.combineToConfigYaml()
         val lines = if (combined.isEmpty()) 0 else combined.count { it == '\n' } + 1
@@ -161,15 +169,26 @@ object ConfigHistoryManager {
             sizeBytes = combined.toByteArray(Charsets.UTF_8).size,
             lineCount = lines,
             note = cleanTitle,
+            isNamed = isNamed,
             file = outFile
         )
     }
 
     fun renameVersion(filesDir: File, version: ConfigVersion, newTitle: String): List<ConfigVersion> {
         if (!version.file.exists()) return listVersions(filesDir)
-        val cleanTitle = sanitizeTitle(newTitle)
+        val trimmed = newTitle.replace('\n', ' ').replace('\r', ' ').trim().take(48)
+        val isNowNamed = trimmed.isNotEmpty()
+        val finalTitle = if (isNowNamed) trimmed else "Сохранено"
         val parts = readVersionParts(version)
-        version.file.writeText(serializeSnapshot(parts, cleanTitle))
+        version.file.writeText(serializeSnapshot(parts, finalTitle, isNowNamed))
+        pruneOldUnnamedVersions(getHistoryDir(filesDir))
+        return listVersions(filesDir)
+    }
+
+    fun deleteVersion(filesDir: File, version: ConfigVersion): List<ConfigVersion> {
+        if (version.file.exists()) {
+            runCatching { version.file.delete() }
+        }
         return listVersions(filesDir)
     }
 
@@ -179,7 +198,8 @@ object ConfigHistoryManager {
         return files.mapNotNull { f ->
             val ts = parseTimestamp(f.name) ?: f.lastModified()
             val raw = runCatching { f.readText() }.getOrDefault("")
-            val note = parseTitleFromSnapshot(raw) ?: parseNote(f.name)
+            val title = parseTitleFromSnapshot(raw) ?: parseNote(f.name)
+            val named = parseNamedFlagFromSnapshot(raw, title)
             val parts = parseSnapshot(raw)
             val combined = parts.combineToConfigYaml()
             val lines = if (combined.isEmpty()) 0 else combined.count { it == '\n' } + 1
@@ -189,10 +209,11 @@ object ConfigHistoryManager {
                 formattedTime = displayFmt.format(Date(ts)),
                 sizeBytes = combined.toByteArray(Charsets.UTF_8).size,
                 lineCount = lines,
-                note = note,
+                note = title,
+                isNamed = named,
                 file = f
             )
-        }.sortedByDescending { it.timestampMs }.take(MAX_VERSIONS)
+        }.sortedByDescending { it.timestampMs }
     }
 
     fun readVersionParts(version: ConfigVersion): ConfigParts {
@@ -204,9 +225,10 @@ object ConfigHistoryManager {
         return raw.replace('\n', ' ').replace('\r', ' ').trim().take(48).ifBlank { "Сохранено" }
     }
 
-    private fun serializeSnapshot(parts: ConfigParts, title: String): String {
+    private fun serializeSnapshot(parts: ConfigParts, title: String, isNamed: Boolean): String {
         return buildString {
             append(MARKER_TITLE_PREFIX).append(' ').append(sanitizeTitle(title)).append(' ').append(MARKER_TITLE_SUFFIX).append('\n')
+            append(MARKER_NAMED_PREFIX).append(' ').append(if (isNamed) "1" else "0").append(' ').append(MARKER_TITLE_SUFFIX).append('\n')
             append(MARKER_BASE).append('\n')
             append(parts.base).append('\n')
             append(MARKER_PROXIES).append('\n')
@@ -228,6 +250,21 @@ object ConfigHistoryManager {
         return inner.ifBlank { null }
     }
 
+    private fun parseNamedFlagFromSnapshot(raw: String, title: String): Boolean {
+        for (line in raw.lineSequence().take(4)) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith(MARKER_NAMED_PREFIX) && trimmed.endsWith(MARKER_TITLE_SUFFIX)) {
+                val inner = trimmed
+                    .removePrefix(MARKER_NAMED_PREFIX)
+                    .removeSuffix(MARKER_TITLE_SUFFIX)
+                    .trim()
+                return inner == "1" || inner.equals("true", ignoreCase = true)
+            }
+        }
+        val autoTitles = setOf("Сохранено", "Исходная", "До сброса", "Сброс раздела", "Сброс всех", "Откат")
+        return title !in autoTitles && !title.startsWith("Откат:")
+    }
+
     private fun parseSnapshot(raw: String): ConfigParts {
         val idxBase = raw.indexOf(MARKER_BASE)
         val idxProxies = raw.indexOf(MARKER_PROXIES)
@@ -238,7 +275,6 @@ object ConfigHistoryManager {
             val rules = raw.substring(idxRules + MARKER_RULES.length).trim('\n', '\r')
             return ConfigParts(base = base, proxies = proxies, rules = rules)
         }
-        // Обратная совместимость со старыми однофайловыми снимками
         return ConfigParts(
             base = CoreState.defaultBaseConfigYaml,
             proxies = CoreState.defaultProxiesConfigYaml,
@@ -246,11 +282,16 @@ object ConfigHistoryManager {
         )
     }
 
-    private fun pruneOldVersions(dir: File) {
+    // Именованные версии храним БЕЗ ОГРАНИЧЕНИЙ; удаляем только старые безымянные (сверх 20)
+    private fun pruneOldUnnamedVersions(dir: File) {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".yaml") } ?: return
-        val sorted = files.sortedByDescending { parseTimestamp(it.name) ?: it.lastModified() }
-        if (sorted.size > MAX_VERSIONS) {
-            sorted.drop(MAX_VERSIONS).forEach { runCatching { it.delete() } }
+        val unnamed = files.filter { f ->
+            val raw = runCatching { f.readText() }.getOrDefault("")
+            val title = parseTitleFromSnapshot(raw) ?: parseNote(f.name)
+            !parseNamedFlagFromSnapshot(raw, title)
+        }.sortedByDescending { parseTimestamp(it.name) ?: it.lastModified() }
+        if (unnamed.size > MAX_UNNAMED_VERSIONS) {
+            unnamed.drop(MAX_UNNAMED_VERSIONS).forEach { runCatching { it.delete() } }
         }
     }
 

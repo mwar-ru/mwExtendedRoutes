@@ -1,5 +1,6 @@
 package ru.mwar.extendedroutes.data
 
+import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,14 +24,34 @@ data class CoreUiState(
     val cachedPackages: Int = 0,
     val byeDpiRunning: Boolean = false,
     val byeDpiStatus: String = "Остановлен",
+    val maxLogs: Int = 300,
     val logs: List<CoreLogItem> = emptyList()
 )
 
 object CoreState {
+    private const val PREF_NAME = "mw_ui_prefs"
+    private const val KEY_MAX_LOGS = "max_log_entries"
+    const val DEFAULT_MAX_LOGS = 300
+
     private val _state = MutableStateFlow(CoreUiState())
     val state: StateFlow<CoreUiState> = _state.asStateFlow()
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    fun initPrefs(context: Context) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
+        _state.update { it.copy(maxLogs = saved, logs = it.logs.take(saved)) }
+    }
+
+    fun setMaxLogs(context: Context, limit: Int) {
+        val clamped = limit.coerceIn(50, 20000)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_MAX_LOGS, clamped)
+            .apply()
+        _state.update { it.copy(maxLogs = clamped, logs = it.logs.take(clamped)) }
+    }
 
     fun setRunning(running: Boolean, status: String) {
         _state.update { it.copy(running = running, statusText = status) }
@@ -60,7 +81,7 @@ object CoreState {
             message = message
         )
         _state.update { current ->
-            current.copy(logs = (listOf(entry) + current.logs).take(300))
+            current.copy(logs = (listOf(entry) + current.logs).take(current.maxLogs))
         }
     }
 

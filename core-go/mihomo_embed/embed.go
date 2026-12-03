@@ -85,7 +85,8 @@ func injectAndroidTunBlock(yamlText string, tunFd int) string {
 	if tunFd <= 0 {
 		return yamlText
 	}
-	lines := strings.Split(yamlText, "\n")
+	normalized := strings.ReplaceAll(yamlText, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
 	out := make([]string, 0, len(lines)+12)
 	skippingTun := false
 
@@ -105,7 +106,7 @@ func injectAndroidTunBlock(yamlText string, tunFd int) string {
 	}
 
 	tunBlock := fmt.Sprintf(
-		"\ntun:\n  enable: true\n  stack: gvisor\n  auto-route: false\n  auto-detect-interface: false\n  mtu: 9000\n  file-descriptor: %d\n  dns-hijack:\n    - any:53\n",
+		"\ntun:\n  enable: true\n  stack: gvisor\n  auto-route: false\n  auto-redirect: false\n  auto-detect-interface: false\n  strict-route: false\n  mtu: 9000\n  file-descriptor: %d\n  dns-hijack:\n    - any:53\n",
 		tunFd,
 	)
 	return strings.Join(out, "\n") + tunBlock

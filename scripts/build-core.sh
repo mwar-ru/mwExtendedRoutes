@@ -15,20 +15,20 @@ MIHOMO_VER=$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)
 echo "Используется MetaCubeX/mihomo: $MIHOMO_VER (Go: $(go version))"
 LDFLAGS="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=$MIHOMO_VER"
 
-echo "[1/2] Сборка libmwcore.so для arm64-v8a (with_gvisor)..."
+echo "[1/2] Сборка libmwcore.so для arm64-v8a (with_gvisor,cmfa — Non-Root Android)..."
 mkdir -p "$OUT_DIR/arm64-v8a"
 CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
   CC="$TOOLCHAIN/aarch64-linux-android26-clang" \
-  go build -tags="with_gvisor" -buildmode=c-shared -trimpath \
+  go build -tags="with_gvisor,cmfa" -buildmode=c-shared -trimpath \
   -ldflags="$LDFLAGS" \
   -o "$OUT_DIR/arm64-v8a/libmwcore.so" .
 rm -f "$OUT_DIR/arm64-v8a/libmwcore.h"
 
-echo "[2/2] Сборка libmwcore.so для x86_64 (with_gvisor)..."
+echo "[2/2] Сборка libmwcore.so для x86_64 (with_gvisor,cmfa — Non-Root Android)..."
 mkdir -p "$OUT_DIR/x86_64"
 CGO_ENABLED=1 GOOS=android GOARCH=amd64 \
   CC="$TOOLCHAIN/x86_64-linux-android26-clang" \
-  go build -tags="with_gvisor" -buildmode=c-shared -trimpath \
+  go build -tags="with_gvisor,cmfa" -buildmode=c-shared -trimpath \
   -ldflags="$LDFLAGS" \
   -o "$OUT_DIR/x86_64/libmwcore.so" .
 rm -f "$OUT_DIR/x86_64/libmwcore.h"

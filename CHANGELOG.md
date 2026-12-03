@@ -2,23 +2,25 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
-## [v0.2.1] — Ядро mihomo (AmneziaWG 2.0), фикс tun0 FD, плитка шторки и список приложений
-### Исправлено и улучшено
-- Обновлено встроенное ядро `MetaCubeX/mihomo` до актуальной стабильной версии (`@latest` на Go `stable`) для полной поддержки диапазонов `amnezia-wg-option.h1..h4` (AmneziaWG 2.0).
-- Исправлена утечка дублированного `coreTunFd` при ошибке запуска ядра (в `mihomo_embed.Start` добавлен `syscall.Close(tunFd)` при ошибке, а в `MwVpnService` — `stopForeground(STOP_FOREGROUND_REMOVE)` и `stopSelf()`), благодаря чему ключик VPN в статус-баре Android сразу исчезает при сбое.
-- Доработана плитка в шторке `MwTileService`: автоматическая синхронизация через `TileService.requestListeningState`, подпись статуса («Активен» / «Выкл») и автозапрос разрешения VPN при первом нажатии.
-- Добавлена вкладка **«Приложения»** в Android UI: список всех приложений устройства с поиском, фильтром системных пакетов и копированием `PROCESS-NAME` или готовых правил `DIRECT` / `PROXY` в одно касание.
-- В `scripts/build-core.sh` добавлена автоматическая подстановка точной версии `mihomo` в `constant.Version` через `-ldflags`.
+## [v0.2.2] — Фикс Non-Root TUN (cmfa), mihomo latest (AmneziaWG 2.0), плитка шторки и вкладка «Приложения»
+### Исправлено и добавлено
+- Добавлен Go build tag `cmfa` (`-tags="with_gvisor,cmfa"`) при сборке `libmwcore.so` — полностью устранена ошибка `Start TUN listening error: build android rules: read packages list: open /data/system/packages.xml: permission denied` на Non-Root Android, а `process.DefaultPackageNameResolver` больше не перезаписывается root-резолвером.
+- Нормализованы переносы строк `CRLF → LF` в `injectAndroidTunBlock` при инъекции `tun:` блока.
+- Обновлено ядро `MetaCubeX/mihomo` до последней стабильной версии (`@latest` на Go `stable`) с поддержкой AmneziaWG 2.0 (`h1..h4` диапазоны) и пробросом точной версии через `-ldflags`.
+- Устранена утечка дублированного `coreTunFd` при ошибке запуска и доработана плитка Quick Settings (`MwTileService`).
+- Добавлена вкладка **«Приложения»** в Android UI для поиска и копирования `PROCESS-NAME` и готовых правил `DIRECT` / `PROXY`.
+- Исправлена версия APK (`versionName = "0.2.2"`, `versionCode = 4`) после исправления рекурсивного копирования папок в Windows PowerShell.
+
+## [v0.2.1] — Технический тег (неперезаписанные подпапки из-за Copy-Item в PowerShell)
+- Заменено полноценным релизом `v0.2.2`.
 
 ## [v0.2.0] — Этап 1 + Этап 2 + Автообновление: Android VpnService + libmwcore.so (mihomo) + PROCESS-NAME
 ### Добавлено
 - Полноценный собираемый Android-проект (Gradle 8.10.2, AGP 8.7.2, Kotlin 2.0.21, Jetpack Compose Material 3).
 - `MwVpnService` (`tun0`, MTU 9000, `198.18.0.1/16`, DNS `198.18.0.2`, foreground-уведомление) и `MwTileService` (Quick Settings Tile).
-- Go CGO ядро `core-go` → `libmwcore.so` (`arm64-v8a` / `x86_64`) на базе `MetaCubeX/mihomo` (`-tags with_gvisor`).
-- `protect_dialer` (`dialer.DefaultSocketHook` → JNI `VpnService.protect(fd)`).
-- `uid_finder` (`process.DefaultPackageNameResolver` → JNI `ConnectivityManager.getConnectionOwnerUid` с in-memory кэшем).
-- Автообновление приложения (`UpdateManager.kt` + `FileProvider` + `REQUEST_INSTALL_PACKAGES`): проверка последнего GitHub Release, автоскачивание и запуск установки APK, а также прямая резервная ссылка.
-- UI на Jetpack Compose: Дашборд + блок автообновления, Редактор `config.yaml` с сохранением и горячей перезагрузкой, Логи ядра в реальном времени.
+- Go CGO ядро `core-go` → `libmwcore.so` (`arm64-v8a` / `x86_64`) на базе `MetaCubeX/mihomo`.
+- `protect_dialer` (`dialer.DefaultSocketHook` → JNI `VpnService.protect(fd)`) и `uid_finder` (`process.DefaultPackageNameResolver` → JNI `ConnectivityManager.getConnectionOwnerUid`).
+- Автообновление приложения из GitHub Releases (`UpdateManager.kt` + `FileProvider` + `REQUEST_INSTALL_PACKAGES`).
 
 ## [v0.1.0-prep] — Подготовка репозитория и CI/CD
 ### Добавлено

@@ -1,0 +1,36 @@
+# Android Signing Keys & Secrets — НИКОГДА не коммитить!
+*.jks
+*.keystore
+*.p12
+*.pem
+key.properties
+local.properties
+signing-backup*.txt
+
+# Gradle & Android Studio
+.gradle/
+build/
+app/build/
+app/.cxx/
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Native & Go build outputs (собираются на GitHub Actions)
+app/src/main/jniLibs/
+core-go/*.so
+core-go/*.h
+native-byedpi/build/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~

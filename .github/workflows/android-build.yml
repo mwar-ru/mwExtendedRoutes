@@ -1,0 +1,108 @@
+name: Build Android APK (mwExtendedRoutes)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-build:
+    name: Verify Secrets & Build Android Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify Android signing secrets
+        id: signing_check
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Android signing secrets настроены корректно."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Один или несколько секретов ANDROID_KEYSTORE_* ещё не заданы. Сборка пойдёт без release-подписи."
+          fi
+
+      - name: Decode Android Keystore
+        if: steps.signing_check.outputs.ready == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > "${{ runner.temp }}/release.jks"
+          keytool -list -keystore "${{ runner.temp }}/release.jks" -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS"
+          echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
+
+      - name: Check project build readiness
+        id: project_check
+        run: |
+          if [[ -f "./gradlew" ]]; then
+            echo "has_gradle=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_gradle=false" >> "$GITHUB_OUTPUT"
+            echo "Этап подготовки: gradlew ещё не добавлен — проверка CI и ключей успешно завершена."
+          fi
+
+      - name: Setup Java 17
+        if: steps.project_check.outputs.has_gradle == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Setup Go 1.23
+        if: steps.project_check.outputs.has_gradle == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Setup Android SDK & NDK
+        if: steps.project_check.outputs.has_gradle == 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Build Go core (libmwcore.so for arm64-v8a & x86_64)
+        if: steps.project_check.outputs.has_gradle == 'true' && hashFiles('scripts/build-core.sh') != ''
+        run: |
+          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
+          chmod +x scripts/build-core.sh
+          ./scripts/build-core.sh
+
+      - name: Assemble Release APK
+        if: steps.project_check.outputs.has_gradle == 'true'
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Upload Release APK artifact
+        if: steps.project_check.outputs.has_gradle == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mwExtendedRoutes-apk-${{ github.ref_name }}
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: warn
+
+      - name: Cleanup Keystore from runner
+        if: always() && steps.signing_check.outputs.ready == 'true'
+        run: rm -f "${{ runner.temp }}/release.jks"

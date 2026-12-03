@@ -10,17 +10,21 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -35,7 +39,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -68,9 +71,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -84,8 +90,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -94,6 +105,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -106,6 +118,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -156,6 +172,164 @@ private data class PendingQuickAdd(
     val target: String,
     val ruleLine: String
 )
+
+private data class HighlightedChange(
+    val section: Int,
+    val range: TextRange,
+    val seq: Long
+)
+
+private fun computeDiffHighlight(oldText: String, newText: String): TextRange? {
+    if (oldText == newText) return null
+    val minLen = minOf(oldText.length, newText.length)
+    var prefix = 0
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) {
+        prefix++
+    }
+    var suffix = 0
+    while (suffix < (minLen - prefix) &&
+        oldText[oldText.length - 1 - suffix] == newText[newText.length - 1 - suffix]
+    ) {
+        suffix++
+    }
+    val start = prefix
+    val end = (newText.length - suffix).coerceAtLeast(start)
+    if (end > start) {
+        return TextRange(start, end)
+    }
+    // Если изменение было чистым удалением — подсвечиваем затронутую строку
+    if (newText.isEmpty()) return TextRange(0, 0)
+    val safePos = start.coerceIn(0, newText.length)
+    val lineStart = if (safePos == 0) 0 else (newText.lastIndexOf('\n', (safePos - 1).coerceAtLeast(0)) + 1)
+    val lineEndIdx = newText.indexOf('\n', safePos)
+    val lineEnd = if (lineEndIdx < 0) newText.length else lineEndIdx
+    return if (lineEnd > lineStart) {
+        TextRange(lineStart, lineEnd)
+    } else {
+        val hiEnd = (safePos + 1).coerceAtMost(newText.length)
+        val hiStart = (hiEnd - 1).coerceAtLeast(0)
+        TextRange(hiStart, hiEnd)
+    }
+}
+
+private fun findChangedSectionHighlight(
+    oldSnap: ConfigDraftSnapshot,
+    newSnap: ConfigDraftSnapshot,
+    seq: Long
+): HighlightedChange? {
+    val order = listOf(newSnap.activeSection.coerceIn(0, 2), 0, 1, 2).distinct()
+    for (sec in order) {
+        val oldT = when (sec) {
+            0 -> oldSnap.base.text
+            1 -> oldSnap.proxies.text
+            else -> oldSnap.rules.text
+        }
+        val newT = when (sec) {
+            0 -> newSnap.base.text
+            1 -> newSnap.proxies.text
+            else -> newSnap.rules.text
+        }
+        if (oldT != newT) {
+            val range = computeDiffHighlight(oldT, newT) ?: continue
+            return HighlightedChange(sec, range, seq)
+        }
+    }
+    return null
+}
+
+private fun toggleCommentOnSelection(field: TextFieldValue): TextFieldValue {
+    val text = field.text
+    val selMin = minOf(field.selection.start, field.selection.end).coerceIn(0, text.length)
+    val selMax = maxOf(field.selection.start, field.selection.end).coerceIn(0, text.length)
+    val effectiveEnd = if (selMax > selMin && text[selMax - 1] == '\n') selMax - 1 else selMax
+
+    val blockStart = if (selMin == 0) 0 else text.lastIndexOf('\n', selMin - 1) + 1
+    val nlAfter = text.indexOf('\n', effectiveEnd)
+    val blockEnd = if (nlAfter < 0) text.length else nlAfter
+
+    val originalBlock = text.substring(blockStart, blockEnd)
+    val lines = originalBlock.split('\n')
+    val transformedLines = lines.map { line ->
+        val firstNonWs = line.indexOfFirst { it != ' ' && it != '\t' }
+        if (firstNonWs >= 0 && line[firstNonWs] == '#') {
+            val removeLen = if (firstNonWs + 1 < line.length && line[firstNonWs + 1] == ' ') 2 else 1
+            line.substring(0, firstNonWs) + line.substring(firstNonWs + removeLen)
+        } else if (firstNonWs < 0) {
+            line + "# "
+        } else {
+            line.substring(0, firstNonWs) + "# " + line.substring(firstNonWs)
+        }
+    }
+
+    val replacement = transformedLines.joinToString("\n")
+    val newText = text.substring(0, blockStart) + replacement + text.substring(blockEnd)
+    val newSelection = if (selMin == selMax && lines.size == 1) {
+        val delta = transformedLines[0].length - lines[0].length
+        val newCursor = (selMin + delta).coerceIn(blockStart, blockStart + transformedLines[0].length)
+        TextRange(newCursor)
+    } else {
+        TextRange(blockStart, blockStart + replacement.length)
+    }
+    return TextFieldValue(text = newText, selection = newSelection)
+}
+
+@Composable
+private fun SaveFloppyIcon(
+    tint: Color,
+    modifier: Modifier = Modifier.size(16.dp)
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+        // Внешний контур дискеты
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(w * 0.1f, h * 0.1f),
+            size = Size(w * 0.8f, h * 0.8f),
+            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+            style = stroke
+        )
+        // Верхняя шторка
+        drawRect(
+            color = tint,
+            topLeft = Offset(w * 0.28f, h * 0.1f),
+            size = Size(w * 0.40f, h * 0.28f),
+            style = Stroke(width = 1.3.dp.toPx())
+        )
+        // Нижняя этикетка
+        drawRect(
+            color = tint,
+            topLeft = Offset(w * 0.24f, h * 0.56f),
+            size = Size(w * 0.52f, h * 0.34f),
+            style = Stroke(width = 1.3.dp.toPx())
+        )
+    }
+}
+
+@Composable
+private fun SearchLensIcon(
+    tint: Color,
+    modifier: Modifier = Modifier.size(16.dp)
+) {
+    Canvas(modifier = modifier) {
+        val r = size.minDimension * 0.30f
+        val center = Offset(size.width * 0.42f, size.height * 0.42f)
+        drawCircle(
+            color = tint,
+            radius = r,
+            center = center,
+            style = Stroke(width = 1.8.dp.toPx())
+        )
+        drawLine(
+            color = tint,
+            start = Offset(size.width * 0.65f, size.height * 0.65f),
+            end = Offset(size.width * 0.89f, size.height * 0.89f),
+            strokeWidth = 2.0.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+}
 
 private data class MwPalette(
     val isDark: Boolean,
@@ -260,6 +434,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Edge-to-edge: точный WindowInsets.ime + нижняя навигация всегда остаётся под клавиатурой
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         CoreState.initPrefs(this)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -278,6 +454,16 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val isDark = isSystemInDarkTheme()
+            val view = LocalView.current
+            SideEffect {
+                @Suppress("DEPRECATION")
+                window.statusBarColor = android.graphics.Color.TRANSPARENT
+                @Suppress("DEPRECATION")
+                window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                val insetsController = WindowInsetsControllerCompat(window, view)
+                insetsController.isAppearanceLightStatusBars = !isDark
+                insetsController.isAppearanceLightNavigationBars = !isDark
+            }
             val palette = remember(isDark) { buildMwPalette(isDark) }
             val colorScheme = remember(isDark) {
                 if (isDark) {
@@ -391,7 +577,7 @@ private fun LogsNavCountText(color: Color) {
     Text(
         text = "Логи (${state.logs.size})",
         fontSize = 11.sp,
-        fontWeight = FontWeight.Medium,
+        fontWeight = FontWeight.SemiBold,
         color = color,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
@@ -401,7 +587,6 @@ private fun LogsNavCountText(color: Color) {
 @Composable
 private fun CompactNavItem(
     selected: Boolean,
-    code: String,
     labelContent: @Composable (Color) -> Unit,
     palette: MwPalette,
     modifier: Modifier = Modifier,
@@ -409,23 +594,15 @@ private fun CompactNavItem(
 ) {
     val bg = if (selected) palette.navSelectedBg else Color.Transparent
     val fg = if (selected) palette.navSelectedText else palette.navUnselectedText
-    Column(
+    Box(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
+            .height(30.dp)
+            .clip(RoundedCornerShape(7.dp))
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(vertical = 5.dp, horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = code,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            color = fg,
-            maxLines = 1
-        )
-        Spacer(modifier = Modifier.height(1.dp))
         labelContent(fg)
     }
 }
@@ -452,25 +629,29 @@ private fun MwAppRoot(
     var proxiesField by remember { mutableStateOf(TextFieldValue(initialParts.proxies)) }
     var rulesField by remember { mutableStateOf(TextFieldValue(initialParts.rules)) }
 
-    var section0Expanded by rememberSaveable { mutableStateOf(true) }
-    var section1Expanded by rememberSaveable { mutableStateOf(true) }
+    // По умолчанию развёрнут только блок «3. Группы и правила»
+    var section0Expanded by rememberSaveable { mutableStateOf(false) }
+    var section1Expanded by rememberSaveable { mutableStateOf(false) }
     var section2Expanded by rememberSaveable { mutableStateOf(true) }
 
     val editorScroll = rememberScrollState()
 
-    var lastActiveSection by rememberSaveable { mutableIntStateOf(if (initialMigrationWarning) 2 else 0) }
+    var lastActiveSection by rememberSaveable { mutableIntStateOf(2) }
     var lastCursorOffset by rememberSaveable { mutableIntStateOf(0) }
 
     // Объединённый стек Undo + Redo на 50 действий для всех 3 блоков конфига
     var undoStack by remember { mutableStateOf<List<ConfigDraftSnapshot>>(emptyList()) }
     var redoStack by remember { mutableStateOf<List<ConfigDraftSnapshot>>(emptyList()) }
     var lastEditTimestampMs by remember { mutableLongStateOf(0L) }
+    var undoRedoHighlight by remember { mutableStateOf<HighlightedChange?>(null) }
+    var highlightSeq by remember { mutableLongStateOf(0L) }
 
     var configVersions by remember { mutableStateOf(initialVersions) }
 
     // Состояние Поиска и Замены
     var searchVisible by rememberSaveable { mutableStateOf(false) }
     var replaceVisible by rememberSaveable { mutableStateOf(false) }
+    var searchExpandedOnly by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var replaceQuery by rememberSaveable { mutableStateOf("") }
     var activeMatchIndex by rememberSaveable { mutableIntStateOf(0) }
@@ -511,6 +692,7 @@ private fun MwAppRoot(
         lastCursorOffset = next.selection.start
 
         if (next.text != prev.text) {
+            undoRedoHighlight = null
             val now = System.currentTimeMillis()
             val delta = abs(next.text.length - prev.text.length)
             val bigChange = delta > 1 || next.text.count { it == '\n' } != prev.text.count { it == '\n' }
@@ -527,6 +709,32 @@ private fun MwAppRoot(
         }
     }
 
+    fun performToggleComment() {
+        val sec = lastActiveSection.coerceIn(0, 2)
+        when (sec) {
+            0 -> section0Expanded = true
+            1 -> section1Expanded = true
+            else -> section2Expanded = true
+        }
+        val cur = when (sec) {
+            0 -> baseField
+            1 -> proxiesField
+            else -> rulesField
+        }
+        val toggled = toggleCommentOnSelection(cur)
+        if (toggled.text != cur.text) {
+            pushUndoSnapshot(currentSnapshot())
+            undoRedoHighlight = null
+            when (sec) {
+                0 -> baseField = toggled
+                1 -> proxiesField = toggled
+                else -> rulesField = toggled
+            }
+            lastActiveSection = sec
+            lastCursorOffset = toggled.selection.start
+        }
+    }
+
     fun performUndo() {
         if (undoStack.isEmpty()) return
         val prev = undoStack.last()
@@ -538,11 +746,18 @@ private fun MwAppRoot(
         baseField = prev.base
         proxiesField = prev.proxies
         rulesField = prev.rules
-        lastActiveSection = prev.activeSection
-        lastCursorOffset = when (prev.activeSection) {
-            0 -> prev.base.selection.start
-            1 -> prev.proxies.selection.start
-            else -> prev.rules.selection.start
+        val diff = findChangedSectionHighlight(current, prev, ++highlightSeq)
+        if (diff != null) {
+            undoRedoHighlight = diff
+            lastActiveSection = diff.section
+            lastCursorOffset = diff.range.start
+        } else {
+            lastActiveSection = prev.activeSection
+            lastCursorOffset = when (prev.activeSection) {
+                0 -> prev.base.selection.start
+                1 -> prev.proxies.selection.start
+                else -> prev.rules.selection.start
+            }
         }
     }
 
@@ -557,11 +772,18 @@ private fun MwAppRoot(
         baseField = nextSnap.base
         proxiesField = nextSnap.proxies
         rulesField = nextSnap.rules
-        lastActiveSection = nextSnap.activeSection
-        lastCursorOffset = when (nextSnap.activeSection) {
-            0 -> nextSnap.base.selection.start
-            1 -> nextSnap.proxies.selection.start
-            else -> nextSnap.rules.selection.start
+        val diff = findChangedSectionHighlight(current, nextSnap, ++highlightSeq)
+        if (diff != null) {
+            undoRedoHighlight = diff
+            lastActiveSection = diff.section
+            lastCursorOffset = diff.range.start
+        } else {
+            lastActiveSection = nextSnap.activeSection
+            lastCursorOffset = when (nextSnap.activeSection) {
+                0 -> nextSnap.base.selection.start
+                1 -> nextSnap.proxies.selection.start
+                else -> nextSnap.rules.selection.start
+            }
         }
     }
 
@@ -574,18 +796,28 @@ private fun MwAppRoot(
         extractProxyGroupsFromYaml(rulesField.text, proxiesField.text, baseField.text)
     }
 
-    Column(
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    var navBarHeightPx by remember { mutableIntStateOf(0) }
+    val contentBottomPaddingDp = with(density) {
+        maxOf(navBarHeightPx, imeBottomPx).toDp()
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.bg)
-            .statusBarsPadding()
-            .imePadding()
     ) {
         Box(
             modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 6.dp)
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(
+                    start = 10.dp,
+                    end = 10.dp,
+                    top = 6.dp,
+                    bottom = contentBottomPaddingDp + 4.dp
+                )
         ) {
             when (tab) {
                 0 -> DashboardTab(
@@ -649,17 +881,23 @@ private fun MwAppRoot(
                     versions = configVersions,
                     searchVisible = searchVisible,
                     replaceVisible = replaceVisible,
+                    searchExpandedOnly = searchExpandedOnly,
                     searchQuery = searchQuery,
                     replaceQuery = replaceQuery,
                     activeMatchIndex = activeMatchIndex,
+                    undoRedoHighlight = undoRedoHighlight,
                     onSearchVisibleChange = { searchVisible = it },
                     onReplaceVisibleChange = { replaceVisible = it },
+                    onSearchExpandedOnlyChange = { searchExpandedOnly = it },
                     onSearchQueryChange = { searchQuery = it },
                     onReplaceQueryChange = { replaceQuery = it },
                     onActiveMatchIndexChange = { activeMatchIndex = it },
+                    onClearChangeHighlight = { undoRedoHighlight = null },
                     onFieldChange = { sec, value -> applyFieldUpdate(sec, value) },
+                    onToggleComment = { performToggleComment() },
                     onBatchReplaceParts = { newBase, newProxies, newRules, focusSec, focusOffset ->
                         pushUndoSnapshot(currentSnapshot())
+                        undoRedoHighlight = null
                         baseField = TextFieldValue(
                             newBase,
                             if (focusSec == 0) TextRange(focusOffset.coerceIn(0, newBase.length)) else baseField.selection
@@ -680,6 +918,7 @@ private fun MwAppRoot(
                     onDiscardChanges = {
                         if (anySectionDirty) {
                             pushUndoSnapshot(currentSnapshot())
+                            undoRedoHighlight = null
                             baseField = TextFieldValue(savedParts.base)
                             proxiesField = TextFieldValue(savedParts.proxies)
                             rulesField = TextFieldValue(savedParts.rules)
@@ -754,26 +993,28 @@ private fun MwAppRoot(
             }
         }
 
-        // Компактная нижняя панель навигации (~54dp)
+        // Ультракомпактная нижняя панель навигации (~37dp), всегда прижата к низу ПОД клавиатурой
         Surface(
             color = palette.navBg,
             tonalElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .onSizeChanged { navBarHeightPx = it.height }
         ) {
             Column(modifier = Modifier.navigationBarsPadding()) {
                 HorizontalDivider(thickness = 1.dp, color = palette.divider)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     CompactNavItem(
                         selected = tab == 0,
-                        code = "VPN",
                         labelContent = { fg ->
-                            Text("Главная", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = fg, maxLines = 1)
+                            Text("Главная", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
                         },
                         palette = palette,
                         modifier = Modifier.weight(1f),
@@ -781,9 +1022,8 @@ private fun MwAppRoot(
                     )
                     CompactNavItem(
                         selected = tab == 1,
-                        code = "APP",
                         labelContent = { fg ->
-                            Text("Прилож.", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = fg, maxLines = 1)
+                            Text("Прилож.", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
                         },
                         palette = palette,
                         modifier = Modifier.weight(1f),
@@ -791,12 +1031,11 @@ private fun MwAppRoot(
                     )
                     CompactNavItem(
                         selected = tab == 2,
-                        code = "YML",
                         labelContent = { fg ->
                             Text(
                                 text = if (anySectionDirty) "Конфиг*" else "Конфиг",
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
+                                fontWeight = FontWeight.SemiBold,
                                 color = fg,
                                 maxLines = 1
                             )
@@ -807,7 +1046,6 @@ private fun MwAppRoot(
                     )
                     CompactNavItem(
                         selected = tab == 3,
-                        code = "LOG",
                         labelContent = { fg -> LogsNavCountText(fg) },
                         palette = palette,
                         modifier = Modifier.weight(1f),
@@ -1920,6 +2158,7 @@ private fun AppsTab(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConfigTab(
     palette: MwPalette,
@@ -1942,15 +2181,20 @@ private fun ConfigTab(
     versions: List<ConfigVersion>,
     searchVisible: Boolean,
     replaceVisible: Boolean,
+    searchExpandedOnly: Boolean,
     searchQuery: String,
     replaceQuery: String,
     activeMatchIndex: Int,
+    undoRedoHighlight: HighlightedChange?,
     onSearchVisibleChange: (Boolean) -> Unit,
     onReplaceVisibleChange: (Boolean) -> Unit,
+    onSearchExpandedOnlyChange: (Boolean) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onReplaceQueryChange: (String) -> Unit,
     onActiveMatchIndexChange: (Int) -> Unit,
+    onClearChangeHighlight: () -> Unit,
     onFieldChange: (Int, TextFieldValue) -> Unit,
+    onToggleComment: () -> Unit,
     onBatchReplaceParts: (String, String, String, Int, Int) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -1968,7 +2212,11 @@ private fun ConfigTab(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val density = LocalDensity.current
-    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+    val view = LocalView.current
+    val context = LocalContext.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val isImeVisible = imeBottomPx > 0 ||
+        (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
 
     var statusBanner by remember { mutableStateOf("") }
     var overflowMenuOpen by remember { mutableStateOf(false) }
@@ -1982,6 +2230,77 @@ private fun ConfigTab(
     val blockTopY = remember { mutableListOf(0f, 0f, 0f) }
     val blockLayouts = remember { mutableListOf<TextLayoutResult?>(null, null, null) }
     var editorViewportHeightPx by remember { mutableIntStateOf(0) }
+
+    // Отключаем встроенные скачки BringIntoView у BasicTextField при тапе/фокусе
+    val noBringIntoViewSpec = remember {
+        object : BringIntoViewSpec {
+            override fun calculateScrollDistance(
+                offset: Float,
+                size: Float,
+                containerSize: Float
+            ): Float = 0f
+        }
+    }
+
+    // Умная прокрутка при открытии клавиатуры: сдвигаем ТОЛЬКО если курсор был виден до открытия и оказался под клавиатурой
+    var preImeViewportHeightPx by remember { mutableIntStateOf(0) }
+    var wasImeOpen by remember { mutableStateOf(false) }
+    var allowKeyboardUncoverScroll by remember { mutableStateOf(false) }
+
+    fun getCurrentCursorBoundsY(): Pair<Float, Float>? {
+        val sec = lastActiveSection.coerceIn(0, 2)
+        val expanded = when (sec) {
+            0 -> section0Expanded
+            1 -> section1Expanded
+            else -> section2Expanded
+        }
+        if (!expanded) return null
+        val layout = blockLayouts[sec] ?: return null
+        val textLen = when (sec) {
+            0 -> baseField.text.length
+            1 -> proxiesField.text.length
+            else -> rulesField.text.length
+        }
+        val safePos = lastCursorOffset.coerceIn(0, textLen)
+        val box = runCatching { layout.getBoundingBox(safePos) }.getOrNull() ?: return null
+        return (blockTopY[sec] + box.top) to (blockTopY[sec] + box.bottom)
+    }
+
+    LaunchedEffect(imeBottomPx, editorViewportHeightPx) {
+        if (imeBottomPx <= 0) {
+            wasImeOpen = false
+            allowKeyboardUncoverScroll = false
+            if (editorViewportHeightPx > 0) {
+                preImeViewportHeightPx = editorViewportHeightPx
+            }
+        } else {
+            if (!wasImeOpen) {
+                wasImeOpen = true
+                val bounds = getCurrentCursorBoundsY()
+                val fullHeight = if (preImeViewportHeightPx > 0) preImeViewportHeightPx else editorViewportHeightPx
+                val scrollTop = editorScroll.value.toFloat()
+                // Если курсор был вне экрана изначально — вообще ничего не сдвигаем
+                allowKeyboardUncoverScroll = bounds != null &&
+                    bounds.second >= scrollTop &&
+                    bounds.first <= scrollTop + fullHeight
+            }
+            if (allowKeyboardUncoverScroll && editorViewportHeightPx > 0) {
+                val bounds = getCurrentCursorBoundsY()
+                if (bounds != null) {
+                    val marginPx = with(density) { 24.dp.toPx() }
+                    val visibleBottom = editorScroll.value + editorViewportHeightPx
+                    if (bounds.second > visibleBottom - marginPx) {
+                        val target = (bounds.second - editorViewportHeightPx + marginPx)
+                            .toInt()
+                            .coerceIn(0, editorScroll.maxValue)
+                        if (target > editorScroll.value) {
+                            editorScroll.scrollTo(target)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Стабилизация прокрутки при открытии/закрытии/изменении высоты панели поиска (нижняя строка остаётся на месте)
     var searchPanelHeightPx by remember { mutableIntStateOf(0) }
@@ -1997,20 +2316,73 @@ private fun ConfigTab(
         lastAppliedSearchHeightPx = searchPanelHeightPx
     }
 
+    // Автопрокрутка и подсветка изменённого места при нажатии Отмена / Возврат
+    LaunchedEffect(undoRedoHighlight?.seq) {
+        val hl = undoRedoHighlight ?: return@LaunchedEffect
+        onEnsureSectionExpanded(hl.section)
+        for (attempt in 0 until 10) {
+            delay(25)
+            val layout = blockLayouts[hl.section]
+            if (layout != null) {
+                val textLen = when (hl.section) {
+                    0 -> baseField.text.length
+                    1 -> proxiesField.text.length
+                    else -> rulesField.text.length
+                }
+                val safePos = hl.range.start.coerceIn(0, textLen)
+                val box = runCatching { layout.getBoundingBox(safePos) }.getOrNull()
+                if (box != null) {
+                    val absY = blockTopY[hl.section] + box.top
+                    val target = (absY - editorViewportHeightPx / 3f).toInt().coerceIn(0, editorScroll.maxValue)
+                    editorScroll.animateScrollTo(target)
+                    break
+                }
+            }
+        }
+        delay(4500)
+        if (undoRedoHighlight?.seq == hl.seq) {
+            onClearChangeHighlight()
+        }
+    }
+
     val isDirty0 = baseField.text != savedParts.base
     val isDirty1 = proxiesField.text != savedParts.proxies
     val isDirty2 = rulesField.text != savedParts.rules
     val anyDirty = isDirty0 || isDirty1 || isDirty2
 
-    // Глобальный поиск по всем 3 блокам подряд
-    val globalMatches = remember(baseField.text, proxiesField.text, rulesField.text, searchQuery) {
+    fun isSectionSearchable(sec: Int): Boolean {
+        if (!searchExpandedOnly) return true
+        return when (sec) {
+            0 -> section0Expanded
+            1 -> section1Expanded
+            else -> section2Expanded
+        }
+    }
+
+    // Глобальный поиск по блокам (с учётом галочки «Только развёрн.»)
+    val globalMatches = remember(
+        baseField.text,
+        proxiesField.text,
+        rulesField.text,
+        searchQuery,
+        searchExpandedOnly,
+        section0Expanded,
+        section1Expanded,
+        section2Expanded
+    ) {
         if (searchQuery.isBlank()) {
             emptyList()
         } else {
             buildList {
-                findAllMatches(baseField.text, searchQuery).forEach { add(GlobalMatch(0, it)) }
-                findAllMatches(proxiesField.text, searchQuery).forEach { add(GlobalMatch(1, it)) }
-                findAllMatches(rulesField.text, searchQuery).forEach { add(GlobalMatch(2, it)) }
+                if (!searchExpandedOnly || section0Expanded) {
+                    findAllMatches(baseField.text, searchQuery).forEach { add(GlobalMatch(0, it)) }
+                }
+                if (!searchExpandedOnly || section1Expanded) {
+                    findAllMatches(proxiesField.text, searchQuery).forEach { add(GlobalMatch(1, it)) }
+                }
+                if (!searchExpandedOnly || section2Expanded) {
+                    findAllMatches(rulesField.text, searchQuery).forEach { add(GlobalMatch(2, it)) }
+                }
             }
         }
     }
@@ -2021,18 +2393,25 @@ private fun ConfigTab(
     fun scrollToMatch(match: GlobalMatch) {
         onEnsureSectionExpanded(match.section)
         scope.launch {
-            delay(35)
-            val layout = blockLayouts[match.section] ?: return@launch
-            val textLen = when (match.section) {
-                0 -> baseField.text.length
-                1 -> proxiesField.text.length
-                else -> rulesField.text.length
+            repeat(6) {
+                delay(25)
+                val layout = blockLayouts[match.section]
+                if (layout != null) {
+                    val textLen = when (match.section) {
+                        0 -> baseField.text.length
+                        1 -> proxiesField.text.length
+                        else -> rulesField.text.length
+                    }
+                    val safePos = match.range.start.coerceIn(0, textLen)
+                    val box = runCatching { layout.getBoundingBox(safePos) }.getOrNull()
+                    if (box != null) {
+                        val absY = blockTopY[match.section] + box.top
+                        val target = (absY - editorViewportHeightPx / 3f).toInt().coerceIn(0, editorScroll.maxValue)
+                        editorScroll.animateScrollTo(target)
+                        return@launch
+                    }
+                }
             }
-            val safePos = match.range.start.coerceIn(0, textLen)
-            val box = runCatching { layout.getBoundingBox(safePos) }.getOrNull() ?: return@launch
-            val absY = blockTopY[match.section] + box.top
-            val target = (absY - editorViewportHeightPx / 3f).toInt().coerceAtLeast(0)
-            editorScroll.animateScrollTo(target)
         }
     }
 
@@ -2056,9 +2435,9 @@ private fun ConfigTab(
         onBatchReplaceParts(curTexts[0], curTexts[1], curTexts[2], m.section, newOffset)
 
         val nextList = buildList {
-            findAllMatches(curTexts[0], searchQuery).forEach { add(GlobalMatch(0, it)) }
-            findAllMatches(curTexts[1], searchQuery).forEach { add(GlobalMatch(1, it)) }
-            findAllMatches(curTexts[2], searchQuery).forEach { add(GlobalMatch(2, it)) }
+            if (isSectionSearchable(0)) findAllMatches(curTexts[0], searchQuery).forEach { add(GlobalMatch(0, it)) }
+            if (isSectionSearchable(1)) findAllMatches(curTexts[1], searchQuery).forEach { add(GlobalMatch(1, it)) }
+            if (isSectionSearchable(2)) findAllMatches(curTexts[2], searchQuery).forEach { add(GlobalMatch(2, it)) }
         }
         if (nextList.isEmpty()) {
             onActiveMatchIndexChange(0)
@@ -2084,32 +2463,38 @@ private fun ConfigTab(
         if (searchQuery.isBlank() || globalMatches.isEmpty()) return
         val regex = Regex(Regex.escape(searchQuery), RegexOption.IGNORE_CASE)
         val count = globalMatches.size
-        val b = regex.replace(baseField.text, Regex.escapeReplacement(replaceQuery))
-        val p = regex.replace(proxiesField.text, Regex.escapeReplacement(replaceQuery))
-        val r = regex.replace(rulesField.text, Regex.escapeReplacement(replaceQuery))
-        onBatchReplaceParts(b, p, r, lastActiveSection, 0)
+        val b = if (isSectionSearchable(0)) regex.replace(baseField.text, Regex.escapeReplacement(replaceQuery)) else baseField.text
+        val p = if (isSectionSearchable(1)) regex.replace(proxiesField.text, Regex.escapeReplacement(replaceQuery)) else proxiesField.text
+        val r = if (isSectionSearchable(2)) regex.replace(rulesField.text, Regex.escapeReplacement(replaceQuery)) else rulesField.text
+        onBatchReplaceParts(b, p, r, lastActiveSection, lastCursorOffset)
         onActiveMatchIndexChange(0)
         statusBanner = "Заменено совпадений: $count"
     }
 
-    val vt0 = remember(searchQuery, activeMatch, searchVisible, palette.isDark) {
+    val vt0 = remember(searchQuery, activeMatch, searchVisible, searchExpandedOnly, section0Expanded, undoRedoHighlight, palette.isDark) {
+        val searchEnabled = searchVisible && (!searchExpandedOnly || section0Expanded)
         YamlSyntaxVisualTransformation(
-            searchQuery = if (searchVisible) searchQuery else "",
-            activeMatchRange = if (searchVisible && activeMatch?.section == 0) activeMatch.range else null,
+            searchQuery = if (searchEnabled) searchQuery else "",
+            activeMatchRange = if (searchEnabled && activeMatch?.section == 0) activeMatch.range else null,
+            changeHighlightRange = if (undoRedoHighlight?.section == 0) undoRedoHighlight.range else null,
             isDark = palette.isDark
         )
     }
-    val vt1 = remember(searchQuery, activeMatch, searchVisible, palette.isDark) {
+    val vt1 = remember(searchQuery, activeMatch, searchVisible, searchExpandedOnly, section1Expanded, undoRedoHighlight, palette.isDark) {
+        val searchEnabled = searchVisible && (!searchExpandedOnly || section1Expanded)
         YamlSyntaxVisualTransformation(
-            searchQuery = if (searchVisible) searchQuery else "",
-            activeMatchRange = if (searchVisible && activeMatch?.section == 1) activeMatch.range else null,
+            searchQuery = if (searchEnabled) searchQuery else "",
+            activeMatchRange = if (searchEnabled && activeMatch?.section == 1) activeMatch.range else null,
+            changeHighlightRange = if (undoRedoHighlight?.section == 1) undoRedoHighlight.range else null,
             isDark = palette.isDark
         )
     }
-    val vt2 = remember(searchQuery, activeMatch, searchVisible, palette.isDark) {
+    val vt2 = remember(searchQuery, activeMatch, searchVisible, searchExpandedOnly, section2Expanded, undoRedoHighlight, palette.isDark) {
+        val searchEnabled = searchVisible && (!searchExpandedOnly || section2Expanded)
         YamlSyntaxVisualTransformation(
-            searchQuery = if (searchVisible) searchQuery else "",
-            activeMatchRange = if (searchVisible && activeMatch?.section == 2) activeMatch.range else null,
+            searchQuery = if (searchEnabled) searchQuery else "",
+            activeMatchRange = if (searchEnabled && activeMatch?.section == 2) activeMatch.range else null,
+            changeHighlightRange = if (undoRedoHighlight?.section == 2) undoRedoHighlight.range else null,
             isDark = palette.isDark
         )
     }
@@ -2118,40 +2503,77 @@ private fun ConfigTab(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        // Компактная панель инструментов (один ряд 34dp)
+        // Компактная панель инструментов (один ряд 34dp: Сохранить | # | Поиск | ↶ | ↷ | ⌨ | ⋮)
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // Кнопка сохранения: только иконка, неактивна если изменений нет
             Button(
+                enabled = anyDirty,
                 onClick = {
                     onSaveNow()
                     statusBanner = "Сохранено в config.yaml и историю версий"
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = palette.primary,
-                    contentColor = Color.White
+                    contentColor = Color.White,
+                    disabledContainerColor = palette.surfaceAlt,
+                    disabledContentColor = palette.textMuted
                 ),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                contentPadding = PaddingValues(0.dp),
                 modifier = Modifier
-                    .weight(1f)
+                    .width(42.dp)
+                    .height(34.dp)
+            ) {
+                SaveFloppyIcon(tint = if (anyDirty) Color.White else palette.textMuted)
+            }
+
+            // Кнопка комментирования/раскомментирования строки или выделенных строк
+            OutlinedButton(
+                onClick = { onToggleComment() },
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier
+                    .width(38.dp)
                     .height(34.dp)
             ) {
                 Text(
-                    text = if (anyDirty) "Сохранить*" else "Сохранить",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White,
-                    maxLines = 1
+                    text = "#",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
                 )
             }
 
+            // Кнопка Поиска и замены (перенесена из меню ⋮)
+            OutlinedButton(
+                onClick = {
+                    val next = !searchVisible
+                    onSearchVisibleChange(next)
+                    if (next && searchQuery.isNotBlank() && globalMatches.isNotEmpty()) {
+                        val idx = findFromCursor()
+                        onActiveMatchIndexChange(idx)
+                        scrollToMatch(globalMatches[idx])
+                    }
+                },
+                border = BorderStroke(1.dp, if (searchVisible) palette.primary else palette.border),
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier
+                    .width(38.dp)
+                    .height(34.dp)
+            ) {
+                SearchLensIcon(tint = if (searchVisible) palette.primary else palette.textPrimary)
+            }
+
+            // Отмена (Undo) с переходом и подсветкой изменённого места
             OutlinedButton(
                 enabled = undoCount > 0,
                 onClick = { onUndo() },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.height(34.dp)
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp)
             ) {
                 Text(
                     text = "↶$undoCount",
@@ -2161,11 +2583,14 @@ private fun ConfigTab(
                 )
             }
 
+            // Возврат (Redo) с переходом и подсветкой изменённого места
             OutlinedButton(
                 enabled = redoCount > 0,
                 onClick = { onRedo() },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.height(34.dp)
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp)
             ) {
                 Text(
                     text = "↷$redoCount",
@@ -2175,25 +2600,34 @@ private fun ConfigTab(
                 )
             }
 
-            // Кнопка скрытия / показа клавиатуры
+            // Кнопка скрытия / показа клавиатуры (надёжно скрывает клавиатуру, если она открыта)
             OutlinedButton(
                 onClick = {
-                    if (isImeVisible) {
-                        keyboardController?.hide()
+                    val currentlyVisible = imeBottomPx > 0 ||
+                        (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
+                    if (currentlyVisible) {
                         focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
+                        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                        imm?.hideSoftInputFromWindow(view.windowToken, 0)
                     } else {
                         val sec = lastActiveSection.coerceIn(0, 2)
                         onEnsureSectionExpanded(sec)
                         scope.launch {
-                            delay(25)
+                            delay(30)
                             runCatching { focusRequesters[sec].requestFocus() }
                             keyboardController?.show()
+                            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            @Suppress("DEPRECATION")
+                            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
                         }
                     }
                 },
                 border = BorderStroke(1.dp, if (isImeVisible) palette.primary else palette.border),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.height(34.dp)
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier
+                    .width(38.dp)
+                    .height(34.dp)
             ) {
                 Text(
                     text = "⌨",
@@ -2202,12 +2636,14 @@ private fun ConfigTab(
                 )
             }
 
-            // Меню ⋮ (Поиск и замена, История версий, Снять правки, Сброс)
+            // Меню ⋮ (История версий, Снять правки, Сброс)
             Box {
                 OutlinedButton(
                     onClick = { overflowMenuOpen = true },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp)
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(34.dp)
                 ) {
                     Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                 }
@@ -2215,19 +2651,6 @@ private fun ConfigTab(
                     expanded = overflowMenuOpen,
                     onDismissRequest = { overflowMenuOpen = false }
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(if (searchVisible) "Скрыть поиск и замену" else "Поиск и замена", fontSize = 13.sp) },
-                        onClick = {
-                            overflowMenuOpen = false
-                            val next = !searchVisible
-                            onSearchVisibleChange(next)
-                            if (next && searchQuery.isNotBlank() && globalMatches.isNotEmpty()) {
-                                val idx = findFromCursor()
-                                onActiveMatchIndexChange(idx)
-                                scrollToMatch(globalMatches[idx])
-                            }
-                        }
-                    )
                     DropdownMenuItem(
                         text = { Text("История версий (${versions.size})", fontSize = 13.sp) },
                         onClick = {
@@ -2273,7 +2696,7 @@ private fun ConfigTab(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    "Конфиг мигрирован в блок «3. Правила». Удалите дубли и нажмите «Сохранить».",
+                    "Конфиг мигрирован в блок «3. Правила». Удалите дубли и нажмите кнопку сохранения.",
                     fontSize = 11.sp,
                     color = palette.textPrimary,
                     modifier = Modifier.weight(1f)
@@ -2345,9 +2768,9 @@ private fun ConfigTab(
                                     // Авто-поиск начинается от последней позиции курсора без сброса курсора редактора
                                     if (q.isNotBlank()) {
                                         val nextMatches = buildList {
-                                            findAllMatches(baseField.text, q).forEach { add(GlobalMatch(0, it)) }
-                                            findAllMatches(proxiesField.text, q).forEach { add(GlobalMatch(1, it)) }
-                                            findAllMatches(rulesField.text, q).forEach { add(GlobalMatch(2, it)) }
+                                            if (isSectionSearchable(0)) findAllMatches(baseField.text, q).forEach { add(GlobalMatch(0, it)) }
+                                            if (isSectionSearchable(1)) findAllMatches(proxiesField.text, q).forEach { add(GlobalMatch(1, it)) }
+                                            if (isSectionSearchable(2)) findAllMatches(rulesField.text, q).forEach { add(GlobalMatch(2, it)) }
                                         }
                                         if (nextMatches.isNotEmpty()) {
                                             val idx = nextMatches.indexOfFirst { m ->
@@ -2408,31 +2831,57 @@ private fun ConfigTab(
                         ) { Text("✕", fontSize = 11.sp, color = palette.textPrimary) }
                     }
 
-                    // Ряд 2: Чекбокс Замена + кнопка «Найти все»
+                    // Ряд 2: Чекбоксы «Замена» и «Только развёрн.» + кнопка «Найти все»
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable { onReplaceVisibleChange(!replaceVisible) }
-                                .padding(end = 6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Checkbox(
-                                checked = replaceVisible,
-                                onCheckedChange = { onReplaceVisibleChange(it) },
-                                colors = CheckboxDefaults.colors(
-                                    checkedColor = palette.primary,
-                                    uncheckedColor = palette.textMuted,
-                                    checkmarkColor = Color.White
-                                ),
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Замена", fontSize = 11.sp, color = palette.textSecondary)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { onReplaceVisibleChange(!replaceVisible) }
+                                    .padding(end = 2.dp)
+                            ) {
+                                Checkbox(
+                                    checked = replaceVisible,
+                                    onCheckedChange = { onReplaceVisibleChange(it) },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = palette.primary,
+                                        uncheckedColor = palette.textMuted,
+                                        checkmarkColor = Color.White
+                                    ),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("Замена", fontSize = 11.sp, color = palette.textSecondary)
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { onSearchExpandedOnlyChange(!searchExpandedOnly) }
+                                    .padding(end = 2.dp)
+                            ) {
+                                Checkbox(
+                                    checked = searchExpandedOnly,
+                                    onCheckedChange = { onSearchExpandedOnlyChange(it) },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = palette.primary,
+                                        uncheckedColor = palette.textMuted,
+                                        checkmarkColor = Color.White
+                                    ),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("Только развёрн.", fontSize = 11.sp, color = palette.textSecondary)
+                            }
                         }
 
                         OutlinedButton(
@@ -2513,7 +2962,7 @@ private fun ConfigTab(
             }
         }
 
-        // Единый прокручиваемый редактор с 3 сворачиваемыми блоками-аккордеонами
+        // Единый прокручиваемый редактор с 3 сворачиваемыми блоками-аккордеонами (без авто-скачков BringIntoView)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2522,61 +2971,63 @@ private fun ConfigTab(
                 .border(1.dp, palette.border, RoundedCornerShape(8.dp))
                 .onSizeChanged { editorViewportHeightPx = it.height }
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(editorScroll)
-            ) {
-                AccordionConfigBlock(
-                    title = "1. Основной (DNS, sniffer, режим)",
-                    field = baseField,
-                    expanded = section0Expanded,
-                    isDirty = isDirty0,
-                    palette = palette,
-                    visualTransformation = vt0,
-                    focusRequester = focusRequesters[0],
-                    onToggle = { onToggleSection(0) },
-                    onValueChange = { onFieldChange(0, it) },
-                    onFocused = { onCursorMoved(0, baseField.selection.start) },
-                    onTopYMeasured = { blockTopY[0] = it },
-                    onLayoutResult = { blockLayouts[0] = it }
-                )
+            CompositionLocalProvider(LocalBringIntoViewSpec provides noBringIntoViewSpec) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(editorScroll)
+                ) {
+                    AccordionConfigBlock(
+                        title = "1. Основной (DNS, sniffer, режим)",
+                        field = baseField,
+                        expanded = section0Expanded,
+                        isDirty = isDirty0,
+                        palette = palette,
+                        visualTransformation = vt0,
+                        focusRequester = focusRequesters[0],
+                        onToggle = { onToggleSection(0) },
+                        onValueChange = { onFieldChange(0, it) },
+                        onFocused = { onCursorMoved(0, baseField.selection.start) },
+                        onTopYMeasured = { blockTopY[0] = it },
+                        onLayoutResult = { blockLayouts[0] = it }
+                    )
 
-                HorizontalDivider(thickness = 1.dp, color = palette.divider)
+                    HorizontalDivider(thickness = 1.dp, color = palette.divider)
 
-                AccordionConfigBlock(
-                    title = "2. Прокси (proxies)",
-                    field = proxiesField,
-                    expanded = section1Expanded,
-                    isDirty = isDirty1,
-                    palette = palette,
-                    visualTransformation = vt1,
-                    focusRequester = focusRequesters[1],
-                    onToggle = { onToggleSection(1) },
-                    onValueChange = { onFieldChange(1, it) },
-                    onFocused = { onCursorMoved(1, proxiesField.selection.start) },
-                    onTopYMeasured = { blockTopY[1] = it },
-                    onLayoutResult = { blockLayouts[1] = it }
-                )
+                    AccordionConfigBlock(
+                        title = "2. Прокси (proxies)",
+                        field = proxiesField,
+                        expanded = section1Expanded,
+                        isDirty = isDirty1,
+                        palette = palette,
+                        visualTransformation = vt1,
+                        focusRequester = focusRequesters[1],
+                        onToggle = { onToggleSection(1) },
+                        onValueChange = { onFieldChange(1, it) },
+                        onFocused = { onCursorMoved(1, proxiesField.selection.start) },
+                        onTopYMeasured = { blockTopY[1] = it },
+                        onLayoutResult = { blockLayouts[1] = it }
+                    )
 
-                HorizontalDivider(thickness = 1.dp, color = palette.divider)
+                    HorizontalDivider(thickness = 1.dp, color = palette.divider)
 
-                AccordionConfigBlock(
-                    title = "3. Группы и правила (proxy-groups, rules)",
-                    field = rulesField,
-                    expanded = section2Expanded,
-                    isDirty = isDirty2,
-                    palette = palette,
-                    visualTransformation = vt2,
-                    focusRequester = focusRequesters[2],
-                    onToggle = { onToggleSection(2) },
-                    onValueChange = { onFieldChange(2, it) },
-                    onFocused = { onCursorMoved(2, rulesField.selection.start) },
-                    onTopYMeasured = { blockTopY[2] = it },
-                    onLayoutResult = { blockLayouts[2] = it }
-                )
+                    AccordionConfigBlock(
+                        title = "3. Группы и правила (proxy-groups, rules)",
+                        field = rulesField,
+                        expanded = section2Expanded,
+                        isDirty = isDirty2,
+                        palette = palette,
+                        visualTransformation = vt2,
+                        focusRequester = focusRequesters[2],
+                        onToggle = { onToggleSection(2) },
+                        onValueChange = { onFieldChange(2, it) },
+                        onFocused = { onCursorMoved(2, rulesField.selection.start) },
+                        onTopYMeasured = { blockTopY[2] = it },
+                        onLayoutResult = { blockLayouts[2] = it }
+                    )
 
-                Spacer(modifier = Modifier.height(28.dp))
+                    Spacer(modifier = Modifier.height(28.dp))
+                }
             }
         }
     }
@@ -2890,8 +3341,21 @@ private fun AccordionConfigBlock(
     val lineCount = remember(field.text) {
         if (field.text.isEmpty()) 0 else field.text.count { it == '\n' } + 1
     }
+    val density = LocalDensity.current
+    val verticalPadPx = with(density) { 6.dp.toPx() }
+    var blockRootY by remember { mutableFloatStateOf(0f) }
+    var boxLocalY by remember { mutableFloatStateOf(0f) }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                blockRootY = coords.positionInParent().y
+                if (expanded) {
+                    onTopYMeasured(blockRootY + boxLocalY + verticalPadPx)
+                }
+            }
+    ) {
         // Компактный сворачиваемый заголовок раздела
         Row(
             modifier = Modifier
@@ -2922,7 +3386,10 @@ private fun AccordionConfigBlock(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onGloballyPositioned { coords -> onTopYMeasured(coords.positionInParent().y) }
+                    .onGloballyPositioned { coords ->
+                        boxLocalY = coords.positionInParent().y
+                        onTopYMeasured(blockRootY + boxLocalY + verticalPadPx)
+                    }
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 BasicTextField(

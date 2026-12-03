@@ -25,7 +25,8 @@ fun findAllMatches(text: String, query: String): List<TextRange> {
 class YamlSyntaxVisualTransformation(
     private val searchQuery: String,
     private val activeMatchRange: TextRange?,
-    private val isDark: Boolean = true
+    private val isDark: Boolean = true,
+    private val changeHighlightRange: TextRange? = null
 ) : VisualTransformation {
 
     private val commentStyle = SpanStyle(
@@ -71,6 +72,11 @@ class YamlSyntaxVisualTransformation(
         color = Color(0xFFFFFFFF),
         fontWeight = FontWeight.Bold
     )
+    private val changeHighlightStyle = SpanStyle(
+        background = if (isDark) Color(0x6610B981) else Color(0x5510B981),
+        color = if (isDark) Color(0xFFECFDF5) else Color(0xFF064E3B),
+        fontWeight = FontWeight.SemiBold
+    )
 
     private val ruleTypes = setOf(
         "PROCESS-NAME", "PROCESS-PATH", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
@@ -91,6 +97,15 @@ class YamlSyntaxVisualTransformation(
                 val lineEnd = if (nl == -1) len else nl
                 highlightLine(raw, lineStart, lineEnd)
                 lineStart = if (nl == -1) len else nl + 1
+            }
+
+            val changeRange = changeHighlightRange
+            if (changeRange != null && raw.isNotEmpty()) {
+                val s = changeRange.start.coerceIn(0, raw.length)
+                val e = changeRange.end.coerceIn(s, raw.length)
+                if (e > s) {
+                    addStyle(changeHighlightStyle, s, e)
+                }
             }
 
             if (searchQuery.isNotBlank()) {

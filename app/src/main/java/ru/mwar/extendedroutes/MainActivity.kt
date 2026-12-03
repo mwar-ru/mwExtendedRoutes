@@ -14,9 +14,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,12 +26,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -40,33 +45,48 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import ru.mwar.extendedroutes.data.ConfigHistoryManager
+import ru.mwar.extendedroutes.data.ConfigParts
+import ru.mwar.extendedroutes.data.ConfigVersion
 import ru.mwar.extendedroutes.data.CoreState
-import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.service.MwVpnService
+import ru.mwar.extendedroutes.ui.YamlSyntaxVisualTransformation
+import ru.mwar.extendedroutes.ui.findAllMatches
 import ru.mwar.extendedroutes.update.ReleaseUpdateInfo
 import ru.mwar.extendedroutes.update.UpdateManager
 import java.io.File
+import kotlin.math.abs
 
 data class DeviceAppItem(
     val label: String,
@@ -102,10 +122,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val configFile = File(filesDir, MwVpnService.CONFIG_FILE_NAME)
-        if (!configFile.exists()) {
-            configFile.writeText(CoreState.defaultConfigYaml)
-        }
+        val loaded = ConfigHistoryManager.loadOrMigrate(filesDir)
 
         if (intent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true) {
             requestAndStartVpn()
@@ -121,19 +138,33 @@ class MainActivity : ComponentActivity() {
             )
             MaterialTheme(colorScheme = colors) {
                 MwAppRoot(
-                    initialYaml = configFile.readText(),
+                    initialParts = loaded.parts,
+                    initialMigrationWarning = loaded.migrationWarningPending,
+                    initialVersions = ConfigHistoryManager.listVersions(filesDir),
                     onToggleVpn = { running ->
                         if (running) stopVpnService() else requestAndStartVpn()
                     },
-                    onSaveYaml = { yaml, reload ->
-                        configFile.writeText(yaml)
-                        CoreState.appendLog("INFO", "UI", "config.yaml сохранён (${yaml.length} байт)")
+                    onSaveParts = { parts, reload, note ->
+                        val versions = ConfigHistoryManager.saveParts(filesDir, parts, note)
+                        val combinedLen = parts.combineToConfigYaml().length
+                        CoreState.appendLog("INFO", "UI", "config.yaml собран из 3 частей и сохранён ($combinedLen байт, $note)")
                         if (reload && CoreState.state.value.running) {
                             startService(
                                 Intent(this, MwVpnService::class.java)
                                     .setAction(MwVpnService.ACTION_RELOAD)
                             )
                         }
+                        versions
+                    },
+                    onBackupBeforeReset = { currentSaved ->
+                        ConfigHistoryManager.saveVersionSnapshot(filesDir, currentSaved, "До сброса")
+                        ConfigHistoryManager.listVersions(filesDir)
+                    },
+                    onRenameVersion = { version, newTitle ->
+                        ConfigHistoryManager.renameVersion(filesDir, version, newTitle)
+                    },
+                    onDismissMigration = {
+                        ConfigHistoryManager.dismissMigrationNotice(filesDir)
                     },
                     onCopyText = { label, text ->
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -176,15 +207,95 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun LogsNavLabel() {
+    val state by CoreState.state.collectAsState()
+    Text("Логи (${state.logs.size})", fontSize = 11.sp)
+}
+
+@Composable
 private fun MwAppRoot(
-    initialYaml: String,
+    initialParts: ConfigParts,
+    initialMigrationWarning: Boolean,
+    initialVersions: List<ConfigVersion>,
     onToggleVpn: (Boolean) -> Unit,
-    onSaveYaml: (String, Boolean) -> Unit,
+    onSaveParts: (ConfigParts, Boolean, String) -> List<ConfigVersion>,
+    onBackupBeforeReset: (ConfigParts) -> List<ConfigVersion>,
+    onRenameVersion: (ConfigVersion, String) -> List<ConfigVersion>,
+    onDismissMigration: () -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
-    val state by CoreState.state.collectAsState()
+    // Состояние вкладок и всех 3 частей редактора поднято в корень — переключение вкладок
+    // и входящие логи НИКОГДА не сбрасывают скролл, положение курсора, поиск или Undo.
     var tab by remember { mutableIntStateOf(0) }
-    var yamlDraft by remember { mutableStateOf(initialYaml) }
+    var activeConfigSection by remember { mutableIntStateOf(if (initialMigrationWarning) 2 else 0) }
+    var migrationWarning by remember { mutableStateOf(initialMigrationWarning) }
+
+    var savedParts by remember { mutableStateOf(initialParts) }
+    var baseField by remember { mutableStateOf(TextFieldValue(initialParts.base)) }
+    var proxiesField by remember { mutableStateOf(TextFieldValue(initialParts.proxies)) }
+    var rulesField by remember { mutableStateOf(TextFieldValue(initialParts.rules)) }
+
+    val baseScroll = rememberScrollState()
+    val proxiesScroll = rememberScrollState()
+    val rulesScroll = rememberScrollState()
+
+    var baseUndo by remember { mutableStateOf<List<TextFieldValue>>(emptyList()) }
+    var proxiesUndo by remember { mutableStateOf<List<TextFieldValue>>(emptyList()) }
+    var rulesUndo by remember { mutableStateOf<List<TextFieldValue>>(emptyList()) }
+    var lastEditTimestampMs by remember { mutableLongStateOf(0L) }
+
+    var configVersions by remember { mutableStateOf(initialVersions) }
+
+    var searchVisible by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var activeMatchIndex by remember { mutableIntStateOf(0) }
+
+    fun currentDraftParts(): ConfigParts = ConfigParts(
+        base = baseField.text,
+        proxies = proxiesField.text,
+        rules = rulesField.text
+    )
+
+    fun pushUndo(section: Int, prev: TextFieldValue) {
+        when (section) {
+            0 -> if (baseUndo.lastOrNull()?.text != prev.text) baseUndo = (baseUndo + prev).takeLast(20)
+            1 -> if (proxiesUndo.lastOrNull()?.text != prev.text) proxiesUndo = (proxiesUndo + prev).takeLast(20)
+            else -> if (rulesUndo.lastOrNull()?.text != prev.text) rulesUndo = (rulesUndo + prev).takeLast(20)
+        }
+    }
+
+    fun applyFieldUpdate(section: Int, next: TextFieldValue) {
+        val prev = when (section) {
+            0 -> baseField
+            1 -> proxiesField
+            else -> rulesField
+        }
+        val currentStack = when (section) {
+            0 -> baseUndo
+            1 -> proxiesUndo
+            else -> rulesUndo
+        }
+        if (next.text != prev.text) {
+            val now = System.currentTimeMillis()
+            val delta = abs(next.text.length - prev.text.length)
+            val bigChange = delta > 1 || next.text.count { it == '\n' } != prev.text.count { it == '\n' }
+            val pauseElapsed = (now - lastEditTimestampMs) > 1200L
+            if (bigChange || pauseElapsed || currentStack.isEmpty()) {
+                pushUndo(section, prev)
+            }
+            lastEditTimestampMs = now
+        }
+        when (section) {
+            0 -> baseField = next
+            1 -> proxiesField = next
+            else -> rulesField = next
+        }
+    }
+
+    val anySectionDirty =
+        baseField.text != savedParts.base ||
+            proxiesField.text != savedParts.proxies ||
+            rulesField.text != savedParts.rules
 
     Scaffold(
         containerColor = Color(0xFF0B101B),
@@ -206,13 +317,15 @@ private fun MwAppRoot(
                     selected = tab == 2,
                     onClick = { tab = 2 },
                     icon = { Text("YML", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                    label = { Text("Конфиг", fontSize = 11.sp) }
+                    label = {
+                        Text(if (anySectionDirty) "Конфиг*" else "Конфиг", fontSize = 11.sp)
+                    }
                 )
                 NavigationBarItem(
                     selected = tab == 3,
                     onClick = { tab = 3 },
                     icon = { Text("LOG", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                    label = { Text("Логи (${state.logs.size})", fontSize = 11.sp) }
+                    label = { LogsNavLabel() }
                 )
             }
         }
@@ -225,24 +338,160 @@ private fun MwAppRoot(
         ) {
             when (tab) {
                 0 -> DashboardTab(
-                    state = state,
-                    onToggleVpn = { onToggleVpn(state.running) },
+                    onToggleVpn = onToggleVpn,
                     onCopyUrl = { url -> onCopyText("mwExtendedRoutes APK URL", url) }
                 )
-                1 -> AppsTab(
-                    onCopy = { label, text -> onCopyText(label, text) }
-                )
+                1 -> {
+                    val availableProxyGroups = remember(
+                        rulesField.text,
+                        proxiesField.text,
+                        baseField.text
+                    ) {
+                        extractProxyGroupsFromYaml(
+                            rulesField.text,
+                            proxiesField.text,
+                            baseField.text
+                        )
+                    }
+                    AppsTab(
+                        proxyGroups = availableProxyGroups,
+                        onCopy = { label, text -> onCopyText(label, text) }
+                    )
+                }
                 2 -> ConfigTab(
-                    yaml = yamlDraft,
-                    onYamlChange = { yamlDraft = it },
-                    onSave = { onSaveYaml(yamlDraft, true) },
-                    onReset = {
-                        yamlDraft = CoreState.defaultConfigYaml
-                        onSaveYaml(yamlDraft, true)
+                    activeSection = activeConfigSection,
+                    onSectionChange = { sec ->
+                        activeConfigSection = sec
+                        activeMatchIndex = 0
+                    },
+                    baseField = baseField,
+                    proxiesField = proxiesField,
+                    rulesField = rulesField,
+                    savedParts = savedParts,
+                    baseScroll = baseScroll,
+                    proxiesScroll = proxiesScroll,
+                    rulesScroll = rulesScroll,
+                    baseUndoCount = baseUndo.size,
+                    proxiesUndoCount = proxiesUndo.size,
+                    rulesUndoCount = rulesUndo.size,
+                    migrationWarning = migrationWarning,
+                    onDismissMigration = {
+                        migrationWarning = false
+                        onDismissMigration()
+                    },
+                    versions = configVersions,
+                    searchVisible = searchVisible,
+                    searchQuery = searchQuery,
+                    activeMatchIndex = activeMatchIndex,
+                    onSearchVisibleChange = { searchVisible = it },
+                    onSearchQueryChange = { q ->
+                        searchQuery = q
+                        activeMatchIndex = 0
+                    },
+                    onActiveMatchIndexChange = { activeMatchIndex = it },
+                    onFieldValueChange = { section, next -> applyFieldUpdate(section, next) },
+                    onUndo = { section ->
+                        when (section) {
+                            0 -> baseUndo.lastOrNull()?.let {
+                                baseUndo = baseUndo.dropLast(1)
+                                baseField = it
+                            }
+                            1 -> proxiesUndo.lastOrNull()?.let {
+                                proxiesUndo = proxiesUndo.dropLast(1)
+                                proxiesField = it
+                            }
+                            else -> rulesUndo.lastOrNull()?.let {
+                                rulesUndo = rulesUndo.dropLast(1)
+                                rulesField = it
+                            }
+                        }
+                    },
+                    onRevertSection = { section ->
+                        when (section) {
+                            0 -> if (baseField.text != savedParts.base) {
+                                pushUndo(0, baseField)
+                                baseField = TextFieldValue(savedParts.base, TextRange(0))
+                            }
+                            1 -> if (proxiesField.text != savedParts.proxies) {
+                                pushUndo(1, proxiesField)
+                                proxiesField = TextFieldValue(savedParts.proxies, TextRange(0))
+                            }
+                            else -> if (rulesField.text != savedParts.rules) {
+                                pushUndo(2, rulesField)
+                                rulesField = TextFieldValue(savedParts.rules, TextRange(0))
+                            }
+                        }
+                    },
+                    onSaveAll = { versionTitle ->
+                        val parts = currentDraftParts()
+                        val title = versionTitle.trim().ifBlank { "Сохранено" }
+                        configVersions = onSaveParts(parts, true, title)
+                        savedParts = parts
+                        migrationWarning = false
+                    },
+                    onResetSectionConfirmed = { section ->
+                        configVersions = onBackupBeforeReset(savedParts)
+                        when (section) {
+                            0 -> {
+                                pushUndo(0, baseField)
+                                baseField = TextFieldValue(CoreState.defaultBaseConfigYaml, TextRange(0))
+                            }
+                            1 -> {
+                                pushUndo(1, proxiesField)
+                                proxiesField = TextFieldValue(CoreState.defaultProxiesConfigYaml, TextRange(0))
+                            }
+                            else -> {
+                                pushUndo(2, rulesField)
+                                rulesField = TextFieldValue(CoreState.defaultRulesConfigYaml, TextRange(0))
+                            }
+                        }
+                        val updated = currentDraftParts()
+                        configVersions = onSaveParts(updated, true, "Сброс раздела")
+                        savedParts = updated
+                    },
+                    onResetAllConfirmed = {
+                        configVersions = onBackupBeforeReset(savedParts)
+                        pushUndo(0, baseField)
+                        pushUndo(1, proxiesField)
+                        pushUndo(2, rulesField)
+                        val defaults = ConfigParts(
+                            base = CoreState.defaultBaseConfigYaml,
+                            proxies = CoreState.defaultProxiesConfigYaml,
+                            rules = CoreState.defaultRulesConfigYaml
+                        )
+                        baseField = TextFieldValue(defaults.base, TextRange(0))
+                        proxiesField = TextFieldValue(defaults.proxies, TextRange(0))
+                        rulesField = TextFieldValue(defaults.rules, TextRange(0))
+                        configVersions = onSaveParts(defaults, true, "Сброс всех")
+                        savedParts = defaults
+                        migrationWarning = false
+                    },
+                    onLoadVersionToEditor = { version ->
+                        val restored = ConfigHistoryManager.readVersionParts(version)
+                        pushUndo(0, baseField)
+                        pushUndo(1, proxiesField)
+                        pushUndo(2, rulesField)
+                        baseField = TextFieldValue(restored.base, TextRange(0))
+                        proxiesField = TextFieldValue(restored.proxies, TextRange(0))
+                        rulesField = TextFieldValue(restored.rules, TextRange(0))
+                    },
+                    onApplyVersionNow = { version ->
+                        val restored = ConfigHistoryManager.readVersionParts(version)
+                        pushUndo(0, baseField)
+                        pushUndo(1, proxiesField)
+                        pushUndo(2, rulesField)
+                        baseField = TextFieldValue(restored.base, TextRange(0))
+                        proxiesField = TextFieldValue(restored.proxies, TextRange(0))
+                        rulesField = TextFieldValue(restored.rules, TextRange(0))
+                        configVersions = onSaveParts(restored, true, "Откат: ${version.note}")
+                        savedParts = restored
+                        migrationWarning = false
+                    },
+                    onRenameVersion = { version, newTitle ->
+                        configVersions = onRenameVersion(version, newTitle)
                     }
                 )
                 else -> LogsTab(
-                    state = state,
                     onCopyLogs = { raw -> onCopyText("mwExtendedRoutes.log", raw) }
                 )
             }
@@ -252,10 +501,10 @@ private fun MwAppRoot(
 
 @Composable
 private fun DashboardTab(
-    state: CoreUiState,
-    onToggleVpn: () -> Unit,
+    onToggleVpn: (Boolean) -> Unit,
     onCopyUrl: (String) -> Unit
 ) {
+    val state by CoreState.state.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -357,7 +606,7 @@ private fun DashboardTab(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Button(
-                onClick = onToggleVpn,
+                onClick = { onToggleVpn(state.running) },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (state.running) Color(0xFFDC2626) else Color(0xFF2563EB)
@@ -479,13 +728,17 @@ private fun DashboardTab(
 }
 
 @Composable
-private fun AppsTab(onCopy: (String, String) -> Unit) {
+private fun AppsTab(
+    proxyGroups: List<String>,
+    onCopy: (String, String) -> Unit
+) {
     val context = LocalContext.current
     var apps by remember { mutableStateOf<List<DeviceAppItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var search by remember { mutableStateOf("") }
     var showSystem by remember { mutableStateOf(false) }
     var copiedHint by remember { mutableStateOf<String?>(null) }
+    var proxyPickerApp by remember { mutableStateOf<DeviceAppItem?>(null) }
 
     LaunchedEffect(Unit) {
         apps = withContext(Dispatchers.IO) {
@@ -528,12 +781,13 @@ private fun AppsTab(onCopy: (String, String) -> Unit) {
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
                 Text("Приложения (PROCESS-NAME)", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = if (loading) "Загрузка списка пакетов..." else "Показано ${filtered.size} из ${apps.size}",
+                    text = if (loading) "Загрузка списка пакетов..." else "Показано ${filtered.size} из ${apps.size} · групп в конфиге: ${proxyGroups.size}",
                     fontSize = 11.sp,
                     color = Color(0xFF94A3B8)
                 )
@@ -631,58 +885,773 @@ private fun AppsTab(onCopy: (String, String) -> Unit) {
                         }
                         OutlinedButton(
                             onClick = {
-                                val rule = "  - PROCESS-NAME,${app.packageName},PROXY"
-                                onCopy("mihomo PROXY rule", rule)
-                                copiedHint = "Скопировано: ${rule.trim()}"
+                                if (proxyGroups.size <= 1) {
+                                    val group = proxyGroups.firstOrNull() ?: "PROXY"
+                                    val rule = "  - PROCESS-NAME,${app.packageName},$group"
+                                    onCopy("mihomo $group rule", rule)
+                                    copiedHint = "Скопировано: ${rule.trim()}"
+                                } else {
+                                    proxyPickerApp = app
+                                }
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("PROXY", fontSize = 11.sp)
+                            Text("Proxy ▾", fontSize = 11.sp)
                         }
                     }
                 }
             }
         }
     }
+
+    proxyPickerApp?.let { targetApp ->
+        AlertDialog(
+            onDismissRequest = { proxyPickerApp = null },
+            title = { Text("Выбрать proxy-group", fontSize = 16.sp) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "${targetApp.label} (${targetApp.packageName})",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF94A3B8)
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    proxyGroups.forEach { groupName ->
+                        OutlinedButton(
+                            onClick = {
+                                val rule = "  - PROCESS-NAME,${targetApp.packageName},$groupName"
+                                onCopy("mihomo $groupName rule", rule)
+                                copiedHint = "Скопировано: ${rule.trim()}"
+                                proxyPickerApp = null
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = groupName,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { proxyPickerApp = null }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+}
+
+private fun extractProxyGroupsFromYaml(vararg yamlBlocks: String): List<String> {
+    val result = LinkedHashSet<String>()
+    val nameRegex = Regex("^\\s*(?:-\\s+)?name\\s*:\\s*(.+)$")
+    for (block in yamlBlocks) {
+        var inProxyGroups = false
+        for (rawLine in block.lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val isTopLevel = rawLine.isNotEmpty() && rawLine[0] != ' ' && rawLine[0] != '\t' && rawLine[0] != '-'
+            if (isTopLevel) {
+                inProxyGroups = trimmed.startsWith("proxy-groups:")
+                continue
+            }
+            if (!inProxyGroups) continue
+            val match = nameRegex.matchEntire(rawLine) ?: continue
+            var rawName = match.groupValues[1].trim()
+            rawName = when {
+                rawName.startsWith("\"") -> {
+                    val endQuote = rawName.indexOf('\"', 1)
+                    if (endQuote > 1) rawName.substring(1, endQuote) else rawName.trim('\"')
+                }
+                rawName.startsWith("'") -> {
+                    val endQuote = rawName.indexOf('\'', 1)
+                    if (endQuote > 1) rawName.substring(1, endQuote) else rawName.trim('\'')
+                }
+                else -> rawName.substringBefore(" #").trim()
+            }
+            if (rawName.isNotEmpty()) {
+                result.add(rawName)
+            }
+        }
+    }
+    return if (result.isEmpty()) listOf("PROXY") else result.toList()
 }
 
 @Composable
 private fun ConfigTab(
-    yaml: String,
-    onYamlChange: (String) -> Unit,
-    onSave: () -> Unit,
-    onReset: () -> Unit
+    activeSection: Int,
+    onSectionChange: (Int) -> Unit,
+    baseField: TextFieldValue,
+    proxiesField: TextFieldValue,
+    rulesField: TextFieldValue,
+    savedParts: ConfigParts,
+    baseScroll: ScrollState,
+    proxiesScroll: ScrollState,
+    rulesScroll: ScrollState,
+    baseUndoCount: Int,
+    proxiesUndoCount: Int,
+    rulesUndoCount: Int,
+    migrationWarning: Boolean,
+    onDismissMigration: () -> Unit,
+    versions: List<ConfigVersion>,
+    searchVisible: Boolean,
+    searchQuery: String,
+    activeMatchIndex: Int,
+    onSearchVisibleChange: (Boolean) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onActiveMatchIndexChange: (Int) -> Unit,
+    onFieldValueChange: (Int, TextFieldValue) -> Unit,
+    onUndo: (Int) -> Unit,
+    onRevertSection: (Int) -> Unit,
+    onSaveAll: (String) -> Unit,
+    onResetSectionConfirmed: (Int) -> Unit,
+    onResetAllConfirmed: () -> Unit,
+    onLoadVersionToEditor: (ConfigVersion) -> Unit,
+    onApplyVersionNow: (ConfigVersion) -> Unit,
+    onRenameVersion: (ConfigVersion, String) -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        Text("Конфигурация mihomo (config.yaml)", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onSave) { Text("Сохранить и применить") }
-            OutlinedButton(onClick = onReset) { Text("Сбросить") }
+    val scope = rememberCoroutineScope()
+    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var viewportHeightPx by remember { mutableIntStateOf(0) }
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var saveVersionTitle by remember { mutableStateOf("") }
+    var showHistoryDialog by remember { mutableStateOf(false) }
+    var renameTargetVersion by remember { mutableStateOf<ConfigVersion?>(null) }
+    var renameDraftTitle by remember { mutableStateOf("") }
+    var showResetConfirm by remember { mutableStateOf(false) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    val fieldValue = when (activeSection) {
+        0 -> baseField
+        1 -> proxiesField
+        else -> rulesField
+    }
+    val scrollState = when (activeSection) {
+        0 -> baseScroll
+        1 -> proxiesScroll
+        else -> rulesScroll
+    }
+    val undoCount = when (activeSection) {
+        0 -> baseUndoCount
+        1 -> proxiesUndoCount
+        else -> rulesUndoCount
+    }
+    val sectionLabel = when (activeSection) {
+        0 -> "1. Основной"
+        1 -> "2. Прокси"
+        else -> "3. Правила"
+    }
+
+    val baseDirty = baseField.text != savedParts.base
+    val proxiesDirty = proxiesField.text != savedParts.proxies
+    val rulesDirty = rulesField.text != savedParts.rules
+    val sectionDirty = when (activeSection) {
+        0 -> baseDirty
+        1 -> proxiesDirty
+        else -> rulesDirty
+    }
+    val anyDirty = baseDirty || proxiesDirty || rulesDirty
+
+    val matches = remember(fieldValue.text, searchQuery) {
+        findAllMatches(fieldValue.text, searchQuery)
+    }
+    val safeMatchIdx = if (matches.isEmpty()) 0 else activeMatchIndex.coerceIn(0, matches.lastIndex)
+    val activeRange = matches.getOrNull(safeMatchIdx)
+
+    val visualTransformation = remember(searchQuery, activeRange, searchVisible) {
+        YamlSyntaxVisualTransformation(
+            searchQuery = if (searchVisible) searchQuery else "",
+            activeMatchRange = if (searchVisible) activeRange else null
+        )
+    }
+
+    fun scrollToRange(range: TextRange) {
+        val layout = textLayoutResult ?: return
+        val clamped = range.start.coerceIn(0, fieldValue.text.length)
+        val box = runCatching { layout.getBoundingBox(clamped) }.getOrNull() ?: return
+        val targetY = (box.top - viewportHeightPx * 0.28f).toInt().coerceAtLeast(0)
+        scope.launch {
+            scrollState.animateScrollTo(targetY)
         }
-        Spacer(modifier = Modifier.height(10.dp))
-        OutlinedTextField(
-            value = yaml,
-            onValueChange = onYamlChange,
+    }
+
+    fun jumpToMatch(newIndex: Int) {
+        if (matches.isEmpty()) return
+        val wrapped = ((newIndex % matches.size) + matches.size) % matches.size
+        onActiveMatchIndexChange(wrapped)
+        val range = matches[wrapped]
+        onFieldValueChange(activeSection, fieldValue.copy(selection = range))
+        scrollToRange(range)
+    }
+
+    LaunchedEffect(searchQuery, searchVisible, activeSection) {
+        if (searchVisible && matches.isNotEmpty()) {
+            scrollToRange(matches[safeMatchIdx])
+        }
+    }
+
+    val lineCount = remember(fieldValue.text) {
+        if (fieldValue.text.isEmpty()) 1 else fieldValue.text.count { it == '\n' } + 1
+    }
+    val cursorLine = remember(fieldValue.text, fieldValue.selection.start) {
+        val pos = fieldValue.selection.start.coerceIn(0, fieldValue.text.length)
+        fieldValue.text.substring(0, pos).count { it == '\n' } + 1
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        // Предупреждение о миграции со старой версии (однофайловый config.yaml -> 3 части)
+        if (migrationWarning) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF2B1D0E), RoundedCornerShape(8.dp))
+                    .border(1.dp, Color(0xFFD97706), RoundedCornerShape(8.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Требуется разбить старый конфиг на 3 части",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFFBBF24)
+                )
+                Text(
+                    text = "Ваш конфиг из прошлой версии целиком перенесён в раздел «3. Правила». Перенесите блок proxies: в «2. Прокси», проверьте «1. Основной», оставьте в «3. Правила» только proxy-groups: и rules: и нажмите «Сохранить». Пока не нажато «Сохранить», VPN продолжает работать по старому файлу.",
+                    fontSize = 11.sp,
+                    color = Color(0xFFFDE68A),
+                    lineHeight = 15.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = onDismissMigration,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Понятно, скрыть", fontSize = 11.sp, color = Color(0xFFFBBF24))
+                    }
+                }
+            }
+        }
+
+        // Заголовок + статус строки/курсора
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Конфиг · $sectionLabel",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFFF8FAFC)
+            )
+            Text(
+                text = if (anyDirty) "Не сохранён · стр. $cursorLine/$lineCount" else "Сохранён · стр. $cursorLine/$lineCount",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = if (anyDirty) Color(0xFFFBBF24) else Color(0xFF34D399)
+            )
+        }
+
+        // Переключатель 3 частей конфига (Основной / Прокси / Правила)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            val sections = listOf(
+                Triple(0, "1. Основной", baseDirty),
+                Triple(1, "2. Прокси", proxiesDirty),
+                Triple(2, "3. Правила", rulesDirty)
+            )
+            sections.forEach { (idx, label, dirty) ->
+                val selected = activeSection == idx
+                if (selected) {
+                    Button(
+                        onClick = { onSectionChange(idx) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D4ED8)),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (dirty) "$label*" else label, fontSize = 11.sp, maxLines = 1)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { onSectionChange(idx) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (dirty) "$label*" else label, fontSize = 11.sp, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        // Ряд 1: Сохранить (все 3 части -> config.yaml), Поиск, История версий
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Button(
+                onClick = {
+                    saveVersionTitle = ""
+                    showSaveDialog = true
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (anyDirty) Color(0xFF2563EB) else Color(0xFF1E3A8A)
+                ),
+                modifier = Modifier.weight(1.2f)
+            ) {
+                Text(if (anyDirty) "Сохранить*" else "Сохранить", fontSize = 12.sp, maxLines = 1)
+            }
+
+            OutlinedButton(
+                onClick = { onSearchVisibleChange(!searchVisible) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier.weight(0.9f)
+            ) {
+                Text(if (searchVisible) "Скрыть" else "Поиск", fontSize = 12.sp, maxLines = 1)
+            }
+
+            OutlinedButton(
+                onClick = { showHistoryDialog = true },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1.1f)
+            ) {
+                Text("История (${versions.size})", fontSize = 12.sp, maxLines = 1)
+            }
+        }
+
+        // Ряд 2: Отмена (Undo 20), Снять правки (текущего раздела), Сброс (с подтверждением)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    onUndo(activeSection)
+                    statusBanner = "Отменено последнее изменение ($sectionLabel)"
+                },
+                enabled = undoCount > 0,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Отмена ($undoCount)", fontSize = 11.sp, maxLines = 1)
+            }
+
+            OutlinedButton(
+                onClick = {
+                    onRevertSection(activeSection)
+                    statusBanner = "Возвращён раздел «$sectionLabel» к последнему сохранению"
+                },
+                enabled = sectionDirty,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.weight(1.15f)
+            ) {
+                Text("Снять правки", fontSize = 11.sp, maxLines = 1)
+            }
+
+            OutlinedButton(
+                onClick = { showResetConfirm = true },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFF87171)),
+                modifier = Modifier.weight(0.85f)
+            ) {
+                Text("Сброс...", fontSize = 11.sp, maxLines = 1)
+            }
+        }
+
+        // Панель поиска по текущему разделу с прокруткой к совпадениям
+        if (searchVisible) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF111827), RoundedCornerShape(8.dp))
+                    .border(1.dp, Color(0xFF334155), RoundedCornerShape(8.dp))
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchQueryChange,
+                    singleLine = true,
+                    placeholder = { Text("Найти в «$sectionLabel»...", fontSize = 12.sp) },
+                    textStyle = TextStyle(fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = Color(0xFFF8FAFC)),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (searchQuery.isBlank()) {
+                            "Введите текст для поиска"
+                        } else if (matches.isEmpty()) {
+                            "Совпадений: 0"
+                        } else {
+                            "Совпадение ${safeMatchIdx + 1} из ${matches.size}"
+                        },
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (matches.isNotEmpty()) Color(0xFFFBBF24) else Color(0xFF94A3B8)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = { jumpToMatch(safeMatchIdx - 1) },
+                            enabled = matches.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Text("▲", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { jumpToMatch(safeMatchIdx + 1) },
+                            enabled = matches.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Text("▼", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onSearchQueryChange("")
+                                onSearchVisibleChange(false)
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Text("✕", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        statusBanner?.let { banner ->
+            Text(
+                text = banner,
+                fontSize = 11.sp,
+                color = Color(0xFF34D399),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF0F1F16), RoundedCornerShape(6.dp))
+                    .border(1.dp, Color(0xFF166534), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            )
+        }
+
+        // Редактор активного раздела с независимым ScrollState и подсветкой синтаксиса YAML
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
-            textStyle = androidx.compose.ui.text.TextStyle(
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                color = Color(0xFFE2E8F0)
+                .weight(1f)
+                .background(Color(0xFF0D1320), RoundedCornerShape(8.dp))
+                .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                .onSizeChanged { viewportHeightPx = it.height }
+                .verticalScroll(scrollState)
+        ) {
+            BasicTextField(
+                value = fieldValue,
+                onValueChange = { next ->
+                    statusBanner = null
+                    onFieldValueChange(activeSection, next)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 360.dp)
+                    .padding(12.dp),
+                textStyle = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = Color(0xFFE2E8F0)
+                ),
+                cursorBrush = SolidColor(Color(0xFF60A5FA)),
+                visualTransformation = visualTransformation,
+                onTextLayout = { textLayoutResult = it }
             )
+        }
+    }
+
+    // Диалог сохранения с опциональным названием версии
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            containerColor = Color(0xFF111827),
+            title = {
+                Text(
+                    "Сохранить конфиг",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFF8FAFC)
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Все 3 раздела будут объединены в config.yaml и сохранены в историю версий. Можно задать название или оставить пустым.",
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                    OutlinedTextField(
+                        value = saveVersionTitle,
+                        onValueChange = { saveVersionTitle = it.take(48) },
+                        singleLine = true,
+                        label = { Text("Название версии (необязательно)", fontSize = 11.sp) },
+                        placeholder = { Text("Например: Рабочий AWG + YouTube", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val title = saveVersionTitle.trim()
+                        showSaveDialog = false
+                        onSaveAll(title)
+                        statusBanner = if (title.isNotEmpty()) {
+                            "Сохранена версия «$title» (все 3 части -> config.yaml)"
+                        } else {
+                            "Все 3 части объединены в config.yaml и сохранены в историю"
+                        }
+                    }
+                ) {
+                    Text("Сохранить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    // Диалог истории версий (до 20 последних сохранений, хранит все 3 части целиком)
+    if (showHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showHistoryDialog = false },
+            containerColor = Color(0xFF111827),
+            title = {
+                Text(
+                    "История версий (${versions.size}/${ConfigHistoryManager.MAX_VERSIONS})",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFF8FAFC)
+                )
+            },
+            text = {
+                if (versions.isEmpty()) {
+                    Text(
+                        "Сохранённых версий пока нет. Нажмите «Сохранить», чтобы создать первую точку отката.",
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(versions, key = { it.id }) { ver ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF0B101B), RoundedCornerShape(8.dp))
+                                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = ver.note,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFF8FAFC),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${ver.formattedTime} · ${ver.lineCount} строк · ${ver.sizeBytes} байт",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFF60A5FA)
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            renameTargetVersion = ver
+                                            renameDraftTitle = ver.note
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                        modifier = Modifier.weight(0.75f)
+                                    ) {
+                                        Text("Имя", fontSize = 11.sp, maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onLoadVersionToEditor(ver)
+                                            showHistoryDialog = false
+                                            statusBanner = "Версия «${ver.note}» (${ver.formattedTime}) загружена в редактор"
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                        modifier = Modifier.weight(1.1f)
+                                    ) {
+                                        Text("В редактор", fontSize = 11.sp, maxLines = 1)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onApplyVersionNow(ver)
+                                            showHistoryDialog = false
+                                            statusBanner = "Применена версия «${ver.note}» (${ver.formattedTime})"
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                        modifier = Modifier.weight(1.05f)
+                                    ) {
+                                        Text("Применить", fontSize = 11.sp, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHistoryDialog = false }) {
+                    Text("Закрыть")
+                }
+            }
+        )
+    }
+
+    // Диалог переименования существующей версии в истории
+    renameTargetVersion?.let { targetVer ->
+        AlertDialog(
+            onDismissRequest = { renameTargetVersion = null },
+            containerColor = Color(0xFF111827),
+            title = {
+                Text(
+                    "Название версии",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFF8FAFC)
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Версия от ${targetVer.formattedTime}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF94A3B8)
+                    )
+                    OutlinedTextField(
+                        value = renameDraftTitle,
+                        onValueChange = { renameDraftTitle = it.take(48) },
+                        singleLine = true,
+                        label = { Text("Название", fontSize = 11.sp) },
+                        placeholder = { Text("Например: Стабильная сборка", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRenameVersion(targetVer, renameDraftTitle)
+                        renameTargetVersion = null
+                    }
+                ) {
+                    Text("Сохранить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTargetVersion = null }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    // Диалог подтверждения сброса (текущий раздел или все 3 части — история НЕ очищается)
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            containerColor = Color(0xFF111827),
+            title = {
+                Text(
+                    "Сброс конфигурации",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFF87171)
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Выберите, что сбросить к дефолтному демо-шаблону. История версий при сбросе НЕ очищается, а текущая конфигурация дополнительно сохранится в историю.",
+                        fontSize = 13.sp,
+                        color = Color(0xFFCBD5E1)
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showResetConfirm = false
+                            onResetSectionConfirmed(activeSection)
+                            statusBanner = "Раздел «$sectionLabel» сброшен к шаблону (история сохранена)"
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Сбросить только «$sectionLabel»", fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = {
+                            showResetConfirm = false
+                            onResetAllConfirmed()
+                            statusBanner = "Все 3 раздела сброшены к демо-шаблону (история сохранена)"
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Сбросить все 3 раздела", fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showResetConfirm = false }) {
+                    Text("Отмена")
+                }
+            }
         )
     }
 }
 
 @Composable
-private fun LogsTab(state: CoreUiState, onCopyLogs: (String) -> Unit) {
+private fun LogsTab(onCopyLogs: (String) -> Unit) {
+    val state by CoreState.state.collectAsState()
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Журнал ядра", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

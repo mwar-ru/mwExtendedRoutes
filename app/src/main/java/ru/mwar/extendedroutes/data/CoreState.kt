@@ -62,50 +62,356 @@ object CoreState {
         _state.update { it.copy(logs = emptyList()) }
     }
 
-    val defaultConfigYaml: String = """
-# mwExtendedRoutes v0.2.3 — базовый стартовый config.yaml (mihomo latest + Non-Root PROCESS-NAME)
-# Вставьте сюда любой свой конфиг от mihomo / Clash Verge / FlClash (VLESS, Hysteria2, WG и т.д.)
-mixed-port: 7890
-allow-lan: false
+    val defaultBaseConfigYaml: String = """
+# ----------------
+# Основные настройки Mihomo (Android Non-Root)
+# ----------------
 mode: rule
+mixed-port: 7897
+allow-lan: false
 log-level: info
-find-process-mode: always
-external-controller: 127.0.0.1:9090
+ipv6: false
+tcp-concurrent: true
+find-process-mode: strict
+unified-delay: false
 
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+# DNS
+dns:
+  enable: true
+  cache-algorithm: arc
+  listen: 127.0.0.1:1053
+  ipv6: false
+  use-hosts: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter-mode: blacklist
+  fake-ip-filter:
+    # Локальные и системные домены
+    - "*.lan"
+    - "*.local"
+    - "+.home.arpa"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "connectivitycheck.gstatic.com"
+    - "time.*.com"
+    - "ntp.*.com"
+    - "stun.*.*"
+    - "stun.*.*.*"
+    # Игры / Xbox / Teredo
+    - "+.xboxlive.com"
+    - "+.forza.net"
+    # Исключения
+    - "+.r2.cloudflarestorage.com"
+    - "+.cmdf5.ru"
+    - "+.pythonhosted.org"
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  proxy-server-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  nameserver:
+    - tls://1.1.1.1:853
+    - https://dns.google/dns-query
+
+# Sniffer (извлекает реальные домены из TLS/HTTP/QUIC для правил)
 sniffer:
   enable: true
+  force-dns-mapping: true
   parse-pure-ip: true
   sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
     TLS:
       ports: [443, 8443]
     QUIC:
       ports: [443, 8443]
-    HTTP:
-      ports: [80, 8080-8880]
+  skip-domain:
+    - "+.lan"
+    - "+.local"
+    - "+.msftconnecttest.com"
+    - "+.push.apple.com"
 
-dns:
+# Android TUN (file-descriptor подставляется MwVpnService автоматически)
+tun:
   enable: true
-  ipv6: false
-  listen: 198.18.0.2:53
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  nameserver:
-    - 1.1.1.1
-    - 8.8.8.8
+  stack: gvisor
+  dns-hijack:
+    - "any:53"
+    - "tcp://any:53"
+  auto-route: false
+  auto-detect-interface: false
+  strict-route: false
+""".trimIndent()
 
-proxies: []
+    val defaultProxiesConfigYaml: String = """
+# ----------------
+# Прокси (подключения — актуальный синтаксис MetaCubeX/mihomo)
+# Демо-узлы валидны по синтаксису — замените адреса, порты и ключи на свои
+# ----------------
+proxies:
+  # Встроенный PWDTT (WireGuard поверх VK Calls TURN — локальный SOCKS5 TCP+UDP)
+  - name: "PWDTT"
+    type: socks5
+    server: 127.0.0.1
+    port: 10808
+    udp: true
 
+  # Встроенный ByeDPI (libciadpi.so — обход DPI через локальный SOCKS5)
+  - name: "ByeDPI"
+    type: socks5
+    server: 127.0.0.1
+    port: 10809
+    udp: false
+
+  # Демо WireGuard (актуальные поля mihomo: persistent-keepalive, remote-dns-resolve, dns)
+  - name: "wgProxy"
+    type: wireguard
+    server: 198.51.100.10
+    port: 51820
+    ip: 10.8.0.2/32
+    private-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    public-key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    mtu: 1420
+    persistent-keepalive: 25
+    udp: true
+    allowed-ips:
+      - "0.0.0.0/0"
+    remote-dns-resolve: true
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+
+  # Демо VLESS + Reality (XTLS-Vision + xudp)
+  - name: "vlessProxy"
+    type: vless
+    server: vless.example.com
+    port: 443
+    uuid: "00000000-0000-0000-0000-000000000000"
+    network: tcp
+    tls: true
+    udp: true
+    flow: "xtls-rprx-vision"
+    packet-encoding: xudp
+    client-fingerprint: chrome
+    servername: google.com
+    reality-opts:
+      public-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      short-id: "01234567"
+
+  # Демо Hysteria 2 (QUIC / HTTP3)
+  - name: "Hysteria2Proxy"
+    type: hysteria2
+    server: hy2.example.com
+    port: 443
+    password: "change-me-password"
+    sni: hy2.example.com
+    skip-cert-verify: false
+    alpn:
+      - h3
+
+  # Демо AmneziaWG 2.0 (поддерживаются s1..s4, диапазоны h1..h4 и пакеты i1..i5)
+  - name: "AmneziaWGProxy"
+    type: wireguard
+    server: 198.51.100.20
+    port: 7443
+    ip: 10.10.1.2/32
+    private-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    public-key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    pre-shared-key: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+    mtu: 1420
+    persistent-keepalive: 25
+    udp: true
+    allowed-ips:
+      - "0.0.0.0/0"
+    remote-dns-resolve: true
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    amnezia-wg-option:
+      jc: 4
+      jmin: 40
+      jmax: 70
+      s1: 15
+      s2: 20
+      s3: 25
+      s4: 30
+      h1: "100000-200000"
+      h2: "300000-400000"
+      h3: "500000-600000"
+      h4: "700000-800000"
+      i1: "<b 0xc100000001><rc 1><t><r 1><r 1>"
+      i2: "<b 0xc100000003><rc 1><t><r 100><r 1>"
+      i3: "<b 0xc000000002><rc 1><t><r 100><r 1>"
+      i4: "<b 0xc10000000a><rc 5><t><r 100><r 8>"
+      i5: "<b 0xc100000009><rc 1><t><r 100><r 3>"
+""".trimIndent()
+
+    val defaultRulesConfigYaml: String = """
+# ----------------
+# Группы прокси (демо-набор под все шаблоны из «2. Прокси»)
+# ----------------
 proxy-groups:
   - name: "PROXY"
     type: select
     proxies:
+      - "ByeDPI"
+      - "PWDTT"
+      - "vlessProxy"
+      - "Hysteria2Proxy"
+      - "AmneziaWGProxy"
+      - "wgProxy"
       - DIRECT
 
+  - name: "Proxy-ByeDPI"
+    type: select
+    proxies:
+      - "ByeDPI"
+      - "PWDTT"
+      - DIRECT
+
+  - name: "Proxy-PWDTT"
+    type: select
+    proxies:
+      - "PWDTT"
+      - DIRECT
+
+  - name: "Proxy-VLESS"
+    type: select
+    proxies:
+      - "vlessProxy"
+      - DIRECT
+
+  - name: "Proxy-Hysteria2"
+    type: select
+    proxies:
+      - "Hysteria2Proxy"
+      - DIRECT
+
+  - name: "Proxy-AmneziaWG"
+    type: select
+    proxies:
+      - "AmneziaWGProxy"
+      - "wgProxy"
+      - DIRECT
+
+# ----------------
+# Правила маршрутизации (Android Non-Root PROCESS-NAME + домены)
+# Всё, что блокируется только по DPI (YouTube, Discord, Telegram, Instagram, X, трекеры),
+# по умолчанию идёт через Proxy-ByeDPI; сервисы с гео-блоком по IP — через зарубежные прокси.
+# Точный ID любого установленного приложения можно скопировать во вкладке «Прилож.»
+# ----------------
 rules:
-  # Проверка Non-Root PROCESS-NAME (Android packageName через ConnectivityManager):
+  # === Российские банки и маркетплейсы — всегда напрямую (DIRECT) ===
   - PROCESS-NAME,ru.sberbankmobile,DIRECT
-  - PROCESS-NAME,com.android.chrome,DIRECT
+  - PROCESS-NAME,com.idamob.tinkoff.android,DIRECT
+  - PROCESS-NAME,ru.alfabank.mobile.android,DIRECT
+  - PROCESS-NAME,ru.vtb24.mobilebanking.android,DIRECT
+  - PROCESS-NAME,ru.ozon.app.android,DIRECT
+  - PROCESS-NAME,com.wildberries.ru,DIRECT
+
+  # === Приложения через ByeDPI (обход DPI без смены IP) ===
+  - PROCESS-NAME,com.google.android.youtube,Proxy-ByeDPI
+  - PROCESS-NAME,app.revanced.android.youtube,Proxy-ByeDPI
+  - PROCESS-NAME,app.rvx.android.youtube,Proxy-ByeDPI
+  - PROCESS-NAME,com.google.android.apps.youtube.music,Proxy-ByeDPI
+  - PROCESS-NAME,com.discord,Proxy-ByeDPI
+  - PROCESS-NAME,org.telegram.messenger,Proxy-ByeDPI
+  - PROCESS-NAME,org.telegram.messenger.web,Proxy-ByeDPI
+  - PROCESS-NAME,com.instagram.android,Proxy-ByeDPI
+  - PROCESS-NAME,com.facebook.katana,Proxy-ByeDPI
+  - PROCESS-NAME,com.instagram.barcelona,Proxy-ByeDPI
+  - PROCESS-NAME,com.twitter.android,Proxy-ByeDPI
+
+  # === Приложения с гео-блоком по IP (нужен зарубежный прокси) ===
+  - PROCESS-NAME,com.openai.chatgpt,Proxy-Hysteria2
+  - PROCESS-NAME,com.anthropic.claude,Proxy-Hysteria2
+  - PROCESS-NAME,com.spotify.music,PROXY
+  - PROCESS-NAME,com.zhiliaoapp.musically,PROXY
+
+  # === YouTube / Google Video (сайт + CDN через ByeDPI) ===
+  - DOMAIN-SUFFIX,youtube.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,youtu.be,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,googlevideo.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,ytimg.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,ggpht.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,youtubei.googleapis.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,yt3.ggpht.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,withyoutube.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,youtube-nocookie.com,Proxy-ByeDPI
+
+  # === Мессенджеры и соцсети с DPI-блокировкой (ByeDPI) ===
+  - DOMAIN-SUFFIX,discord.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,discord.gg,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,discordapp.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,discordapp.net,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,discord.media,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,discordcdn.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,telegram.org,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,t.me,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,tdesktop.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,telegra.ph,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,instagram.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,cdninstagram.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,facebook.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,fbcdn.net,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,threads.net,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,x.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,twitter.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,twimg.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,t.co,Proxy-ByeDPI
+
+  # === Медиа, музыка и трекеры с DPI-блокировкой (ByeDPI) ===
+  - DOMAIN-SUFFIX,soundcloud.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,sndcdn.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,rutracker.org,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,rutracker.cc,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,nnmclub.to,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,rutor.info,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,hdrezka.ag,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,rezka.ag,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,medium.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,patreon.com,Proxy-ByeDPI
+
+  # === AI-сервисы (гео-блок по IP — зарубежный прокси) ===
+  - DOMAIN-SUFFIX,openai.com,Proxy-Hysteria2
+  - DOMAIN-SUFFIX,chatgpt.com,Proxy-Hysteria2
+  - DOMAIN-SUFFIX,claude.ai,Proxy-Hysteria2
+  - DOMAIN-SUFFIX,anthropic.com,Proxy-Hysteria2
+  - DOMAIN-SUFFIX,gemini.google.com,Proxy-Hysteria2
+  - DOMAIN-SUFFIX,aistudio.google.com,Proxy-Hysteria2
+  - DOMAIN-SUFFIX,perplexity.ai,Proxy-Hysteria2
+  - DOMAIN-SUFFIX,x.ai,Proxy-Hysteria2
+  - DOMAIN-SUFFIX,grok.com,Proxy-Hysteria2
+
+  # === Прочие сервисы с гео-блоком (Spotify, TikTok, Dev, игры) ===
+  - DOMAIN-SUFFIX,spotify.com,PROXY
+  - DOMAIN-SUFFIX,scdn.co,PROXY
+  - DOMAIN-SUFFIX,tiktok.com,PROXY
+  - DOMAIN-SUFFIX,github.com,Proxy-VLESS
+  - DOMAIN-SUFFIX,githubusercontent.com,Proxy-VLESS
+  - DOMAIN-SUFFIX,docker.io,Proxy-VLESS
+  - DOMAIN-SUFFIX,nexusmods.com,Proxy-AmneziaWG
+  - DOMAIN-SUFFIX,steamdb.info,Proxy-AmneziaWG
+  - DOMAIN-SUFFIX,supercell.com,Proxy-AmneziaWG
+
+  # === Локальные сети и всё остальное — напрямую ===
   - DOMAIN-SUFFIX,local,DIRECT
-  - MATCH,PROXY
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - MATCH,DIRECT
 """.trimIndent()
+
+    val defaultConfigYaml: String
+        get() = listOf(
+            defaultBaseConfigYaml.trim(),
+            defaultProxiesConfigYaml.trim(),
+            defaultRulesConfigYaml.trim()
+        ).joinToString("\n\n") + "\n"
 }

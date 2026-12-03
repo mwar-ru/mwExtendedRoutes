@@ -63,7 +63,7 @@ object CoreState {
     }
 
     val defaultConfigYaml: String = """
-# mwExtendedRoutes v0.2.1 — базовый стартовый config.yaml (mihomo latest + Non-Root PROCESS-NAME)
+# mwExtendedRoutes v0.2.3 — базовый стартовый config.yaml (mihomo latest + Non-Root PROCESS-NAME)
 # Вставьте сюда любой свой конфиг от mihomo / Clash Verge / FlClash (VLESS, Hysteria2, WG и т.д.)
 mixed-port: 7890
 allow-lan: false

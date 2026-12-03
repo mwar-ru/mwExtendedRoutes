@@ -1,11 +1,9 @@
-## mwExtendedRoutes v0.2.2 — Фикс Non-Root TUN (cmfa), mihomo latest (AmneziaWG 2.0), плитка шторки и список PROCESS-NAME
+## mwExtendedRoutes v0.2.3 — Синхронизация версии APK и улучшенный PROCESS-NAME для fake-ip
 
 ### Что нового и исправлено
-- **Исправлена критическая ошибка Non-Root TUN (`open /data/system/packages.xml: permission denied`)**: ядро `libmwcore.so` теперь собирается с официальным флагом `-tags="with_gvisor,cmfa"`, который отключает root-вызов `buildAndroidRules` в `mihomo/listener/sing_tun` и сохраняет наш Non-Root `PROCESS-NAME` резолвер через JNI.
-- **Обновлено ядро `MetaCubeX/mihomo` до последней стабильной версии (`@latest`)**: полная поддержка диапазонов `amnezia-wg-option.h1..h4` (AmneziaWG 2.0) и отображение точной версии ядра на дашборде.
-- **Исправлено «залипание» значка VPN при ошибке запуска**: закрывается дублированный `coreTunFd` и останавливается foreground-служба.
-- **Быстрый запуск/выключение из шторки Android (`MwTileService`)**: синхронизация состояния («Активен» / «Выкл») и автозапрос разрешения VPN.
-- **Новая вкладка «Приложения» (`PROCESS-NAME`)**: список всех приложений телефона с поиском и копированием `packageName` / правил `DIRECT` / `PROXY` в одно касание.
+- **Исправлена версия и имя файла APK (`mwExtendedRoutes-v0.2.3-release.apk`, `versionCode = 5`)**: устранена причина пропуска `app/build.gradle.kts` в Git stat-cache (фиксированная дата в ZIP + одинаковый размер файла). Добавлена автоматическая синхронизация `versionName` с тегом `v*` в GitHub Actions — приложение больше не будет предлагать установить ту же версию повторно.
+- **Улучшен Non-Root `PROCESS-NAME` в режиме `fake-ip`**: `uid_finder` теперь сначала передаёт в `ConnectivityManager.getConnectionOwnerUid` исходный адрес сокета `RawDstAddr` (`198.18.x.y`) с фолбэком на `DstIP`, благодаря чему `packageName` корректно определяется и для TCP-соединений через `fake-ip`.
+- **Полная работоспособность ядра `mihomo` Non-Root (`with_gvisor,cmfa`)**: DNS hijack, TLS Sniffer, AmneziaWG 2.0, плитка шторки Quick Settings и вкладка «Приложения».
 
 ### Установка
-Скачайте подписанный `mwExtendedRoutes-v0.2.2-release.apk` из раздела Assets ниже или нажмите «Проверить» → «Скачать и установить» прямо в приложении.
+Скачайте подписанный `mwExtendedRoutes-v0.2.3-release.apk` из раздела Assets ниже или нажмите «Проверить» → «Скачать и установить» прямо в приложении.

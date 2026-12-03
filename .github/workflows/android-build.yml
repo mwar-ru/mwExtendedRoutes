@@ -82,7 +82,13 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            export ANDROID_VERSION_NAME="$TAG_VER"
+            echo "Сборка релизного тега: ANDROID_VERSION_NAME=$ANDROID_VERSION_NAME"
+          fi
+          gradle assembleRelease --no-daemon --stacktrace
 
       - name: Verify APK output
         run: ls -lh app/build/outputs/apk/release/

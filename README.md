@@ -1,33 +1,20 @@
 # mwExtendedRoutes
 
 Единый Non-Root Android-маршрутизатор (`arm64-v8a` / `x86_64`):
-- **Ядро маршрутизации**: 100% совместимость с `config.yaml` от `MetaCubeX/mihomo`
-- **Встроенный ByeDPI (`libciadpi.so`)**: локальный userspace SOCKS5 (`127.0.0.1:10809`) с нативным `VpnService.protect(fd)`
-- **Встроенный PWDTT (`core-go/pwdtt_embed`)**: WireGuard поверх VK Calls TURN в userspace netstack (`127.0.0.1:10808`, TCP + UDP ASSOCIATE)
-- **Non-Root маршрутизация по приложениям**: `ConnectivityManager.getConnectionOwnerUid` → правило `PROCESS-NAME`
+- **Ядро маршрутизации**: `MetaCubeX/mihomo` (`libmwcore.so`, `with_gvisor`), 100% совместимость с `config.yaml`
+- **Non-Root маршрутизация по приложениям**: `ConnectivityManager.getConnectionOwnerUid` → `PROCESS-NAME`
+- **Встроенный ByeDPI (`libciadpi.so`)** *(Этап 3)*: локальный userspace SOCKS5 (`127.0.0.1:10809`)
+- **Встроенный PWDTT (`core-go/pwdtt_embed`)** *(Этап 4)*: WireGuard поверх VK Calls TURN (`127.0.0.1:10808`, TCP + UDP)
 
-## Облачная сборка (GitHub Actions)
+## Текущий статус — v0.2.0 (Этап 1 + Этап 2)
+- [x] Подготовка репозитория, Android Keystore Secrets и GitHub Actions CI (`v0.1.0-prep`)
+- [x] Каркас `MwVpnService` + сборка `libmwcore.so` (`MetaCubeX/mihomo`) + `protect(fd)` (`v0.2.0`)
+- [x] Non-Root маппинг Android APK → `PROCESS-NAME` через JNI `getConnectionOwnerUid` (`v0.2.0`)
+- [ ] Встраивание ByeDPI (`libciadpi.so`) с защитой сокетов (Этап 3)
+- [ ] Встраивание PWDTT (VK Calls TURN + WireGuard netstack) (Этап 4)
+- [ ] Авто-инжект прокси, REST API :9090 UI и конструктор правил по APK (Этапы 5–6)
 
-Локальная сборка APK не требуется — каждый пуш в `main` или тег `v*` запускает workflow `.github/workflows/android-build.yml`.
-
-### Обязательные GitHub Actions Secrets для подписи APK
-
-Добавьте в `https://github.com/mwar-ru/mwExtendedRoutes/settings/secrets/actions`:
-
-| Secret | Описание |
-| --- | --- |
-| `ANDROID_KEYSTORE_BASE64` | Base64-строка файла `release.jks` |
-| `ANDROID_KEYSTORE_PASSWORD` | Пароль хранилища ключей (`storePassword`) |
-| `ANDROID_KEY_ALIAS` | Имя ключа (например, `mwextendedroutes`) |
-| `ANDROID_KEY_PASSWORD` | Пароль ключа (`keyPassword`) |
-
-## Структура проекта
-
-```text
-mwExtendedRoutes/
-├── .github/workflows/android-build.yml   # Облачная сборка NDK + Go + APK
-├── app/                                  # Android-приложение (Kotlin + Jetpack Compose)
-├── core-go/                              # Go CGO модуль libmwcore.so (mihomo + pwdtt)
-├── native-byedpi/                        # CMake / NDK сборка hufrea/byedpi -> libciadpi.so
-└── scripts/                              # Вспомогательные скрипты сборки для CI
-```
+## Облачная сборка и релизы (GitHub Actions)
+Подписанные APK автоматически собираются на `ubuntu-latest` и публикуются в:
+- [Actions](https://github.com/mwar-ru/mwExtendedRoutes/actions)
+- [Releases](https://github.com/mwar-ru/mwExtendedRoutes/releases)

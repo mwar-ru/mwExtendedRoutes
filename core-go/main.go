@@ -1,0 +1,72 @@
+package main
+
+/*
+#include <stdlib.h>
+#include "jni_bridge.h"
+*/
+import "C"
+
+import (
+	"mwextendedroutes/mihomo_embed"
+	"mwextendedroutes/protect_dialer"
+	"mwextendedroutes/uid_finder"
+	"unsafe"
+)
+
+func init() {
+	// Устанавливаем хуки один раз при загрузке библиотеки (никогда не сбрасываем в nil)
+	protect_dialer.Install(func(fd int) bool {
+		return bool(C.mw_jni_protect_fd(C.int(fd)))
+	})
+
+	uid_finder.Install(func(proto int, srcIP string, srcPort int, dstIP string, dstPort int) string {
+		cSrc := C.CString(srcIP)
+		cDst := C.CString(dstIP)
+		defer C.free(unsafe.Pointer(cSrc))
+		defer C.free(unsafe.Pointer(cDst))
+
+		cRes := C.mw_jni_resolve_uid_pkg(C.int(proto), cSrc, C.int(srcPort), cDst, C.int(dstPort))
+		if cRes == nil {
+			return ""
+		}
+		defer C.free(unsafe.Pointer(cRes))
+		return C.GoString(cRes)
+	})
+
+	mihomo_embed.SetLogger(func(level, message string) {
+		cLvl := C.CString(level)
+		cMsg := C.CString(message)
+		C.mw_jni_log(cLvl, cMsg)
+		C.free(unsafe.Pointer(cLvl))
+		C.free(unsafe.Pointer(cMsg))
+	})
+}
+
+//export mwStartCore
+func mwStartCore(tunFd C.int, homeDir *C.char, configYaml *C.char) *C.char {
+	err := mihomo_embed.Start(int(tunFd), C.GoString(homeDir), C.GoString(configYaml))
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
+}
+
+//export mwStopCore
+func mwStopCore() {
+	mihomo_embed.Stop()
+}
+
+//export mwReloadYaml
+func mwReloadYaml(configYaml *C.char) *C.char {
+	if err := mihomo_embed.Reload(C.GoString(configYaml)); err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
+}
+
+//export mwGetCoreInfo
+func mwGetCoreInfo() *C.char {
+	return C.CString(mihomo_embed.VersionString())
+}
+
+func main() {}

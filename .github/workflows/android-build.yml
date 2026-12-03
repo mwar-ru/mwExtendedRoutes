@@ -12,8 +12,8 @@ permissions:
   contents: write
 
 jobs:
-  verify-and-build:
-    name: Verify Secrets & Build Android Release
+  build-android:
+    name: Build libmwcore.so & Signed Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -35,7 +35,7 @@ jobs:
             echo "Android signing secrets настроены корректно."
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Один или несколько секретов ANDROID_KEYSTORE_* ещё не заданы. Сборка пойдёт без release-подписи."
+            echo "::warning::Секреты ANDROID_KEYSTORE_* не заданы — сборка пойдёт без release-подписи."
           fi
 
       - name: Decode Android Keystore
@@ -45,64 +45,65 @@ jobs:
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          echo "$KEYSTORE_B64" | base64 --decode > "${{ runner.temp }}/release.jks"
-          keytool -list -keystore "${{ runner.temp }}/release.jks" -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS"
-          echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
-
-      - name: Check project build readiness
-        id: project_check
-        run: |
-          if [[ -f "./gradlew" ]]; then
-            echo "has_gradle=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_gradle=false" >> "$GITHUB_OUTPUT"
-            echo "Этап подготовки: gradlew ещё не добавлен — проверка CI и ключей успешно завершена."
-          fi
+          echo "$KEYSTORE_B64" | base64 --decode > "${{ runner.temp }}/mwExtendedRoutes.keystore"
+          keytool -list -keystore "${{ runner.temp }}/mwExtendedRoutes.keystore" -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS"
+          echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/mwExtendedRoutes.keystore" >> "$GITHUB_ENV"
 
       - name: Setup Java 17
-        if: steps.project_check.outputs.has_gradle == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
-      - name: Setup Go 1.23
-        if: steps.project_check.outputs.has_gradle == 'true'
+      - name: Setup Go 1.24
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.24'
+          cache-dependency-path: core-go/go.mod
 
-      - name: Setup Android SDK & NDK
-        if: steps.project_check.outputs.has_gradle == 'true'
+      - name: Setup Android SDK & NDK r26d
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;26.3.11579264'
 
       - name: Build Go core (libmwcore.so for arm64-v8a & x86_64)
-        if: steps.project_check.outputs.has_gradle == 'true' && hashFiles('scripts/build-core.sh') != ''
         run: |
-          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
           chmod +x scripts/build-core.sh
           ./scripts/build-core.sh
 
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
       - name: Assemble Release APK
-        if: steps.project_check.outputs.has_gradle == 'true'
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          chmod +x ./gradlew
-          ./gradlew assembleRelease --no-daemon
+        run: gradle assembleRelease --no-daemon --stacktrace
 
-      - name: Upload Release APK artifact
-        if: steps.project_check.outputs.has_gradle == 'true'
+      - name: Verify APK output
+        run: ls -lh app/build/outputs/apk/release/
+
+      - name: Upload Release APK artifact (7 days)
         uses: actions/upload-artifact@v4
         with:
           name: mwExtendedRoutes-apk-${{ github.ref_name }}
           path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Publish GitHub Release with APK & Release Notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "mwExtendedRoutes ${{ github.ref_name }}"
+          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
+          files: |
+            app/build/outputs/apk/release/*.apk
 
       - name: Cleanup Keystore from runner
         if: always() && steps.signing_check.outputs.ready == 'true'
-        run: rm -f "${{ runner.temp }}/release.jks"
+        run: rm -f "${{ runner.temp }}/mwExtendedRoutes.keystore"

@@ -1,0 +1,163 @@
+#include <jni.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include "jni_bridge.h"
+
+extern char* mwStartCore(int tunFd, char* homeDir, char* configYaml);
+extern void  mwStopCore(void);
+extern char* mwReloadYaml(char* configYaml);
+extern char* mwGetCoreInfo(void);
+
+static JavaVM* g_jvm = NULL;
+static jclass g_bridge_cls = NULL;
+static jmethodID g_protect_mid = NULL;
+static jmethodID g_uid_mid = NULL;
+static jmethodID g_log_mid = NULL;
+
+static JNIEnv* acquire_env(bool* attached) {
+    *attached = false;
+    if (!g_jvm) return NULL;
+    JNIEnv* env = NULL;
+    jint status = (*g_jvm)->GetEnv(g_jvm, (void**)&env, JNI_VERSION_1_6);
+    if (status == JNI_OK) return env;
+    if (status == JNI_EDETACHED) {
+        if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
+            *attached = true;
+            return env;
+        }
+    }
+    return NULL;
+}
+
+static void release_env(bool attached) {
+    if (attached && g_jvm) {
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+    }
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
+    (void)reserved;
+    g_jvm = vm;
+    JNIEnv* env = NULL;
+    if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+        return JNI_ERR;
+    }
+    jclass cls = (*env)->FindClass(env, "ru/mwar/extendedroutes/jni/CoreBridge");
+    if (!cls) return JNI_ERR;
+
+    g_bridge_cls = (jclass)(*env)->NewGlobalRef(env, cls);
+    g_protect_mid = (*env)->GetStaticMethodID(env, g_bridge_cls, "onProtectSocket", "(I)Z");
+    g_uid_mid = (*env)->GetStaticMethodID(
+        env, g_bridge_cls, "onResolveUidPackage",
+        "(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;"
+    );
+    g_log_mid = (*env)->GetStaticMethodID(
+        env, g_bridge_cls, "onCoreLog",
+        "(Ljava/lang/String;Ljava/lang/String;)V"
+    );
+    (*env)->DeleteLocalRef(env, cls);
+
+    if (!g_protect_mid || !g_uid_mid || !g_log_mid) return JNI_ERR;
+    return JNI_VERSION_1_6;
+}
+
+bool mw_jni_protect_fd(int fd) {
+    if (!g_bridge_cls || !g_protect_mid) return true;
+    bool attached = false;
+    JNIEnv* env = acquire_env(&attached);
+    if (!env) return false;
+    jboolean ok = (*env)->CallStaticBooleanMethod(env, g_bridge_cls, g_protect_mid, (jint)fd);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    release_env(attached);
+    return ok == JNI_TRUE;
+}
+
+char* mw_jni_resolve_uid_pkg(int proto, const char* srcIp, int srcPort, const char* dstIp, int dstPort) {
+    if (!g_bridge_cls || !g_uid_mid) return NULL;
+    bool attached = false;
+    JNIEnv* env = acquire_env(&attached);
+    if (!env) return NULL;
+
+    jstring jSrc = (*env)->NewStringUTF(env, srcIp ? srcIp : "");
+    jstring jDst = (*env)->NewStringUTF(env, dstIp ? dstIp : "");
+    jstring jRes = (jstring)(*env)->CallStaticObjectMethod(
+        env, g_bridge_cls, g_uid_mid, (jint)proto, jSrc, (jint)srcPort, jDst, (jint)dstPort
+    );
+
+    char* out = NULL;
+    if (!(*env)->ExceptionCheck(env) && jRes != NULL) {
+        const char* utf = (*env)->GetStringUTFChars(env, jRes, NULL);
+        if (utf != NULL) {
+            out = strdup(utf);
+            (*env)->ReleaseStringUTFChars(env, jRes, utf);
+        }
+    } else if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+
+    if (jRes) (*env)->DeleteLocalRef(env, jRes);
+    if (jSrc) (*env)->DeleteLocalRef(env, jSrc);
+    if (jDst) (*env)->DeleteLocalRef(env, jDst);
+    release_env(attached);
+    return out;
+}
+
+void mw_jni_log(const char* level, const char* message) {
+    if (!g_bridge_cls || !g_log_mid) return;
+    bool attached = false;
+    JNIEnv* env = acquire_env(&attached);
+    if (!env) return;
+
+    jstring jLvl = (*env)->NewStringUTF(env, level ? level : "INFO");
+    jstring jMsg = (*env)->NewStringUTF(env, message ? message : "");
+    (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_log_mid, jLvl, jMsg);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (jLvl) (*env)->DeleteLocalRef(env, jLvl);
+    if (jMsg) (*env)->DeleteLocalRef(env, jMsg);
+    release_env(attached);
+}
+
+static jstring cstr_to_jstring_and_free(JNIEnv* env, char* s) {
+    if (!s) return (*env)->NewStringUTF(env, "");
+    jstring res = (*env)->NewStringUTF(env, s);
+    free(s);
+    return res;
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeStartCore(
+    JNIEnv* env, jobject thiz, jint tunFd, jstring homeDir, jstring configYaml
+) {
+    (void)thiz;
+    const char* cHome = (*env)->GetStringUTFChars(env, homeDir, NULL);
+    const char* cYaml = (*env)->GetStringUTFChars(env, configYaml, NULL);
+    char* err = mwStartCore((int)tunFd, (char*)cHome, (char*)cYaml);
+    (*env)->ReleaseStringUTFChars(env, homeDir, cHome);
+    (*env)->ReleaseStringUTFChars(env, configYaml, cYaml);
+    return cstr_to_jstring_and_free(env, err);
+}
+
+JNIEXPORT void JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeStopCore(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    mwStopCore();
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeReloadYaml(
+    JNIEnv* env, jobject thiz, jstring configYaml
+) {
+    (void)thiz;
+    const char* cYaml = (*env)->GetStringUTFChars(env, configYaml, NULL);
+    char* err = mwReloadYaml((char*)cYaml);
+    (*env)->ReleaseStringUTFChars(env, configYaml, cYaml);
+    return cstr_to_jstring_and_free(env, err);
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeGetCoreInfo(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, mwGetCoreInfo());
+}

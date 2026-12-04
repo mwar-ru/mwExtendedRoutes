@@ -135,6 +135,7 @@ import ru.mwar.extendedroutes.data.ConfigHistoryManager
 import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.ConfigVersion
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiPreset
 import ru.mwar.extendedroutes.service.ByeDpiSettings
@@ -182,6 +183,12 @@ private data class HighlightedChange(
     val section: Int,
     val range: TextRange,
     val seq: Long
+)
+
+private data class ProxyGroupEntry(
+    val name: String,
+    val enabled: Boolean,
+    val sectionIndex: Int
 )
 
 private fun computeDiffHighlight(oldText: String, newText: String): TextRange? {
@@ -554,15 +561,17 @@ class MainActivity : ComponentActivity() {
                     onToggleVpn = { running ->
                         if (running) stopVpnService() else requestAndStartVpn()
                     },
-                    onSaveParts = { parts, reload, note, isNamed ->
+                    onRestartVpn = {
+                        restartVpnService()
+                    },
+                    onSaveParts = { parts, markRestartIfRunning, note, isNamed ->
                         val versions = ConfigHistoryManager.saveParts(filesDir, parts, note, isNamed)
                         val combinedLen = parts.combineToConfigYaml().length
-                        CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $note)")
-                        if (reload && CoreState.state.value.running) {
-                            startService(
-                                Intent(this, MwVpnService::class.java)
-                                    .setAction(MwVpnService.ACTION_RELOAD)
-                            )
+                        if (markRestartIfRunning && CoreState.state.value.running) {
+                            CoreState.setConfigNeedsRestart(true)
+                            CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $note) — требуется перезапуск службы")
+                        } else {
+                            CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $note)")
                         }
                         versions
                     },
@@ -607,6 +616,16 @@ class MainActivity : ComponentActivity() {
     private fun startVpnService() {
         val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_START)
         startForegroundService(intent)
+    }
+
+    private fun restartVpnService() {
+        val prep = VpnService.prepare(this)
+        if (prep != null) {
+            vpnPermissionLauncher.launch(prep)
+        } else {
+            val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_RESTART)
+            startForegroundService(intent)
+        }
     }
 
     private fun stopVpnService() {
@@ -662,6 +681,7 @@ private fun MwAppRoot(
     initialMigrationWarning: Boolean,
     initialVersions: List<ConfigVersion>,
     onToggleVpn: (Boolean) -> Unit,
+    onRestartVpn: () -> Unit,
     onSaveParts: (ConfigParts, Boolean, String, Boolean) -> List<ConfigVersion>,
     onBackupBeforeReset: (ConfigParts) -> List<ConfigVersion>,
     onRenameVersion: (ConfigVersion, String) -> List<ConfigVersion>,
@@ -840,12 +860,41 @@ private fun MwAppRoot(
             proxiesField.text != savedParts.proxies ||
             rulesField.text != savedParts.rules
 
-    val availableProxyGroups = remember(rulesField.text, proxiesField.text, baseField.text) {
-        extractProxyGroupsFromYaml(rulesField.text, proxiesField.text, baseField.text)
+    val proxyGroupEntries = remember(baseField.text, proxiesField.text, rulesField.text) {
+        extractProxyGroupEntriesFromParts(baseField.text, proxiesField.text, rulesField.text)
+    }
+
+    val availableProxyGroups = remember(proxyGroupEntries) {
+        val active = proxyGroupEntries.filter { it.enabled }.map { it.name }
+        if (active.isEmpty()) listOf("PROXY") else active
     }
 
     val context = LocalContext.current
     var editorFontSizeSp by remember { mutableIntStateOf(CoreState.getEditorFontSize(context)) }
+
+    fun mutateProxyGroupEnabled(entry: ProxyGroupEntry, enable: Boolean, markRestart: Boolean = true): ConfigParts {
+        val updatedBase = if (entry.sectionIndex == 0) toggleProxyGroupInYaml(baseField.text, entry.name, enable) else baseField.text
+        val updatedProxies = if (entry.sectionIndex == 1) toggleProxyGroupInYaml(proxiesField.text, entry.name, enable) else proxiesField.text
+        val updatedRules = if (entry.sectionIndex == 2) toggleProxyGroupInYaml(rulesField.text, entry.name, enable) else rulesField.text
+        val changed = updatedBase != baseField.text || updatedProxies != proxiesField.text || updatedRules != rulesField.text
+        val parts = ConfigParts(base = updatedBase, proxies = updatedProxies, rules = updatedRules)
+        if (changed) {
+            pushUndoSnapshot(currentSnapshot())
+            if (updatedBase != baseField.text) {
+                baseField = TextFieldValue(updatedBase, TextRange(updatedBase.length))
+            }
+            if (updatedProxies != proxiesField.text) {
+                proxiesField = TextFieldValue(updatedProxies, TextRange(updatedProxies.length))
+            }
+            if (updatedRules != rulesField.text) {
+                rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+            }
+            savedParts = parts
+            val note = if (enable) "Группа вкл: ${entry.name}" else "Группа выкл: ${entry.name}"
+            configVersions = onSaveParts(parts, markRestart, note, false)
+        }
+        return parts
+    }
 
     val density = LocalDensity.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
@@ -873,7 +922,44 @@ private fun MwAppRoot(
             when (tab) {
                 0 -> DashboardTab(
                     palette = palette,
+                    proxyGroupEntries = proxyGroupEntries,
                     onToggleVpn = onToggleVpn,
+                    onRestartVpn = onRestartVpn,
+                    onSelectRoutingMode = { mode ->
+                        if (mode == RoutingMode.GLOBAL) {
+                            val current = CoreState.state.value.globalProxyGroup
+                            val stillActive = proxyGroupEntries.any { it.enabled && it.name == current }
+                            if (!stillActive) {
+                                val firstActive = proxyGroupEntries.firstOrNull { it.enabled }?.name.orEmpty()
+                                CoreState.setGlobalProxyGroup(context, firstActive)
+                            }
+                        }
+                        CoreState.setRoutingMode(context, mode)
+                        if (CoreState.state.value.running) {
+                            onRestartVpn()
+                        }
+                    },
+                    onSelectGlobalProxyGroup = { entry ->
+                        if (!entry.enabled) {
+                            mutateProxyGroupEnabled(entry, enable = true, markRestart = false)
+                        }
+                        CoreState.setGlobalProxyGroup(context, entry.name)
+                        if (CoreState.state.value.running && CoreState.state.value.routingMode == RoutingMode.GLOBAL) {
+                            onRestartVpn()
+                        }
+                    },
+                    onToggleProxyGroupComment = { entry, enable ->
+                        val updatedParts = mutateProxyGroupEnabled(entry, enable = enable, markRestart = true)
+                        if (!enable && CoreState.state.value.globalProxyGroup == entry.name) {
+                            val remaining = extractProxyGroupEntriesFromParts(
+                                updatedParts.base,
+                                updatedParts.proxies,
+                                updatedParts.rules
+                            )
+                            val fallback = remaining.firstOrNull { it.enabled }?.name.orEmpty()
+                            CoreState.setGlobalProxyGroup(context, fallback)
+                        }
+                    },
                     onCopyText = onCopyText
                 )
                 1 -> AppsTab(
@@ -1112,39 +1198,173 @@ private fun MwAppRoot(
     }
 }
 
-private fun extractProxyGroupsFromYaml(vararg yamlBlocks: String): List<String> {
-    val result = LinkedHashSet<String>()
-    val nameRegex = Regex("^\\s*(?:-\\s+)?name\\s*:\\s*(.+)$")
-    for (block in yamlBlocks) {
+private val ACTIVE_PROXY_GROUP_START_REGEX = Regex("^\\s*-\\s+(?:\\{\\s*)?name\\s*:\\s*(.+)$")
+private val COMMENTED_PROXY_GROUP_START_REGEX = Regex("^\\s*#\\s*-\\s+(?:\\{\\s*)?name\\s*:\\s*(.+)$")
+private val YAML_PROP_LINE_REGEX = Regex("^[a-zA-Z0-9_.-]+\\s*:")
+
+private fun parseProxyGroupName(rawTail: String): String {
+    val trimmed = rawTail.trim()
+    return when {
+        trimmed.startsWith("\"") -> {
+            val endQuote = trimmed.indexOf('"', 1)
+            if (endQuote > 1) trimmed.substring(1, endQuote) else trimmed.trim('"')
+        }
+        trimmed.startsWith("'") -> {
+            val endQuote = trimmed.indexOf('\'', 1)
+            if (endQuote > 1) trimmed.substring(1, endQuote) else trimmed.trim('\'')
+        }
+        else -> trimmed.substringBefore(" #").substringBefore(",").substringBefore("}").trim()
+    }
+}
+
+private fun extractProxyGroupEntriesFromParts(
+    baseYaml: String,
+    proxiesYaml: String,
+    rulesYaml: String
+): List<ProxyGroupEntry> {
+    val ordered = LinkedHashMap<String, ProxyGroupEntry>()
+    val sections = listOf(2 to rulesYaml, 1 to proxiesYaml, 0 to baseYaml)
+    for ((secIdx, block) in sections) {
         var inProxyGroups = false
-        for (rawLine in block.lines()) {
+        for (rawLine in block.replace("\r\n", "\n").lines()) {
             val trimmed = rawLine.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-            val isTopLevel = rawLine.isNotEmpty() && rawLine[0] != ' ' && rawLine[0] != '\t' && rawLine[0] != '-'
+            if (trimmed.isEmpty()) continue
+            val isTopLevel = rawLine.isNotEmpty() && rawLine[0] != ' ' && rawLine[0] != '\t' && rawLine[0] != '-' && !trimmed.startsWith("#")
             if (isTopLevel) {
                 inProxyGroups = trimmed.startsWith("proxy-groups:")
                 continue
             }
             if (!inProxyGroups) continue
-            val match = nameRegex.matchEntire(rawLine) ?: continue
-            var rawName = match.groupValues[1].trim()
-            rawName = when {
-                rawName.startsWith("\"") -> {
-                    val endQuote = rawName.indexOf('"', 1)
-                    if (endQuote > 1) rawName.substring(1, endQuote) else rawName.trim('"')
+
+            val activeMatch = ACTIVE_PROXY_GROUP_START_REGEX.matchEntire(rawLine)
+            if (activeMatch != null) {
+                val name = parseProxyGroupName(activeMatch.groupValues[1])
+                if (name.isNotEmpty()) {
+                    ordered[name] = ProxyGroupEntry(name = name, enabled = true, sectionIndex = secIdx)
                 }
-                rawName.startsWith("'") -> {
-                    val endQuote = rawName.indexOf('\'', 1)
-                    if (endQuote > 1) rawName.substring(1, endQuote) else rawName.trim('\'')
-                }
-                else -> rawName.substringBefore(" #").trim()
+                continue
             }
-            if (rawName.isNotEmpty()) {
-                result.add(rawName)
+            val commentedMatch = COMMENTED_PROXY_GROUP_START_REGEX.matchEntire(rawLine)
+            if (commentedMatch != null) {
+                val name = parseProxyGroupName(commentedMatch.groupValues[1])
+                if (name.isNotEmpty() && !ordered.containsKey(name)) {
+                    ordered[name] = ProxyGroupEntry(name = name, enabled = false, sectionIndex = secIdx)
+                }
             }
         }
     }
-    return if (result.isEmpty()) listOf("PROXY") else result.toList()
+    return ordered.values.toList()
+}
+
+private fun findProxyGroupBlockEnd(
+    lines: List<String>,
+    startIdx: Int,
+    sectionEndExclusive: Int,
+    isCommented: Boolean
+): Int {
+    var endIdx = startIdx
+    for (j in (startIdx + 1) until sectionEndExclusive) {
+        val line = lines[j]
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) break
+        if (ACTIVE_PROXY_GROUP_START_REGEX.containsMatchIn(line) ||
+            COMMENTED_PROXY_GROUP_START_REGEX.containsMatchIn(line)
+        ) {
+            break
+        }
+        if (isCommented) {
+            if (!trimmed.startsWith("#")) break
+            val bodyAfterHash = trimmed.removePrefix("#").trimStart()
+            val belongsToGroup = bodyAfterHash.startsWith("-") ||
+                bodyAfterHash.startsWith("#") ||
+                YAML_PROP_LINE_REGEX.containsMatchIn(bodyAfterHash)
+            if (!belongsToGroup) break
+        } else {
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#")
+            if (isTopLevel) break
+        }
+        endIdx = j
+    }
+    return endIdx
+}
+
+/**
+ * Комментирует или раскомментирует весь блок указанной proxy-group в YAML (со всеми type/proxies/url/interval строками),
+ * сохраняя отступы и вложенные комментарии.
+ */
+private fun toggleProxyGroupInYaml(yaml: String, groupName: String, enable: Boolean): String {
+    val lines = yaml.replace("\r\n", "\n").split("\n").toMutableList()
+    var i = 0
+    var changed = false
+    while (i < lines.size) {
+        val line = lines[i]
+        val trimmed = line.trim()
+        val isTopLevelProxyGroups = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' &&
+            !trimmed.startsWith("#") && trimmed.startsWith("proxy-groups:")
+        if (!isTopLevelProxyGroups) {
+            i++
+            continue
+        }
+        var secEnd = i + 1
+        while (secEnd < lines.size) {
+            val sl = lines[secEnd]
+            val st = sl.trim()
+            val isNextTop = sl.isNotEmpty() && sl[0] != ' ' && sl[0] != '\t' && !st.startsWith("#") && st.contains(":")
+            if (isNextTop) break
+            secEnd++
+        }
+
+        var j = i + 1
+        while (j < secEnd) {
+            val cur = lines[j]
+            val activeMatch = ACTIVE_PROXY_GROUP_START_REGEX.matchEntire(cur)
+            if (activeMatch != null && parseProxyGroupName(activeMatch.groupValues[1]) == groupName) {
+                val endIdx = findProxyGroupBlockEnd(lines, j, secEnd, isCommented = false)
+                if (!enable) {
+                    val baseIndent = cur.takeWhile { it == ' ' || it == '\t' }
+                    for (k in j..endIdx) {
+                        val lk = lines[k]
+                        lines[k] = if (lk.startsWith(baseIndent)) {
+                            "$baseIndent# " + lk.removePrefix(baseIndent)
+                        } else {
+                            "# $lk"
+                        }
+                    }
+                    changed = true
+                }
+                j = endIdx + 1
+                continue
+            }
+            val commentedMatch = COMMENTED_PROXY_GROUP_START_REGEX.matchEntire(cur)
+            if (commentedMatch != null && parseProxyGroupName(commentedMatch.groupValues[1]) == groupName) {
+                val endIdx = findProxyGroupBlockEnd(lines, j, secEnd, isCommented = true)
+                if (enable) {
+                    val afterHash = cur.trimStart().removePrefix("#")
+                    val stripSingleSpace = afterHash.startsWith(" -") || afterHash.startsWith(" {")
+                    for (k in j..endIdx) {
+                        val lk = lines[k]
+                        val lead = lk.takeWhile { it == ' ' || it == '\t' }
+                        val rest = lk.substring(lead.length)
+                        if (rest.startsWith("#")) {
+                            val noHash = rest.removePrefix("#")
+                            val cleaned = if (stripSingleSpace && noHash.startsWith(" ")) {
+                                noHash.removePrefix(" ")
+                            } else {
+                                noHash
+                            }
+                            lines[k] = lead + cleaned
+                        }
+                    }
+                    changed = true
+                }
+                j = endIdx + 1
+                continue
+            }
+            j++
+        }
+        i = secEnd
+    }
+    return if (changed) lines.joinToString("\n") else yaml
 }
 
 private val ACTIVE_APP_RULE_REGEX = Regex("^\\s*-\\s*PROCESS-NAME\\s*,\\s*([^,\\s#]+)\\s*,\\s*([^,\\s#]+)")
@@ -1297,13 +1517,19 @@ private fun loadInstalledApps(context: Context): List<DeviceAppItem> {
 @Composable
 private fun DashboardTab(
     palette: MwPalette,
+    proxyGroupEntries: List<ProxyGroupEntry>,
     onToggleVpn: (Boolean) -> Unit,
+    onRestartVpn: () -> Unit,
+    onSelectRoutingMode: (RoutingMode) -> Unit,
+    onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
+    onToggleProxyGroupComment: (ProxyGroupEntry, Boolean) -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
     val state by CoreState.state.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scroll = rememberScrollState()
+    var globalListExpanded by rememberSaveable { mutableStateOf(true) }
 
     var checkingUpdate by remember { mutableStateOf(false) }
     var downloadingUpdate by remember { mutableStateOf(false) }
@@ -1402,46 +1628,274 @@ private fun DashboardTab(
             )
         }
 
-        // Карточка VPN-статуса
+        // Карточка VPN-статуса, перезапуска и режима маршрутизации (Rules / Global / Direct)
+        val activeGlobalGroup = state.globalProxyGroup.takeIf { chosen ->
+            chosen.isNotBlank() && proxyGroupEntries.any { it.enabled && it.name == chosen }
+        } ?: proxyGroupEntries.firstOrNull { it.enabled }?.name.orEmpty()
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.surface, RoundedCornerShape(12.dp))
                 .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                 .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = if (state.running) "VPN АКТИВЕН" else "VPN ОСТАНОВЛЕН",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (state.running) palette.success else palette.textMuted
-            )
-            Text(state.statusText, fontSize = 14.sp, color = palette.textPrimary)
-            Text("Ядро: ${state.coreInfo}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
-            Text(
-                "protect(fd): ${state.protectedSockets} · UID-кэш: ${state.cachedPackages}",
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                color = palette.textMuted
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Button(
-                onClick = { onToggleVpn(state.running) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (state.running) palette.danger else palette.primary,
-                    contentColor = Color.White
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
-                    text = if (state.running) "Остановить VPN" else "Запустить VPN",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White
+                    text = if (state.running) "VPN АКТИВЕН" else "VPN ОСТАНОВЛЕН",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (state.running) palette.success else palette.textMuted
                 )
+                Text(state.statusText, fontSize = 14.sp, color = palette.textPrimary)
+                Text("Ядро: ${state.coreInfo}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
+                Text(
+                    "protect(fd): ${state.protectedSockets} · UID-кэш: ${state.cachedPackages}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textMuted
+                )
+            }
+
+            if (state.running && state.configNeedsRestart) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.warningSoftBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.warning, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "⚠ В конфиг внесены изменения, которые ещё не применяются — нажмите «Перезапустить».",
+                        fontSize = 12.sp,
+                        color = palette.textPrimary
+                    )
+                }
+            }
+
+            // Две кнопки в один ряд: Запустить/Остановить + Перезапустить (неактивна когда остановлен)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = { onToggleVpn(state.running) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.running) palette.danger else palette.primary,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                ) {
+                    Text(
+                        text = if (state.running) "Остановить" else "Запустить",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+
+                OutlinedButton(
+                    enabled = state.running,
+                    onClick = { onRestartVpn() },
+                    border = BorderStroke(
+                        width = if (state.running && state.configNeedsRestart) 1.5.dp else 1.dp,
+                        color = when {
+                            !state.running -> palette.border.copy(alpha = 0.45f)
+                            state.configNeedsRestart -> palette.warning
+                            else -> palette.border
+                        }
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (state.running && state.configNeedsRestart) palette.warningSoftBg else Color.Transparent
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                ) {
+                    Text(
+                        text = "Перезапустить",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (state.running) palette.textPrimary else palette.textMuted,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            HorizontalDivider(color = palette.divider)
+
+            // Переключатель режима: Rules / Global / Direct
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Режим маршрутизации",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.textSecondary
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    RoutingMode.entries.forEach { mode ->
+                        val selected = state.routingMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (selected) palette.primary else Color.Transparent)
+                                .clickable {
+                                    if (state.routingMode != mode) {
+                                        onSelectRoutingMode(mode)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) Color.White else palette.textPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                // В режиме Global: выпадающий список всех proxy-groups с чекбоксами комментирования/раскомментирования
+                // Список после выбора не скрывается — можно переключать в любой момент
+                if (state.routingMode == RoutingMode.GLOBAL) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { globalListExpanded = !globalListExpanded }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (activeGlobalGroup.isNotEmpty()) {
+                                    "Global через: $activeGlobalGroup"
+                                } else {
+                                    "Global: выберите proxy-group"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (globalListExpanded) "▴" else "▾",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textSecondary,
+                                modifier = Modifier.padding(start = 6.dp)
+                            )
+                        }
+
+                        if (globalListExpanded) {
+                            HorizontalDivider(color = palette.divider)
+                            if (proxyGroupEntries.isEmpty()) {
+                                Text(
+                                    text = "В конфиге не найдены proxy-groups",
+                                    fontSize = 11.sp,
+                                    color = palette.textMuted,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    proxyGroupEntries.forEach { entry ->
+                                        val isChosen = entry.enabled && entry.name == activeGlobalGroup
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (isChosen) palette.primarySoftBg else palette.surface)
+                                                .border(
+                                                    width = if (isChosen) 1.5.dp else 1.dp,
+                                                    color = if (isChosen) palette.primary else palette.border.copy(alpha = 0.6f),
+                                                    shape = RoundedCornerShape(6.dp)
+                                                )
+                                                .clickable { onSelectGlobalProxyGroup(entry) }
+                                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Checkbox(
+                                                checked = entry.enabled,
+                                                onCheckedChange = { checked ->
+                                                    onToggleProxyGroupComment(entry, checked)
+                                                },
+                                                colors = CheckboxDefaults.colors(
+                                                    checkedColor = palette.primary,
+                                                    uncheckedColor = palette.textMuted,
+                                                    checkmarkColor = Color.White
+                                                ),
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                            Text(
+                                                text = if (isChosen) "✓ ${entry.name}" else entry.name,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (isChosen) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = when {
+                                                    isChosen -> palette.primary
+                                                    entry.enabled -> palette.textPrimary
+                                                    else -> palette.textMuted
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (!entry.enabled) {
+                                                Text(
+                                                    text = "# выкл",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = palette.textMuted
+                                                )
+                                            } else if (isChosen) {
+                                                Text(
+                                                    text = "Выбрана",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White,
+                                                    modifier = Modifier
+                                                        .background(palette.primary, RoundedCornerShape(4.dp))
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

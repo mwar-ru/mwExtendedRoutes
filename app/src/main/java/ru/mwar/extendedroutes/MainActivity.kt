@@ -2364,6 +2364,68 @@ private fun ConfigTab(
     var renameDraft by remember { mutableStateOf("") }
     var deletingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
 
+    // Режим просмотра стандартного шаблона конфига (в том же редакторе, без сохранения изменений)
+    var isViewingDefault by rememberSaveable { mutableStateOf(false) }
+    var previewBaseField by remember { mutableStateOf(TextFieldValue(CoreState.defaultBaseConfigYaml())) }
+    var previewProxiesField by remember { mutableStateOf(TextFieldValue(CoreState.defaultProxiesConfigYaml())) }
+    var previewRulesField by remember { mutableStateOf(TextFieldValue(CoreState.defaultRulesConfigYaml())) }
+    var previewExpanded0 by rememberSaveable { mutableStateOf(true) }
+    var previewExpanded1 by rememberSaveable { mutableStateOf(true) }
+    var previewExpanded2 by rememberSaveable { mutableStateOf(true) }
+    val previewScroll = rememberScrollState()
+
+    val activeScroll = if (isViewingDefault) previewScroll else editorScroll
+    val effBaseField = if (isViewingDefault) previewBaseField else baseField
+    val effProxiesField = if (isViewingDefault) previewProxiesField else proxiesField
+    val effRulesField = if (isViewingDefault) previewRulesField else rulesField
+    val effExpanded0 = if (isViewingDefault) previewExpanded0 else section0Expanded
+    val effExpanded1 = if (isViewingDefault) previewExpanded1 else section1Expanded
+    val effExpanded2 = if (isViewingDefault) previewExpanded2 else section2Expanded
+
+    fun ensureEffectiveSectionExpanded(sec: Int) {
+        if (isViewingDefault) {
+            when (sec) {
+                0 -> previewExpanded0 = true
+                1 -> previewExpanded1 = true
+                else -> previewExpanded2 = true
+            }
+        } else {
+            onEnsureSectionExpanded(sec)
+        }
+    }
+
+    fun toggleEffectiveSection(sec: Int) {
+        if (isViewingDefault) {
+            when (sec) {
+                0 -> previewExpanded0 = !previewExpanded0
+                1 -> previewExpanded1 = !previewExpanded1
+                else -> previewExpanded2 = !previewExpanded2
+            }
+        } else {
+            onToggleSection(sec)
+        }
+    }
+
+    fun enterDefaultPreview() {
+        previewBaseField = TextFieldValue(CoreState.defaultBaseConfigYaml())
+        previewProxiesField = TextFieldValue(CoreState.defaultProxiesConfigYaml())
+        previewRulesField = TextFieldValue(CoreState.defaultRulesConfigYaml())
+        previewExpanded0 = true
+        previewExpanded1 = true
+        previewExpanded2 = true
+        onReplaceVisibleChange(false)
+        onActiveMatchIndexChange(0)
+        focusManager.clearFocus(force = true)
+        isViewingDefault = true
+        scope.launch { previewScroll.scrollTo(0) }
+    }
+
+    fun exitDefaultPreview() {
+        onActiveMatchIndexChange(0)
+        focusManager.clearFocus(force = true)
+        isViewingDefault = false
+    }
+
     val focusRequesters = remember { List(3) { FocusRequester() } }
     var viewportCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val blockFieldCoords = remember { mutableListOf<LayoutCoordinates?>(null, null, null) }
@@ -2386,9 +2448,9 @@ private fun ConfigTab(
     fun getCurrentCursorViewportBoundsY(): Pair<Float, Float>? {
         val sec = lastActiveSection.coerceIn(0, 2)
         val expanded = when (sec) {
-            0 -> section0Expanded
-            1 -> section1Expanded
-            else -> section2Expanded
+            0 -> effExpanded0
+            1 -> effExpanded1
+            else -> effExpanded2
         }
         if (!expanded) return null
         val vp = viewportCoords ?: return null
@@ -2396,9 +2458,9 @@ private fun ConfigTab(
         if (!vp.isAttached || !fc.isAttached) return null
         val layout = blockLayouts[sec] ?: return null
         val text = when (sec) {
-            0 -> baseField.text
-            1 -> proxiesField.text
-            else -> rulesField.text
+            0 -> effBaseField.text
+            1 -> effProxiesField.text
+            else -> effRulesField.text
         }
         if (text.isEmpty() || layout.layoutInput.text.length != text.length) return null
         val safePos = lastCursorOffset.coerceIn(0, text.length)
@@ -2412,7 +2474,7 @@ private fun ConfigTab(
     var wasImeOpen by remember { mutableStateOf(false) }
     var allowKeyboardUncoverScroll by remember { mutableStateOf(false) }
 
-    LaunchedEffect(imeBottomPx, editorViewportHeightPx) {
+    LaunchedEffect(imeBottomPx, editorViewportHeightPx, isViewingDefault) {
         if (imeBottomPx <= 0) {
             wasImeOpen = false
             allowKeyboardUncoverScroll = false
@@ -2425,7 +2487,8 @@ private fun ConfigTab(
                 val bounds = getCurrentCursorViewportBoundsY()
                 val fullHeight = if (preImeViewportHeightPx > 0) preImeViewportHeightPx else editorViewportHeightPx
                 // Если курсор был вне экрана изначально — вообще ничего не сдвигаем
-                allowKeyboardUncoverScroll = bounds != null &&
+                allowKeyboardUncoverScroll = !isViewingDefault &&
+                    bounds != null &&
                     bounds.second >= 0f &&
                     bounds.first <= fullHeight.toFloat()
             }
@@ -2436,11 +2499,11 @@ private fun ConfigTab(
                     val limitBottom = editorViewportHeightPx - marginPx
                     if (bounds.second > limitBottom) {
                         val delta = bounds.second - limitBottom
-                        val target = (editorScroll.value + delta)
+                        val target = (activeScroll.value + delta)
                             .toInt()
-                            .coerceIn(0, editorScroll.maxValue)
-                        if (target > editorScroll.value) {
-                            editorScroll.scrollTo(target)
+                            .coerceIn(0, activeScroll.maxValue)
+                        if (target > activeScroll.value) {
+                            activeScroll.scrollTo(target)
                         }
                     }
                 }
@@ -2455,8 +2518,8 @@ private fun ConfigTab(
         if (lastAppliedSearchHeightPx >= 0) {
             val delta = searchPanelHeightPx - lastAppliedSearchHeightPx
             if (delta != 0) {
-                val target = (editorScroll.value + delta).coerceIn(0, editorScroll.maxValue)
-                editorScroll.scrollTo(target)
+                val target = (activeScroll.value + delta).coerceIn(0, activeScroll.maxValue)
+                activeScroll.scrollTo(target)
             }
         }
         lastAppliedSearchHeightPx = searchPanelHeightPx
@@ -2464,7 +2527,7 @@ private fun ConfigTab(
 
     // Точная прокрутка к символу в нужном блоке на базе живых LayoutCoordinates (без кривых смещений)
     suspend fun scrollToOffsetInSection(section: Int, charOffset: Int) {
-        onEnsureSectionExpanded(section)
+        ensureEffectiveSectionExpanded(section)
         for (attempt in 0 until 14) {
             delay(25)
             val vp = viewportCoords ?: continue
@@ -2472,16 +2535,16 @@ private fun ConfigTab(
             if (!vp.isAttached || !fc.isAttached) continue
             val layout = blockLayouts[section] ?: continue
             val text = when (section) {
-                0 -> baseField.text
-                1 -> proxiesField.text
-                else -> rulesField.text
+                0 -> effBaseField.text
+                1 -> effProxiesField.text
+                else -> effRulesField.text
             }
             val fieldTopInViewport = vp.localPositionOf(fc, Offset.Zero).y
             val desiredYInViewport = (editorViewportHeightPx * 0.30f).coerceAtLeast(16f)
             if (text.isEmpty()) {
                 val delta = fieldTopInViewport - desiredYInViewport
-                val target = (editorScroll.value + delta).toInt().coerceIn(0, editorScroll.maxValue)
-                editorScroll.animateScrollTo(target)
+                val target = (activeScroll.value + delta).toInt().coerceIn(0, activeScroll.maxValue)
+                activeScroll.animateScrollTo(target)
                 return
             }
             if (layout.layoutInput.text.length != text.length) continue
@@ -2490,8 +2553,8 @@ private fun ConfigTab(
             val lineTop = layout.getLineTop(line)
             val matchYInViewport = fieldTopInViewport + lineTop
             val delta = matchYInViewport - desiredYInViewport
-            val target = (editorScroll.value + delta).toInt().coerceIn(0, editorScroll.maxValue)
-            editorScroll.animateScrollTo(target)
+            val target = (activeScroll.value + delta).toInt().coerceIn(0, activeScroll.maxValue)
+            activeScroll.animateScrollTo(target)
             return
         }
     }
@@ -2499,50 +2562,55 @@ private fun ConfigTab(
     // Автопрокрутка и подсветка изменённого места при нажатии Отмена / Возврат
     LaunchedEffect(undoRedoHighlight?.seq) {
         val hl = undoRedoHighlight ?: return@LaunchedEffect
-        scrollToOffsetInSection(hl.section, hl.range.start)
+        if (!isViewingDefault) {
+            scrollToOffsetInSection(hl.section, hl.range.start)
+        }
         delay(4500)
         if (undoRedoHighlight?.seq == hl.seq) {
             onClearChangeHighlight()
         }
     }
 
-    val isDirty0 = baseField.text != savedParts.base
-    val isDirty1 = proxiesField.text != savedParts.proxies
-    val isDirty2 = rulesField.text != savedParts.rules
-    val anyDirty = isDirty0 || isDirty1 || isDirty2
+    val isDirty0 = !isViewingDefault && baseField.text != savedParts.base
+    val isDirty1 = !isViewingDefault && proxiesField.text != savedParts.proxies
+    val isDirty2 = !isViewingDefault && rulesField.text != savedParts.rules
+    val anyDirty = !isViewingDefault && (baseField.text != savedParts.base || proxiesField.text != savedParts.proxies || rulesField.text != savedParts.rules)
+    val canSave = !isViewingDefault && anyDirty
+    val canUndo = !isViewingDefault && undoCount > 0
+    val canRedo = !isViewingDefault && redoCount > 0
 
     fun isSectionSearchable(sec: Int): Boolean {
         if (!searchExpandedOnly) return true
         return when (sec) {
-            0 -> section0Expanded
-            1 -> section1Expanded
-            else -> section2Expanded
+            0 -> effExpanded0
+            1 -> effExpanded1
+            else -> effExpanded2
         }
     }
 
-    // Глобальный поиск по блокам (с учётом галочки «Только развёрн.»)
+    // Глобальный поиск по блокам (с учётом галочки «Только развёрн.» и режима просмотра шаблона)
     val globalMatches = remember(
-        baseField.text,
-        proxiesField.text,
-        rulesField.text,
+        effBaseField.text,
+        effProxiesField.text,
+        effRulesField.text,
         searchQuery,
         searchExpandedOnly,
-        section0Expanded,
-        section1Expanded,
-        section2Expanded
+        effExpanded0,
+        effExpanded1,
+        effExpanded2
     ) {
         if (searchQuery.isBlank()) {
             emptyList()
         } else {
             buildList {
-                if (!searchExpandedOnly || section0Expanded) {
-                    findAllMatches(baseField.text, searchQuery).forEach { add(GlobalMatch(0, it)) }
+                if (!searchExpandedOnly || effExpanded0) {
+                    findAllMatches(effBaseField.text, searchQuery).forEach { add(GlobalMatch(0, it)) }
                 }
-                if (!searchExpandedOnly || section1Expanded) {
-                    findAllMatches(proxiesField.text, searchQuery).forEach { add(GlobalMatch(1, it)) }
+                if (!searchExpandedOnly || effExpanded1) {
+                    findAllMatches(effProxiesField.text, searchQuery).forEach { add(GlobalMatch(1, it)) }
                 }
-                if (!searchExpandedOnly || section2Expanded) {
-                    findAllMatches(rulesField.text, searchQuery).forEach { add(GlobalMatch(2, it)) }
+                if (!searchExpandedOnly || effExpanded2) {
+                    findAllMatches(effRulesField.text, searchQuery).forEach { add(GlobalMatch(2, it)) }
                 }
             }
         }
@@ -2562,15 +2630,19 @@ private fun ConfigTab(
         onSearchQueryChange(q)
         if (q.isNotBlank()) {
             val nextMatches = buildList {
-                if (isSectionSearchable(0)) findAllMatches(baseField.text, q).forEach { add(GlobalMatch(0, it)) }
-                if (isSectionSearchable(1)) findAllMatches(proxiesField.text, q).forEach { add(GlobalMatch(1, it)) }
-                if (isSectionSearchable(2)) findAllMatches(rulesField.text, q).forEach { add(GlobalMatch(2, it)) }
+                if (isSectionSearchable(0)) findAllMatches(effBaseField.text, q).forEach { add(GlobalMatch(0, it)) }
+                if (isSectionSearchable(1)) findAllMatches(effProxiesField.text, q).forEach { add(GlobalMatch(1, it)) }
+                if (isSectionSearchable(2)) findAllMatches(effRulesField.text, q).forEach { add(GlobalMatch(2, it)) }
             }
             if (nextMatches.isNotEmpty()) {
-                val idx = nextMatches.indexOfFirst { m ->
-                    m.section > lastActiveSection ||
-                        (m.section == lastActiveSection && m.range.start >= lastCursorOffset)
-                }.let { if (it >= 0) it else 0 }
+                val idx = if (isViewingDefault) {
+                    0
+                } else {
+                    nextMatches.indexOfFirst { m ->
+                        m.section > lastActiveSection ||
+                            (m.section == lastActiveSection && m.range.start >= lastCursorOffset)
+                    }.let { if (it >= 0) it else 0 }
+                }
                 onActiveMatchIndexChange(idx)
                 scrollToMatch(nextMatches[idx])
             } else {
@@ -2589,7 +2661,7 @@ private fun ConfigTab(
             keyboardController?.hide()
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.hideSoftInputFromWindow(view.windowToken, 0)
-        } else {
+        } else if (!isViewingDefault) {
             val sec = lastActiveSection.coerceIn(0, 2)
             onEnsureSectionExpanded(sec)
             scope.launch {
@@ -2605,6 +2677,7 @@ private fun ConfigTab(
 
     fun findFromCursor(): Int {
         if (globalMatches.isEmpty()) return 0
+        if (isViewingDefault) return 0
         val idx = globalMatches.indexOfFirst { m ->
             m.section > lastActiveSection ||
                 (m.section == lastActiveSection && m.range.start >= lastCursorOffset)
@@ -2613,6 +2686,7 @@ private fun ConfigTab(
     }
 
     fun replaceActiveAndMove(direction: Int) {
+        if (isViewingDefault) return
         val m = activeMatch ?: return
         val curTexts = arrayOf(baseField.text, proxiesField.text, rulesField.text)
         val src = curTexts[m.section]
@@ -2648,6 +2722,7 @@ private fun ConfigTab(
     }
 
     fun replaceAllMatches() {
+        if (isViewingDefault) return
         if (searchQuery.isBlank() || globalMatches.isEmpty()) return
         val regex = Regex(Regex.escape(searchQuery), RegexOption.IGNORE_CASE)
         val count = globalMatches.size
@@ -2662,30 +2737,30 @@ private fun ConfigTab(
     // В горизонтальной ориентации поиск всегда отображается на верхней панели
     val searchHighlightsActive = isLandscape || searchVisible
 
-    val vt0 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, section0Expanded, undoRedoHighlight, palette.isDark) {
-        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || section0Expanded)
+    val vt0 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded0, undoRedoHighlight, isViewingDefault, palette.isDark) {
+        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || effExpanded0)
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 0) activeMatch.range else null,
-            changeHighlightRange = if (undoRedoHighlight?.section == 0) undoRedoHighlight.range else null,
+            changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 0) undoRedoHighlight.range else null,
             isDark = palette.isDark
         )
     }
-    val vt1 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, section1Expanded, undoRedoHighlight, palette.isDark) {
-        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || section1Expanded)
+    val vt1 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded1, undoRedoHighlight, isViewingDefault, palette.isDark) {
+        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || effExpanded1)
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 1) activeMatch.range else null,
-            changeHighlightRange = if (undoRedoHighlight?.section == 1) undoRedoHighlight.range else null,
+            changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 1) undoRedoHighlight.range else null,
             isDark = palette.isDark
         )
     }
-    val vt2 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, section2Expanded, undoRedoHighlight, palette.isDark) {
-        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || section2Expanded)
+    val vt2 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded2, undoRedoHighlight, isViewingDefault, palette.isDark) {
+        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || effExpanded2)
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 2) activeMatch.range else null,
-            changeHighlightRange = if (undoRedoHighlight?.section == 2) undoRedoHighlight.range else null,
+            changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 2) undoRedoHighlight.range else null,
             isDark = palette.isDark
         )
     }
@@ -2702,7 +2777,7 @@ private fun ConfigTab(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 CompactToolButton(
-                    enabled = anyDirty,
+                    enabled = canSave,
                     filled = true,
                     onClick = {
                         onSaveNow()
@@ -2712,20 +2787,21 @@ private fun ConfigTab(
                     horizontalPadDp = 0,
                     modifier = Modifier.width(34.dp)
                 ) {
-                    SaveFloppyIcon(tint = if (anyDirty) Color.White else palette.textMuted, modifier = Modifier.size(15.dp))
+                    SaveFloppyIcon(tint = if (canSave) Color.White else palette.textMuted, modifier = Modifier.size(15.dp))
                 }
 
                 CompactToolButton(
+                    enabled = !isViewingDefault,
                     onClick = { onToggleComment() },
                     palette = palette,
                     horizontalPadDp = 0,
                     modifier = Modifier.width(28.dp)
                 ) {
-                    Text("#", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text("#", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
                 }
 
                 CompactToolButton(
-                    enabled = undoCount > 0,
+                    enabled = canUndo,
                     onClick = { onUndo() },
                     palette = palette,
                     horizontalPadDp = 5
@@ -2733,13 +2809,13 @@ private fun ConfigTab(
                     Text(
                         text = "↶$undoCount",
                         fontSize = 11.sp,
-                        color = if (undoCount > 0) palette.textPrimary else palette.textMuted,
+                        color = if (canUndo) palette.textPrimary else palette.textMuted,
                         maxLines = 1
                     )
                 }
 
                 CompactToolButton(
-                    enabled = redoCount > 0,
+                    enabled = canRedo,
                     onClick = { onRedo() },
                     palette = palette,
                     horizontalPadDp = 5
@@ -2747,7 +2823,7 @@ private fun ConfigTab(
                     Text(
                         text = "↷$redoCount",
                         fontSize = 11.sp,
-                        color = if (redoCount > 0) palette.textPrimary else palette.textMuted,
+                        color = if (canRedo) palette.textPrimary else palette.textMuted,
                         maxLines = 1
                     )
                 }
@@ -2819,7 +2895,8 @@ private fun ConfigTab(
                 ) { Text("▼", fontSize = 10.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
 
                 CompactToolButton(
-                    active = replaceVisible,
+                    enabled = !isViewingDefault,
+                    active = !isViewingDefault && replaceVisible,
                     onClick = { onReplaceVisibleChange(!replaceVisible) },
                     palette = palette,
                     horizontalPadDp = 5
@@ -2827,8 +2904,12 @@ private fun ConfigTab(
                     Text(
                         text = "Зам.",
                         fontSize = 10.sp,
-                        fontWeight = if (replaceVisible) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (replaceVisible) palette.primary else palette.textPrimary,
+                        fontWeight = if (!isViewingDefault && replaceVisible) FontWeight.SemiBold else FontWeight.Normal,
+                        color = when {
+                            isViewingDefault -> palette.textMuted
+                            replaceVisible -> palette.primary
+                            else -> palette.textPrimary
+                        },
                         maxLines = 1
                     )
                 }
@@ -2849,13 +2930,22 @@ private fun ConfigTab(
                 }
 
                 CompactToolButton(
+                    enabled = !isViewingDefault || isImeVisible,
                     active = isImeVisible,
                     onClick = { toggleKeyboard() },
                     palette = palette,
                     horizontalPadDp = 0,
                     modifier = Modifier.width(30.dp)
                 ) {
-                    Text("⌨", fontSize = 13.sp, color = if (isImeVisible) palette.primary else palette.textPrimary)
+                    Text(
+                        "⌨",
+                        fontSize = 13.sp,
+                        color = when {
+                            isImeVisible -> palette.primary
+                            isViewingDefault -> palette.textMuted
+                            else -> palette.textPrimary
+                        }
+                    )
                 }
 
                 Box {
@@ -2871,13 +2961,31 @@ private fun ConfigTab(
                         expanded = overflowMenuOpen,
                         onDismissRequest = { overflowMenuOpen = false }
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("История версий (${versions.size})", fontSize = 13.sp) },
-                            onClick = {
-                                overflowMenuOpen = false
-                                showHistoryDialog = true
-                            }
-                        )
+                        if (isViewingDefault) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "← Вернуться к редактированию",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.primary
+                                    )
+                                },
+                                onClick = {
+                                    overflowMenuOpen = false
+                                    exitDefaultPreview()
+                                }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Посмотреть стандартный конфиг", fontSize = 13.sp) },
+                                onClick = {
+                                    overflowMenuOpen = false
+                                    enterDefaultPreview()
+                                }
+                            )
+                        }
+                        HorizontalDivider(color = palette.divider)
                         DropdownMenuItem(
                             text = { Text("Размер шрифта (${editorFontSizeSp} sp)", fontSize = 13.sp) },
                             onClick = {
@@ -2889,12 +2997,26 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "Снять правки",
+                                    "История версий (${versions.size})",
                                     fontSize = 13.sp,
-                                    color = if (anyDirty) palette.textPrimary else palette.textMuted
+                                    color = if (!isViewingDefault) palette.textPrimary else palette.textMuted
                                 )
                             },
-                            enabled = anyDirty,
+                            enabled = !isViewingDefault,
+                            onClick = {
+                                overflowMenuOpen = false
+                                showHistoryDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "Снять правки",
+                                    fontSize = 13.sp,
+                                    color = if (canSave) palette.textPrimary else palette.textMuted
+                                )
+                            },
+                            enabled = canSave,
                             onClick = {
                                 overflowMenuOpen = false
                                 onDiscardChanges()
@@ -2903,7 +3025,14 @@ private fun ConfigTab(
                         )
                         HorizontalDivider(color = palette.divider)
                         DropdownMenuItem(
-                            text = { Text("Сброс к шаблону...", fontSize = 13.sp, color = palette.danger) },
+                            text = {
+                                Text(
+                                    "Сброс к шаблону...",
+                                    fontSize = 13.sp,
+                                    color = if (!isViewingDefault) palette.danger else palette.textMuted
+                                )
+                            },
+                            enabled = !isViewingDefault,
                             onClick = {
                                 overflowMenuOpen = false
                                 showResetConfirm = true
@@ -2920,7 +3049,7 @@ private fun ConfigTab(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 CompactToolButton(
-                    enabled = anyDirty,
+                    enabled = canSave,
                     filled = true,
                     heightDp = 34,
                     horizontalPadDp = 0,
@@ -2931,17 +3060,18 @@ private fun ConfigTab(
                     palette = palette,
                     modifier = Modifier.width(40.dp)
                 ) {
-                    SaveFloppyIcon(tint = if (anyDirty) Color.White else palette.textMuted)
+                    SaveFloppyIcon(tint = if (canSave) Color.White else palette.textMuted)
                 }
 
                 CompactToolButton(
+                    enabled = !isViewingDefault,
                     heightDp = 34,
                     horizontalPadDp = 0,
                     onClick = { onToggleComment() },
                     palette = palette,
                     modifier = Modifier.width(34.dp)
                 ) {
-                    Text("#", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text("#", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
                 }
 
                 CompactToolButton(
@@ -2964,7 +3094,7 @@ private fun ConfigTab(
                 }
 
                 CompactToolButton(
-                    enabled = undoCount > 0,
+                    enabled = canUndo,
                     heightDp = 34,
                     horizontalPadDp = 4,
                     onClick = { onUndo() },
@@ -2974,13 +3104,13 @@ private fun ConfigTab(
                     Text(
                         text = "↶$undoCount",
                         fontSize = 12.sp,
-                        color = if (undoCount > 0) palette.textPrimary else palette.textMuted,
+                        color = if (canUndo) palette.textPrimary else palette.textMuted,
                         maxLines = 1
                     )
                 }
 
                 CompactToolButton(
-                    enabled = redoCount > 0,
+                    enabled = canRedo,
                     heightDp = 34,
                     horizontalPadDp = 4,
                     onClick = { onRedo() },
@@ -2990,12 +3120,13 @@ private fun ConfigTab(
                     Text(
                         text = "↷$redoCount",
                         fontSize = 12.sp,
-                        color = if (redoCount > 0) palette.textPrimary else palette.textMuted,
+                        color = if (canRedo) palette.textPrimary else palette.textMuted,
                         maxLines = 1
                     )
                 }
 
                 CompactToolButton(
+                    enabled = !isViewingDefault || isImeVisible,
                     active = isImeVisible,
                     heightDp = 34,
                     horizontalPadDp = 0,
@@ -3003,7 +3134,15 @@ private fun ConfigTab(
                     palette = palette,
                     modifier = Modifier.width(34.dp)
                 ) {
-                    Text("⌨", fontSize = 14.sp, color = if (isImeVisible) palette.primary else palette.textPrimary)
+                    Text(
+                        "⌨",
+                        fontSize = 14.sp,
+                        color = when {
+                            isImeVisible -> palette.primary
+                            isViewingDefault -> palette.textMuted
+                            else -> palette.textPrimary
+                        }
+                    )
                 }
 
                 Box {
@@ -3020,13 +3159,31 @@ private fun ConfigTab(
                         expanded = overflowMenuOpen,
                         onDismissRequest = { overflowMenuOpen = false }
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("История версий (${versions.size})", fontSize = 13.sp) },
-                            onClick = {
-                                overflowMenuOpen = false
-                                showHistoryDialog = true
-                            }
-                        )
+                        if (isViewingDefault) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "← Вернуться к редактированию",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.primary
+                                    )
+                                },
+                                onClick = {
+                                    overflowMenuOpen = false
+                                    exitDefaultPreview()
+                                }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Посмотреть стандартный конфиг", fontSize = 13.sp) },
+                                onClick = {
+                                    overflowMenuOpen = false
+                                    enterDefaultPreview()
+                                }
+                            )
+                        }
+                        HorizontalDivider(color = palette.divider)
                         DropdownMenuItem(
                             text = { Text("Размер шрифта (${editorFontSizeSp} sp)", fontSize = 13.sp) },
                             onClick = {
@@ -3038,12 +3195,26 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "Снять правки",
+                                    "История версий (${versions.size})",
                                     fontSize = 13.sp,
-                                    color = if (anyDirty) palette.textPrimary else palette.textMuted
+                                    color = if (!isViewingDefault) palette.textPrimary else palette.textMuted
                                 )
                             },
-                            enabled = anyDirty,
+                            enabled = !isViewingDefault,
+                            onClick = {
+                                overflowMenuOpen = false
+                                showHistoryDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "Снять правки",
+                                    fontSize = 13.sp,
+                                    color = if (canSave) palette.textPrimary else palette.textMuted
+                                )
+                            },
+                            enabled = canSave,
                             onClick = {
                                 overflowMenuOpen = false
                                 onDiscardChanges()
@@ -3052,7 +3223,14 @@ private fun ConfigTab(
                         )
                         HorizontalDivider(color = palette.divider)
                         DropdownMenuItem(
-                            text = { Text("Сброс к шаблону...", fontSize = 13.sp, color = palette.danger) },
+                            text = {
+                                Text(
+                                    "Сброс к шаблону...",
+                                    fontSize = 13.sp,
+                                    color = if (!isViewingDefault) palette.danger else palette.textMuted
+                                )
+                            },
+                            enabled = !isViewingDefault,
                             onClick = {
                                 overflowMenuOpen = false
                                 showResetConfirm = true
@@ -3063,7 +3241,29 @@ private fun ConfigTab(
             }
         }
 
-        if (migrationWarning) {
+        if (isViewingDefault) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.primarySoftBg, RoundedCornerShape(7.dp))
+                    .border(1.dp, palette.primary.copy(alpha = 0.55f), RoundedCornerShape(7.dp))
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    "Стандартный шаблон (просмотр, изменения не сохраняются)",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        if (!isViewingDefault && migrationWarning) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -3113,7 +3313,7 @@ private fun ConfigTab(
                 .onSizeChanged { size -> searchPanelHeightPx = size.height }
         ) {
             if (isLandscape) {
-                if (replaceVisible) {
+                if (!isViewingDefault && replaceVisible) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3270,25 +3470,27 @@ private fun ConfigTab(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .clickable { onReplaceVisibleChange(!replaceVisible) }
-                                    .padding(end = 2.dp)
-                            ) {
-                                Checkbox(
-                                    checked = replaceVisible,
-                                    onCheckedChange = { onReplaceVisibleChange(it) },
-                                    colors = CheckboxDefaults.colors(
-                                        checkedColor = palette.primary,
-                                        uncheckedColor = palette.textMuted,
-                                        checkmarkColor = Color.White
-                                    ),
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(modifier = Modifier.width(3.dp))
-                                Text("Замена", fontSize = 11.sp, color = palette.textSecondary)
+                            if (!isViewingDefault) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable { onReplaceVisibleChange(!replaceVisible) }
+                                        .padding(end = 2.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = replaceVisible,
+                                        onCheckedChange = { onReplaceVisibleChange(it) },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = palette.primary,
+                                            uncheckedColor = palette.textMuted,
+                                            checkmarkColor = Color.White
+                                        ),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text("Замена", fontSize = 11.sp, color = palette.textSecondary)
+                                }
                             }
 
                             Row(
@@ -3333,8 +3535,8 @@ private fun ConfigTab(
                         }
                     }
 
-                    // Ряд 3 (если включена Замена): Поле замены + компактные Зам.▲ + Зам.▼ + Все
-                    if (replaceVisible) {
+                    // Ряд 3 (если включена Замена и это не просмотр шаблона): Поле замены + компактные Зам.▲ + Зам.▼ + Все
+                    if (!isViewingDefault && replaceVisible) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -3406,20 +3608,27 @@ private fun ConfigTab(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(editorScroll)
+                        .verticalScroll(activeScroll)
                 ) {
                     AccordionConfigBlock(
                         title = "1. Основной (DNS, sniffer, режим)",
-                        field = baseField,
-                        expanded = section0Expanded,
+                        field = effBaseField,
+                        expanded = effExpanded0,
                         isDirty = isDirty0,
+                        readOnly = isViewingDefault,
                         fontSizeSp = editorFontSizeSp,
                         palette = palette,
                         visualTransformation = vt0,
                         focusRequester = focusRequesters[0],
-                        onToggle = { onToggleSection(0) },
-                        onValueChange = { onFieldChange(0, it) },
-                        onFocused = { onCursorMoved(0, baseField.selection.start) },
+                        onToggle = { toggleEffectiveSection(0) },
+                        onValueChange = { next ->
+                            if (isViewingDefault) {
+                                previewBaseField = next.copy(text = previewBaseField.text)
+                            } else {
+                                onFieldChange(0, next)
+                            }
+                        },
+                        onFocused = { if (!isViewingDefault) onCursorMoved(0, baseField.selection.start) },
                         onFieldCoords = { blockFieldCoords[0] = it },
                         onLayoutResult = { blockLayouts[0] = it }
                     )
@@ -3428,16 +3637,23 @@ private fun ConfigTab(
 
                     AccordionConfigBlock(
                         title = "2. Прокси (proxies)",
-                        field = proxiesField,
-                        expanded = section1Expanded,
+                        field = effProxiesField,
+                        expanded = effExpanded1,
                         isDirty = isDirty1,
+                        readOnly = isViewingDefault,
                         fontSizeSp = editorFontSizeSp,
                         palette = palette,
                         visualTransformation = vt1,
                         focusRequester = focusRequesters[1],
-                        onToggle = { onToggleSection(1) },
-                        onValueChange = { onFieldChange(1, it) },
-                        onFocused = { onCursorMoved(1, proxiesField.selection.start) },
+                        onToggle = { toggleEffectiveSection(1) },
+                        onValueChange = { next ->
+                            if (isViewingDefault) {
+                                previewProxiesField = next.copy(text = previewProxiesField.text)
+                            } else {
+                                onFieldChange(1, next)
+                            }
+                        },
+                        onFocused = { if (!isViewingDefault) onCursorMoved(1, proxiesField.selection.start) },
                         onFieldCoords = { blockFieldCoords[1] = it },
                         onLayoutResult = { blockLayouts[1] = it }
                     )
@@ -3446,16 +3662,23 @@ private fun ConfigTab(
 
                     AccordionConfigBlock(
                         title = "3. Группы и правила (proxy-groups, rules)",
-                        field = rulesField,
-                        expanded = section2Expanded,
+                        field = effRulesField,
+                        expanded = effExpanded2,
                         isDirty = isDirty2,
+                        readOnly = isViewingDefault,
                         fontSizeSp = editorFontSizeSp,
                         palette = palette,
                         visualTransformation = vt2,
                         focusRequester = focusRequesters[2],
-                        onToggle = { onToggleSection(2) },
-                        onValueChange = { onFieldChange(2, it) },
-                        onFocused = { onCursorMoved(2, rulesField.selection.start) },
+                        onToggle = { toggleEffectiveSection(2) },
+                        onValueChange = { next ->
+                            if (isViewingDefault) {
+                                previewRulesField = next.copy(text = previewRulesField.text)
+                            } else {
+                                onFieldChange(2, next)
+                            }
+                        },
+                        onFocused = { if (!isViewingDefault) onCursorMoved(2, rulesField.selection.start) },
                         onFieldCoords = { blockFieldCoords[2] = it },
                         onLayoutResult = { blockLayouts[2] = it }
                     )
@@ -3803,6 +4026,7 @@ private fun AccordionConfigBlock(
     field: TextFieldValue,
     expanded: Boolean,
     isDirty: Boolean,
+    readOnly: Boolean = false,
     fontSizeSp: Int,
     palette: MwPalette,
     visualTransformation: YamlSyntaxVisualTransformation,
@@ -3931,6 +4155,7 @@ private fun AccordionConfigBlock(
                 BasicTextField(
                     value = field,
                     onValueChange = onValueChange,
+                    readOnly = readOnly,
                     textStyle = TextStyle(
                         fontFamily = FontFamily.Monospace,
                         fontSize = fontSizeSp.sp,

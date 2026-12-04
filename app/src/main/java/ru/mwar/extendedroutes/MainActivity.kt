@@ -151,16 +151,22 @@ import ru.mwar.extendedroutes.data.ConfigHistoryManager
 import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.ConfigVersion
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.data.ParsedProxyLink
+import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiPreset
 import ru.mwar.extendedroutes.service.ByeDpiSettings
 import ru.mwar.extendedroutes.service.MwVpnService
+import ru.mwar.extendedroutes.service.ParsedWdttLink
+import ru.mwar.extendedroutes.service.PwdttPrefs
+import ru.mwar.extendedroutes.service.PwdttProfile
 import ru.mwar.extendedroutes.ui.YamlSyntaxVisualTransformation
 import ru.mwar.extendedroutes.ui.findAllMatches
 import ru.mwar.extendedroutes.update.ReleaseUpdateInfo
 import ru.mwar.extendedroutes.update.UpdateManager
 import java.io.File
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -1298,6 +1304,28 @@ private fun MwAppRoot(
                             CoreState.setGlobalProxyGroup(context, fallback)
                         }
                     },
+                    onAddProxyAndGroup = { proxyName, groupName, proxyYamlBlock, logNote ->
+                        val updatedProxies = ProxyLinkParser.upsertProxyInProxiesYaml(
+                            proxiesField.text,
+                            proxyName,
+                            proxyYamlBlock
+                        )
+                        val updatedRules = ProxyLinkParser.upsertProxyGroupInRulesYaml(
+                            rulesField.text,
+                            groupName,
+                            proxyName
+                        )
+                        val updatedParts = ConfigParts(
+                            base = baseField.text,
+                            proxies = updatedProxies,
+                            rules = updatedRules
+                        )
+                        pushUndoSnapshot(currentSnapshot())
+                        proxiesField = TextFieldValue(updatedProxies, TextRange(updatedProxies.length))
+                        rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+                        savedParts = updatedParts
+                        configVersions = onSaveParts(updatedParts, true, logNote, false)
+                    },
                     onCopyText = onCopyText
                 )
                 1 -> AppsTab(
@@ -1881,6 +1909,7 @@ private fun DashboardTab(
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onToggleProxyGroupComment: (ProxyGroupEntry, Boolean) -> Unit,
+    onAddProxyAndGroup: (proxyName: String, groupName: String, proxyYamlBlock: String, logNote: String) -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
     val state by CoreState.state.collectAsState()
@@ -1896,6 +1925,132 @@ private fun DashboardTab(
     var updateStatus by remember { mutableStateOf("Проверка обновлений...") }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
     var showInstallPermDialog by remember { mutableStateOf(false) }
+
+    // Встроенный PWDTT (libpwdtt.so, luminescq/PWDTT) — 1-й профиль PWDTT/:10808, 2-й+ с выбором имени и авто-портом
+    var pwdttProfiles by remember { mutableStateOf(PwdttPrefs.loadProfiles(context)) }
+    var pwdttLinkInput by remember { mutableStateOf("") }
+    var pwdttHint by remember { mutableStateOf("") }
+    var pendingWdttLink by remember { mutableStateOf<Pair<ParsedWdttLink, String>?>(null) }
+    var pendingWdttIsFirst by remember { mutableStateOf(false) }
+    var pendingWdttName by remember { mutableStateOf("") }
+    var pendingWdttHashes by remember { mutableStateOf("") }
+    var editingPwdttProfile by remember { mutableStateOf<PwdttProfile?>(null) }
+    var editPwdttHashes by remember { mutableStateOf("") }
+    var editPwdttObfs by remember { mutableStateOf("audio") }
+    var editPwdttTurnTcp by remember { mutableStateOf(false) }
+    var editPwdttWorkers by remember { mutableStateOf("18") }
+
+    // Универсальный импорт любых прокси по ссылке (vless, hy2, wg, awg, trojan, ss, vmess, tuic, socks5, http)
+    var proxyLinkInput by remember { mutableStateOf("") }
+    var proxyLinkHint by remember { mutableStateOf("") }
+    var pendingProxyLink by remember { mutableStateOf<ParsedProxyLink?>(null) }
+    var pendingProxyName by remember { mutableStateOf("") }
+
+    fun readClipboardText(): String {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+        return cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+    }
+
+    fun notifyServiceRestartPwdtt() {
+        if (CoreState.state.value.running) {
+            context.startService(
+                Intent(context, MwVpnService::class.java)
+                    .setAction(MwVpnService.ACTION_RESTART_PWDTT)
+            )
+        }
+    }
+
+    fun commitPwdttProfile(
+        parsed: ParsedWdttLink,
+        rawLink: String,
+        proxyNameInput: String,
+        hashesOverride: List<String>,
+        isFirstStandard: Boolean
+    ) {
+        val cleanName = if (isFirstStandard) {
+            PwdttPrefs.DEFAULT_FIRST_PROXY_NAME
+        } else {
+            ProxyLinkParser.sanitizeProxyName(proxyNameInput)
+        }
+        if (cleanName.isEmpty()) {
+            pwdttHint = "Укажите имя прокси"
+            return
+        }
+        val groupName = if (isFirstStandard) {
+            PwdttPrefs.DEFAULT_FIRST_GROUP_NAME
+        } else {
+            "Proxy-$cleanName"
+        }
+        val existingIdx = pwdttProfiles.indexOfFirst { it.proxyName.equals(cleanName, ignoreCase = true) }
+        val localPort = if (existingIdx >= 0) {
+            pwdttProfiles[existingIdx].localPort
+        } else if (isFirstStandard && pwdttProfiles.none { it.localPort == PwdttPrefs.DEFAULT_FIRST_PORT }) {
+            PwdttPrefs.DEFAULT_FIRST_PORT
+        } else {
+            PwdttPrefs.nextAvailablePort(pwdttProfiles)
+        }
+        val profile = PwdttProfile(
+            id = if (existingIdx >= 0) pwdttProfiles[existingIdx].id else UUID.randomUUID().toString(),
+            proxyName = cleanName,
+            groupName = groupName,
+            localPort = localPort,
+            peerAddr = parsed.peerAddr,
+            password = parsed.password,
+            hashes = hashesOverride,
+            deviceId = if (existingIdx >= 0) pwdttProfiles[existingIdx].deviceId else UUID.randomUUID().toString(),
+            workers = parsed.workers,
+            obfsMode = if (existingIdx >= 0) pwdttProfiles[existingIdx].obfsMode else "audio",
+            turnTcp = if (existingIdx >= 0) pwdttProfiles[existingIdx].turnTcp else false,
+            enabled = true,
+            rawLink = rawLink
+        )
+        val nextList = if (existingIdx >= 0) {
+            pwdttProfiles.toMutableList().apply { set(existingIdx, profile) }
+        } else {
+            pwdttProfiles + profile
+        }
+        pwdttProfiles = nextList
+        PwdttPrefs.saveProfiles(context, nextList)
+
+        val proxyYaml = ProxyLinkParser.buildSocks5ProxyYaml(cleanName, localPort, "127.0.0.1", true)
+        onAddProxyAndGroup(cleanName, groupName, proxyYaml, "PWDTT: $cleanName (:$localPort)")
+        notifyServiceRestartPwdtt()
+        pwdttLinkInput = ""
+        pwdttHint = if (state.running) {
+            "Добавлен $cleanName (127.0.0.1:$localPort, группа $groupName) — перезапустите VPN для применения конфига"
+        } else {
+            "Добавлен $cleanName (127.0.0.1:$localPort, группа $groupName)"
+        }
+    }
+
+    fun handleWdttLinkSubmit(raw: String) {
+        val trimmed = raw.trim()
+        val parsed = PwdttPrefs.parseWdttLink(trimmed)
+        if (parsed == null) {
+            pwdttHint = "Неверный формат ссылки. Ожидается wdtt://IP:DTLS:WG:PROXY:PASS:HASH или qwdtt://config?..."
+            return
+        }
+        val isFirst = pwdttProfiles.isEmpty()
+        if (isFirst && parsed.hashes.isNotEmpty()) {
+            commitPwdttProfile(
+                parsed = parsed,
+                rawLink = trimmed,
+                proxyNameInput = PwdttPrefs.DEFAULT_FIRST_PROXY_NAME,
+                hashesOverride = parsed.hashes,
+                isFirstStandard = true
+            )
+        } else {
+            pendingWdttLink = parsed to trimmed
+            pendingWdttIsFirst = isFirst
+            pendingWdttName = if (isFirst) {
+                PwdttPrefs.DEFAULT_FIRST_PROXY_NAME
+            } else {
+                ProxyLinkParser.sanitizeProxyName(parsed.suggestedName)
+                    .ifEmpty { "PWDTT-${pwdttProfiles.size + 1}" }
+            }
+            pendingWdttHashes = parsed.hashes.joinToString(", ")
+        }
+    }
 
     // Настройки и пользовательские пресеты встроенного ByeDPI (libciadpi.so :10809)
     val initialByeDpi = remember { ByeDpiPrefs.load(context) }
@@ -1980,7 +2135,7 @@ private fun DashboardTab(
                 color = palette.textPrimary
             )
             Text(
-                text = "v${BuildConfig.VERSION_NAME} · mihomo + ByeDPI + PROCESS-NAME",
+                text = "v${BuildConfig.VERSION_NAME} · mihomo + PWDTT + ByeDPI + PROCESS-NAME",
                 fontSize = 12.sp,
                 color = palette.textMuted
             )
@@ -2280,6 +2435,269 @@ private fun DashboardTab(
                         }
                     }
                 }
+            }
+        }
+
+        // Карточка встроенного PWDTT (VK Calls TURN, libpwdtt.so -> локальный SOCKS5)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.surface, RoundedCornerShape(12.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column {
+                Text(
+                    text = "Встроенный PWDTT (VK TURN)",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                val pwdttSubtitle = when {
+                    state.pwdttRunning -> state.pwdttStatus
+                    pwdttProfiles.isEmpty() -> "Не настроен · первый профиль: PWDTT (:10808)"
+                    pwdttProfiles.none { it.enabled } -> "Все профили отключены (${pwdttProfiles.size})"
+                    else -> "Профилей: ${pwdttProfiles.count { it.enabled }}/${pwdttProfiles.size} · ожидает запуска VPN"
+                }
+                Text(
+                    text = pwdttSubtitle,
+                    fontSize = 12.sp,
+                    color = if (state.pwdttRunning) palette.success else palette.textMuted
+                )
+            }
+
+            OutlinedTextField(
+                value = pwdttLinkInput,
+                onValueChange = { pwdttLinkInput = it },
+                label = { Text("Ссылка wdtt:// или qwdtt://", fontSize = 11.sp) },
+                placeholder = { Text("wdtt://IP:56000:56001:9000:pass:hash", fontSize = 11.sp) },
+                singleLine = true,
+                textStyle = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = palette.textPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val clip = readClipboardText()
+                        if (clip.isNotEmpty()) {
+                            pwdttLinkInput = clip
+                            pwdttHint = ""
+                        } else {
+                            pwdttHint = "Буфер обмена пуст"
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                ) {
+                    Text("Из буфера", fontSize = 12.sp, color = palette.textPrimary, maxLines = 1)
+                }
+                Button(
+                    enabled = pwdttLinkInput.isNotBlank(),
+                    onClick = { handleWdttLinkSubmit(pwdttLinkInput) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primary,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                ) {
+                    Text(
+                        text = if (pwdttProfiles.isEmpty()) "Добавить PWDTT" else "Добавить +",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            if (pwdttProfiles.isNotEmpty()) {
+                HorizontalDivider(color = palette.divider)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    pwdttProfiles.forEach { profile ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${profile.proxyName} · 127.0.0.1:${profile.localPort}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (profile.enabled) palette.textPrimary else palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${profile.groupName} · ${profile.peerAddr} · ${profile.obfsMode} · ${profile.hashes.size} хеш.",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Switch(
+                                checked = profile.enabled,
+                                onCheckedChange = { checked ->
+                                    val updated = pwdttProfiles.map {
+                                        if (it.id == profile.id) it.copy(enabled = checked) else it
+                                    }
+                                    pwdttProfiles = updated
+                                    PwdttPrefs.saveProfiles(context, updated)
+                                    notifyServiceRestartPwdtt()
+                                    pwdttHint = if (checked) {
+                                        "Профиль ${profile.proxyName} включён"
+                                    } else {
+                                        "Профиль ${profile.proxyName} отключён"
+                                    }
+                                }
+                            )
+                            TextButton(
+                                onClick = {
+                                    editingPwdttProfile = profile
+                                    editPwdttHashes = profile.hashes.joinToString(", ")
+                                    editPwdttObfs = profile.obfsMode
+                                    editPwdttTurnTcp = profile.turnTcp
+                                    editPwdttWorkers = profile.workers.toString()
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("⚙", fontSize = 14.sp, color = palette.primary)
+                            }
+                            TextButton(
+                                onClick = {
+                                    val updated = pwdttProfiles.filterNot { it.id == profile.id }
+                                    pwdttProfiles = updated
+                                    PwdttPrefs.saveProfiles(context, updated)
+                                    notifyServiceRestartPwdtt()
+                                    pwdttHint = "Профиль ${profile.proxyName} удалён из PWDTT"
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("✕", fontSize = 13.sp, color = palette.danger)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (pwdttHint.isNotEmpty()) {
+                Text(pwdttHint, fontSize = 11.sp, color = palette.primarySoftText)
+            }
+        }
+
+        // Карточка универсального добавления прокси по ссылке (vless, hy2, wg, awg, trojan, ss, vmess, tuic, socks5, http)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.surface, RoundedCornerShape(12.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column {
+                Text(
+                    text = "Добавить прокси по ссылке",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "vless:// · hy2:// · wg:// · awg:// · trojan:// · ss:// · vmess:// · tuic:// · socks5://",
+                    fontSize = 11.sp,
+                    color = palette.textMuted
+                )
+            }
+
+            OutlinedTextField(
+                value = proxyLinkInput,
+                onValueChange = { proxyLinkInput = it },
+                label = { Text("Ссылка подключения", fontSize = 11.sp) },
+                placeholder = { Text("vless://... / hy2://... / wg://... / trojan://...", fontSize = 11.sp) },
+                singleLine = true,
+                textStyle = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = palette.textPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val clip = readClipboardText()
+                        if (clip.isNotEmpty()) {
+                            proxyLinkInput = clip
+                            proxyLinkHint = ""
+                        } else {
+                            proxyLinkHint = "Буфер обмена пуст"
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                ) {
+                    Text("Из буфера", fontSize = 12.sp, color = palette.textPrimary, maxLines = 1)
+                }
+                Button(
+                    enabled = proxyLinkInput.isNotBlank(),
+                    onClick = {
+                        val trimmed = proxyLinkInput.trim()
+                        if (trimmed.startsWith("wdtt://", ignoreCase = true) || trimmed.startsWith("qwdtt://", ignoreCase = true)) {
+                            proxyLinkInput = ""
+                            handleWdttLinkSubmit(trimmed)
+                            return@Button
+                        }
+                        val res = ProxyLinkParser.parseProxyLink(trimmed)
+                        res.onSuccess { parsed ->
+                            proxyLinkHint = ""
+                            pendingProxyLink = parsed
+                            pendingProxyName = parsed.suggestedName
+                        }.onFailure { err ->
+                            proxyLinkHint = err.message ?: "Не удалось распознать ссылку"
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primary,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                ) {
+                    Text("Добавить", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+                }
+            }
+
+            if (proxyLinkHint.isNotEmpty()) {
+                Text(proxyLinkHint, fontSize = 11.sp, color = palette.primarySoftText)
             }
         }
 
@@ -2651,6 +3069,283 @@ private fun DashboardTab(
             },
             dismissButton = {
                 TextButton(onClick = { showSavePresetDialog = false }) { Text("Отмена") }
+            }
+        )
+    }
+
+    // Диалог именования / ввода VK-хешей для PWDTT (2-е и последующие подключения, либо если в 1-й ссылке нет хешей)
+    val wdttDialogState = pendingWdttLink
+    if (wdttDialogState != null) {
+        val (parsedWdtt, rawWdtt) = wdttDialogState
+        val previewName = if (pendingWdttIsFirst) {
+            PwdttPrefs.DEFAULT_FIRST_PROXY_NAME
+        } else {
+            ProxyLinkParser.sanitizeProxyName(pendingWdttName)
+        }
+        val previewGroup = if (pendingWdttIsFirst) {
+            PwdttPrefs.DEFAULT_FIRST_GROUP_NAME
+        } else if (previewName.isNotEmpty()) {
+            "Proxy-$previewName"
+        } else {
+            "Proxy-..."
+        }
+        val previewPort = if (pendingWdttIsFirst) {
+            PwdttPrefs.DEFAULT_FIRST_PORT
+        } else {
+            val existingPort = pwdttProfiles.firstOrNull {
+                it.proxyName.equals(previewName, ignoreCase = true)
+            }?.localPort
+            existingPort ?: PwdttPrefs.nextAvailablePort(pwdttProfiles)
+        }
+        val parsedHashesList = PwdttPrefs.parseHashesInput(pendingWdttHashes)
+        AlertDialog(
+            onDismissRequest = { pendingWdttLink = null },
+            title = {
+                Text(
+                    if (pendingWdttIsFirst) "Настройка PWDTT" else "Новое подключение PWDTT",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Сервер: ${parsedWdtt.peerAddr}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textSecondary
+                    )
+                    if (!pendingWdttIsFirst) {
+                        OutlinedTextField(
+                            value = pendingWdttName,
+                            onValueChange = { pendingWdttName = it },
+                            singleLine = true,
+                            label = { Text("Имя прокси", fontSize = 12.sp) },
+                            placeholder = { Text("Например: PWDTT-2", fontSize = 12.sp) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text(
+                        text = "Прокси: ${previewName.ifEmpty { "..." }} · Группа: $previewGroup · 127.0.0.1:$previewPort",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.primary
+                    )
+                    OutlinedTextField(
+                        value = pendingWdttHashes,
+                        onValueChange = { pendingWdttHashes = it },
+                        label = { Text("VK-хеши или ссылки звонков (через запятую)", fontSize = 11.sp) },
+                        placeholder = { Text("https://vk.com/call/join/...", fontSize = 11.sp) },
+                        minLines = 1,
+                        maxLines = 3,
+                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (parsedHashesList.isEmpty()) {
+                        Text(
+                            text = "Для подключения через VK TURN нужен хотя бы один хеш звонка.",
+                            fontSize = 11.sp,
+                            color = palette.danger
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = previewName.isNotEmpty() && parsedHashesList.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        pendingWdttLink = null
+                        commitPwdttProfile(
+                            parsed = parsedWdtt,
+                            rawLink = rawWdtt,
+                            proxyNameInput = previewName,
+                            hashesOverride = parsedHashesList,
+                            isFirstStandard = pendingWdttIsFirst
+                        )
+                    }
+                ) {
+                    Text("Добавить", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingWdttLink = null }) { Text("Отмена") }
+            }
+        )
+    }
+
+    // Диалог редактирования параметров существующего профиля PWDTT
+    val editingProfile = editingPwdttProfile
+    if (editingProfile != null) {
+        AlertDialog(
+            onDismissRequest = { editingPwdttProfile = null },
+            title = { Text("PWDTT: ${editingProfile.proxyName}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "127.0.0.1:${editingProfile.localPort} · ${editingProfile.peerAddr}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textMuted
+                    )
+                    OutlinedTextField(
+                        value = editPwdttHashes,
+                        onValueChange = { editPwdttHashes = it },
+                        label = { Text("VK-хеши звонков (1..4, через запятую)", fontSize = 11.sp) },
+                        minLines = 2,
+                        maxLines = 4,
+                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("audio" to "Audio (DTLS)", "video" to "Video (DTLS)").forEach { (modeKey, modeLabel) ->
+                            val selected = editPwdttObfs == modeKey
+                            OutlinedButton(
+                                onClick = { editPwdttObfs = modeKey },
+                                colors = if (selected) {
+                                    ButtonDefaults.outlinedButtonColors(containerColor = palette.primarySoftBg)
+                                } else {
+                                    ButtonDefaults.outlinedButtonColors()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp)
+                            ) {
+                                Text(
+                                    modeLabel,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) palette.primary else palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { editPwdttTurnTcp = !editPwdttTurnTcp }
+                        ) {
+                            Checkbox(
+                                checked = editPwdttTurnTcp,
+                                onCheckedChange = { editPwdttTurnTcp = it },
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("TURN TCP", fontSize = 12.sp, color = palette.textPrimary)
+                        }
+                        OutlinedTextField(
+                            value = editPwdttWorkers,
+                            onValueChange = { editPwdttWorkers = it.filter { ch -> ch.isDigit() }.take(3) },
+                            singleLine = true,
+                            label = { Text("Воркеры", fontSize = 10.sp) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(96.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                val nextHashes = PwdttPrefs.parseHashesInput(editPwdttHashes)
+                Button(
+                    enabled = nextHashes.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        val workersNum = editPwdttWorkers.toIntOrNull()?.coerceIn(9, 108) ?: 18
+                        val updated = pwdttProfiles.map { p ->
+                            if (p.id == editingProfile.id) {
+                                p.copy(
+                                    hashes = nextHashes,
+                                    obfsMode = editPwdttObfs,
+                                    turnTcp = editPwdttTurnTcp,
+                                    workers = workersNum
+                                )
+                            } else p
+                        }
+                        pwdttProfiles = updated
+                        PwdttPrefs.saveProfiles(context, updated)
+                        notifyServiceRestartPwdtt()
+                        editingPwdttProfile = null
+                        pwdttHint = "Параметры ${editingProfile.proxyName} обновлены"
+                    }
+                ) {
+                    Text("Сохранить", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingPwdttProfile = null }) { Text("Отмена") }
+            }
+        )
+    }
+
+    // Диалог ввода имени для нового прокси по ссылке (группа Proxy-<Имя> создаётся автоматически)
+    val parsedProxy = pendingProxyLink
+    if (parsedProxy != null) {
+        val cleanName = ProxyLinkParser.sanitizeProxyName(pendingProxyName)
+        val autoGroup = if (cleanName.isNotEmpty()) "Proxy-$cleanName" else "Proxy-..."
+        AlertDialog(
+            onDismissRequest = { pendingProxyLink = null },
+            title = { Text("Добавить ${parsedProxy.protocolLabel}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Сервер: ${parsedProxy.serverSummary}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = pendingProxyName,
+                        onValueChange = { pendingProxyName = it },
+                        singleLine = true,
+                        label = { Text("Имя прокси", fontSize = 12.sp) },
+                        placeholder = { Text("Например: Finland-VLESS", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "Прокси-группа: $autoGroup",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.primary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = cleanName.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        val yamlBlock = parsedProxy.buildYamlForName(cleanName)
+                        onAddProxyAndGroup(
+                            cleanName,
+                            autoGroup,
+                            yamlBlock,
+                            "Прокси ${parsedProxy.protocolLabel}: $cleanName"
+                        )
+                        pendingProxyLink = null
+                        proxyLinkInput = ""
+                        proxyLinkHint = if (state.running) {
+                            "Добавлен $cleanName → $autoGroup (перезапустите VPN для применения)"
+                        } else {
+                            "Добавлен $cleanName → $autoGroup"
+                        }
+                    }
+                ) {
+                    Text("Добавить", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingProxyLink = null }) { Text("Отмена") }
             }
         )
     }

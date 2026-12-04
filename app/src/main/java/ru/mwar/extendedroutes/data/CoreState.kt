@@ -35,6 +35,8 @@ data class CoreUiState(
     val cachedPackages: Int = 0,
     val byeDpiRunning: Boolean = false,
     val byeDpiStatus: String = "Остановлен",
+    val pwdttRunning: Boolean = false,
+    val pwdttStatus: String = "Не настроен",
     val configNeedsRestart: Boolean = false,
     val autoStartOnOpen: Boolean = false,
     val routingMode: RoutingMode = RoutingMode.RULE,
@@ -133,6 +135,10 @@ object CoreState {
 
     fun setByeDpiState(running: Boolean, status: String) {
         _state.update { it.copy(byeDpiRunning = running, byeDpiStatus = status) }
+    }
+
+    fun setPwdttState(running: Boolean, status: String) {
+        _state.update { it.copy(pwdttRunning = running, pwdttStatus = status) }
     }
 
     fun setCoreInfo(info: String) {

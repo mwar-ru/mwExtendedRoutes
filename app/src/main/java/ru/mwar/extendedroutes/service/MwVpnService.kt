@@ -31,6 +31,7 @@ class MwVpnService : VpnService() {
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var connectivityManager: ConnectivityManager
     private val byeDpiManager by lazy { ByeDpiManager(this) }
+    private val pwdttManager by lazy { PwdttManager(this) }
 
     override fun onCreate() {
         super.onCreate()
@@ -49,7 +50,7 @@ class MwVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_RESTART -> {
-                startInForeground("Перезапуск mihomo + ByeDPI...")
+                startInForeground("Перезапуск mihomo + ByeDPI + PWDTT...")
                 executor.execute { startEngine() }
                 return START_STICKY
             }
@@ -61,8 +62,12 @@ class MwVpnService : VpnService() {
                 executor.execute { restartByeDpiOnly() }
                 return START_STICKY
             }
+            ACTION_RESTART_PWDTT -> {
+                executor.execute { restartPwdttOnly() }
+                return START_STICKY
+            }
             else -> {
-                startInForeground("Запуск mihomo + ByeDPI...")
+                startInForeground("Запуск mihomo + ByeDPI + PWDTT...")
                 executor.execute { startEngine() }
                 return START_STICKY
             }
@@ -110,6 +115,7 @@ class MwVpnService : VpnService() {
 
             val byeDpiSettings = ByeDpiPrefs.load(this)
             val byeDpiOk = byeDpiManager.start(byeDpiSettings)
+            val pwdttCount = pwdttManager.startAll(PwdttPrefs.loadProfiles(this))
 
             val builder = Builder()
                 .setSession("mwExtendedRoutes")
@@ -155,17 +161,23 @@ class MwVpnService : VpnService() {
             CoreState.setConfigNeedsRestart(false)
             CoreState.setRunning(true, "Активен · $modeLabel · tun0")
             CoreState.appendLog("INFO", "VpnService", "Ядро mihomo успешно запущено ($modeLabel)")
-            val notifText = if (byeDpiOk) {
-                "Активен ($modeLabel) · ByeDPI :10809"
-            } else {
-                "Активен ($modeLabel) · mihomo"
-            }
-            updateNotification(notifText)
+            updateNotification(buildActiveNotificationText(modeLabel, byeDpiOk, pwdttCount > 0))
             requestTileSync()
         } catch (t: Throwable) {
             CoreState.appendLog("ERROR", "VpnService", "Сбой запуска: ${t.message}")
             stopEngine("Ошибка: ${t.message}")
             teardownForeground()
+        }
+    }
+
+    private fun buildActiveNotificationText(modeLabel: String, byeDpiActive: Boolean, pwdttActive: Boolean): String {
+        val extras = mutableListOf<String>()
+        if (pwdttActive) extras.add("PWDTT")
+        if (byeDpiActive) extras.add("ByeDPI :10809")
+        return if (extras.isNotEmpty()) {
+            "Активен ($modeLabel) · ${extras.joinToString(" + ")}"
+        } else {
+            "Активен ($modeLabel) · mihomo"
         }
     }
 
@@ -180,13 +192,24 @@ class MwVpnService : VpnService() {
         }
         val settings = ByeDpiPrefs.load(this)
         val ok = byeDpiManager.start(settings)
-        val modeLabel = CoreState.state.value.routingMode.label
-        val notifText = if (ok) {
-            "Активен ($modeLabel) · ByeDPI :10809"
-        } else {
-            "Активен ($modeLabel) · mihomo"
+        val uiState = CoreState.state.value
+        updateNotification(buildActiveNotificationText(uiState.routingMode.label, ok, uiState.pwdttRunning))
+    }
+
+    private fun restartPwdttOnly() {
+        val profiles = PwdttPrefs.loadProfiles(this)
+        if (!CoreState.state.value.running) {
+            val status = when {
+                profiles.isEmpty() -> "Не настроен"
+                profiles.none { it.enabled } -> "Отключён"
+                else -> "Ожидает запуска VPN (${profiles.count { it.enabled }})"
+            }
+            CoreState.setPwdttState(false, status)
+            return
         }
-        updateNotification(notifText)
+        val started = pwdttManager.startAll(profiles)
+        val uiState = CoreState.state.value
+        updateNotification(buildActiveNotificationText(uiState.routingMode.label, uiState.byeDpiRunning, started > 0))
     }
 
     private fun reloadYaml() {
@@ -207,6 +230,7 @@ class MwVpnService : VpnService() {
     }
 
     private fun stopEngine(finalStatus: String = "Остановлен", silent: Boolean = false) {
+        pwdttManager.stopAll(silent = silent)
         byeDpiManager.stop(silent = silent)
         if (CoreBridge.isNativeLoaded()) {
             runCatching { CoreBridge.nativeStopCore() }
@@ -491,6 +515,7 @@ class MwVpnService : VpnService() {
         const val ACTION_RESTART = "ru.mwar.extendedroutes.RESTART"
         const val ACTION_RELOAD = "ru.mwar.extendedroutes.RELOAD"
         const val ACTION_RESTART_BYEDPI = "ru.mwar.extendedroutes.RESTART_BYEDPI"
+        const val ACTION_RESTART_PWDTT = "ru.mwar.extendedroutes.RESTART_PWDTT"
         const val CONFIG_FILE_NAME = "config.yaml"
         private const val CHANNEL_ID = "mw_vpn_channel"
         private const val NOTIFICATION_ID = 1001

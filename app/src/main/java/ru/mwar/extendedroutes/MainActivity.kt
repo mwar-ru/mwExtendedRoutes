@@ -2820,9 +2820,9 @@ private fun ConfigTab(
 
     // Режим просмотра стандартного шаблона конфига (в том же редакторе, без сохранения изменений)
     var isViewingDefault by rememberSaveable { mutableStateOf(false) }
-    var previewBaseField by remember { mutableStateOf(TextFieldValue(CoreState.defaultBaseConfigYaml())) }
-    var previewProxiesField by remember { mutableStateOf(TextFieldValue(CoreState.defaultProxiesConfigYaml())) }
-    var previewRulesField by remember { mutableStateOf(TextFieldValue(CoreState.defaultRulesConfigYaml())) }
+    var previewBaseField by remember { mutableStateOf(TextFieldValue(CoreState.defaultBaseConfigYaml)) }
+    var previewProxiesField by remember { mutableStateOf(TextFieldValue(CoreState.defaultProxiesConfigYaml)) }
+    var previewRulesField by remember { mutableStateOf(TextFieldValue(CoreState.defaultRulesConfigYaml)) }
     var previewExpanded0 by rememberSaveable { mutableStateOf(true) }
     var previewExpanded1 by rememberSaveable { mutableStateOf(true) }
     var previewExpanded2 by rememberSaveable { mutableStateOf(true) }
@@ -2861,9 +2861,9 @@ private fun ConfigTab(
     }
 
     fun enterDefaultPreview() {
-        previewBaseField = TextFieldValue(CoreState.defaultBaseConfigYaml())
-        previewProxiesField = TextFieldValue(CoreState.defaultProxiesConfigYaml())
-        previewRulesField = TextFieldValue(CoreState.defaultRulesConfigYaml())
+        previewBaseField = TextFieldValue(CoreState.defaultBaseConfigYaml)
+        previewProxiesField = TextFieldValue(CoreState.defaultProxiesConfigYaml)
+        previewRulesField = TextFieldValue(CoreState.defaultRulesConfigYaml)
         previewExpanded0 = true
         previewExpanded1 = true
         previewExpanded2 = true

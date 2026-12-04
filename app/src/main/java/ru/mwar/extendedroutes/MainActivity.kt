@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -72,11 +73,11 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,6 +88,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -98,9 +100,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -113,6 +116,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -123,6 +127,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -328,6 +333,49 @@ private fun SearchLensIcon(
             strokeWidth = 2.0.dp.toPx(),
             cap = StrokeCap.Round
         )
+    }
+}
+
+@Composable
+private fun CompactToolButton(
+    onClick: () -> Unit,
+    palette: MwPalette,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    filled: Boolean = false,
+    heightDp: Int = 32,
+    horizontalPadDp: Int = 6,
+    content: @Composable () -> Unit
+) {
+    val bg = when {
+        filled && enabled -> palette.primary
+        filled && !enabled -> palette.surfaceAlt
+        active -> palette.primarySoftBg
+        else -> Color.Transparent
+    }
+    val borderColor = when {
+        filled -> Color.Transparent
+        active -> palette.primary
+        else -> palette.border
+    }
+    Box(
+        modifier = modifier
+            .height(heightDp.dp)
+            .clip(RoundedCornerShape(7.dp))
+            .background(bg)
+            .then(
+                if (borderColor != Color.Transparent) {
+                    Modifier.border(1.dp, borderColor, RoundedCornerShape(7.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = horizontalPadDp.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        content()
     }
 }
 
@@ -796,6 +844,9 @@ private fun MwAppRoot(
         extractProxyGroupsFromYaml(rulesField.text, proxiesField.text, baseField.text)
     }
 
+    val context = LocalContext.current
+    var editorFontSizeSp by remember { mutableIntStateOf(CoreState.getEditorFontSize(context)) }
+
     val density = LocalDensity.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     var navBarHeightPx by remember { mutableIntStateOf(0) }
@@ -886,6 +937,10 @@ private fun MwAppRoot(
                     replaceQuery = replaceQuery,
                     activeMatchIndex = activeMatchIndex,
                     undoRedoHighlight = undoRedoHighlight,
+                    editorFontSizeSp = editorFontSizeSp,
+                    onEditorFontSizeChange = { nextSize ->
+                        editorFontSizeSp = CoreState.setEditorFontSize(context, nextSize)
+                    },
                     onSearchVisibleChange = { searchVisible = it },
                     onReplaceVisibleChange = { replaceVisible = it },
                     onSearchExpandedOnlyChange = { searchExpandedOnly = it },
@@ -1147,27 +1202,73 @@ private fun toggleAppRuleInYaml(rulesYaml: String, packageName: String, enable: 
     return if (changed) lines.joinToString("\n") else rulesYaml
 }
 
-private fun insertAppRuleAfterLastProcessName(rulesYaml: String, ruleLine: String): String {
+private fun replaceTargetInAppRuleLine(line: String, packageName: String, newTarget: String): String {
+    val indent = line.takeWhile { it == ' ' || it == '\t' }
+    val trimmed = line.trimStart()
+    val uncommented = if (trimmed.startsWith("#")) trimmed.removePrefix("#").trimStart() else trimmed
+    val commentIdx = uncommented.indexOf(" #")
+    val suffix = if (commentIdx >= 0) uncommented.substring(commentIdx) else ""
+    val rulePart = (if (commentIdx >= 0) uncommented.substring(0, commentIdx) else uncommented).trimEnd()
+    val parts = rulePart.split(",")
+    return if (parts.size >= 3) {
+        val rebuilt = listOf(parts[0].trimEnd(), packageName, newTarget) + parts.drop(3)
+        indent + rebuilt.joinToString(",") + suffix
+    } else {
+        "$indent- PROCESS-NAME,$packageName,$newTarget$suffix"
+    }
+}
+
+/**
+ * Если правило для [packageName] уже есть в конфиге (активное или закомментированное) —
+ * обновляет существующую запись на месте (меняет цель и раскомментирует, без дублирования).
+ * Если правила ещё нет — вставляет новую строку сразу после последней РАСКОММЕНТИРОВАННОЙ строки PROCESS-NAME.
+ */
+private fun upsertAppRuleInYaml(rulesYaml: String, packageName: String, target: String): Pair<String, Boolean> {
     val lines = rulesYaml.split("\n").toMutableList()
-    var lastProcessIdx = -1
+
+    // 1. Сначала ищем существующую запись (активную или закомментированную) для этого приложения
+    var updatedExisting = false
+    for (i in lines.indices) {
+        val line = lines[i]
+        val activeMatch = ACTIVE_APP_RULE_REGEX.find(line)
+        if (activeMatch != null && activeMatch.groupValues[1].trim() == packageName) {
+            lines[i] = replaceTargetInAppRuleLine(line, packageName, target)
+            updatedExisting = true
+            continue
+        }
+        val commentedMatch = COMMENTED_APP_RULE_REGEX.find(line)
+        if (commentedMatch != null && commentedMatch.groupValues[1].trim() == packageName) {
+            lines[i] = replaceTargetInAppRuleLine(line, packageName, target)
+            updatedExisting = true
+        }
+    }
+    if (updatedExisting) {
+        return lines.joinToString("\n") to true
+    }
+
+    // 2. Если записи нет — вставляем сразу после последней РАСКОММЕНТИРОВАННОЙ строки PROCESS-NAME
+    var lastActiveProcessIdx = -1
     var rulesHeaderIdx = -1
     for (i in lines.indices) {
         val line = lines[i]
         if (line.trim().startsWith("rules:")) {
             rulesHeaderIdx = i
         }
-        if (ACTIVE_APP_RULE_REGEX.containsMatchIn(line) || COMMENTED_APP_RULE_REGEX.containsMatchIn(line)) {
-            lastProcessIdx = i
+        if (ACTIVE_APP_RULE_REGEX.containsMatchIn(line)) {
+            lastActiveProcessIdx = i
         }
     }
     val insertIdx = when {
-        lastProcessIdx >= 0 -> lastProcessIdx + 1
+        lastActiveProcessIdx >= 0 -> lastActiveProcessIdx + 1
         rulesHeaderIdx >= 0 -> rulesHeaderIdx + 1
         else -> lines.size
     }
-    lines.add(insertIdx, ruleLine)
-    return lines.joinToString("\n")
+    lines.add(insertIdx, "  - PROCESS-NAME,$packageName,$target")
+    return lines.joinToString("\n") to false
 }
+
+private fun normalizeByeDpiArgs(raw: String): String =
+    raw.trim().replace(Regex("\\s+"), " ")
 
 private fun loadInstalledApps(context: Context): List<DeviceAppItem> {
     val pm = context.packageManager
@@ -1601,8 +1702,9 @@ private fun DashboardTab(
         }
     }
 
-    // Диалог выбора пресетов ByeDPI (Мои пресеты + Встроенные)
+    // Диалог выбора пресетов ByeDPI (Мои пресеты + Встроенные) с подсветкой текущего
     if (showByeDpiPresets) {
+        val normalizedCurrentArgs = normalizeByeDpiArgs(byeDpiArgs)
         AlertDialog(
             onDismissRequest = { showByeDpiPresets = false },
             title = { Text("Пресеты ByeDPI", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
@@ -1624,6 +1726,7 @@ private fun DashboardTab(
                         customPresets.forEach { preset ->
                             PresetItemCard(
                                 preset = preset,
+                                isSelected = normalizeByeDpiArgs(preset.args) == normalizedCurrentArgs,
                                 palette = palette,
                                 onSelect = {
                                     showByeDpiPresets = false
@@ -1645,6 +1748,7 @@ private fun DashboardTab(
                     ByeDpiSettings.PRESETS.forEach { preset ->
                         PresetItemCard(
                             preset = preset,
+                            isSelected = normalizeByeDpiArgs(preset.args) == normalizedCurrentArgs,
                             palette = palette,
                             onSelect = {
                                 showByeDpiPresets = false
@@ -1736,6 +1840,7 @@ private fun DashboardTab(
 @Composable
 private fun PresetItemCard(
     preset: ByeDpiPreset,
+    isSelected: Boolean,
     palette: MwPalette,
     onSelect: () -> Unit,
     onDelete: (() -> Unit)?
@@ -1744,8 +1849,12 @@ private fun PresetItemCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .background(palette.editorBg)
-            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+            .background(if (isSelected) palette.primarySoftBg else palette.editorBg)
+            .border(
+                width = if (isSelected) 1.5.dp else 1.dp,
+                color = if (isSelected) palette.primary else palette.border,
+                shape = RoundedCornerShape(8.dp)
+            )
             .clickable(onClick = onSelect)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -1756,14 +1865,23 @@ private fun PresetItemCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = preset.title,
+                text = if (isSelected) "✓ ${preset.title}" else preset.title,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                color = if (isSelected) palette.primarySoftText else palette.textPrimary,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (isSelected) {
+                Text(
+                    text = "Выбран",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
             if (onDelete != null) {
                 Text(
                     text = "✕",
@@ -1935,25 +2053,39 @@ private fun AppsTab(
             )
         }
 
-        // Кнопка быстрого добавления скопированного правила в 3. Правила
+        // Кнопка быстрого добавления или обновления существующего правила в 3. Правила
         val quickAdd = pendingQuickAdd
         if (quickAdd != null) {
+            val alreadyInConfig = appRuleStatuses.containsKey(quickAdd.packageName)
             Button(
                 onClick = {
-                    val updatedYaml = insertAppRuleAfterLastProcessName(rulesYaml, quickAdd.ruleLine)
-                    onMutateRulesAndSave(updatedYaml, "+ ${quickAdd.packageName}")
-                    bannerText = "Добавлено в 3. Правила: ${quickAdd.packageName} → ${quickAdd.target}"
+                    val (updatedYaml, updatedExisting) = upsertAppRuleInYaml(
+                        rulesYaml = rulesYaml,
+                        packageName = quickAdd.packageName,
+                        target = quickAdd.target
+                    )
+                    if (updatedExisting) {
+                        onMutateRulesAndSave(updatedYaml, "Обновл. ${quickAdd.packageName} → ${quickAdd.target}")
+                        bannerText = "Обновлено в 3. Правила: ${quickAdd.packageName} → ${quickAdd.target}"
+                    } else {
+                        onMutateRulesAndSave(updatedYaml, "+ ${quickAdd.packageName}")
+                        bannerText = "Добавлено в 3. Правила: ${quickAdd.packageName} → ${quickAdd.target}"
+                    }
                     pendingQuickAdd = null
                 },
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.success,
+                    containerColor = if (alreadyInConfig) palette.primary else palette.success,
                     contentColor = Color.White
                 ),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "+ Добавить в 3. Правила (${quickAdd.packageName} → ${quickAdd.target})",
+                    text = if (alreadyInConfig) {
+                        "↻ Обновить запись в 3. Правила (${quickAdd.packageName} → ${quickAdd.target})"
+                    } else {
+                        "+ Добавить в 3. Правила (${quickAdd.packageName} → ${quickAdd.target})"
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
@@ -2186,6 +2318,8 @@ private fun ConfigTab(
     replaceQuery: String,
     activeMatchIndex: Int,
     undoRedoHighlight: HighlightedChange?,
+    editorFontSizeSp: Int,
+    onEditorFontSizeChange: (Int) -> Unit,
     onSearchVisibleChange: (Boolean) -> Unit,
     onReplaceVisibleChange: (Boolean) -> Unit,
     onSearchExpandedOnlyChange: (Boolean) -> Unit,
@@ -2214,6 +2348,8 @@ private fun ConfigTab(
     val density = LocalDensity.current
     val view = LocalView.current
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val isImeVisible = imeBottomPx > 0 ||
         (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
@@ -2222,14 +2358,18 @@ private fun ConfigTab(
     var overflowMenuOpen by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
+    var showFontSizeDialog by remember { mutableStateOf(false) }
+    var fontSizeInput by remember { mutableStateOf(editorFontSizeSp.toString()) }
     var renamingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var deletingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
 
     val focusRequesters = remember { List(3) { FocusRequester() } }
-    val blockTopY = remember { mutableListOf(0f, 0f, 0f) }
+    var viewportCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val blockFieldCoords = remember { mutableListOf<LayoutCoordinates?>(null, null, null) }
     val blockLayouts = remember { mutableListOf<TextLayoutResult?>(null, null, null) }
     var editorViewportHeightPx by remember { mutableIntStateOf(0) }
+    var activeScrollJob by remember { mutableStateOf<Job?>(null) }
 
     // Отключаем встроенные скачки BringIntoView у BasicTextField при тапе/фокусе
     val noBringIntoViewSpec = remember {
@@ -2242,12 +2382,8 @@ private fun ConfigTab(
         }
     }
 
-    // Умная прокрутка при открытии клавиатуры: сдвигаем ТОЛЬКО если курсор был виден до открытия и оказался под клавиатурой
-    var preImeViewportHeightPx by remember { mutableIntStateOf(0) }
-    var wasImeOpen by remember { mutableStateOf(false) }
-    var allowKeyboardUncoverScroll by remember { mutableStateOf(false) }
-
-    fun getCurrentCursorBoundsY(): Pair<Float, Float>? {
+    // Точный живой расчёт координат курсора относительно видимого окна редактора
+    fun getCurrentCursorViewportBoundsY(): Pair<Float, Float>? {
         val sec = lastActiveSection.coerceIn(0, 2)
         val expanded = when (sec) {
             0 -> section0Expanded
@@ -2255,16 +2391,26 @@ private fun ConfigTab(
             else -> section2Expanded
         }
         if (!expanded) return null
+        val vp = viewportCoords ?: return null
+        val fc = blockFieldCoords[sec] ?: return null
+        if (!vp.isAttached || !fc.isAttached) return null
         val layout = blockLayouts[sec] ?: return null
-        val textLen = when (sec) {
-            0 -> baseField.text.length
-            1 -> proxiesField.text.length
-            else -> rulesField.text.length
+        val text = when (sec) {
+            0 -> baseField.text
+            1 -> proxiesField.text
+            else -> rulesField.text
         }
-        val safePos = lastCursorOffset.coerceIn(0, textLen)
-        val box = runCatching { layout.getBoundingBox(safePos) }.getOrNull() ?: return null
-        return (blockTopY[sec] + box.top) to (blockTopY[sec] + box.bottom)
+        if (text.isEmpty() || layout.layoutInput.text.length != text.length) return null
+        val safePos = lastCursorOffset.coerceIn(0, text.length)
+        val line = layout.getLineForOffset(safePos)
+        val fieldTopInViewport = vp.localPositionOf(fc, Offset.Zero).y
+        return (fieldTopInViewport + layout.getLineTop(line)) to (fieldTopInViewport + layout.getLineBottom(line))
     }
+
+    // Умная прокрутка при открытии клавиатуры: сдвигаем ТОЛЬКО если курсор был виден до открытия и оказался под клавиатурой
+    var preImeViewportHeightPx by remember { mutableIntStateOf(0) }
+    var wasImeOpen by remember { mutableStateOf(false) }
+    var allowKeyboardUncoverScroll by remember { mutableStateOf(false) }
 
     LaunchedEffect(imeBottomPx, editorViewportHeightPx) {
         if (imeBottomPx <= 0) {
@@ -2276,21 +2422,21 @@ private fun ConfigTab(
         } else {
             if (!wasImeOpen) {
                 wasImeOpen = true
-                val bounds = getCurrentCursorBoundsY()
+                val bounds = getCurrentCursorViewportBoundsY()
                 val fullHeight = if (preImeViewportHeightPx > 0) preImeViewportHeightPx else editorViewportHeightPx
-                val scrollTop = editorScroll.value.toFloat()
                 // Если курсор был вне экрана изначально — вообще ничего не сдвигаем
                 allowKeyboardUncoverScroll = bounds != null &&
-                    bounds.second >= scrollTop &&
-                    bounds.first <= scrollTop + fullHeight
+                    bounds.second >= 0f &&
+                    bounds.first <= fullHeight.toFloat()
             }
             if (allowKeyboardUncoverScroll && editorViewportHeightPx > 0) {
-                val bounds = getCurrentCursorBoundsY()
+                val bounds = getCurrentCursorViewportBoundsY()
                 if (bounds != null) {
                     val marginPx = with(density) { 24.dp.toPx() }
-                    val visibleBottom = editorScroll.value + editorViewportHeightPx
-                    if (bounds.second > visibleBottom - marginPx) {
-                        val target = (bounds.second - editorViewportHeightPx + marginPx)
+                    val limitBottom = editorViewportHeightPx - marginPx
+                    if (bounds.second > limitBottom) {
+                        val delta = bounds.second - limitBottom
+                        val target = (editorScroll.value + delta)
                             .toInt()
                             .coerceIn(0, editorScroll.maxValue)
                         if (target > editorScroll.value) {
@@ -2316,29 +2462,44 @@ private fun ConfigTab(
         lastAppliedSearchHeightPx = searchPanelHeightPx
     }
 
+    // Точная прокрутка к символу в нужном блоке на базе живых LayoutCoordinates (без кривых смещений)
+    suspend fun scrollToOffsetInSection(section: Int, charOffset: Int) {
+        onEnsureSectionExpanded(section)
+        for (attempt in 0 until 14) {
+            delay(25)
+            val vp = viewportCoords ?: continue
+            val fc = blockFieldCoords[section] ?: continue
+            if (!vp.isAttached || !fc.isAttached) continue
+            val layout = blockLayouts[section] ?: continue
+            val text = when (section) {
+                0 -> baseField.text
+                1 -> proxiesField.text
+                else -> rulesField.text
+            }
+            val fieldTopInViewport = vp.localPositionOf(fc, Offset.Zero).y
+            val desiredYInViewport = (editorViewportHeightPx * 0.30f).coerceAtLeast(16f)
+            if (text.isEmpty()) {
+                val delta = fieldTopInViewport - desiredYInViewport
+                val target = (editorScroll.value + delta).toInt().coerceIn(0, editorScroll.maxValue)
+                editorScroll.animateScrollTo(target)
+                return
+            }
+            if (layout.layoutInput.text.length != text.length) continue
+            val safePos = charOffset.coerceIn(0, (text.length - 1).coerceAtLeast(0))
+            val line = layout.getLineForOffset(safePos)
+            val lineTop = layout.getLineTop(line)
+            val matchYInViewport = fieldTopInViewport + lineTop
+            val delta = matchYInViewport - desiredYInViewport
+            val target = (editorScroll.value + delta).toInt().coerceIn(0, editorScroll.maxValue)
+            editorScroll.animateScrollTo(target)
+            return
+        }
+    }
+
     // Автопрокрутка и подсветка изменённого места при нажатии Отмена / Возврат
     LaunchedEffect(undoRedoHighlight?.seq) {
         val hl = undoRedoHighlight ?: return@LaunchedEffect
-        onEnsureSectionExpanded(hl.section)
-        for (attempt in 0 until 10) {
-            delay(25)
-            val layout = blockLayouts[hl.section]
-            if (layout != null) {
-                val textLen = when (hl.section) {
-                    0 -> baseField.text.length
-                    1 -> proxiesField.text.length
-                    else -> rulesField.text.length
-                }
-                val safePos = hl.range.start.coerceIn(0, textLen)
-                val box = runCatching { layout.getBoundingBox(safePos) }.getOrNull()
-                if (box != null) {
-                    val absY = blockTopY[hl.section] + box.top
-                    val target = (absY - editorViewportHeightPx / 3f).toInt().coerceIn(0, editorScroll.maxValue)
-                    editorScroll.animateScrollTo(target)
-                    break
-                }
-            }
-        }
+        scrollToOffsetInSection(hl.section, hl.range.start)
         delay(4500)
         if (undoRedoHighlight?.seq == hl.seq) {
             onClearChangeHighlight()
@@ -2391,26 +2552,53 @@ private fun ConfigTab(
     val activeMatch = globalMatches.getOrNull(safeMatchIndex)
 
     fun scrollToMatch(match: GlobalMatch) {
-        onEnsureSectionExpanded(match.section)
-        scope.launch {
-            repeat(6) {
-                delay(25)
-                val layout = blockLayouts[match.section]
-                if (layout != null) {
-                    val textLen = when (match.section) {
-                        0 -> baseField.text.length
-                        1 -> proxiesField.text.length
-                        else -> rulesField.text.length
-                    }
-                    val safePos = match.range.start.coerceIn(0, textLen)
-                    val box = runCatching { layout.getBoundingBox(safePos) }.getOrNull()
-                    if (box != null) {
-                        val absY = blockTopY[match.section] + box.top
-                        val target = (absY - editorViewportHeightPx / 3f).toInt().coerceIn(0, editorScroll.maxValue)
-                        editorScroll.animateScrollTo(target)
-                        return@launch
-                    }
-                }
+        activeScrollJob?.cancel()
+        activeScrollJob = scope.launch {
+            scrollToOffsetInSection(match.section, match.range.start)
+        }
+    }
+
+    fun handleSearchQueryTyped(q: String) {
+        onSearchQueryChange(q)
+        if (q.isNotBlank()) {
+            val nextMatches = buildList {
+                if (isSectionSearchable(0)) findAllMatches(baseField.text, q).forEach { add(GlobalMatch(0, it)) }
+                if (isSectionSearchable(1)) findAllMatches(proxiesField.text, q).forEach { add(GlobalMatch(1, it)) }
+                if (isSectionSearchable(2)) findAllMatches(rulesField.text, q).forEach { add(GlobalMatch(2, it)) }
+            }
+            if (nextMatches.isNotEmpty()) {
+                val idx = nextMatches.indexOfFirst { m ->
+                    m.section > lastActiveSection ||
+                        (m.section == lastActiveSection && m.range.start >= lastCursorOffset)
+                }.let { if (it >= 0) it else 0 }
+                onActiveMatchIndexChange(idx)
+                scrollToMatch(nextMatches[idx])
+            } else {
+                onActiveMatchIndexChange(0)
+            }
+        } else {
+            onActiveMatchIndexChange(0)
+        }
+    }
+
+    fun toggleKeyboard() {
+        val currentlyVisible = imeBottomPx > 0 ||
+            (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
+        if (currentlyVisible) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        } else {
+            val sec = lastActiveSection.coerceIn(0, 2)
+            onEnsureSectionExpanded(sec)
+            scope.launch {
+                delay(30)
+                runCatching { focusRequesters[sec].requestFocus() }
+                keyboardController?.show()
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                @Suppress("DEPRECATION")
+                imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
             }
         }
     }
@@ -2471,8 +2659,11 @@ private fun ConfigTab(
         statusBanner = "Заменено совпадений: $count"
     }
 
-    val vt0 = remember(searchQuery, activeMatch, searchVisible, searchExpandedOnly, section0Expanded, undoRedoHighlight, palette.isDark) {
-        val searchEnabled = searchVisible && (!searchExpandedOnly || section0Expanded)
+    // В горизонтальной ориентации поиск всегда отображается на верхней панели
+    val searchHighlightsActive = isLandscape || searchVisible
+
+    val vt0 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, section0Expanded, undoRedoHighlight, palette.isDark) {
+        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || section0Expanded)
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 0) activeMatch.range else null,
@@ -2480,8 +2671,8 @@ private fun ConfigTab(
             isDark = palette.isDark
         )
     }
-    val vt1 = remember(searchQuery, activeMatch, searchVisible, searchExpandedOnly, section1Expanded, undoRedoHighlight, palette.isDark) {
-        val searchEnabled = searchVisible && (!searchExpandedOnly || section1Expanded)
+    val vt1 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, section1Expanded, undoRedoHighlight, palette.isDark) {
+        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || section1Expanded)
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 1) activeMatch.range else null,
@@ -2489,8 +2680,8 @@ private fun ConfigTab(
             isDark = palette.isDark
         )
     }
-    val vt2 = remember(searchQuery, activeMatch, searchVisible, searchExpandedOnly, section2Expanded, undoRedoHighlight, palette.isDark) {
-        val searchEnabled = searchVisible && (!searchExpandedOnly || section2Expanded)
+    val vt2 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, section2Expanded, undoRedoHighlight, palette.isDark) {
+        val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || section2Expanded)
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 2) activeMatch.range else null,
@@ -2501,186 +2692,373 @@ private fun ConfigTab(
 
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        // Компактная панель инструментов (один ряд 34dp: Сохранить | # | Поиск | ↶ | ↷ | ⌨ | ⋮)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Кнопка сохранения: только иконка, неактивна если изменений нет
-            Button(
-                enabled = anyDirty,
-                onClick = {
-                    onSaveNow()
-                    statusBanner = "Сохранено в config.yaml и историю версий"
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.primary,
-                    contentColor = Color.White,
-                    disabledContainerColor = palette.surfaceAlt,
-                    disabledContentColor = palette.textMuted
-                ),
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier
-                    .width(42.dp)
-                    .height(34.dp)
+        if (isLandscape) {
+            // ГОРИЗОНТАЛЬНАЯ ВЕРСТКА: все кнопки + панель «Найти» всегда в ОДНОЙ компактной верхней строке
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                SaveFloppyIcon(tint = if (anyDirty) Color.White else palette.textMuted)
-            }
-
-            // Кнопка комментирования/раскомментирования строки или выделенных строк
-            OutlinedButton(
-                onClick = { onToggleComment() },
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier
-                    .width(38.dp)
-                    .height(34.dp)
-            ) {
-                Text(
-                    text = "#",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
-            }
-
-            // Кнопка Поиска и замены (перенесена из меню ⋮)
-            OutlinedButton(
-                onClick = {
-                    val next = !searchVisible
-                    onSearchVisibleChange(next)
-                    if (next && searchQuery.isNotBlank() && globalMatches.isNotEmpty()) {
-                        val idx = findFromCursor()
-                        onActiveMatchIndexChange(idx)
-                        scrollToMatch(globalMatches[idx])
-                    }
-                },
-                border = BorderStroke(1.dp, if (searchVisible) palette.primary else palette.border),
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier
-                    .width(38.dp)
-                    .height(34.dp)
-            ) {
-                SearchLensIcon(tint = if (searchVisible) palette.primary else palette.textPrimary)
-            }
-
-            // Отмена (Undo) с переходом и подсветкой изменённого места
-            OutlinedButton(
-                enabled = undoCount > 0,
-                onClick = { onUndo() },
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(34.dp)
-            ) {
-                Text(
-                    text = "↶$undoCount",
-                    fontSize = 12.sp,
-                    color = if (undoCount > 0) palette.textPrimary else palette.textMuted,
-                    maxLines = 1
-                )
-            }
-
-            // Возврат (Redo) с переходом и подсветкой изменённого места
-            OutlinedButton(
-                enabled = redoCount > 0,
-                onClick = { onRedo() },
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(34.dp)
-            ) {
-                Text(
-                    text = "↷$redoCount",
-                    fontSize = 12.sp,
-                    color = if (redoCount > 0) palette.textPrimary else palette.textMuted,
-                    maxLines = 1
-                )
-            }
-
-            // Кнопка скрытия / показа клавиатуры (надёжно скрывает клавиатуру, если она открыта)
-            OutlinedButton(
-                onClick = {
-                    val currentlyVisible = imeBottomPx > 0 ||
-                        (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
-                    if (currentlyVisible) {
-                        focusManager.clearFocus(force = true)
-                        keyboardController?.hide()
-                        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                        imm?.hideSoftInputFromWindow(view.windowToken, 0)
-                    } else {
-                        val sec = lastActiveSection.coerceIn(0, 2)
-                        onEnsureSectionExpanded(sec)
-                        scope.launch {
-                            delay(30)
-                            runCatching { focusRequesters[sec].requestFocus() }
-                            keyboardController?.show()
-                            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                            @Suppress("DEPRECATION")
-                            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
-                        }
-                    }
-                },
-                border = BorderStroke(1.dp, if (isImeVisible) palette.primary else palette.border),
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier
-                    .width(38.dp)
-                    .height(34.dp)
-            ) {
-                Text(
-                    text = "⌨",
-                    fontSize = 14.sp,
-                    color = if (isImeVisible) palette.primary else palette.textPrimary
-                )
-            }
-
-            // Меню ⋮ (История версий, Снять правки, Сброс)
-            Box {
-                OutlinedButton(
-                    onClick = { overflowMenuOpen = true },
-                    contentPadding = PaddingValues(0.dp),
-                    modifier = Modifier
-                        .width(36.dp)
-                        .height(34.dp)
+                CompactToolButton(
+                    enabled = anyDirty,
+                    filled = true,
+                    onClick = {
+                        onSaveNow()
+                        statusBanner = "Сохранено в config.yaml и историю версий"
+                    },
+                    palette = palette,
+                    horizontalPadDp = 0,
+                    modifier = Modifier.width(34.dp)
                 ) {
-                    Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    SaveFloppyIcon(tint = if (anyDirty) Color.White else palette.textMuted, modifier = Modifier.size(15.dp))
                 }
-                DropdownMenu(
-                    expanded = overflowMenuOpen,
-                    onDismissRequest = { overflowMenuOpen = false }
+
+                CompactToolButton(
+                    onClick = { onToggleComment() },
+                    palette = palette,
+                    horizontalPadDp = 0,
+                    modifier = Modifier.width(28.dp)
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("История версий (${versions.size})", fontSize = 13.sp) },
-                        onClick = {
-                            overflowMenuOpen = false
-                            showHistoryDialog = true
-                        }
+                    Text("#", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                }
+
+                CompactToolButton(
+                    enabled = undoCount > 0,
+                    onClick = { onUndo() },
+                    palette = palette,
+                    horizontalPadDp = 5
+                ) {
+                    Text(
+                        text = "↶$undoCount",
+                        fontSize = 11.sp,
+                        color = if (undoCount > 0) palette.textPrimary else palette.textMuted,
+                        maxLines = 1
                     )
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                "Снять правки",
-                                fontSize = 13.sp,
-                                color = if (anyDirty) palette.textPrimary else palette.textMuted
-                            )
-                        },
-                        enabled = anyDirty,
-                        onClick = {
-                            overflowMenuOpen = false
-                            onDiscardChanges()
-                            statusBanner = "Несохранённые правки отменены"
-                        }
+                }
+
+                CompactToolButton(
+                    enabled = redoCount > 0,
+                    onClick = { onRedo() },
+                    palette = palette,
+                    horizontalPadDp = 5
+                ) {
+                    Text(
+                        text = "↷$redoCount",
+                        fontSize = 11.sp,
+                        color = if (redoCount > 0) palette.textPrimary else palette.textMuted,
+                        maxLines = 1
                     )
-                    HorizontalDivider(color = palette.divider)
-                    DropdownMenuItem(
-                        text = { Text("Сброс к шаблону...", fontSize = 13.sp, color = palette.danger) },
-                        onClick = {
-                            overflowMenuOpen = false
-                            showResetConfirm = true
+                }
+
+                // Поле поиска прямо в верхней строке
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(32.dp)
+                        .background(palette.editorBg, RoundedCornerShape(6.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (searchQuery.isEmpty()) {
+                            Text("Найти...", fontSize = 11.sp, color = palette.textMuted, maxLines = 1)
                         }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { handleSearchQueryTyped(it) },
+                            singleLine = true,
+                            textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
+                            cursorBrush = SolidColor(palette.primary),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (searchQuery.isNotEmpty()) {
+                        Text(
+                            text = "✕",
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                            modifier = Modifier
+                                .clickable { handleSearchQueryTyped("") }
+                                .padding(start = 4.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    text = if (globalMatches.isEmpty()) "0/0" else "${safeMatchIndex + 1}/${globalMatches.size}",
+                    fontSize = 10.sp,
+                    color = palette.textMuted,
+                    maxLines = 1
+                )
+
+                CompactToolButton(
+                    enabled = globalMatches.isNotEmpty(),
+                    onClick = {
+                        val next = if (safeMatchIndex - 1 < 0) globalMatches.lastIndex else safeMatchIndex - 1
+                        onActiveMatchIndexChange(next)
+                        scrollToMatch(globalMatches[next])
+                    },
+                    palette = palette,
+                    horizontalPadDp = 0,
+                    modifier = Modifier.width(26.dp)
+                ) { Text("▲", fontSize = 10.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
+
+                CompactToolButton(
+                    enabled = globalMatches.isNotEmpty(),
+                    onClick = {
+                        val next = (safeMatchIndex + 1) % globalMatches.size
+                        onActiveMatchIndexChange(next)
+                        scrollToMatch(globalMatches[next])
+                    },
+                    palette = palette,
+                    horizontalPadDp = 0,
+                    modifier = Modifier.width(26.dp)
+                ) { Text("▼", fontSize = 10.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
+
+                CompactToolButton(
+                    active = replaceVisible,
+                    onClick = { onReplaceVisibleChange(!replaceVisible) },
+                    palette = palette,
+                    horizontalPadDp = 5
+                ) {
+                    Text(
+                        text = "Зам.",
+                        fontSize = 10.sp,
+                        fontWeight = if (replaceVisible) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (replaceVisible) palette.primary else palette.textPrimary,
+                        maxLines = 1
                     )
+                }
+
+                CompactToolButton(
+                    active = searchExpandedOnly,
+                    onClick = { onSearchExpandedOnlyChange(!searchExpandedOnly) },
+                    palette = palette,
+                    horizontalPadDp = 5
+                ) {
+                    Text(
+                        text = "Разв.",
+                        fontSize = 10.sp,
+                        fontWeight = if (searchExpandedOnly) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (searchExpandedOnly) palette.primary else palette.textPrimary,
+                        maxLines = 1
+                    )
+                }
+
+                CompactToolButton(
+                    active = isImeVisible,
+                    onClick = { toggleKeyboard() },
+                    palette = palette,
+                    horizontalPadDp = 0,
+                    modifier = Modifier.width(30.dp)
+                ) {
+                    Text("⌨", fontSize = 13.sp, color = if (isImeVisible) palette.primary else palette.textPrimary)
+                }
+
+                Box {
+                    CompactToolButton(
+                        onClick = { overflowMenuOpen = true },
+                        palette = palette,
+                        horizontalPadDp = 0,
+                        modifier = Modifier.width(28.dp)
+                    ) {
+                        Text("⋮", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    }
+                    DropdownMenu(
+                        expanded = overflowMenuOpen,
+                        onDismissRequest = { overflowMenuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("История версий (${versions.size})", fontSize = 13.sp) },
+                            onClick = {
+                                overflowMenuOpen = false
+                                showHistoryDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Размер шрифта (${editorFontSizeSp} sp)", fontSize = 13.sp) },
+                            onClick = {
+                                overflowMenuOpen = false
+                                fontSizeInput = editorFontSizeSp.toString()
+                                showFontSizeDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "Снять правки",
+                                    fontSize = 13.sp,
+                                    color = if (anyDirty) palette.textPrimary else palette.textMuted
+                                )
+                            },
+                            enabled = anyDirty,
+                            onClick = {
+                                overflowMenuOpen = false
+                                onDiscardChanges()
+                                statusBanner = "Несохранённые правки отменены"
+                            }
+                        )
+                        HorizontalDivider(color = palette.divider)
+                        DropdownMenuItem(
+                            text = { Text("Сброс к шаблону...", fontSize = 13.sp, color = palette.danger) },
+                            onClick = {
+                                overflowMenuOpen = false
+                                showResetConfirm = true
+                            }
+                        )
+                    }
+                }
+            }
+        } else {
+            // ВЕРТИКАЛЬНАЯ ВЕРСТКА: компактная панель инструментов (один ряд 34dp: Сохранить | # | Поиск | ↶ | ↷ | ⌨ | ⋮)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CompactToolButton(
+                    enabled = anyDirty,
+                    filled = true,
+                    heightDp = 34,
+                    horizontalPadDp = 0,
+                    onClick = {
+                        onSaveNow()
+                        statusBanner = "Сохранено в config.yaml и историю версий"
+                    },
+                    palette = palette,
+                    modifier = Modifier.width(40.dp)
+                ) {
+                    SaveFloppyIcon(tint = if (anyDirty) Color.White else palette.textMuted)
+                }
+
+                CompactToolButton(
+                    heightDp = 34,
+                    horizontalPadDp = 0,
+                    onClick = { onToggleComment() },
+                    palette = palette,
+                    modifier = Modifier.width(34.dp)
+                ) {
+                    Text("#", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                }
+
+                CompactToolButton(
+                    active = searchVisible,
+                    heightDp = 34,
+                    horizontalPadDp = 0,
+                    onClick = {
+                        val next = !searchVisible
+                        onSearchVisibleChange(next)
+                        if (next && searchQuery.isNotBlank() && globalMatches.isNotEmpty()) {
+                            val idx = findFromCursor()
+                            onActiveMatchIndexChange(idx)
+                            scrollToMatch(globalMatches[idx])
+                        }
+                    },
+                    palette = palette,
+                    modifier = Modifier.width(34.dp)
+                ) {
+                    SearchLensIcon(tint = if (searchVisible) palette.primary else palette.textPrimary)
+                }
+
+                CompactToolButton(
+                    enabled = undoCount > 0,
+                    heightDp = 34,
+                    horizontalPadDp = 4,
+                    onClick = { onUndo() },
+                    palette = palette,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "↶$undoCount",
+                        fontSize = 12.sp,
+                        color = if (undoCount > 0) palette.textPrimary else palette.textMuted,
+                        maxLines = 1
+                    )
+                }
+
+                CompactToolButton(
+                    enabled = redoCount > 0,
+                    heightDp = 34,
+                    horizontalPadDp = 4,
+                    onClick = { onRedo() },
+                    palette = palette,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "↷$redoCount",
+                        fontSize = 12.sp,
+                        color = if (redoCount > 0) palette.textPrimary else palette.textMuted,
+                        maxLines = 1
+                    )
+                }
+
+                CompactToolButton(
+                    active = isImeVisible,
+                    heightDp = 34,
+                    horizontalPadDp = 0,
+                    onClick = { toggleKeyboard() },
+                    palette = palette,
+                    modifier = Modifier.width(34.dp)
+                ) {
+                    Text("⌨", fontSize = 14.sp, color = if (isImeVisible) palette.primary else palette.textPrimary)
+                }
+
+                Box {
+                    CompactToolButton(
+                        heightDp = 34,
+                        horizontalPadDp = 0,
+                        onClick = { overflowMenuOpen = true },
+                        palette = palette,
+                        modifier = Modifier.width(32.dp)
+                    ) {
+                        Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    }
+                    DropdownMenu(
+                        expanded = overflowMenuOpen,
+                        onDismissRequest = { overflowMenuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("История версий (${versions.size})", fontSize = 13.sp) },
+                            onClick = {
+                                overflowMenuOpen = false
+                                showHistoryDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Размер шрифта (${editorFontSizeSp} sp)", fontSize = 13.sp) },
+                            onClick = {
+                                overflowMenuOpen = false
+                                fontSizeInput = editorFontSizeSp.toString()
+                                showFontSizeDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "Снять правки",
+                                    fontSize = 13.sp,
+                                    color = if (anyDirty) palette.textPrimary else palette.textMuted
+                                )
+                            },
+                            enabled = anyDirty,
+                            onClick = {
+                                overflowMenuOpen = false
+                                onDiscardChanges()
+                                statusBanner = "Несохранённые правки отменены"
+                            }
+                        )
+                        HorizontalDivider(color = palette.divider)
+                        DropdownMenuItem(
+                            text = { Text("Сброс к шаблону...", fontSize = 13.sp, color = palette.danger) },
+                            onClick = {
+                                overflowMenuOpen = false
+                                showResetConfirm = true
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -2691,7 +3069,7 @@ private fun ConfigTab(
                     .fillMaxWidth()
                     .background(palette.warningSoftBg, RoundedCornerShape(8.dp))
                     .border(1.dp, palette.warning, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -2728,13 +3106,80 @@ private fun ConfigTab(
             }
         }
 
-        // Компактная панель Поиска и Замены (высота отслеживается для фиксации нижней строки скролла)
+        // Дополнительная панель Поиска/Замены (в ландшафте — ТОЛЬКО 2-я строка если включена «Замена»; в портрете — вся панель поиска)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .onSizeChanged { size -> searchPanelHeightPx = size.height }
         ) {
-            if (searchVisible) {
+            if (isLandscape) {
+                if (replaceVisible) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.surface, RoundedCornerShape(7.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                            .padding(horizontal = 5.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(30.dp)
+                                .background(palette.editorBg, RoundedCornerShape(6.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 7.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (replaceQuery.isEmpty()) {
+                                Text("Заменить на...", fontSize = 11.sp, color = palette.textMuted)
+                            }
+                            BasicTextField(
+                                value = replaceQuery,
+                                onValueChange = { onReplaceQueryChange(it) },
+                                singleLine = true,
+                                textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
+                                cursorBrush = SolidColor(palette.primary),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        CompactToolButton(
+                            enabled = activeMatch != null,
+                            heightDp = 30,
+                            horizontalPadDp = 6,
+                            onClick = { replaceActiveAndMove(-1) },
+                            palette = palette
+                        ) { Text("Зам.▲", fontSize = 10.sp, color = if (activeMatch != null) palette.textPrimary else palette.textMuted) }
+
+                        CompactToolButton(
+                            enabled = activeMatch != null,
+                            heightDp = 30,
+                            horizontalPadDp = 6,
+                            onClick = { replaceActiveAndMove(1) },
+                            palette = palette
+                        ) { Text("Зам.▼", fontSize = 10.sp, color = if (activeMatch != null) palette.textPrimary else palette.textMuted) }
+
+                        CompactToolButton(
+                            enabled = globalMatches.isNotEmpty(),
+                            filled = true,
+                            heightDp = 30,
+                            horizontalPadDp = 8,
+                            onClick = { replaceAllMatches() },
+                            palette = palette
+                        ) { Text("Все", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = if (globalMatches.isNotEmpty()) Color.White else palette.textMuted) }
+
+                        CompactToolButton(
+                            heightDp = 30,
+                            horizontalPadDp = 0,
+                            onClick = { onReplaceVisibleChange(false) },
+                            palette = palette,
+                            modifier = Modifier.width(26.dp)
+                        ) { Text("✕", fontSize = 10.sp, color = palette.textPrimary) }
+                    }
+                }
+            } else if (searchVisible) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2743,7 +3188,7 @@ private fun ConfigTab(
                         .padding(6.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    // Ряд 1: Поле поиска + счётчик + ▲ + ▼ + ✕
+                    // Ряд 1: Поле поиска + счётчик + компактные ▲ + ▼ + ✕
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -2752,7 +3197,7 @@ private fun ConfigTab(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(32.dp)
+                                .height(30.dp)
                                 .background(palette.editorBg, RoundedCornerShape(6.dp))
                                 .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                                 .padding(horizontal = 8.dp),
@@ -2763,29 +3208,7 @@ private fun ConfigTab(
                             }
                             BasicTextField(
                                 value = searchQuery,
-                                onValueChange = { q ->
-                                    onSearchQueryChange(q)
-                                    // Авто-поиск начинается от последней позиции курсора без сброса курсора редактора
-                                    if (q.isNotBlank()) {
-                                        val nextMatches = buildList {
-                                            if (isSectionSearchable(0)) findAllMatches(baseField.text, q).forEach { add(GlobalMatch(0, it)) }
-                                            if (isSectionSearchable(1)) findAllMatches(proxiesField.text, q).forEach { add(GlobalMatch(1, it)) }
-                                            if (isSectionSearchable(2)) findAllMatches(rulesField.text, q).forEach { add(GlobalMatch(2, it)) }
-                                        }
-                                        if (nextMatches.isNotEmpty()) {
-                                            val idx = nextMatches.indexOfFirst { m ->
-                                                m.section > lastActiveSection ||
-                                                    (m.section == lastActiveSection && m.range.start >= lastCursorOffset)
-                                            }.let { if (it >= 0) it else 0 }
-                                            onActiveMatchIndexChange(idx)
-                                            scrollToMatch(nextMatches[idx])
-                                        } else {
-                                            onActiveMatchIndexChange(0)
-                                        }
-                                    } else {
-                                        onActiveMatchIndexChange(0)
-                                    }
-                                },
+                                onValueChange = { handleSearchQueryTyped(it) },
                                 singleLine = true,
                                 textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
                                 cursorBrush = SolidColor(palette.primary),
@@ -2799,39 +3222,45 @@ private fun ConfigTab(
                             color = palette.textMuted
                         )
 
-                        OutlinedButton(
+                        CompactToolButton(
                             enabled = globalMatches.isNotEmpty(),
+                            heightDp = 30,
+                            horizontalPadDp = 0,
                             onClick = {
                                 val next = if (safeMatchIndex - 1 < 0) globalMatches.lastIndex else safeMatchIndex - 1
                                 onActiveMatchIndexChange(next)
                                 scrollToMatch(globalMatches[next])
                             },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) { Text("▲", fontSize = 11.sp, color = palette.textPrimary) }
+                            palette = palette,
+                            modifier = Modifier.width(28.dp)
+                        ) { Text("▲", fontSize = 11.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
 
-                        OutlinedButton(
+                        CompactToolButton(
                             enabled = globalMatches.isNotEmpty(),
+                            heightDp = 30,
+                            horizontalPadDp = 0,
                             onClick = {
                                 val next = (safeMatchIndex + 1) % globalMatches.size
                                 onActiveMatchIndexChange(next)
                                 scrollToMatch(globalMatches[next])
                             },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) { Text("▼", fontSize = 11.sp, color = palette.textPrimary) }
+                            palette = palette,
+                            modifier = Modifier.width(28.dp)
+                        ) { Text("▼", fontSize = 11.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
 
-                        OutlinedButton(
+                        CompactToolButton(
+                            heightDp = 30,
+                            horizontalPadDp = 0,
                             onClick = {
                                 onSearchVisibleChange(false)
                                 onReplaceVisibleChange(false)
                             },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            modifier = Modifier.height(30.dp)
+                            palette = palette,
+                            modifier = Modifier.width(28.dp)
                         ) { Text("✕", fontSize = 11.sp, color = palette.textPrimary) }
                     }
 
-                    // Ряд 2: Чекбоксы «Замена» и «Только развёрн.» + кнопка «Найти все»
+                    // Ряд 2: Чекбоксы «Замена» и «Только развёрн.» + компактная кнопка «Найти все»
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -2884,8 +3313,10 @@ private fun ConfigTab(
                             }
                         }
 
-                        OutlinedButton(
+                        CompactToolButton(
                             enabled = searchQuery.isNotBlank(),
+                            heightDp = 26,
+                            horizontalPadDp = 8,
                             onClick = {
                                 if (globalMatches.isNotEmpty()) {
                                     val idx = findFromCursor()
@@ -2896,14 +3327,13 @@ private fun ConfigTab(
                                     statusBanner = "Совпадений не найдено"
                                 }
                             },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            modifier = Modifier.height(26.dp)
+                            palette = palette
                         ) {
-                            Text("Найти все", fontSize = 11.sp, color = palette.textPrimary)
+                            Text("Найти все", fontSize = 11.sp, color = if (searchQuery.isNotBlank()) palette.textPrimary else palette.textMuted)
                         }
                     }
 
-                    // Ряд 3 (если включена Замена): Поле замены + Зам. ▲ + Зам. ▼ + Все
+                    // Ряд 3 (если включена Замена): Поле замены + компактные Зам.▲ + Зам.▼ + Все
                     if (replaceVisible) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2913,7 +3343,7 @@ private fun ConfigTab(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(32.dp)
+                                    .height(30.dp)
                                     .background(palette.editorBg, RoundedCornerShape(6.dp))
                                     .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                                     .padding(horizontal = 8.dp),
@@ -2932,43 +3362,44 @@ private fun ConfigTab(
                                 )
                             }
 
-                            OutlinedButton(
+                            CompactToolButton(
                                 enabled = activeMatch != null,
+                                heightDp = 30,
+                                horizontalPadDp = 5,
                                 onClick = { replaceActiveAndMove(-1) },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) { Text("Зам.▲", fontSize = 10.sp, color = palette.textPrimary) }
+                                palette = palette
+                            ) { Text("Зам.▲", fontSize = 10.sp, color = if (activeMatch != null) palette.textPrimary else palette.textMuted) }
 
-                            OutlinedButton(
+                            CompactToolButton(
                                 enabled = activeMatch != null,
+                                heightDp = 30,
+                                horizontalPadDp = 5,
                                 onClick = { replaceActiveAndMove(1) },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) { Text("Зам.▼", fontSize = 10.sp, color = palette.textPrimary) }
+                                palette = palette
+                            ) { Text("Зам.▼", fontSize = 10.sp, color = if (activeMatch != null) palette.textPrimary else palette.textMuted) }
 
-                            Button(
+                            CompactToolButton(
                                 enabled = globalMatches.isNotEmpty(),
+                                filled = true,
+                                heightDp = 30,
+                                horizontalPadDp = 8,
                                 onClick = { replaceAllMatches() },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = palette.primary,
-                                    contentColor = Color.White
-                                ),
-                                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) { Text("Все", fontSize = 10.sp, color = Color.White) }
+                                palette = palette
+                            ) { Text("Все", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = if (globalMatches.isNotEmpty()) Color.White else palette.textMuted) }
                         }
                     }
                 }
             }
         }
 
-        // Единый прокручиваемый редактор с 3 сворачиваемыми блоками-аккордеонами (без авто-скачков BringIntoView)
+        // Единый прокручиваемый редактор с нумерацией строк и 3 сворачиваемыми блоками-аккордеонами (без авто-скачков BringIntoView)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .background(palette.editorBg, RoundedCornerShape(8.dp))
                 .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                .onGloballyPositioned { viewportCoords = it }
                 .onSizeChanged { editorViewportHeightPx = it.height }
         ) {
             CompositionLocalProvider(LocalBringIntoViewSpec provides noBringIntoViewSpec) {
@@ -2982,13 +3413,14 @@ private fun ConfigTab(
                         field = baseField,
                         expanded = section0Expanded,
                         isDirty = isDirty0,
+                        fontSizeSp = editorFontSizeSp,
                         palette = palette,
                         visualTransformation = vt0,
                         focusRequester = focusRequesters[0],
                         onToggle = { onToggleSection(0) },
                         onValueChange = { onFieldChange(0, it) },
                         onFocused = { onCursorMoved(0, baseField.selection.start) },
-                        onTopYMeasured = { blockTopY[0] = it },
+                        onFieldCoords = { blockFieldCoords[0] = it },
                         onLayoutResult = { blockLayouts[0] = it }
                     )
 
@@ -2999,13 +3431,14 @@ private fun ConfigTab(
                         field = proxiesField,
                         expanded = section1Expanded,
                         isDirty = isDirty1,
+                        fontSizeSp = editorFontSizeSp,
                         palette = palette,
                         visualTransformation = vt1,
                         focusRequester = focusRequesters[1],
                         onToggle = { onToggleSection(1) },
                         onValueChange = { onFieldChange(1, it) },
                         onFocused = { onCursorMoved(1, proxiesField.selection.start) },
-                        onTopYMeasured = { blockTopY[1] = it },
+                        onFieldCoords = { blockFieldCoords[1] = it },
                         onLayoutResult = { blockLayouts[1] = it }
                     )
 
@@ -3016,13 +3449,14 @@ private fun ConfigTab(
                         field = rulesField,
                         expanded = section2Expanded,
                         isDirty = isDirty2,
+                        fontSizeSp = editorFontSizeSp,
                         palette = palette,
                         visualTransformation = vt2,
                         focusRequester = focusRequesters[2],
                         onToggle = { onToggleSection(2) },
                         onValueChange = { onFieldChange(2, it) },
                         onFocused = { onCursorMoved(2, rulesField.selection.start) },
-                        onTopYMeasured = { blockTopY[2] = it },
+                        onFieldCoords = { blockFieldCoords[2] = it },
                         onLayoutResult = { blockLayouts[2] = it }
                     )
 
@@ -3269,6 +3703,46 @@ private fun ConfigTab(
         )
     }
 
+    // Диалог настройки размера шрифта в редакторе конфига
+    if (showFontSizeDialog) {
+        AlertDialog(
+            onDismissRequest = { showFontSizeDialog = false },
+            title = { Text("Размер шрифта конфига", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Укажите размер шрифта в sp (от 8 до 28, по умолчанию 12):",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = fontSizeInput,
+                        onValueChange = { s -> fontSizeInput = s.filter { it.isDigit() }.take(2) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        label = { Text("Размер (sp)", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        val parsed = fontSizeInput.toIntOrNull() ?: CoreState.DEFAULT_EDITOR_FONT_SIZE
+                        val applied = parsed.coerceIn(8, 28)
+                        onEditorFontSizeChange(applied)
+                        statusBanner = "Размер шрифта: $applied sp"
+                        showFontSizeDialog = false
+                    }
+                ) { Text("Применить", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFontSizeDialog = false }) { Text("Отмена") }
+            }
+        )
+    }
+
     // Подтверждение сброса к шаблону
     if (showResetConfirm) {
         AlertDialog(
@@ -3329,33 +3803,68 @@ private fun AccordionConfigBlock(
     field: TextFieldValue,
     expanded: Boolean,
     isDirty: Boolean,
+    fontSizeSp: Int,
     palette: MwPalette,
     visualTransformation: YamlSyntaxVisualTransformation,
     focusRequester: FocusRequester,
     onToggle: () -> Unit,
     onValueChange: (TextFieldValue) -> Unit,
     onFocused: () -> Unit,
-    onTopYMeasured: (Float) -> Unit,
-    onLayoutResult: (TextLayoutResult) -> Unit
+    onFieldCoords: (LayoutCoordinates?) -> Unit,
+    onLayoutResult: (TextLayoutResult?) -> Unit
 ) {
     val lineCount = remember(field.text) {
-        if (field.text.isEmpty()) 0 else field.text.count { it == '\n' } + 1
+        if (field.text.isEmpty()) 1 else field.text.count { it == '\n' } + 1
     }
-    val density = LocalDensity.current
-    val verticalPadPx = with(density) { 6.dp.toPx() }
-    var blockRootY by remember { mutableFloatStateOf(0f) }
-    var boxLocalY by remember { mutableFloatStateOf(0f) }
+    var localLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .onGloballyPositioned { coords ->
-                blockRootY = coords.positionInParent().y
-                if (expanded) {
-                    onTopYMeasured(blockRootY + boxLocalY + verticalPadPx)
+    // При сворачивании блока очищаем устаревшие координаты и TextLayoutResult
+    DisposableEffect(expanded) {
+        if (!expanded) {
+            localLayout = null
+            onFieldCoords(null)
+            onLayoutResult(null)
+        }
+        onDispose {
+            if (!expanded) {
+                onFieldCoords(null)
+                onLayoutResult(null)
+            }
+        }
+    }
+
+    val lineHeightSp = remember(fontSizeSp) {
+        (fontSizeSp * 1.42f).coerceAtLeast(fontSizeSp + 3f)
+    }
+
+    // Точная нумерация строк с учётом переноса длинных строк (visual lines <-> logical lines)
+    val gutterText = remember(field.text, localLayout) {
+        val layout = localLayout
+        val raw = field.text
+        if (layout != null && layout.layoutInput.text.length == raw.length && layout.lineCount > 0) {
+            buildString {
+                var logicalNum = 0
+                for (v in 0 until layout.lineCount) {
+                    val startOff = layout.getLineStart(v)
+                    val isNewLogicalLine = v == 0 || (startOff > 0 && startOff <= raw.length && raw[startOff - 1] == '\n')
+                    if (isNewLogicalLine) {
+                        logicalNum++
+                        append(logicalNum)
+                    }
+                    if (v < layout.lineCount - 1) append('\n')
                 }
             }
-    ) {
+        } else {
+            (1..lineCount).joinToString("\n")
+        }
+    }
+
+    val gutterWidthDp = remember(lineCount, fontSizeSp) {
+        val digits = lineCount.toString().length.coerceAtLeast(2)
+        ((digits * fontSizeSp * 0.68f) + 12f).dp
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
         // Компактный сворачиваемый заголовок раздела
         Row(
             modifier = Modifier
@@ -3383,29 +3892,61 @@ private fun AccordionConfigBlock(
         }
 
         if (expanded) {
-            Box(
+            val gutterBgColor = palette.surface.copy(alpha = 0.45f)
+            val dividerColor = palette.divider
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onGloballyPositioned { coords ->
-                        boxLocalY = coords.positionInParent().y
-                        onTopYMeasured(blockRootY + boxLocalY + verticalPadPx)
+                    .drawBehind {
+                        val gutterPx = gutterWidthDp.toPx()
+                        drawRect(
+                            color = gutterBgColor,
+                            topLeft = Offset.Zero,
+                            size = Size(gutterPx, size.height)
+                        )
+                        drawLine(
+                            color = dividerColor,
+                            start = Offset(gutterPx, 0f),
+                            end = Offset(gutterPx, size.height),
+                            strokeWidth = 1.dp.toPx()
+                        )
                     }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .padding(vertical = 6.dp)
             ) {
+                // Полоса нумерации строк (100% совпадает с высотой строк BasicTextField)
+                Text(
+                    text = gutterText,
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = fontSizeSp.sp,
+                        lineHeight = lineHeightSp.sp,
+                        color = palette.textMuted,
+                        textAlign = TextAlign.End
+                    ),
+                    modifier = Modifier
+                        .width(gutterWidthDp)
+                        .padding(start = 2.dp, end = 6.dp)
+                )
+
                 BasicTextField(
                     value = field,
                     onValueChange = onValueChange,
                     textStyle = TextStyle(
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
+                        fontSize = fontSizeSp.sp,
+                        lineHeight = lineHeightSp.sp,
                         color = palette.textPrimary
                     ),
                     cursorBrush = SolidColor(palette.primary),
                     visualTransformation = visualTransformation,
-                    onTextLayout = onLayoutResult,
+                    onTextLayout = { result ->
+                        localLayout = result
+                        onLayoutResult(result)
+                    },
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 8.dp)
+                        .onGloballyPositioned { coords -> onFieldCoords(coords) }
                         .focusRequester(focusRequester)
                         .onFocusChanged { if (it.isFocused) onFocused() }
                 )

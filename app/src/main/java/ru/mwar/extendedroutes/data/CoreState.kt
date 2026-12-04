@@ -31,7 +31,9 @@ data class CoreUiState(
 object CoreState {
     private const val PREF_NAME = "mw_ui_prefs"
     private const val KEY_MAX_LOGS = "max_log_entries"
+    private const val KEY_EDITOR_FONT_SIZE = "editor_font_size_sp"
     const val DEFAULT_MAX_LOGS = 300
+    const val DEFAULT_EDITOR_FONT_SIZE = 12
 
     private val _state = MutableStateFlow(CoreUiState())
     val state: StateFlow<CoreUiState> = _state.asStateFlow()
@@ -42,6 +44,20 @@ object CoreState {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val saved = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
         _state.update { it.copy(maxLogs = saved, logs = it.logs.take(saved)) }
+    }
+
+    fun getEditorFontSize(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_EDITOR_FONT_SIZE, DEFAULT_EDITOR_FONT_SIZE).coerceIn(8, 28)
+    }
+
+    fun setEditorFontSize(context: Context, sizeSp: Int): Int {
+        val clamped = sizeSp.coerceIn(8, 28)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_EDITOR_FONT_SIZE, clamped)
+            .apply()
+        return clamped
     }
 
     fun setMaxLogs(context: Context, limit: Int) {
@@ -261,6 +277,7 @@ proxies:
       - 1.1.1.1
       - 8.8.8.8
     amnezia-wg-option:
+      version: 2 # опционально: 2 для AWG 2.0 (или 3 для AWG 3.0)
       jc: 4
       jmin: 40
       jmax: 70

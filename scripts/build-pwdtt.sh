@@ -41,7 +41,7 @@ echo "[1/2] Сборка libpwdtt.so для arm64-v8a (Android PIE)..."
 mkdir -p "$OUT_DIR/arm64-v8a"
 CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
   CC="$TOOLCHAIN/aarch64-linux-android26-clang" \
-  go build -buildmode=pie -trimpath -ldflags="-s -w -buildid=" \
+  go build -buildmode=pie -trimpath -ldflags="-checklinkname=0 -s -w -buildid=" \
   -o "$OUT_DIR/arm64-v8a/libpwdtt.so" .
 chmod +x "$OUT_DIR/arm64-v8a/libpwdtt.so"
 
@@ -49,7 +49,7 @@ echo "[2/2] Сборка libpwdtt.so для x86_64 (Android PIE)..."
 mkdir -p "$OUT_DIR/x86_64"
 CGO_ENABLED=1 GOOS=android GOARCH=amd64 \
   CC="$TOOLCHAIN/x86_64-linux-android26-clang" \
-  go build -buildmode=pie -trimpath -ldflags="-s -w -buildid=" \
+  go build -buildmode=pie -trimpath -ldflags="-checklinkname=0 -s -w -buildid=" \
   -o "$OUT_DIR/x86_64/libpwdtt.so" .
 chmod +x "$OUT_DIR/x86_64/libpwdtt.so"
 

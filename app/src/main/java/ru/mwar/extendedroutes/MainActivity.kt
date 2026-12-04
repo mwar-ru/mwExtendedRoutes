@@ -49,6 +49,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -94,15 +95,23 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -119,8 +128,15 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -146,6 +162,7 @@ import ru.mwar.extendedroutes.update.ReleaseUpdateInfo
 import ru.mwar.extendedroutes.update.UpdateManager
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private const val MAX_HISTORY_STEPS = 50
 
@@ -190,6 +207,134 @@ private data class ProxyGroupEntry(
     val enabled: Boolean,
     val sectionIndex: Int
 )
+
+private data class RuleArgContext(
+    val lineStart: Int,
+    val argIndex: Int, // 1 = тип правила (DOMAIN-SUFFIX/DOMAIN-KEYWORD/PROCESS-NAME), 3 = proxy-группа
+    val tokenStart: Int,
+    val tokenEnd: Int,
+    val currentToken: String
+)
+
+private val RULE_TYPE_SUGGESTIONS = listOf(
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "PROCESS-NAME"
+)
+
+private val RULES_HEADER_REGEX = Regex("^rules\\s*:", RegexOption.MULTILINE)
+
+private fun detectRuleArgumentContext(text: String, cursor: Int): RuleArgContext? {
+    if (cursor < 0 || cursor > text.length) return null
+    val lineStart = text.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
+    val lineEnd = text.indexOf('\n', cursor).let { if (it < 0) text.length else it }
+    if (lineStart > lineEnd) return null
+
+    // Проверяем, что мы в секции rules: (не срабатываем внутри proxy-groups:)
+    val hasRulesHeader = RULES_HEADER_REGEX.containsMatchIn(text)
+    if (hasRulesHeader) {
+        var inRulesSection = false
+        var scanIdx = 0
+        while (scanIdx < lineStart) {
+            val nl = text.indexOf('\n', scanIdx).let { if (it < 0 || it > lineStart) lineStart else it }
+            val prevLine = text.substring(scanIdx, nl)
+            val trimmedPrev = prevLine.trimStart()
+            val indent = prevLine.length - trimmedPrev.length
+            if (trimmedPrev.isNotEmpty() && !trimmedPrev.startsWith("#")) {
+                if (indent == 0 && trimmedPrev.startsWith("rules:")) {
+                    inRulesSection = true
+                } else if (indent == 0 && trimmedPrev.contains(":") && !trimmedPrev.startsWith("-")) {
+                    inRulesSection = false
+                }
+            }
+            scanIdx = nl + 1
+        }
+        if (!inRulesSection) return null
+    }
+
+    val line = text.substring(lineStart, lineEnd)
+    var rel = 0
+    while (rel < line.length && (line[rel] == ' ' || line[rel] == '\t')) rel++
+    if (rel < line.length && line[rel] == '#') {
+        rel++
+        while (rel < line.length && (line[rel] == ' ' || line[rel] == '\t')) rel++
+    }
+    if (rel >= line.length || line[rel] != '-') return null
+    rel++
+    if (rel >= line.length || (line[rel] != ' ' && line[rel] != '\t')) return null
+    while (rel < line.length && (line[rel] == ' ' || line[rel] == '\t')) rel++
+
+    val payloadStart = lineStart + rel
+    if (cursor < payloadStart) return null
+
+    // Отсекаем хвостовой inline-комментарий (# ...)
+    var payloadEnd = lineEnd
+    var inQuotes = false
+    var quoteChar = '\u0000'
+    var k = rel
+    while (k < line.length) {
+        val ch = line[k]
+        if (inQuotes) {
+            if (ch == quoteChar) inQuotes = false
+        } else if (ch == '"' || ch == '\'') {
+            inQuotes = true
+            quoteChar = ch
+        } else if (ch == '#' && (k == rel || line[k - 1] == ' ' || line[k - 1] == '\t')) {
+            payloadEnd = lineStart + k
+            break
+        }
+        k++
+    }
+    if (cursor > payloadEnd) return null
+
+    if (!hasRulesHeader && !text.substring(payloadStart, payloadEnd).contains(',')) {
+        return null
+    }
+
+    val rawStarts = mutableListOf<Int>()
+    val rawEnds = mutableListOf<Int>()
+    var segStart = payloadStart
+    for (p in payloadStart until payloadEnd) {
+        if (text[p] == ',') {
+            rawStarts.add(segStart)
+            rawEnds.add(p)
+            segStart = p + 1
+        }
+    }
+    rawStarts.add(segStart)
+    rawEnds.add(payloadEnd)
+
+    fun makeContext(segIdx: Int, argIndex: Int): RuleArgContext {
+        var tStart = rawStarts[segIdx]
+        var tEnd = rawEnds[segIdx]
+        while (tStart < tEnd && (text[tStart] == ' ' || text[tStart] == '\t')) tStart++
+        while (tEnd > tStart && (text[tEnd - 1] == ' ' || text[tEnd - 1] == '\t')) tEnd--
+        return RuleArgContext(
+            lineStart = lineStart,
+            argIndex = argIndex,
+            tokenStart = tStart,
+            tokenEnd = tEnd,
+            currentToken = text.substring(tStart, tEnd)
+        )
+    }
+
+    // 1-й аргумент (DOMAIN-SUFFIX, DOMAIN-KEYWORD, PROCESS-NAME)
+    if (cursor in rawStarts[0]..rawEnds[0]) {
+        return makeContext(0, 1)
+    }
+
+    // 3-й аргумент (все прокси-группы) или 2-й для MATCH,<Group>
+    val firstArg = text.substring(rawStarts[0], rawEnds[0]).trim()
+    if (firstArg.equals("MATCH", ignoreCase = true)) {
+        if (rawStarts.size >= 2 && cursor in rawStarts[1]..rawEnds[1]) {
+            return makeContext(1, 3)
+        }
+    } else if (rawStarts.size >= 3 && cursor in rawStarts[2]..rawEnds[2]) {
+        return makeContext(2, 3)
+    }
+
+    return null
+}
 
 private fun computeDiffHighlight(oldText: String, newText: String): TextRange? {
     if (oldText == newText) return null
@@ -639,13 +784,148 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun LogsNavCountText(color: Color) {
+private fun HomeRouteShieldIcon(
+    selected: Boolean,
+    palette: MwPalette
+) {
+    val state by CoreState.state.collectAsState()
+    val strokeColor = if (selected) palette.navSelectedText else palette.navUnselectedText
+    val accentDotColor = when {
+        state.running -> palette.success
+        selected -> palette.primary
+        else -> palette.textMuted.copy(alpha = 0.55f)
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Canvas(modifier = Modifier.size(23.dp)) {
+            val w = size.width
+            val h = size.height
+            val shield = Path().apply {
+                moveTo(w * 0.5f, h * 0.06f)
+                lineTo(w * 0.88f, h * 0.22f)
+                lineTo(w * 0.88f, h * 0.52f)
+                cubicTo(w * 0.88f, h * 0.76f, w * 0.68f, h * 0.89f, w * 0.5f, h * 0.95f)
+                cubicTo(w * 0.32f, h * 0.89f, w * 0.12f, h * 0.76f, w * 0.12f, h * 0.52f)
+                lineTo(w * 0.12f, h * 0.22f)
+                close()
+            }
+            if (selected) {
+                drawPath(path = shield, color = strokeColor.copy(alpha = 0.14f))
+            }
+            drawPath(
+                path = shield,
+                color = strokeColor,
+                style = Stroke(
+                    width = 1.75.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
+            // Внутренний узел маршрутизации (две ветви + центральный узел)
+            val cx = w * 0.5f
+            val cy = h * 0.49f
+            drawLine(
+                color = strokeColor,
+                start = Offset(cx, h * 0.29f),
+                end = Offset(cx, h * 0.71f),
+                strokeWidth = 1.5.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = strokeColor,
+                start = Offset(w * 0.33f, h * 0.49f),
+                end = Offset(w * 0.67f, h * 0.49f),
+                strokeWidth = 1.5.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            drawCircle(
+                color = accentDotColor,
+                radius = w * 0.12f,
+                center = Offset(cx, cy)
+            )
+        }
+        Box(
+            modifier = Modifier
+                .width(if (selected) 16.dp else 6.dp)
+                .height(3.dp)
+                .clip(CircleShape)
+                .background(if (state.running) palette.success else if (selected) palette.primary else palette.textMuted.copy(alpha = 0.35f))
+        )
+    }
+}
+
+@Composable
+private fun StylizedNavBadge(
+    label: String,
+    prefixGlyph: String,
+    selected: Boolean,
+    palette: MwPalette,
+    showDirtyDot: Boolean = false,
+    subtitle: (@Composable (Color) -> Unit)? = null
+) {
+    val fg = if (selected) palette.navSelectedText else palette.navUnselectedText
+    val chipBg = if (selected) palette.primary.copy(alpha = if (palette.isDark) 0.24f else 0.14f) else palette.surfaceAlt.copy(alpha = 0.65f)
+    val chipBorder = if (selected) palette.primary.copy(alpha = 0.7f) else palette.border
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Box {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(chipBg)
+                    .border(1.1.dp, chipBorder, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = prefixGlyph,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (selected) palette.primary else palette.textMuted,
+                    maxLines = 1
+                )
+                Text(
+                    text = label,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.4.sp,
+                    color = fg,
+                    maxLines = 1
+                )
+            }
+            if (showDirtyDot) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(palette.warning)
+                )
+            }
+        }
+        if (subtitle != null) {
+            subtitle(fg)
+        }
+    }
+}
+
+@Composable
+private fun LogsNavCountNumber(color: Color) {
     val state by CoreState.state.collectAsState()
     Text(
-        text = "Логи (${state.logs.size})",
-        fontSize = 11.sp,
+        text = "${state.logs.size}",
+        fontFamily = FontFamily.Monospace,
+        fontSize = 10.sp,
         fontWeight = FontWeight.SemiBold,
-        color = color,
+        color = color.copy(alpha = 0.88f),
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
@@ -654,7 +934,7 @@ private fun LogsNavCountText(color: Color) {
 @Composable
 private fun CompactNavItem(
     selected: Boolean,
-    labelContent: @Composable (Color) -> Unit,
+    content: @Composable (Color) -> Unit,
     palette: MwPalette,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
@@ -663,14 +943,14 @@ private fun CompactNavItem(
     val fg = if (selected) palette.navSelectedText else palette.navUnselectedText
     Box(
         modifier = modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(7.dp))
+            .height(48.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp),
+            .padding(horizontal = 4.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
-        labelContent(fg)
+        content(fg)
     }
 }
 
@@ -750,7 +1030,7 @@ private fun MwAppRoot(
         redoStack = emptyList()
     }
 
-    fun applyFieldUpdate(section: Int, next: TextFieldValue) {
+    fun applyFieldUpdate(section: Int, next: TextFieldValue, forceUndoSnapshot: Boolean = false) {
         val prev = when (section) {
             0 -> baseField
             1 -> proxiesField
@@ -763,7 +1043,7 @@ private fun MwAppRoot(
             undoRedoHighlight = null
             val now = System.currentTimeMillis()
             val delta = abs(next.text.length - prev.text.length)
-            val bigChange = delta > 1 || next.text.count { it == '\n' } != prev.text.count { it == '\n' }
+            val bigChange = forceUndoSnapshot || delta > 1 || next.text.count { it == '\n' } != prev.text.count { it == '\n' }
             val pauseElapsed = (now - lastEditTimestampMs) > 1200L
             if (bigChange || pauseElapsed || undoStack.isEmpty()) {
                 pushUndoSnapshot(currentSnapshot())
@@ -966,6 +1246,8 @@ private fun MwAppRoot(
                     palette = palette,
                     rulesYaml = rulesField.text,
                     proxyGroups = availableProxyGroups,
+                    onStartVpn = { onToggleVpn(false) },
+                    onRestartVpn = onRestartVpn,
                     onCopyText = onCopyText,
                     onMutateRulesAndSave = { newRulesYaml, logNote ->
                         pushUndoSnapshot(currentSnapshot())
@@ -988,6 +1270,11 @@ private fun MwAppRoot(
                     baseField = baseField,
                     proxiesField = proxiesField,
                     rulesField = rulesField,
+                    allProxyGroupNames = remember(proxyGroupEntries) {
+                        (proxyGroupEntries.map { it.name } + listOf("DIRECT", "REJECT")).distinct()
+                    },
+                    onStartVpn = { onToggleVpn(false) },
+                    onRestartVpn = onRestartVpn,
                     section0Expanded = section0Expanded,
                     section1Expanded = section1Expanded,
                     section2Expanded = section2Expanded,
@@ -1034,7 +1321,7 @@ private fun MwAppRoot(
                     onReplaceQueryChange = { replaceQuery = it },
                     onActiveMatchIndexChange = { activeMatchIndex = it },
                     onClearChangeHighlight = { undoRedoHighlight = null },
-                    onFieldChange = { sec, value -> applyFieldUpdate(sec, value) },
+                    onFieldChange = { sec, value, forceUndo -> applyFieldUpdate(sec, value, forceUndo) },
                     onToggleComment = { performToggleComment() },
                     onBatchReplaceParts = { newBase, newProxies, newRules, focusSec, focusOffset ->
                         pushUndoSnapshot(currentSnapshot())
@@ -1134,7 +1421,7 @@ private fun MwAppRoot(
             }
         }
 
-        // Ультракомпактная нижняя панель навигации (~37dp), всегда прижата к низу ПОД клавиатурой
+        // Сбалансированная нижняя панель навигации (~56dp), всегда прижата к низу ПОД клавиатурой
         Surface(
             color = palette.navBg,
             tonalElevation = 2.dp,
@@ -1148,14 +1435,14 @@ private fun MwAppRoot(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     CompactNavItem(
                         selected = tab == 0,
-                        labelContent = { fg ->
-                            Text("Главная", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
+                        content = {
+                            HomeRouteShieldIcon(selected = tab == 0, palette = palette)
                         },
                         palette = palette,
                         modifier = Modifier.weight(1f),
@@ -1163,8 +1450,13 @@ private fun MwAppRoot(
                     )
                     CompactNavItem(
                         selected = tab == 1,
-                        labelContent = { fg ->
-                            Text("Прилож.", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
+                        content = {
+                            StylizedNavBadge(
+                                label = "Apps",
+                                prefixGlyph = "⊞",
+                                selected = tab == 1,
+                                palette = palette
+                            )
                         },
                         palette = palette,
                         modifier = Modifier.weight(1f),
@@ -1172,13 +1464,13 @@ private fun MwAppRoot(
                     )
                     CompactNavItem(
                         selected = tab == 2,
-                        labelContent = { fg ->
-                            Text(
-                                text = if (anySectionDirty) "Конфиг*" else "Конфиг",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = fg,
-                                maxLines = 1
+                        content = {
+                            StylizedNavBadge(
+                                label = "Conf",
+                                prefixGlyph = "{ }",
+                                selected = tab == 2,
+                                palette = palette,
+                                showDirtyDot = anySectionDirty
                             )
                         },
                         palette = palette,
@@ -1187,7 +1479,15 @@ private fun MwAppRoot(
                     )
                     CompactNavItem(
                         selected = tab == 3,
-                        labelContent = { fg -> LogsNavCountText(fg) },
+                        content = {
+                            StylizedNavBadge(
+                                label = "Log",
+                                prefixGlyph = ">_",
+                                selected = tab == 3,
+                                palette = palette,
+                                subtitle = { fg -> LogsNavCountNumber(fg) }
+                            )
+                        },
                         palette = palette,
                         modifier = Modifier.weight(1f),
                         onClick = { tab = 3 }
@@ -2362,10 +2662,56 @@ private fun PresetItemCard(
 }
 
 @Composable
+private fun AppsHeaderVpnActionButton(
+    palette: MwPalette,
+    onStartVpn: () -> Unit,
+    onRestartVpn: () -> Unit
+) {
+    val vpnState by CoreState.state.collectAsState()
+    if (vpnState.running) {
+        if (vpnState.configNeedsRestart) {
+            Button(
+                onClick = onRestartVpn,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.warning,
+                    contentColor = Color.White
+                ),
+                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
+                modifier = Modifier.height(32.dp)
+            ) {
+                Text("↻ Перезап.", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+            }
+        } else {
+            OutlinedButton(
+                onClick = onRestartVpn,
+                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
+                modifier = Modifier.height(32.dp)
+            ) {
+                Text("↻ Перезап.", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.primary, maxLines = 1)
+            }
+        }
+    } else {
+        Button(
+            onClick = onStartVpn,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = palette.success,
+                contentColor = Color.White
+            ),
+            contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
+            modifier = Modifier.height(32.dp)
+        ) {
+            Text("▶ Старт", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+        }
+    }
+}
+
+@Composable
 private fun AppsTab(
     palette: MwPalette,
     rulesYaml: String,
     proxyGroups: List<String>,
+    onStartVpn: () -> Unit,
+    onRestartVpn: () -> Unit,
     onCopyText: (String, String) -> Unit,
     onMutateRulesAndSave: (String, String) -> Unit
 ) {
@@ -2439,41 +2785,56 @@ private fun AppsTab(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = "Приложения (${filtered.size})",
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                AppsHeaderVpnActionButton(
+                    palette = palette,
+                    onStartVpn = {
+                        pendingQuickAdd = null
+                        onStartVpn()
+                    },
+                    onRestartVpn = {
+                        pendingQuickAdd = null
+                        onRestartVpn()
+                    }
+                )
                 OutlinedButton(
                     onClick = {
                         pendingQuickAdd = null
                         sortMode = (sortMode + 1) % 4
                     },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
                     modifier = Modifier.height(32.dp)
                 ) {
-                    Text(sortLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                    Text(sortLabel, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = {
                         pendingQuickAdd = null
                         showSystem = !showSystem
                     },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
                     modifier = Modifier.height(32.dp)
                 ) {
                     Text(
                         if (showSystem) "Сист.: да" else "Сист.: нет",
-                        fontSize = 12.sp,
-                        color = palette.textPrimary
+                        fontSize = 11.sp,
+                        color = palette.textPrimary,
+                        maxLines = 1
                     )
                 }
             }
@@ -2744,6 +3105,72 @@ private fun AppsTab(
     }
 }
 
+@Composable
+private fun ConfigStatusBanner(
+    message: String,
+    palette: MwPalette,
+    onStartVpn: () -> Unit,
+    onRestartVpn: () -> Unit,
+    onDismiss: () -> Unit,
+    onBoundsChanged: (Rect) -> Unit
+) {
+    val vpnState by CoreState.state.collectAsState()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) {
+                    onBoundsChanged(coords.boundsInRoot())
+                }
+            }
+            .background(palette.surface, RoundedCornerShape(7.dp))
+            .border(1.dp, palette.success.copy(alpha = 0.5f), RoundedCornerShape(7.dp))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = message,
+            fontSize = 11.sp,
+            color = palette.success,
+            modifier = Modifier.weight(1f)
+        )
+        if (vpnState.running) {
+            Button(
+                onClick = onRestartVpn,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (vpnState.configNeedsRestart) palette.warning else palette.primary,
+                    contentColor = Color.White
+                ),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.height(26.dp)
+            ) {
+                Text("↻ Перезапустить", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+            }
+        } else {
+            Button(
+                onClick = onStartVpn,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.success,
+                    contentColor = Color.White
+                ),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.height(26.dp)
+            ) {
+                Text("▶ Запустить", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+            }
+        }
+        Text(
+            text = "✕",
+            fontSize = 12.sp,
+            color = palette.textMuted,
+            modifier = Modifier
+                .clickable(onClick = onDismiss)
+                .padding(horizontal = 3.dp, vertical = 2.dp)
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConfigTab(
@@ -2752,6 +3179,9 @@ private fun ConfigTab(
     baseField: TextFieldValue,
     proxiesField: TextFieldValue,
     rulesField: TextFieldValue,
+    allProxyGroupNames: List<String>,
+    onStartVpn: () -> Unit,
+    onRestartVpn: () -> Unit,
     section0Expanded: Boolean,
     section1Expanded: Boolean,
     section2Expanded: Boolean,
@@ -2781,7 +3211,7 @@ private fun ConfigTab(
     onReplaceQueryChange: (String) -> Unit,
     onActiveMatchIndexChange: (Int) -> Unit,
     onClearChangeHighlight: () -> Unit,
-    onFieldChange: (Int, TextFieldValue) -> Unit,
+    onFieldChange: (Int, TextFieldValue, Boolean) -> Unit,
     onToggleComment: () -> Unit,
     onBatchReplaceParts: (String, String, String, Int, Int) -> Unit,
     onUndo: () -> Unit,
@@ -2808,7 +3238,39 @@ private fun ConfigTab(
     val isImeVisible = imeBottomPx > 0 ||
         (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
 
+    // Уведомление в конфиге: держится минимум 5 секунд, затем исчезает при первом взаимодействии с любым элементом вне этого блока
     var statusBanner by remember { mutableStateOf("") }
+    var statusBannerSeq by remember { mutableLongStateOf(0L) }
+    var statusBannerReadyToDismiss by remember { mutableStateOf(false) }
+    var statusBannerBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
+    var configRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun showStatusBanner(msg: String) {
+        statusBanner = msg
+        statusBannerReadyToDismiss = false
+        statusBannerSeq++
+    }
+
+    fun clearStatusBanner() {
+        statusBanner = ""
+        statusBannerReadyToDismiss = false
+        statusBannerBoundsInRoot = null
+    }
+
+    LaunchedEffect(statusBannerSeq) {
+        if (statusBanner.isNotEmpty()) {
+            statusBannerReadyToDismiss = false
+            delay(5_000L)
+            statusBannerReadyToDismiss = true
+        }
+    }
+
+    // Состояние автодополнения аргументов правил (1-й аргумент и 3-й аргумент proxy-group)
+    var rulesFieldFocused by remember { mutableStateOf(false) }
+    var rulesFieldCoordsState by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var rulesTextLayoutState by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var dismissedRuleAnchorKey by remember { mutableStateOf<String?>(null) }
+
     var overflowMenuOpen by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
@@ -3157,7 +3619,7 @@ private fun ConfigTab(
         }
         if (nextList.isEmpty()) {
             onActiveMatchIndexChange(0)
-            statusBanner = "Заменено, совпадений больше нет"
+            showStatusBanner("Заменено, совпадений больше нет")
             return
         }
         val nextIdx = if (direction >= 0) {
@@ -3185,7 +3647,7 @@ private fun ConfigTab(
         val r = if (isSectionSearchable(2)) regex.replace(rulesField.text, Regex.escapeReplacement(replaceQuery)) else rulesField.text
         onBatchReplaceParts(b, p, r, lastActiveSection, lastCursorOffset)
         onActiveMatchIndexChange(0)
-        statusBanner = "Заменено совпадений: $count"
+        showStatusBanner("Заменено совпадений: $count")
     }
 
     // В горизонтальной ориентации поиск всегда отображается на верхней панели
@@ -3220,7 +3682,32 @@ private fun ConfigTab(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { coords -> configRootCoords = coords }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type == PointerEventType.Press && statusBanner.isNotEmpty() && statusBannerReadyToDismiss) {
+                            val change = event.changes.firstOrNull()
+                            if (change != null) {
+                                val rootCoords = configRootCoords
+                                val bannerRect = statusBannerBoundsInRoot
+                                val touchInRoot = if (rootCoords != null && rootCoords.isAttached) {
+                                    rootCoords.localToRoot(change.position)
+                                } else {
+                                    null
+                                }
+                                val insideBanner = touchInRoot != null && bannerRect != null && bannerRect.contains(touchInRoot)
+                                if (!insideBanner) {
+                                    clearStatusBanner()
+                                }
+                            }
+                        }
+                    }
+                }
+            },
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         if (isLandscape) {
@@ -3235,7 +3722,7 @@ private fun ConfigTab(
                     filled = true,
                     onClick = {
                         onSaveNow()
-                        statusBanner = "Сохранено в config.yaml и историю версий"
+                        showStatusBanner("Сохранено в config.yaml и историю версий")
                     },
                     palette = palette,
                     horizontalPadDp = 0,
@@ -3474,7 +3961,7 @@ private fun ConfigTab(
                             onClick = {
                                 overflowMenuOpen = false
                                 onDiscardChanges()
-                                statusBanner = "Несохранённые правки отменены"
+                                showStatusBanner("Несохранённые правки отменены")
                             }
                         )
                         HorizontalDivider(color = palette.divider)
@@ -3509,7 +3996,7 @@ private fun ConfigTab(
                     horizontalPadDp = 0,
                     onClick = {
                         onSaveNow()
-                        statusBanner = "Сохранено в config.yaml и историю версий"
+                        showStatusBanner("Сохранено в config.yaml и историю версий")
                     },
                     palette = palette,
                     modifier = Modifier.width(40.dp)
@@ -3672,7 +4159,7 @@ private fun ConfigTab(
                             onClick = {
                                 overflowMenuOpen = false
                                 onDiscardChanges()
-                                statusBanner = "Несохранённые правки отменены"
+                                showStatusBanner("Несохранённые правки отменены")
                             }
                         )
                         HorizontalDivider(color = palette.divider)
@@ -3743,21 +4230,14 @@ private fun ConfigTab(
         }
 
         if (statusBanner.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(statusBanner, fontSize = 11.sp, color = palette.success, modifier = Modifier.weight(1f))
-                Text(
-                    "✕",
-                    fontSize = 11.sp,
-                    color = palette.textMuted,
-                    modifier = Modifier
-                        .clickable { statusBanner = "" }
-                        .padding(horizontal = 4.dp)
-                )
-            }
+            ConfigStatusBanner(
+                message = statusBanner,
+                palette = palette,
+                onStartVpn = onStartVpn,
+                onRestartVpn = onRestartVpn,
+                onDismiss = { clearStatusBanner() },
+                onBoundsChanged = { statusBannerBoundsInRoot = it }
+            )
         }
 
         // Дополнительная панель Поиска/Замены (в ландшафте — ТОЛЬКО 2-я строка если включена «Замена»; в портрете — вся панель поиска)
@@ -3978,9 +4458,9 @@ private fun ConfigTab(
                                     val idx = findFromCursor()
                                     onActiveMatchIndexChange(idx)
                                     scrollToMatch(globalMatches[idx])
-                                    statusBanner = "Найдено совпадений: ${globalMatches.size}"
+                                    showStatusBanner("Найдено совпадений: ${globalMatches.size}")
                                 } else {
-                                    statusBanner = "Совпадений не найдено"
+                                    showStatusBanner("Совпадений не найдено")
                                 }
                             },
                             palette = palette
@@ -4079,10 +4559,13 @@ private fun ConfigTab(
                             if (isViewingDefault) {
                                 previewBaseField = next.copy(text = previewBaseField.text)
                             } else {
-                                onFieldChange(0, next)
+                                if (statusBannerReadyToDismiss && next.text != baseField.text) clearStatusBanner()
+                                onFieldChange(0, next, false)
                             }
                         },
-                        onFocused = { if (!isViewingDefault) onCursorMoved(0, baseField.selection.start) },
+                        onFocusChanged = { focused ->
+                            if (focused && !isViewingDefault) onCursorMoved(0, baseField.selection.start)
+                        },
                         onFieldCoords = { blockFieldCoords[0] = it },
                         onLayoutResult = { blockLayouts[0] = it }
                     )
@@ -4104,10 +4587,13 @@ private fun ConfigTab(
                             if (isViewingDefault) {
                                 previewProxiesField = next.copy(text = previewProxiesField.text)
                             } else {
-                                onFieldChange(1, next)
+                                if (statusBannerReadyToDismiss && next.text != proxiesField.text) clearStatusBanner()
+                                onFieldChange(1, next, false)
                             }
                         },
-                        onFocused = { if (!isViewingDefault) onCursorMoved(1, proxiesField.selection.start) },
+                        onFocusChanged = { focused ->
+                            if (focused && !isViewingDefault) onCursorMoved(1, proxiesField.selection.start)
+                        },
                         onFieldCoords = { blockFieldCoords[1] = it },
                         onLayoutResult = { blockLayouts[1] = it }
                     )
@@ -4129,15 +4615,244 @@ private fun ConfigTab(
                             if (isViewingDefault) {
                                 previewRulesField = next.copy(text = previewRulesField.text)
                             } else {
-                                onFieldChange(2, next)
+                                if (statusBannerReadyToDismiss && next.text != rulesField.text) clearStatusBanner()
+                                if (next.text != rulesField.text || next.selection != rulesField.selection) {
+                                    dismissedRuleAnchorKey = null
+                                }
+                                onFieldChange(2, next, false)
                             }
                         },
-                        onFocused = { if (!isViewingDefault) onCursorMoved(2, rulesField.selection.start) },
-                        onFieldCoords = { blockFieldCoords[2] = it },
-                        onLayoutResult = { blockLayouts[2] = it }
+                        onFocusChanged = { focused ->
+                            rulesFieldFocused = focused
+                            if (focused && !isViewingDefault) {
+                                dismissedRuleAnchorKey = null
+                                onCursorMoved(2, rulesField.selection.start)
+                            }
+                        },
+                        onFieldCoords = {
+                            blockFieldCoords[2] = it
+                            rulesFieldCoordsState = it
+                        },
+                        onLayoutResult = {
+                            blockLayouts[2] = it
+                            rulesTextLayoutState = it
+                        }
                     )
 
                     Spacer(modifier = Modifier.height(28.dp))
+                }
+            }
+
+            // Инлайн-подсказка вариантов для 1-го и 3-го аргументов правил в секции «3. Группы и правила»
+            val activeRuleArg = remember(isViewingDefault, rulesFieldFocused, effExpanded2, rulesField) {
+                if (isViewingDefault || !rulesFieldFocused || !effExpanded2 || !rulesField.selection.collapsed) {
+                    null
+                } else {
+                    detectRuleArgumentContext(rulesField.text, rulesField.selection.start)
+                }
+            }
+            val activeRuleSuggestions = remember(activeRuleArg, allProxyGroupNames) {
+                when (activeRuleArg?.argIndex) {
+                    1 -> RULE_TYPE_SUGGESTIONS
+                    3 -> allProxyGroupNames
+                    else -> emptyList()
+                }
+            }
+            val currentRuleAnchorKey = activeRuleArg?.let {
+                "${rulesField.selection.start}:${it.lineStart}:${it.argIndex}:${it.currentToken}"
+            }
+            val rulesCoords = rulesFieldCoordsState
+            val rulesLayout = rulesTextLayoutState
+            val vpCoords = viewportCoords
+            val scrollVal = activeScroll.value
+
+            val cursorWindowMetrics = remember(
+                activeRuleArg,
+                rulesField.selection.start,
+                rulesField.text.length,
+                rulesCoords,
+                rulesLayout,
+                vpCoords,
+                scrollVal
+            ) {
+                if (activeRuleArg == null || rulesCoords == null || !rulesCoords.isAttached || rulesLayout == null) {
+                    null
+                } else if (rulesLayout.layoutInput.text.length != rulesField.text.length) {
+                    null
+                } else {
+                    val safeCursor = rulesField.selection.start.coerceIn(0, rulesField.text.length)
+                    val cursorRect = rulesLayout.getCursorRect(safeCursor)
+                    val fieldOrigin = rulesCoords.positionInWindow()
+                    val cursorX = fieldOrigin.x + cursorRect.left
+                    val cursorTopY = fieldOrigin.y + cursorRect.top
+                    val cursorBottomY = fieldOrigin.y + cursorRect.bottom
+                    val vpBounds = if (vpCoords != null && vpCoords.isAttached) vpCoords.boundsInWindow() else null
+                    val visibleInViewport = vpBounds == null ||
+                        (cursorBottomY >= vpBounds.top && cursorTopY <= vpBounds.bottom)
+                    if (!visibleInViewport) {
+                        null
+                    } else {
+                        Triple(
+                            Offset(cursorX, cursorTopY),
+                            cursorBottomY,
+                            vpBounds?.bottom
+                        )
+                    }
+                }
+            }
+
+            if (activeRuleArg != null &&
+                activeRuleSuggestions.isNotEmpty() &&
+                currentRuleAnchorKey != dismissedRuleAnchorKey &&
+                cursorWindowMetrics != null
+            ) {
+                val (cursorTopLeft, cursorBottomY, viewportBottomY) = cursorWindowMetrics
+                val gapPx = with(density) { 10.dp.roundToPx() }
+                val marginPx = with(density) { 8.dp.roundToPx() }
+                val verticalGapPx = with(density) { 4.dp.roundToPx() }
+
+                val positionProvider = remember(cursorTopLeft, cursorBottomY, viewportBottomY, imeBottomPx) {
+                    object : PopupPositionProvider {
+                        override fun calculatePosition(
+                            anchorBounds: IntRect,
+                            windowSize: IntSize,
+                            layoutDirection: LayoutDirection,
+                            popupContentSize: IntSize
+                        ): IntOffset {
+                            val cursorX = cursorTopLeft.x.roundToInt()
+                            val cursorTop = cursorTopLeft.y.roundToInt()
+                            val cursorBottom = cursorBottomY.roundToInt()
+                            val safeBottom = if (viewportBottomY != null) {
+                                minOf(windowSize.height, viewportBottomY.roundToInt())
+                            } else {
+                                windowSize.height
+                            }
+
+                            val rightX = cursorX + gapPx
+                            val fitsRight = rightX + popupContentSize.width + marginPx <= windowSize.width
+
+                            return if (fitsRight) {
+                                val x = rightX.coerceAtLeast(marginPx)
+                                val maxY = (safeBottom - popupContentSize.height - marginPx).coerceAtLeast(marginPx)
+                                val y = cursorTop.coerceIn(marginPx, maxY)
+                                IntOffset(x, y)
+                            } else {
+                                // Если справа не влезает — прижимаем максимально вправо до края экрана с отступом и ставим ниже текущей строки
+                                val x = (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx)
+                                val belowY = cursorBottom + verticalGapPx
+                                val y = when {
+                                    belowY + popupContentSize.height + marginPx <= safeBottom -> belowY
+                                    belowY + popupContentSize.height + marginPx <= windowSize.height -> belowY
+                                    else -> (cursorTop - popupContentSize.height - verticalGapPx).coerceAtLeast(marginPx)
+                                }
+                                IntOffset(x, y)
+                            }
+                        }
+                    }
+                }
+
+                Popup(
+                    popupPositionProvider = positionProvider,
+                    properties = PopupProperties(
+                        focusable = false,
+                        dismissOnBackPress = false,
+                        dismissOnClickOutside = false
+                    )
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = palette.surface,
+                        border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.55f)),
+                        shadowElevation = 6.dp
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .width(184.dp)
+                                .heightIn(max = 216.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.surfaceAlt)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (activeRuleArg.argIndex == 1) "Тип правила" else "Proxy-группа",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textMuted,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "✕",
+                                    fontSize = 11.sp,
+                                    color = palette.textMuted,
+                                    modifier = Modifier
+                                        .clickable { dismissedRuleAnchorKey = currentRuleAnchorKey }
+                                        .padding(horizontal = 3.dp)
+                                )
+                            }
+                            HorizontalDivider(thickness = 1.dp, color = palette.divider)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                activeRuleSuggestions.forEachIndexed { idx, option ->
+                                    val isCurrent = activeRuleArg.currentToken.equals(option, ignoreCase = activeRuleArg.argIndex == 1)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (isCurrent) palette.primarySoftBg else Color.Transparent)
+                                            .clickable {
+                                                val src = rulesField.text
+                                                if (activeRuleArg.tokenStart in 0..src.length &&
+                                                    activeRuleArg.tokenEnd in activeRuleArg.tokenStart..src.length
+                                                ) {
+                                                    val nextText = src.substring(0, activeRuleArg.tokenStart) +
+                                                        option +
+                                                        src.substring(activeRuleArg.tokenEnd)
+                                                    val nextCursor = activeRuleArg.tokenStart + option.length
+                                                    dismissedRuleAnchorKey = "$nextCursor:${activeRuleArg.lineStart}:${activeRuleArg.argIndex}:$option"
+                                                    onFieldChange(
+                                                        2,
+                                                        TextFieldValue(nextText, TextRange(nextCursor)),
+                                                        true
+                                                    )
+                                                }
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = option,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isCurrent) palette.primary else palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (isCurrent) {
+                                            Text(
+                                                text = "✓",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = palette.primary
+                                            )
+                                        }
+                                    }
+                                    if (idx < activeRuleSuggestions.lastIndex) {
+                                        HorizontalDivider(thickness = 0.5.dp, color = palette.divider.copy(alpha = 0.6f))
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4284,7 +4999,7 @@ private fun ConfigTab(
                                             onClick = {
                                                 onLoadVersionToDraft(version)
                                                 showHistoryDialog = false
-                                                statusBanner = "Загружено в редактор: ${version.note}"
+                                                showStatusBanner("Загружено в редактор: ${version.note}")
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                             modifier = Modifier.height(30.dp)
@@ -4294,7 +5009,7 @@ private fun ConfigTab(
                                             onClick = {
                                                 onApplyVersionNow(version)
                                                 showHistoryDialog = false
-                                                statusBanner = "Применена версия: ${version.note}"
+                                                showStatusBanner("Применена версия: ${version.note}")
                                             },
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = palette.primary,
@@ -4409,7 +5124,7 @@ private fun ConfigTab(
                         val parsed = fontSizeInput.toIntOrNull() ?: CoreState.DEFAULT_EDITOR_FONT_SIZE
                         val applied = parsed.coerceIn(8, 28)
                         onEditorFontSizeChange(applied)
-                        statusBanner = "Размер шрифта: $applied sp"
+                        showStatusBanner("Размер шрифта: $applied sp")
                         showFontSizeDialog = false
                     }
                 ) { Text("Применить", color = Color.White) }
@@ -4436,7 +5151,7 @@ private fun ConfigTab(
                         onClick = {
                             onResetSectionToDefault(0)
                             showResetConfirm = false
-                            statusBanner = "Раздел «1. Основной» сброшен"
+                            showStatusBanner("Раздел «1. Основной» сброшен")
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Сбросить «1. Основной»", fontSize = 12.sp, color = palette.textPrimary) }
@@ -4444,7 +5159,7 @@ private fun ConfigTab(
                         onClick = {
                             onResetSectionToDefault(1)
                             showResetConfirm = false
-                            statusBanner = "Раздел «2. Прокси» сброшен"
+                            showStatusBanner("Раздел «2. Прокси» сброшен")
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Сбросить «2. Прокси»", fontSize = 12.sp, color = palette.textPrimary) }
@@ -4452,7 +5167,7 @@ private fun ConfigTab(
                         onClick = {
                             onResetSectionToDefault(2)
                             showResetConfirm = false
-                            statusBanner = "Раздел «3. Правила» сброшен"
+                            showStatusBanner("Раздел «3. Правила» сброшен")
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Сбросить «3. Правила»", fontSize = 12.sp, color = palette.textPrimary) }
@@ -4460,7 +5175,7 @@ private fun ConfigTab(
                         onClick = {
                             onResetAllToDefault()
                             showResetConfirm = false
-                            statusBanner = "Все 3 раздела сброшены к шаблону"
+                            showStatusBanner("Все 3 раздела сброшены к шаблону")
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
                         modifier = Modifier.fillMaxWidth()
@@ -4487,7 +5202,7 @@ private fun AccordionConfigBlock(
     focusRequester: FocusRequester,
     onToggle: () -> Unit,
     onValueChange: (TextFieldValue) -> Unit,
-    onFocused: () -> Unit,
+    onFocusChanged: (Boolean) -> Unit,
     onFieldCoords: (LayoutCoordinates?) -> Unit,
     onLayoutResult: (TextLayoutResult?) -> Unit
 ) {
@@ -4627,7 +5342,7 @@ private fun AccordionConfigBlock(
                         .padding(horizontal = 8.dp)
                         .onGloballyPositioned { coords -> onFieldCoords(coords) }
                         .focusRequester(focusRequester)
-                        .onFocusChanged { if (it.isFocused) onFocused() }
+                        .onFocusChanged { onFocusChanged(it.isFocused) }
                 )
             }
         }

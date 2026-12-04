@@ -32,6 +32,12 @@ object UpdateManager {
     private val latestReleaseApiUrl: String =
         "https://api.github.com/repos/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest"
 
+    @Volatile
+    private var cachedEtag: String? = null
+
+    @Volatile
+    private var cachedInfo: ReleaseUpdateInfo? = null
+
     suspend fun checkLatestRelease(): Result<ReleaseUpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
             val conn = (URL(latestReleaseApiUrl).openConnection() as HttpURLConnection).apply {
@@ -39,60 +45,189 @@ object UpdateManager {
                 connectTimeout = 10_000
                 readTimeout = 10_000
                 setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "mwExtendedRoutes/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("User-Agent", "mwExtendedRoutes/${BuildConfig.VERSION_NAME} (Android)")
+                cachedEtag?.let { setRequestProperty("If-None-Match", it) }
             }
 
+            val apiCode: Int
+            var apiResult: ReleaseUpdateInfo? = null
             try {
-                val code = conn.responseCode
-                if (code != 200) {
-                    error("GitHub API вернул HTTP $code (если репо приватный — используйте прямую ссылку в браузере)")
+                apiCode = conn.responseCode
+                if (apiCode == 304 && cachedInfo != null) {
+                    val cached = cachedInfo!!
+                    CoreState.appendLog(
+                        "INFO",
+                        "Updater",
+                        "GitHub API 304 (кэш): ${cached.latestTag} (текущий v${BuildConfig.VERSION_NAME})"
+                    )
+                    return@runCatching cached
                 }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val json = JSONObject(body)
-                val tag = json.optString("tag_name", "")
-                val htmlUrl = json.optString("html_url", latestReleaseFallbackUrl)
-                val notes = json.optString("body", "")
-                val assets = json.optJSONArray("assets")
+                if (apiCode == 200) {
+                    val etag = conn.getHeaderField("ETag")
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val json = JSONObject(body)
+                    val tag = json.optString("tag_name", "")
+                    val htmlUrl = json.optString("html_url", latestReleaseFallbackUrl)
+                    val notes = json.optString("body", "")
+                    val assets = json.optJSONArray("assets")
 
-                var apkUrl = ""
-                var apkName = "mwExtendedRoutes-${tag.ifEmpty { "latest" }}-release.apk"
-                var apkSize = 0L
+                    var apkUrl = ""
+                    var apkName = "mwExtendedRoutes-${tag.ifEmpty { "latest" }}-release.apk"
+                    var apkSize = 0L
 
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val item = assets.getJSONObject(i)
-                        val name = item.optString("name", "")
-                        if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = item.optString("browser_download_url", "")
-                            apkName = name
-                            apkSize = item.optLong("size", 0L)
-                            break
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val item = assets.getJSONObject(i)
+                            val name = item.optString("name", "")
+                            if (name.endsWith(".apk", ignoreCase = true)) {
+                                apkUrl = item.optString("browser_download_url", "")
+                                apkName = name
+                                apkSize = item.optLong("size", 0L)
+                                break
+                            }
                         }
                     }
+
+                    val finalApkUrl = apkUrl.ifBlank { htmlUrl }
+                    val newer = isRemoteVersionNewer(tag, BuildConfig.VERSION_NAME)
+
+                    CoreState.appendLog(
+                        "INFO",
+                        "Updater",
+                        "Последний релиз GitHub: $tag (текущий v${BuildConfig.VERSION_NAME}) · APK: $finalApkUrl"
+                    )
+
+                    val info = ReleaseUpdateInfo(
+                        latestTag = tag.ifBlank { "unknown" },
+                        isNewer = newer,
+                        directApkUrl = finalApkUrl,
+                        releasePageUrl = htmlUrl,
+                        assetName = apkName,
+                        assetSizeBytes = apkSize,
+                        releaseNotes = notes
+                    )
+                    if (!etag.isNullOrBlank()) {
+                        cachedEtag = etag
+                        cachedInfo = info
+                    }
+                    apiResult = info
                 }
-
-                val finalApkUrl = apkUrl.ifBlank { htmlUrl }
-                val newer = isRemoteVersionNewer(tag, BuildConfig.VERSION_NAME)
-
-                CoreState.appendLog(
-                    "INFO",
-                    "Updater",
-                    "Последний релиз GitHub: $tag (текущий v${BuildConfig.VERSION_NAME}) · APK: $finalApkUrl"
-                )
-
-                ReleaseUpdateInfo(
-                    latestTag = tag.ifBlank { "unknown" },
-                    isNewer = newer,
-                    directApkUrl = finalApkUrl,
-                    releasePageUrl = htmlUrl,
-                    assetName = apkName,
-                    assetSizeBytes = apkSize,
-                    releaseNotes = notes
-                )
             } finally {
                 conn.disconnect()
             }
+
+            if (apiResult != null) {
+                return@runCatching apiResult
+            }
+
+            // Резервный канал без лимита GitHub REST API (спасает при HTTP 403/429 на общих VPN/CGNAT IP)
+            if (apiCode == 403 || apiCode == 429) {
+                CoreState.appendLog(
+                    "WARN",
+                    "Updater",
+                    "GitHub API вернул HTTP $apiCode (лимит IP) — переключение на резервную проверку через github.com/releases/latest"
+                )
+                return@runCatching checkLatestReleaseViaWebFallback()
+            }
+
+            error("GitHub API вернул HTTP $apiCode (если репо приватный — используйте прямую ссылку в браузере)")
         }
+    }
+
+    private fun checkLatestReleaseViaWebFallback(): ReleaseUpdateInfo {
+        val owner = BuildConfig.GITHUB_OWNER
+        val repo = BuildConfig.GITHUB_REPO
+        val latestUrl = "https://github.com/$owner/$repo/releases/latest"
+        var resolvedTag = ""
+        var releasePageUrl = latestUrl
+
+        val redirectConn = (URL(latestUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = false
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("User-Agent", "mwExtendedRoutes/${BuildConfig.VERSION_NAME} (Android)")
+        }
+        try {
+            val code = redirectConn.responseCode
+            val loc = redirectConn.getHeaderField("Location").orEmpty()
+            if (code in listOf(301, 302, 303, 307, 308) && loc.isNotBlank()) {
+                val absLoc = URL(URL(latestUrl), loc).toString()
+                releasePageUrl = absLoc
+                val tagMarker = "/releases/tag/"
+                val idx = absLoc.indexOf(tagMarker)
+                if (idx >= 0) {
+                    resolvedTag = absLoc.substring(idx + tagMarker.length)
+                        .substringBefore("?")
+                        .substringBefore("#")
+                        .trim('/')
+                }
+            } else if (code == 200) {
+                val html = redirectConn.inputStream.bufferedReader().use { it.readText() }
+                val m = Regex("/releases/tag/([^\"'?#/<>\\s]+)").find(html)
+                if (m != null) {
+                    resolvedTag = m.groupValues[1]
+                    releasePageUrl = "https://github.com/$owner/$repo/releases/tag/$resolvedTag"
+                }
+            } else {
+                error("Резервная проверка GitHub вернула HTTP $code")
+            }
+        } finally {
+            redirectConn.disconnect()
+        }
+
+        if (resolvedTag.isBlank()) {
+            error("Не удалось определить тег последнего релиза на github.com")
+        }
+
+        // Получаем список APK-файлов релиза через HTML-фрагмент expanded_assets (без лимита API)
+        var apkUrl = ""
+        var apkName = "$repo-$resolvedTag-release.apk"
+        val assetsUrl = "https://github.com/$owner/$repo/releases/expanded_assets/$resolvedTag"
+        runCatching {
+            val assetsConn = (URL(assetsUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", "mwExtendedRoutes/${BuildConfig.VERSION_NAME} (Android)")
+            }
+            try {
+                if (assetsConn.responseCode == 200) {
+                    val html = assetsConn.inputStream.bufferedReader().use { it.readText() }
+                    val apkMatch = Regex("href=\"(/[^\"]+/releases/download/[^\"]+\\.apk)\"", RegexOption.IGNORE_CASE).find(html)
+                    if (apkMatch != null) {
+                        val relHref = apkMatch.groupValues[1]
+                        apkUrl = "https://github.com$relHref"
+                        apkName = relHref.substringAfterLast("/").ifBlank { apkName }
+                    }
+                }
+            } finally {
+                assetsConn.disconnect()
+            }
+        }
+
+        if (apkUrl.isBlank()) {
+            apkUrl = "https://github.com/$owner/$repo/releases/download/$resolvedTag/$apkName"
+        }
+
+        val newer = isRemoteVersionNewer(resolvedTag, BuildConfig.VERSION_NAME)
+        val info = ReleaseUpdateInfo(
+            latestTag = resolvedTag,
+            isNewer = newer,
+            directApkUrl = apkUrl,
+            releasePageUrl = releasePageUrl,
+            assetName = apkName,
+            assetSizeBytes = 0L,
+            releaseNotes = ""
+        )
+        cachedInfo = info
+        CoreState.appendLog(
+            "INFO",
+            "Updater",
+            "Последний релиз (веб-фолбэк): $resolvedTag (текущий v${BuildConfig.VERSION_NAME}) · APK: $apkUrl"
+        )
+        return info
     }
 
     suspend fun downloadApk(

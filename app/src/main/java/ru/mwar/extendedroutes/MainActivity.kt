@@ -797,62 +797,72 @@ private fun HomeRouteShieldIcon(
     }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Canvas(modifier = Modifier.size(23.dp)) {
-            val w = size.width
-            val h = size.height
-            val shield = Path().apply {
-                moveTo(w * 0.5f, h * 0.06f)
-                lineTo(w * 0.88f, h * 0.22f)
-                lineTo(w * 0.88f, h * 0.52f)
-                cubicTo(w * 0.88f, h * 0.76f, w * 0.68f, h * 0.89f, w * 0.5f, h * 0.95f)
-                cubicTo(w * 0.32f, h * 0.89f, w * 0.12f, h * 0.76f, w * 0.12f, h * 0.52f)
-                lineTo(w * 0.12f, h * 0.22f)
-                close()
-            }
-            if (selected) {
-                drawPath(path = shield, color = strokeColor.copy(alpha = 0.14f))
-            }
-            drawPath(
-                path = shield,
-                color = strokeColor,
-                style = Stroke(
-                    width = 1.75.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
+        Box(
+            modifier = Modifier.height(25.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.size(23.dp)) {
+                val w = size.width
+                val h = size.height
+                val shield = Path().apply {
+                    moveTo(w * 0.5f, h * 0.06f)
+                    lineTo(w * 0.88f, h * 0.22f)
+                    lineTo(w * 0.88f, h * 0.52f)
+                    cubicTo(w * 0.88f, h * 0.76f, w * 0.68f, h * 0.89f, w * 0.5f, h * 0.95f)
+                    cubicTo(w * 0.32f, h * 0.89f, w * 0.12f, h * 0.76f, w * 0.12f, h * 0.52f)
+                    lineTo(w * 0.12f, h * 0.22f)
+                    close()
+                }
+                if (selected) {
+                    drawPath(path = shield, color = strokeColor.copy(alpha = 0.14f))
+                }
+                drawPath(
+                    path = shield,
+                    color = strokeColor,
+                    style = Stroke(
+                        width = 1.75.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
                 )
-            )
-            // Внутренний узел маршрутизации (две ветви + центральный узел)
-            val cx = w * 0.5f
-            val cy = h * 0.49f
-            drawLine(
-                color = strokeColor,
-                start = Offset(cx, h * 0.29f),
-                end = Offset(cx, h * 0.71f),
-                strokeWidth = 1.5.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-            drawLine(
-                color = strokeColor,
-                start = Offset(w * 0.33f, h * 0.49f),
-                end = Offset(w * 0.67f, h * 0.49f),
-                strokeWidth = 1.5.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-            drawCircle(
-                color = accentDotColor,
-                radius = w * 0.12f,
-                center = Offset(cx, cy)
-            )
+                // Внутренний узел маршрутизации (две ветви + центральный узел)
+                val cx = w * 0.5f
+                val cy = h * 0.49f
+                drawLine(
+                    color = strokeColor,
+                    start = Offset(cx, h * 0.29f),
+                    end = Offset(cx, h * 0.71f),
+                    strokeWidth = 1.5.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = strokeColor,
+                    start = Offset(w * 0.33f, h * 0.49f),
+                    end = Offset(w * 0.67f, h * 0.49f),
+                    strokeWidth = 1.5.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawCircle(
+                    color = accentDotColor,
+                    radius = w * 0.12f,
+                    center = Offset(cx, cy)
+                )
+            }
         }
         Box(
-            modifier = Modifier
-                .width(if (selected) 16.dp else 6.dp)
-                .height(3.dp)
-                .clip(CircleShape)
-                .background(if (state.running) palette.success else if (selected) palette.primary else palette.textMuted.copy(alpha = 0.35f))
-        )
+            modifier = Modifier.height(14.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(if (selected) 16.dp else 6.dp)
+                    .height(3.dp)
+                    .clip(CircleShape)
+                    .background(if (state.running) palette.success else if (selected) palette.primary else palette.textMuted.copy(alpha = 0.35f))
+            )
+        }
     }
 }
 
@@ -873,46 +883,65 @@ private fun StylizedNavBadge(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Box {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(chipBg)
-                    .border(1.1.dp, chipBorder, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Text(
-                    text = prefixGlyph,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (selected) palette.primary else palette.textMuted,
-                    maxLines = 1
-                )
-                Text(
-                    text = label,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.4.sp,
-                    color = fg,
-                    maxLines = 1
-                )
-            }
-            if (showDirtyDot) {
-                Box(
+        Box(
+            modifier = Modifier.height(25.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box {
+                Row(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(palette.warning)
-                )
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(chipBg)
+                        .border(1.1.dp, chipBorder, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = prefixGlyph,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (selected) palette.primary else palette.textMuted,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = label,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.4.sp,
+                        color = fg,
+                        maxLines = 1
+                    )
+                }
+                if (showDirtyDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(palette.warning)
+                    )
+                }
             }
         }
-        if (subtitle != null) {
-            subtitle(fg)
+        Box(
+            modifier = Modifier.height(14.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            if (subtitle != null) {
+                subtitle(fg)
+            } else if (selected) {
+                Box(
+                    modifier = Modifier
+                        .width(16.dp)
+                        .height(3.dp)
+                        .clip(CircleShape)
+                        .background(palette.primary)
+                )
+            }
         }
     }
 }

@@ -618,9 +618,13 @@ private fun buildMwPalette(isDark: Boolean): MwPalette {
 
 class MainActivity : ComponentActivity() {
 
+    private var shouldAutoStartOnResume = false
+    private var awaitingVpnConsent = false
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        awaitingVpnConsent = false
         if (result.resultCode == RESULT_OK) {
             startVpnService()
         } else {
@@ -649,7 +653,10 @@ class MainActivity : ComponentActivity() {
         val loaded = ConfigHistoryManager.loadOrMigrate(filesDir)
 
         if (intent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true) {
+            shouldAutoStartOnResume = false
             requestAndStartVpn()
+        } else if (savedInstanceState == null) {
+            shouldAutoStartOnResume = true
         }
 
         setContent {
@@ -742,9 +749,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (shouldAutoStartOnResume) {
+            shouldAutoStartOnResume = false
+            val st = CoreState.state.value
+            if (st.autoStartOnOpen && !st.running) {
+                CoreState.appendLog("INFO", "UI", "Автозапуск VPN при открытии приложения")
+                requestAndStartVpn()
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !awaitingVpnConsent) {
+            shouldAutoStartOnResume = true
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(EXTRA_AUTO_START_VPN, false)) {
+            shouldAutoStartOnResume = false
             requestAndStartVpn()
         }
     }
@@ -752,6 +779,7 @@ class MainActivity : ComponentActivity() {
     private fun requestAndStartVpn() {
         val prep = VpnService.prepare(this)
         if (prep != null) {
+            awaitingVpnConsent = true
             vpnPermissionLauncher.launch(prep)
         } else {
             startVpnService()
@@ -766,6 +794,7 @@ class MainActivity : ComponentActivity() {
     private fun restartVpnService() {
         val prep = VpnService.prepare(this)
         if (prep != null) {
+            awaitingVpnConsent = true
             vpnPermissionLauncher.launch(prep)
         } else {
             val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_RESTART)
@@ -2059,6 +2088,32 @@ private fun DashboardTab(
                 }
             }
 
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { CoreState.setAutoStartOnOpen(context, !state.autoStartOnOpen) }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Checkbox(
+                    checked = state.autoStartOnOpen,
+                    onCheckedChange = { checked -> CoreState.setAutoStartOnOpen(context, checked) },
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = palette.primary,
+                        uncheckedColor = palette.textMuted,
+                        checkmarkColor = Color.White
+                    ),
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "Автоматически запускать при открытии",
+                    fontSize = 12.sp,
+                    color = palette.textPrimary
+                )
+            }
+
             HorizontalDivider(color = palette.divider)
 
             // Переключатель режима: Rules / Global / Direct
@@ -3138,6 +3193,7 @@ private fun AppsTab(
 private fun ConfigStatusBanner(
     message: String,
     palette: MwPalette,
+    showVpnAction: Boolean,
     onStartVpn: () -> Unit,
     onRestartVpn: () -> Unit,
     onDismiss: () -> Unit,
@@ -3164,29 +3220,31 @@ private fun ConfigStatusBanner(
             color = palette.success,
             modifier = Modifier.weight(1f)
         )
-        if (vpnState.running) {
-            Button(
-                onClick = onRestartVpn,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (vpnState.configNeedsRestart) palette.warning else palette.primary,
-                    contentColor = Color.White
-                ),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.height(26.dp)
-            ) {
-                Text("↻ Перезапустить", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
-            }
-        } else {
-            Button(
-                onClick = onStartVpn,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.success,
-                    contentColor = Color.White
-                ),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.height(26.dp)
-            ) {
-                Text("▶ Запустить", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+        if (showVpnAction) {
+            if (vpnState.running) {
+                Button(
+                    onClick = onRestartVpn,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (vpnState.configNeedsRestart) palette.warning else palette.primary,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(26.dp)
+                ) {
+                    Text("↻ Перезапустить", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+                }
+            } else {
+                Button(
+                    onClick = onStartVpn,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.success,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(26.dp)
+                ) {
+                    Text("▶ Запустить", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+                }
             }
         }
         Text(
@@ -3267,22 +3325,26 @@ private fun ConfigTab(
     val isImeVisible = imeBottomPx > 0 ||
         (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
 
-    // Уведомление в конфиге: держится минимум 5 секунд, затем исчезает при первом взаимодействии с любым элементом вне этого блока
+    // Уведомление в конфиге: держится минимум 5 секунд, затем исчезает при первом взаимодействии с любым элементом вне этого блока;
+    // встроенная кнопка перезапуска/запуска скрывается сразу после нажатия.
     var statusBanner by remember { mutableStateOf("") }
     var statusBannerSeq by remember { mutableLongStateOf(0L) }
     var statusBannerReadyToDismiss by remember { mutableStateOf(false) }
+    var statusBannerShowVpnAction by remember { mutableStateOf(true) }
     var statusBannerBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
     var configRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     fun showStatusBanner(msg: String) {
         statusBanner = msg
         statusBannerReadyToDismiss = false
+        statusBannerShowVpnAction = true
         statusBannerSeq++
     }
 
     fun clearStatusBanner() {
         statusBanner = ""
         statusBannerReadyToDismiss = false
+        statusBannerShowVpnAction = false
         statusBannerBoundsInRoot = null
     }
 
@@ -4262,8 +4324,15 @@ private fun ConfigTab(
             ConfigStatusBanner(
                 message = statusBanner,
                 palette = palette,
-                onStartVpn = onStartVpn,
-                onRestartVpn = onRestartVpn,
+                showVpnAction = statusBannerShowVpnAction,
+                onStartVpn = {
+                    statusBannerShowVpnAction = false
+                    onStartVpn()
+                },
+                onRestartVpn = {
+                    statusBannerShowVpnAction = false
+                    onRestartVpn()
+                },
                 onDismiss = { clearStatusBanner() },
                 onBoundsChanged = { statusBannerBoundsInRoot = it }
             )

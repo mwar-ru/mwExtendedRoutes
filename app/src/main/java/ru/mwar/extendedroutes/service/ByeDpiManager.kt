@@ -254,7 +254,15 @@ class ByeDpiManager(private val context: Context) {
                 proc.destroy()
                 if (!proc.waitFor(350, TimeUnit.MILLISECONDS)) {
                     proc.destroyForcibly()
+                    proc.waitFor(200, TimeUnit.MILLISECONDS)
                 }
+            }
+            // Ждём фактического освобождения локального порта 10809, чтобы быстрый перезапуск не ловил EADDRINUSE
+            for (attempt in 0 until 6) {
+                if (!probePort(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LISTEN_PORT)) {
+                    break
+                }
+                runCatching { Thread.sleep(50) }
             }
             if (!silent) {
                 CoreState.appendLog("INFO", "ByeDPI", "Локальный SOCKS5 127.0.0.1:10809 остановлен")

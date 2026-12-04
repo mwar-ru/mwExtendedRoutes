@@ -78,7 +78,12 @@ class MwVpnService : VpnService() {
         }
 
         try {
+            val wasActive = (tunInterface != null) || CoreState.state.value.running
             stopEngine("Перезапуск...", silent = true)
+            if (wasActive) {
+                // Даём Android netd / ConnectivityService и Go-ядру полностью освободить старый tun0, DNS и сокеты
+                runCatching { Thread.sleep(400) }
+            }
 
             val configFile = ensureConfigFile()
             val rawYaml = configFile.readText()
@@ -89,27 +94,8 @@ class MwVpnService : VpnService() {
                 globalGroup = uiState.globalProxyGroup
             )
 
-            val builder = Builder()
-                .setSession("mwExtendedRoutes")
-                .setMtu(9000)
-                .addAddress("198.18.0.1", 16)
-                .addDnsServer("198.18.0.2")
-                .allowBypass()
-                .setBlocking(false)
-
-            // Исключаем локальные/LAN-подсети (192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 169.254.0.0/16, multicast/broadcast)
-            // на уровне маршрутов VpnService — SMB, NAS, роутер и mDNS работают напрямую по Wi-Fi в любом режиме (Rules/Global/Direct)
-            addRoutesExcludingLan(builder)
-
-            // Исключаем собственное приложение из tun0 — дочерние процессы (libciadpi.so)
-            // наследуют UID приложения и автоматически ходят напрямую в физическую сеть без петель.
-            runCatching { builder.addDisallowedApplication(packageName) }
-
-            val pfd = builder.establish() ?: error("VpnService.Builder.establish() вернул null")
-            tunInterface = pfd
-
-            val coreTunFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
-
+            // Регистрируем JNI-коллбеки и поднимаем локальный ByeDPI (:10809) ДО создания tun0,
+            // чтобы не возникала «чёрная дыра» трафика и гонка сокетов на старте/перезапуске.
             CoreBridge.setProtectCallback { fd ->
                 val ok = protect(fd)
                 if (ok) CoreState.incProtectedSockets()
@@ -122,9 +108,35 @@ class MwVpnService : VpnService() {
                 CoreState.appendLog(level, "mihomo", msg)
             }
 
-            // Сначала поднимаем локальный ByeDPI (127.0.0.1:10809), чтобы к старту mihomo порт уже слушал
             val byeDpiSettings = ByeDpiPrefs.load(this)
             val byeDpiOk = byeDpiManager.start(byeDpiSettings)
+
+            val builder = Builder()
+                .setSession("mwExtendedRoutes")
+                .setMtu(9000)
+                .addAddress("198.18.0.1", 16)
+                .addDnsServer("198.18.0.2")
+                .allowBypass()
+                .setBlocking(false)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+
+            // Исключаем локальные/LAN-подсети (192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 169.254.0.0/16, multicast/broadcast)
+            // на уровне маршрутов VpnService — SMB, NAS, роутер и mDNS работают напрямую по Wi-Fi в любом режиме (Rules/Global/Direct)
+            addRoutesExcludingLan(builder)
+
+            // Исключаем собственное приложение из tun0 — дочерние процессы (libciadpi.so)
+            // наследуют UID приложения и автоматически ходят напрямую в физическую сеть без петель.
+            runCatching { builder.addDisallowedApplication(packageName) }
+
+            val pfd = builder.establish() ?: error("VpnService.Builder.establish() вернул null")
+            tunInterface = pfd
+            // Явно привязываем VpnService к актуальной системной сети (Wi-Fi/LTE), исключая залипание старого маршрута
+            runCatching { setUnderlyingNetworks(null) }
+
+            val coreTunFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
 
             CoreState.setCoreInfo(CoreBridge.nativeGetCoreInfo())
             CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, LAN bypass ON, режим: $modeLabel)")

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -44,6 +45,12 @@ func Start(tunFd int, homeDir string, configYaml string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
+	if activeTunFd > 0 {
+		executor.Shutdown()
+		activeTunFd = 0
+		time.Sleep(150 * time.Millisecond)
+	}
+
 	constant.SetHomeDir(homeDir)
 
 	patched := injectAndroidTunBlock(configYaml, tunFd)
@@ -78,6 +85,7 @@ func Stop() {
 	defer mu.Unlock()
 	executor.Shutdown()
 	activeTunFd = 0
+	time.Sleep(150 * time.Millisecond)
 }
 
 // injectAndroidTunBlock гарантирует корректный блок tun: с file-descriptor от Android VpnService.

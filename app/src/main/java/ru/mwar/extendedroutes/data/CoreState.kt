@@ -36,6 +36,7 @@ data class CoreUiState(
     val byeDpiRunning: Boolean = false,
     val byeDpiStatus: String = "Остановлен",
     val configNeedsRestart: Boolean = false,
+    val autoStartOnOpen: Boolean = false,
     val routingMode: RoutingMode = RoutingMode.RULE,
     val globalProxyGroup: String = "",
     val maxLogs: Int = 300,
@@ -48,6 +49,7 @@ object CoreState {
     private const val KEY_EDITOR_FONT_SIZE = "editor_font_size_sp"
     private const val KEY_ROUTING_MODE = "routing_mode"
     private const val KEY_GLOBAL_PROXY_GROUP = "global_proxy_group"
+    private const val KEY_AUTO_START_ON_OPEN = "auto_start_on_open"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
 
@@ -61,12 +63,14 @@ object CoreState {
         val savedLogs = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
         val savedMode = RoutingMode.fromKey(prefs.getString(KEY_ROUTING_MODE, RoutingMode.RULE.key))
         val savedGlobalGroup = prefs.getString(KEY_GLOBAL_PROXY_GROUP, "").orEmpty()
+        val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_ON_OPEN, false)
         _state.update {
             it.copy(
                 maxLogs = savedLogs,
                 logs = it.logs.take(savedLogs),
                 routingMode = savedMode,
-                globalProxyGroup = savedGlobalGroup
+                globalProxyGroup = savedGlobalGroup,
+                autoStartOnOpen = savedAutoStart
             )
         }
     }
@@ -96,6 +100,14 @@ object CoreState {
 
     fun setConfigNeedsRestart(needed: Boolean) {
         _state.update { it.copy(configNeedsRestart = needed) }
+    }
+
+    fun setAutoStartOnOpen(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_START_ON_OPEN, enabled)
+            .apply()
+        _state.update { it.copy(autoStartOnOpen = enabled) }
     }
 
     fun setRoutingMode(context: Context, mode: RoutingMode) {

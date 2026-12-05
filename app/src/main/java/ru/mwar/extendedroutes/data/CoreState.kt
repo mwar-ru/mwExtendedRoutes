@@ -16,6 +16,17 @@ data class CoreLogItem(
     val message: String
 )
 
+enum class RoutingMode(val key: String, val label: String) {
+    RULE("rule", "Rules"),
+    GLOBAL("global", "Global"),
+    DIRECT("direct", "Direct");
+
+    companion object {
+        fun fromKey(key: String?): RoutingMode =
+            entries.firstOrNull { it.key == key } ?: RULE
+    }
+}
+
 data class CoreUiState(
     val running: Boolean = false,
     val statusText: String = "Остановлен",
@@ -24,6 +35,12 @@ data class CoreUiState(
     val cachedPackages: Int = 0,
     val byeDpiRunning: Boolean = false,
     val byeDpiStatus: String = "Остановлен",
+    val pwdttRunning: Boolean = false,
+    val pwdttStatus: String = "Не настроен",
+    val configNeedsRestart: Boolean = false,
+    val autoStartOnOpen: Boolean = false,
+    val routingMode: RoutingMode = RoutingMode.RULE,
+    val globalProxyGroup: String = "",
     val maxLogs: Int = 300,
     val logs: List<CoreLogItem> = emptyList()
 )
@@ -32,6 +49,9 @@ object CoreState {
     private const val PREF_NAME = "mw_ui_prefs"
     private const val KEY_MAX_LOGS = "max_log_entries"
     private const val KEY_EDITOR_FONT_SIZE = "editor_font_size_sp"
+    private const val KEY_ROUTING_MODE = "routing_mode"
+    private const val KEY_GLOBAL_PROXY_GROUP = "global_proxy_group"
+    private const val KEY_AUTO_START_ON_OPEN = "auto_start_on_open"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
 
@@ -42,8 +62,19 @@ object CoreState {
 
     fun initPrefs(context: Context) {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
-        _state.update { it.copy(maxLogs = saved, logs = it.logs.take(saved)) }
+        val savedLogs = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
+        val savedMode = RoutingMode.fromKey(prefs.getString(KEY_ROUTING_MODE, RoutingMode.RULE.key))
+        val savedGlobalGroup = prefs.getString(KEY_GLOBAL_PROXY_GROUP, "").orEmpty()
+        val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_ON_OPEN, false)
+        _state.update {
+            it.copy(
+                maxLogs = savedLogs,
+                logs = it.logs.take(savedLogs),
+                routingMode = savedMode,
+                globalProxyGroup = savedGlobalGroup,
+                autoStartOnOpen = savedAutoStart
+            )
+        }
     }
 
     fun getEditorFontSize(context: Context): Int {
@@ -69,12 +100,45 @@ object CoreState {
         _state.update { it.copy(maxLogs = clamped, logs = it.logs.take(clamped)) }
     }
 
+    fun setConfigNeedsRestart(needed: Boolean) {
+        _state.update { it.copy(configNeedsRestart = needed) }
+    }
+
+    fun setAutoStartOnOpen(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_START_ON_OPEN, enabled)
+            .apply()
+        _state.update { it.copy(autoStartOnOpen = enabled) }
+    }
+
+    fun setRoutingMode(context: Context, mode: RoutingMode) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ROUTING_MODE, mode.key)
+            .apply()
+        _state.update { it.copy(routingMode = mode) }
+    }
+
+    fun setGlobalProxyGroup(context: Context, groupName: String) {
+        val clean = groupName.trim()
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GLOBAL_PROXY_GROUP, clean)
+            .apply()
+        _state.update { it.copy(globalProxyGroup = clean) }
+    }
+
     fun setRunning(running: Boolean, status: String) {
         _state.update { it.copy(running = running, statusText = status) }
     }
 
     fun setByeDpiState(running: Boolean, status: String) {
         _state.update { it.copy(byeDpiRunning = running, byeDpiStatus = status) }
+    }
+
+    fun setPwdttState(running: Boolean, status: String) {
+        _state.update { it.copy(pwdttRunning = running, pwdttStatus = status) }
     }
 
     fun setCoreInfo(info: String) {
@@ -351,6 +415,14 @@ proxy-groups:
 # Точный ID любого установленного приложения можно скопировать во вкладке «Прилож.»
 # ----------------
 rules:
+  # === Локальная сеть (LAN / SMB / роутер / NAS) — всегда напрямую ===
+  - DOMAIN-SUFFIX,local,DIRECT
+  - DOMAIN-SUFFIX,lan,DIRECT
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+
   # === Российские банки и маркетплейсы — всегда напрямую (DIRECT) ===
   - PROCESS-NAME,ru.sberbankmobile,DIRECT
   - PROCESS-NAME,com.idamob.tinkoff.android,DIRECT
@@ -444,11 +516,7 @@ rules:
   - DOMAIN-SUFFIX,steamdb.info,Proxy-AmneziaWG
   - DOMAIN-SUFFIX,supercell.com,Proxy-AmneziaWG
 
-  # === Локальные сети и всё остальное — напрямую ===
-  - DOMAIN-SUFFIX,local,DIRECT
-  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  # === Всё остальное — напрямую ===
   - MATCH,DIRECT
 """.trimIndent()
 

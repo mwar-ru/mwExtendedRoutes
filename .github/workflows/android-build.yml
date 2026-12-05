@@ -78,6 +78,12 @@ jobs:
           chmod +x scripts/build-byedpi.sh
           ./scripts/build-byedpi.sh
 
+      - name: Build PWDTT native binary (libpwdtt.so for arm64-v8a & x86_64)
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
+          chmod +x scripts/build-pwdtt.sh
+          ./scripts/build-pwdtt.sh
+
       - name: Setup Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:

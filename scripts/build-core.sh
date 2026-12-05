@@ -13,7 +13,7 @@ go get github.com/metacubex/mihomo@latest
 go mod tidy
 MIHOMO_VER=$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)
 echo "Используется MetaCubeX/mihomo: $MIHOMO_VER (Go: $(go version))"
-LDFLAGS="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=$MIHOMO_VER"
+LDFLAGS="-checklinkname=0 -s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=$MIHOMO_VER"
 
 echo "[1/2] Сборка libmwcore.so для arm64-v8a (with_gvisor,cmfa — Non-Root Android)..."
 mkdir -p "$OUT_DIR/arm64-v8a"

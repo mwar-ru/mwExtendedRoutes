@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -40,9 +41,23 @@ func VersionString() string {
 	return fmt.Sprintf("mihomo %s (gvisor)", constant.Version)
 }
 
+func stopLocked() {
+	oldFd := activeTunFd
+	activeTunFd = 0
+	executor.Shutdown()
+	if oldFd > 0 {
+		_ = syscall.Close(oldFd)
+	}
+	time.Sleep(250 * time.Millisecond)
+}
+
 func Start(tunFd int, homeDir string, configYaml string) error {
 	mu.Lock()
 	defer mu.Unlock()
+
+	if activeTunFd > 0 {
+		stopLocked()
+	}
 
 	constant.SetHomeDir(homeDir)
 
@@ -76,8 +91,7 @@ func Reload(configYaml string) error {
 func Stop() {
 	mu.Lock()
 	defer mu.Unlock()
-	executor.Shutdown()
-	activeTunFd = 0
+	stopLocked()
 }
 
 // injectAndroidTunBlock гарантирует корректный блок tun: с file-descriptor от Android VpnService.
@@ -106,7 +120,7 @@ func injectAndroidTunBlock(yamlText string, tunFd int) string {
 	}
 
 	tunBlock := fmt.Sprintf(
-		"\ntun:\n  enable: true\n  stack: gvisor\n  auto-route: false\n  auto-redirect: false\n  auto-detect-interface: false\n  strict-route: false\n  mtu: 9000\n  file-descriptor: %d\n  dns-hijack:\n    - any:53\n",
+		"\ntun:\n  enable: true\n  stack: gvisor\n  auto-route: false\n  auto-redirect: false\n  auto-detect-interface: false\n  strict-route: false\n  mtu: 9000\n  file-descriptor: %d\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n",
 		tunFd,
 	)
 	return strings.Join(out, "\n") + tunBlock

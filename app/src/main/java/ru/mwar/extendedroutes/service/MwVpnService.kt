@@ -17,6 +17,7 @@ import android.system.OsConstants
 import ru.mwar.extendedroutes.MainActivity
 import ru.mwar.extendedroutes.R
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.jni.CoreBridge
 import java.io.File
 import java.net.InetSocketAddress
@@ -30,6 +31,7 @@ class MwVpnService : VpnService() {
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var connectivityManager: ConnectivityManager
     private val byeDpiManager by lazy { ByeDpiManager(this) }
+    private val pwdttManager by lazy { PwdttManager(this) }
 
     override fun onCreate() {
         super.onCreate()
@@ -47,6 +49,19 @@ class MwVpnService : VpnService() {
                 }
                 return START_NOT_STICKY
             }
+            ACTION_RESTART -> {
+                startInForeground("Остановка перед перезапуском...")
+                executor.execute {
+                    // Выполняем полный двухфазный цикл «Полная остановка → Пауза netd → Чистый запуск»,
+                    // полностью идентичный ручному нажатию «Остановить» и затем «Запустить».
+                    CoreState.appendLog("INFO", "VpnService", "Полный перезапуск: остановка текущих туннелей и закрытие tun0...")
+                    stopEngine("Перезапуск...", silent = false)
+                    runCatching { Thread.sleep(550) }
+                    startInForeground("Запуск mihomo + ByeDPI + PWDTT...")
+                    startEngine()
+                }
+                return START_STICKY
+            }
             ACTION_RELOAD -> {
                 executor.execute { reloadYaml() }
                 return START_STICKY
@@ -55,8 +70,12 @@ class MwVpnService : VpnService() {
                 executor.execute { restartByeDpiOnly() }
                 return START_STICKY
             }
+            ACTION_RESTART_PWDTT -> {
+                executor.execute { restartPwdttOnly() }
+                return START_STICKY
+            }
             else -> {
-                startInForeground("Запуск mihomo + ByeDPI...")
+                startInForeground("Запуск mihomo + ByeDPI + PWDTT...")
                 executor.execute { startEngine() }
                 return START_STICKY
             }
@@ -72,28 +91,24 @@ class MwVpnService : VpnService() {
         }
 
         try {
+            val wasActive = (tunInterface != null) || CoreState.state.value.running
             stopEngine("Перезапуск...", silent = true)
+            if (wasActive) {
+                // Даём Android netd / ConnectivityService и Go-ядру полностью освободить старый tun0, DNS и сокеты
+                runCatching { Thread.sleep(400) }
+            }
 
             val configFile = ensureConfigFile()
-            val yamlText = configFile.readText()
+            val rawYaml = configFile.readText()
+            val uiState = CoreState.state.value
+            val (runtimeYaml, modeLabel) = buildRuntimeYaml(
+                rawYaml = rawYaml,
+                mode = uiState.routingMode,
+                globalGroup = uiState.globalProxyGroup
+            )
 
-            val builder = Builder()
-                .setSession("mwExtendedRoutes")
-                .setMtu(9000)
-                .addAddress("198.18.0.1", 16)
-                .addDnsServer("198.18.0.2")
-                .addRoute("0.0.0.0", 0)
-                .setBlocking(false)
-
-            // Исключаем собственное приложение из tun0 — дочерние процессы (libciadpi.so)
-            // наследуют UID приложения и автоматически ходят напрямую в физическую сеть без петель.
-            runCatching { builder.addDisallowedApplication(packageName) }
-
-            val pfd = builder.establish() ?: error("VpnService.Builder.establish() вернул null")
-            tunInterface = pfd
-
-            val coreTunFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
-
+            // Регистрируем JNI-коллбеки и поднимаем локальный ByeDPI (:10809) ДО создания tun0,
+            // чтобы не возникала «чёрная дыра» трафика и гонка сокетов на старте/перезапуске.
             CoreBridge.setProtectCallback { fd ->
                 val ok = protect(fd)
                 if (ok) CoreState.incProtectedSockets()
@@ -106,17 +121,44 @@ class MwVpnService : VpnService() {
                 CoreState.appendLog(level, "mihomo", msg)
             }
 
-            // Сначала поднимаем локальный ByeDPI (127.0.0.1:10809), чтобы к старту mihomo порт уже слушал
             val byeDpiSettings = ByeDpiPrefs.load(this)
             val byeDpiOk = byeDpiManager.start(byeDpiSettings)
+            val pwdttCount = pwdttManager.startAll(PwdttPrefs.loadProfiles(this))
+
+            val builder = Builder()
+                .setSession("mwExtendedRoutes")
+                .setMtu(9000)
+                .addAddress("198.18.0.1", 16)
+                .addDnsServer("198.18.0.2")
+                .allowBypass()
+                .setBlocking(false)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+
+            // Исключаем локальные/LAN-подсети (192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 169.254.0.0/16, multicast/broadcast)
+            // на уровне маршрутов VpnService — SMB, NAS, роутер и mDNS работают напрямую по Wi-Fi в любом режиме (Rules/Global/Direct)
+            addRoutesExcludingLan(builder)
+
+            // Исключаем собственное приложение из tun0 — дочерние процессы (libciadpi.so)
+            // наследуют UID приложения и автоматически ходят напрямую в физическую сеть без петель.
+            runCatching { builder.addDisallowedApplication(packageName) }
+
+            val pfd = builder.establish() ?: error("VpnService.Builder.establish() вернул null")
+            tunInterface = pfd
+            // Явно привязываем VpnService к актуальной системной сети (Wi-Fi/LTE), исключая залипание старого маршрута
+            runCatching { setUnderlyingNetworks(null) }
+
+            val coreTunFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
 
             CoreState.setCoreInfo(CoreBridge.nativeGetCoreInfo())
-            CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, MTU=9000, 198.18.0.1/16)")
+            CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, LAN bypass ON, режим: $modeLabel)")
 
             // При ошибке парсинга Go сам закрывает coreTunFd (syscall.Close),
             // а здесь мы закрываем tunInterface и полностью завершаем foreground-сервис,
             // чтобы значок VPN (ключик) в статус-баре Android сразу исчезал.
-            val err = CoreBridge.nativeStartCore(coreTunFd, filesDir.absolutePath, yamlText)
+            val err = CoreBridge.nativeStartCore(coreTunFd, filesDir.absolutePath, runtimeYaml)
             if (err.isNotEmpty()) {
                 CoreState.appendLog("ERROR", "mihomo", "Ошибка запуска: $err")
                 stopEngine("Ошибка YAML / ядра")
@@ -124,19 +166,26 @@ class MwVpnService : VpnService() {
                 return
             }
 
-            CoreState.setRunning(true, "Активен · tun0 198.18.0.1/16")
-            CoreState.appendLog("INFO", "VpnService", "Ядро mihomo успешно запущено")
-            val notifText = if (byeDpiOk) {
-                "Активен · mihomo + ByeDPI :10809"
-            } else {
-                "Активен · mihomo + PROCESS-NAME"
-            }
-            updateNotification(notifText)
+            CoreState.setConfigNeedsRestart(false)
+            CoreState.setRunning(true, "Активен · $modeLabel · tun0")
+            CoreState.appendLog("INFO", "VpnService", "Ядро mihomo успешно запущено ($modeLabel)")
+            updateNotification(buildActiveNotificationText(modeLabel, byeDpiOk, pwdttCount > 0))
             requestTileSync()
         } catch (t: Throwable) {
             CoreState.appendLog("ERROR", "VpnService", "Сбой запуска: ${t.message}")
             stopEngine("Ошибка: ${t.message}")
             teardownForeground()
+        }
+    }
+
+    private fun buildActiveNotificationText(modeLabel: String, byeDpiActive: Boolean, pwdttActive: Boolean): String {
+        val extras = mutableListOf<String>()
+        if (pwdttActive) extras.add("PWDTT")
+        if (byeDpiActive) extras.add("ByeDPI :10809")
+        return if (extras.isNotEmpty()) {
+            "Активен ($modeLabel) · ${extras.joinToString(" + ")}"
+        } else {
+            "Активен ($modeLabel) · mihomo"
         }
     }
 
@@ -151,25 +200,45 @@ class MwVpnService : VpnService() {
         }
         val settings = ByeDpiPrefs.load(this)
         val ok = byeDpiManager.start(settings)
-        val notifText = if (ok) {
-            "Активен · mihomo + ByeDPI :10809"
-        } else {
-            "Активен · mihomo + PROCESS-NAME"
+        val uiState = CoreState.state.value
+        updateNotification(buildActiveNotificationText(uiState.routingMode.label, ok, uiState.pwdttRunning))
+    }
+
+    private fun restartPwdttOnly() {
+        val profiles = PwdttPrefs.loadProfiles(this)
+        if (!CoreState.state.value.running) {
+            val status = when {
+                profiles.isEmpty() -> "Не настроен"
+                profiles.none { it.enabled } -> "Отключён"
+                else -> "Ожидает запуска VPN (${profiles.count { it.enabled }})"
+            }
+            CoreState.setPwdttState(false, status)
+            return
         }
-        updateNotification(notifText)
+        val started = pwdttManager.startAll(profiles)
+        val uiState = CoreState.state.value
+        updateNotification(buildActiveNotificationText(uiState.routingMode.label, uiState.byeDpiRunning, started > 0))
     }
 
     private fun reloadYaml() {
         val configFile = ensureConfigFile()
-        val err = CoreBridge.nativeReloadYaml(configFile.readText())
+        val uiState = CoreState.state.value
+        val (runtimeYaml, _) = buildRuntimeYaml(
+            rawYaml = configFile.readText(),
+            mode = uiState.routingMode,
+            globalGroup = uiState.globalProxyGroup
+        )
+        val err = CoreBridge.nativeReloadYaml(runtimeYaml)
         if (err.isNotEmpty()) {
             CoreState.appendLog("ERROR", "mihomo", "ReloadYaml ошибка: $err")
         } else {
-            CoreState.appendLog("INFO", "mihomo", "Конфигурация config.yaml применена без перезапуска tun0")
+            CoreState.setConfigNeedsRestart(false)
+            CoreState.appendLog("INFO", "mihomo", "Конфигурация config.yaml применена")
         }
     }
 
     private fun stopEngine(finalStatus: String = "Остановлен", silent: Boolean = false) {
+        pwdttManager.stopAll(silent = silent)
         byeDpiManager.stop(silent = silent)
         if (CoreBridge.isNativeLoaded()) {
             runCatching { CoreBridge.nativeStopCore() }
@@ -178,11 +247,159 @@ class MwVpnService : VpnService() {
         tunInterface = null
         uidPackageCache.clear()
         CoreState.setCachedPackages(0)
+        if (!silent) {
+            CoreState.setConfigNeedsRestart(false)
+        }
         CoreState.setRunning(false, finalStatus)
         if (!silent) {
             CoreState.appendLog("INFO", "VpnService", "Служба VPN остановлена, tun0 закрыт")
         }
         requestTileSync()
+    }
+
+    private fun ipv4ToLong(a: Int, b: Int, c: Int, d: Int): Long =
+        ((a.toLong() shl 24) or (b.toLong() shl 16) or (c.toLong() shl 8) or d.toLong()) and 0xFFFFFFFFL
+
+    private fun cidrToRange(a: Int, b: Int, c: Int, d: Int, prefix: Int): LongRange {
+        val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+        val start = ipv4ToLong(a, b, c, d) and mask
+        val end = start or (mask.inv() and 0xFFFFFFFFL)
+        return start..end
+    }
+
+    /**
+     * Добавляет в VpnService.Builder маршруты на весь публичный IPv4 + 198.18.0.0/16 (fake-ip),
+     * полностью исключая локальные/LAN/multicast/broadcast сети (работает одинаково на Android 8–16).
+     */
+    private fun addRoutesExcludingLan(builder: Builder) {
+        val excluded = listOf(
+            cidrToRange(0, 0, 0, 0, 8),        // This network
+            cidrToRange(10, 0, 0, 0, 8),       // LAN RFC1918 (10.x.x.x)
+            cidrToRange(127, 0, 0, 0, 8),      // Loopback
+            cidrToRange(169, 254, 0, 0, 16),   // Link-local / APIPA
+            cidrToRange(172, 16, 0, 0, 12),    // LAN RFC1918 (172.16-31.x.x)
+            cidrToRange(192, 168, 0, 0, 16),   // LAN RFC1918 (192.168.x.x — Wi-Fi, SMB, NAS, роутер)
+            cidrToRange(224, 0, 0, 0, 3)       // Multicast (224/4) + Reserved/Broadcast (240/4)
+        )
+        var intervals = listOf(0L..0xFFFFFFFFL)
+        for (ex in excluded) {
+            val next = ArrayList<LongRange>(intervals.size + 1)
+            for (cur in intervals) {
+                if (ex.last < cur.first || ex.first > cur.last) {
+                    next.add(cur)
+                } else {
+                    if (cur.first < ex.first) next.add(cur.first..(ex.first - 1L))
+                    if (cur.last > ex.last) next.add((ex.last + 1L)..cur.last)
+                }
+            }
+            intervals = next
+        }
+        for (range in intervals) {
+            var cur = range.first
+            while (cur <= range.last) {
+                var prefix = 0
+                while (prefix < 32) {
+                    val size = 1L shl (32 - prefix)
+                    if ((cur and (size - 1L)) == 0L && cur + size - 1L <= range.last) {
+                        break
+                    }
+                    prefix++
+                }
+                val ip = "${(cur ushr 24) and 255}.${(cur ushr 16) and 255}.${(cur ushr 8) and 255}.${cur and 255}"
+                builder.addRoute(ip, prefix)
+                cur += (1L shl (32 - prefix))
+            }
+        }
+    }
+
+    private fun extractActiveProxyGroupNames(yamlText: String): List<String> {
+        val result = LinkedHashSet<String>()
+        val nameRegex = Regex("^\\s*-\\s+(?:\\{\\s*)?name\\s*:\\s*(.+)$")
+        var inProxyGroups = false
+        for (rawLine in yamlText.replace("\r\n", "\n").lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val isTopLevel = rawLine.isNotEmpty() && rawLine[0] != ' ' && rawLine[0] != '\t' && rawLine[0] != '-'
+            if (isTopLevel) {
+                inProxyGroups = trimmed.startsWith("proxy-groups:")
+                continue
+            }
+            if (!inProxyGroups) continue
+            val match = nameRegex.matchEntire(rawLine) ?: continue
+            var rawName = match.groupValues[1].trim()
+            rawName = when {
+                rawName.startsWith("\"") -> {
+                    val endQuote = rawName.indexOf('"', 1)
+                    if (endQuote > 1) rawName.substring(1, endQuote) else rawName.trim('"')
+                }
+                rawName.startsWith("'") -> {
+                    val endQuote = rawName.indexOf('\'', 1)
+                    if (endQuote > 1) rawName.substring(1, endQuote) else rawName.trim('\'')
+                }
+                else -> rawName.substringBefore(" #").substringBefore(",").substringBefore("}").trim()
+            }
+            if (rawName.isNotEmpty()) result.add(rawName)
+        }
+        return result.toList()
+    }
+
+    private fun replaceOrPrependTopLevelMode(yamlText: String, modeKey: String): String {
+        val lines = yamlText.replace("\r\n", "\n").split("\n").toMutableList()
+        var replaced = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.startsWith("mode:")) {
+                lines[i] = "mode: $modeKey"
+                replaced = true
+                break
+            }
+        }
+        if (!replaced) {
+            lines.add(0, "mode: $modeKey")
+        }
+        return lines.joinToString("\n")
+    }
+
+    private fun replaceTopLevelRulesSection(yamlText: String, singleRule: String): String {
+        val lines = yamlText.replace("\r\n", "\n").split("\n")
+        val out = ArrayList<String>(lines.size + 4)
+        var skippingRules = false
+        for (line in lines) {
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                if (trimmed.startsWith("rules:")) {
+                    skippingRules = true
+                    continue
+                }
+                skippingRules = false
+            }
+            if (!skippingRules) {
+                out.add(line)
+            }
+        }
+        return out.joinToString("\n") + "\nrules:\n  - $singleRule\n"
+    }
+
+    /**
+     * Собирает рабочий YAML в памяти под выбранный режим (Rules / Global / Direct),
+     * не изменяя пользовательский config.yaml на диске.
+     */
+    private fun buildRuntimeYaml(rawYaml: String, mode: RoutingMode, globalGroup: String): Pair<String, String> {
+        return when (mode) {
+            RoutingMode.RULE -> replaceOrPrependTopLevelMode(rawYaml, "rule") to "Rules"
+            RoutingMode.DIRECT -> replaceOrPrependTopLevelMode(rawYaml, "direct") to "Direct"
+            RoutingMode.GLOBAL -> {
+                val activeGroups = extractActiveProxyGroupNames(rawYaml)
+                val chosen = globalGroup.takeIf { it.isNotBlank() && it in activeGroups }
+                    ?: activeGroups.firstOrNull()
+                    ?: "DIRECT"
+                val baseRuleYaml = replaceOrPrependTopLevelMode(rawYaml, "rule")
+                val globalYaml = replaceTopLevelRulesSection(baseRuleYaml, "MATCH,$chosen")
+                globalYaml to "Global: $chosen"
+            }
+        }
     }
 
     private fun teardownForeground() {
@@ -303,8 +520,10 @@ class MwVpnService : VpnService() {
     companion object {
         const val ACTION_START = "ru.mwar.extendedroutes.START"
         const val ACTION_STOP = "ru.mwar.extendedroutes.STOP"
+        const val ACTION_RESTART = "ru.mwar.extendedroutes.RESTART"
         const val ACTION_RELOAD = "ru.mwar.extendedroutes.RELOAD"
         const val ACTION_RESTART_BYEDPI = "ru.mwar.extendedroutes.RESTART_BYEDPI"
+        const val ACTION_RESTART_PWDTT = "ru.mwar.extendedroutes.RESTART_PWDTT"
         const val CONFIG_FILE_NAME = "config.yaml"
         private const val CHANNEL_ID = "mw_vpn_channel"
         private const val NOTIFICATION_ID = 1001

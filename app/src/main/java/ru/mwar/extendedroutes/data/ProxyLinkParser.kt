@@ -1979,8 +1979,14 @@ object ProxyLinkParser {
         val firstTrimmed = lines.first().trim()
         if (lines.size == 1 && (firstTrimmed.startsWith("- {") || firstTrimmed.startsWith("-{"))) {
             var inline = firstTrimmed
-            inline = Regex("""(\bname\s*:\s*)(?:"[^"]*"|'[^']*'|[^,}]+)""")
-                .replaceFirst(inline) { m -> "${m.groupValues[1]}${yamlQuote(newName)}" }
+            val inlineNameRegex = Regex("""(\bname\s*:\s*)(?:"[^"]*"|'[^']*'|[^,}]+)""")
+            val inlineMatch = inlineNameRegex.find(inline)
+            if (inlineMatch != null) {
+                inline = inline.replaceRange(
+                    inlineMatch.range,
+                    "${inlineMatch.groupValues[1]}${yamlQuote(newName)}"
+                )
+            }
             inline = Regex(""",\s*dialer-proxy\s*:\s*(?:"[^"]*"|'[^']*'|[^,}]+)""", RegexOption.IGNORE_CASE)
                 .replace(inline, "")
             val closeBrace = inline.lastIndexOf('}')
@@ -1998,8 +2004,9 @@ object ProxyLinkParser {
         val dialerKeyRegex = Regex("""^\s*dialer-proxy\s*:""", RegexOption.IGNORE_CASE)
         for ((idx, rawLine) in lines.withIndex()) {
             if (dialerKeyRegex.containsMatchIn(rawLine)) continue
-            if (!nameReplaced && nameKeyRegex.containsMatchIn(rawLine)) {
-                out.add(nameKeyRegex.replaceFirst(rawLine) { m -> "${m.groupValues[1]}${yamlQuote(newName)}" })
+            val nameMatch = if (!nameReplaced) nameKeyRegex.find(rawLine) else null
+            if (nameMatch != null) {
+                out.add("${nameMatch.groupValues[1]}${yamlQuote(newName)}")
                 nameReplaced = true
             } else {
                 if (idx > 0 && rawLine.trim().isNotEmpty() && !rawLine.trimStart().startsWith("#") && !rawLine.trimStart().startsWith("-")) {

@@ -4450,7 +4450,7 @@ private fun DashboardTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Описание релиза ${updateInfo?.latestVersion?.takeIf { it.isNotBlank() } ?: ""}".trim(),
+                            text = "Описание релиза ${updateInfo?.latestTag?.takeIf { it.isNotBlank() } ?: ""}".trim(),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary
@@ -6637,7 +6637,7 @@ private fun DashboardTab(
 
     if (showFullReleaseNotesModal) {
         val fullNotes = updateInfo?.releaseNotes?.trim().orEmpty()
-        val versionLabel = updateInfo?.latestVersion?.takeIf { it.isNotBlank() } ?: ""
+        val versionLabel = updateInfo?.latestTag?.takeIf { it.isNotBlank() } ?: ""
         if (fullNotes.isNotEmpty()) {
             CompactModalDialog(
                 title = if (versionLabel.isNotEmpty()) "Что нового ($versionLabel)" else "Описание релиза",

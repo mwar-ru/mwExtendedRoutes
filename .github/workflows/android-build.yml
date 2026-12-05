@@ -102,8 +102,13 @@ jobs:
           fi
           gradle assembleRelease --no-daemon --stacktrace
 
-      - name: Verify APK output
-        run: ls -lh app/build/outputs/apk/release/
+      - name: Verify APK output & prepare predictable latest asset
+        run: |
+          RELEASE_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*-release.apk' | head -n 1)
+          if [[ -n "$RELEASE_APK" && -f "$RELEASE_APK" ]]; then
+            cp "$RELEASE_APK" app/build/outputs/apk/release/mwExtendedRoutes-latest.apk
+          fi
+          ls -lh app/build/outputs/apk/release/
 
       - name: Upload Release APK artifact (7 days)
         uses: actions/upload-artifact@v6

@@ -1,8 +1,65 @@
 package ru.mwar.extendedroutes.data
 
+import android.content.Context
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
+
+data class RuleRedirectBackup(
+    val disabledGroup: String,
+    val redirectedTo: String,
+    val rulePrefixes: List<String>
+)
+
+object ProxyGroupRuleBackupPrefs {
+    private const val PREFS_NAME = "mw_group_rule_backups"
+
+    fun saveBackup(context: Context, backup: RuleRedirectBackup) {
+        if (backup.disabledGroup.isBlank() || backup.rulePrefixes.isEmpty()) return
+        val obj = JSONObject().apply {
+            put("disabledGroup", backup.disabledGroup)
+            put("redirectedTo", backup.redirectedTo)
+            val arr = JSONArray()
+            backup.rulePrefixes.distinct().forEach { arr.put(it) }
+            put("rulePrefixes", arr)
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString("grp_" + backup.disabledGroup, obj.toString())
+            .apply()
+    }
+
+    fun loadBackup(context: Context, groupName: String): RuleRedirectBackup? {
+        if (groupName.isBlank()) return null
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("grp_" + groupName, null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("rulePrefixes") ?: JSONArray()
+            val prefixes = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val p = arr.optString(i, "").trim()
+                if (p.isNotEmpty()) prefixes.add(p)
+            }
+            val redirectedTo = obj.optString("redirectedTo", "").trim()
+            if (redirectedTo.isEmpty() || prefixes.isEmpty()) null
+            else RuleRedirectBackup(
+                disabledGroup = obj.optString("disabledGroup", groupName),
+                redirectedTo = redirectedTo,
+                rulePrefixes = prefixes
+            )
+        }.getOrNull()
+    }
+
+    fun clearBackup(context: Context, groupName: String) {
+        if (groupName.isBlank()) return
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove("grp_" + groupName)
+            .apply()
+    }
+}
 
 data class ParsedProxyLink(
     val protocolLabel: String,
@@ -1474,6 +1531,172 @@ object ProxyLinkParser {
         updated.add("")
         updated.addAll(lines.subList(insertAt, lines.size))
         return updated.joinToString("\n")
+    }
+
+    private data class ParsedRuleLine(
+        val prefixKey: String,
+        val target: String,
+        val leading: String,
+        val quoteChar: String,
+        val beforeTarget: String,
+        val afterTarget: String,
+        val inlineComment: String
+    )
+
+    private fun parseActiveRuleLine(line: String): ParsedRuleLine? {
+        val trimmedStart = line.trimStart()
+        if (trimmedStart.isEmpty() || trimmedStart.startsWith("#") || !trimmedStart.startsWith("-")) return null
+        val dashIdx = line.indexOf('-')
+        if (dashIdx < 0) return null
+        val afterDash = line.substring(dashIdx + 1)
+        val wsLen = afterDash.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) afterDash.length else it }
+        val leading = line.substring(0, dashIdx + 1 + wsLen)
+        val rest = afterDash.substring(wsLen)
+        if (rest.isEmpty()) return null
+
+        // Отделяем inline-комментарий (вне кавычек)
+        var inSingle = false
+        var inDouble = false
+        var commentIdx = -1
+        for (i in rest.indices) {
+            val ch = rest[i]
+            if (ch == '\'' && !inDouble) inSingle = !inSingle
+            else if (ch == '\"' && !inSingle) inDouble = !inDouble
+            else if (ch == '#' && !inSingle && !inDouble && (i == 0 || rest[i - 1].isWhitespace())) {
+                commentIdx = i
+                break
+            }
+        }
+        val bodyRaw = (if (commentIdx >= 0) rest.substring(0, commentIdx) else rest).trimEnd()
+        val inlineComment = if (commentIdx >= 0) rest.substring(commentIdx - (rest.substring(0, commentIdx).length - bodyRaw.length)) else ""
+        if (bodyRaw.isEmpty()) return null
+
+        val quoteChar = when {
+            bodyRaw.length >= 2 && bodyRaw.startsWith("\"") && bodyRaw.endsWith("\"") -> "\""
+            bodyRaw.length >= 2 && bodyRaw.startsWith("'") && bodyRaw.endsWith("'") -> "'"
+            else -> ""
+        }
+        val inner = if (quoteChar.isNotEmpty()) bodyRaw.substring(1, bodyRaw.length - 1) else bodyRaw
+        val parts = inner.split(',')
+        if (parts.size < 2) return null
+
+        val ruleType = parts[0].trim().uppercase()
+        val targetIdx = if (ruleType == "MATCH") {
+            1
+        } else {
+            // Игнорируем модификаторы вроде no-resolve / src в хвосте
+            var idx = parts.lastIndex
+            while (idx > 1 && (parts[idx].trim().equals("no-resolve", ignoreCase = true) || parts[idx].trim().equals("src", ignoreCase = true))) {
+                idx--
+            }
+            idx
+        }
+        if (targetIdx < 1 || targetIdx > parts.lastIndex) return null
+
+        val target = parts[targetIdx].trim()
+        if (target.isEmpty()) return null
+        val beforeParts = parts.subList(0, targetIdx)
+        val afterParts = if (targetIdx + 1 <= parts.lastIndex) parts.subList(targetIdx + 1, parts.size) else emptyList()
+        val prefixKey = beforeParts.joinToString(",") { it.trim() }
+        val beforeTarget = beforeParts.joinToString(",")
+        val afterTarget = if (afterParts.isNotEmpty()) "," + afterParts.joinToString(",") else ""
+
+        return ParsedRuleLine(
+            prefixKey = prefixKey,
+            target = target,
+            leading = leading,
+            quoteChar = quoteChar,
+            beforeTarget = beforeTarget,
+            afterTarget = afterTarget,
+            inlineComment = inlineComment
+        )
+    }
+
+    private fun findRulesSectionRange(lines: List<String>): IntRange? {
+        val startHeader = lines.indexOfFirst {
+            val t = it.trim()
+            !t.startsWith("#") && it.firstOrNull()?.isWhitespace() != true && t.startsWith("rules:")
+        }
+        if (startHeader < 0) return null
+        var end = lines.size
+        for (i in (startHeader + 1) until lines.size) {
+            val raw = lines[i]
+            val t = raw.trim()
+            if (t.isNotEmpty() && !t.startsWith("#") && !raw.first().isWhitespace() && t.endsWith(":")) {
+                end = i
+                break
+            }
+        }
+        return (startHeader + 1) until end
+    }
+
+    fun countActiveRulesTargetingGroup(rulesYaml: String, groupName: String): Int {
+        if (groupName.isBlank()) return 0
+        val lines = rulesYaml.replace("\r\n", "\n").split('\n')
+        val range = findRulesSectionRange(lines) ?: return 0
+        var count = 0
+        for (i in range) {
+            val parsed = parseActiveRuleLine(lines[i]) ?: continue
+            if (parsed.target == groupName) count++
+        }
+        return count
+    }
+
+    fun redirectActiveRulesForGroup(
+        rulesYaml: String,
+        fromGroup: String,
+        toTarget: String
+    ): Pair<String, List<String>> {
+        if (fromGroup.isBlank() || toTarget.isBlank() || fromGroup == toTarget) {
+            return rulesYaml to emptyList()
+        }
+        val lines = rulesYaml.replace("\r\n", "\n").split('\n').toMutableList()
+        val range = findRulesSectionRange(lines) ?: return rulesYaml to emptyList()
+        val redirectedPrefixes = ArrayList<String>()
+        for (i in range) {
+            val parsed = parseActiveRuleLine(lines[i]) ?: continue
+            if (parsed.target == fromGroup) {
+                redirectedPrefixes.add(parsed.prefixKey)
+                val newInner = "${parsed.beforeTarget},$toTarget${parsed.afterTarget}"
+                lines[i] = "${parsed.leading}${parsed.quoteChar}$newInner${parsed.quoteChar}${parsed.inlineComment}"
+            }
+        }
+        return lines.joinToString("\n") to redirectedPrefixes
+    }
+
+    fun countRestorableRules(rulesYaml: String, backup: RuleRedirectBackup): Int {
+        if (backup.rulePrefixes.isEmpty()) return 0
+        val prefixSet = backup.rulePrefixes.toHashSet()
+        val lines = rulesYaml.replace("\r\n", "\n").split('\n')
+        val range = findRulesSectionRange(lines) ?: return 0
+        var count = 0
+        for (i in range) {
+            val parsed = parseActiveRuleLine(lines[i]) ?: continue
+            if (parsed.target == backup.redirectedTo && prefixSet.contains(parsed.prefixKey)) {
+                count++
+            }
+        }
+        return count
+    }
+
+    fun restoreRedirectedRulesForGroup(
+        rulesYaml: String,
+        backup: RuleRedirectBackup
+    ): Pair<String, Int> {
+        if (backup.rulePrefixes.isEmpty()) return rulesYaml to 0
+        val prefixSet = backup.rulePrefixes.toHashSet()
+        val lines = rulesYaml.replace("\r\n", "\n").split('\n').toMutableList()
+        val range = findRulesSectionRange(lines) ?: return rulesYaml to 0
+        var restored = 0
+        for (i in range) {
+            val parsed = parseActiveRuleLine(lines[i]) ?: continue
+            if (parsed.target == backup.redirectedTo && prefixSet.contains(parsed.prefixKey)) {
+                val newInner = "${parsed.beforeTarget},${backup.disabledGroup}${parsed.afterTarget}"
+                lines[i] = "${parsed.leading}${parsed.quoteChar}$newInner${parsed.quoteChar}${parsed.inlineComment}"
+                restored++
+            }
+        }
+        return lines.joinToString("\n") to restored
     }
 
     /**

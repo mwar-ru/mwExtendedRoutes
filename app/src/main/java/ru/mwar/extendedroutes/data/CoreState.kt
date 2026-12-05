@@ -27,6 +27,17 @@ enum class RoutingMode(val key: String, val label: String) {
     }
 }
 
+enum class AppThemeMode(val key: String, val label: String) {
+    SYSTEM("system", "Системная"),
+    LIGHT("light", "Светлая"),
+    DARK("dark", "Тёмная");
+
+    companion object {
+        fun fromKey(key: String?): AppThemeMode =
+            entries.firstOrNull { it.key == key } ?: SYSTEM
+    }
+}
+
 data class CoreUiState(
     val running: Boolean = false,
     val statusText: String = "Остановлен",
@@ -42,6 +53,9 @@ data class CoreUiState(
     val routingMode: RoutingMode = RoutingMode.RULE,
     val globalProxyGroup: String = "",
     val globalSelectedAppsOnly: Boolean = false,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val useDynamicColors: Boolean = true,
+    val autoCheckUpdates: Boolean = true,
     val maxLogs: Int = 300,
     val logs: List<CoreLogItem> = emptyList()
 )
@@ -54,6 +68,9 @@ object CoreState {
     private const val KEY_GLOBAL_PROXY_GROUP = "global_proxy_group"
     private const val KEY_GLOBAL_SELECTED_APPS_ONLY = "global_selected_apps_only"
     private const val KEY_AUTO_START_ON_OPEN = "auto_start_on_open"
+    private const val KEY_THEME_MODE = "app_theme_mode"
+    private const val KEY_USE_DYNAMIC_COLORS = "use_dynamic_colors"
+    private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
 
@@ -69,6 +86,9 @@ object CoreState {
         val savedGlobalGroup = prefs.getString(KEY_GLOBAL_PROXY_GROUP, "").orEmpty()
         val savedGlobalSelectedApps = prefs.getBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, false)
         val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_ON_OPEN, false)
+        val savedThemeMode = AppThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.key))
+        val savedDynamicColors = prefs.getBoolean(KEY_USE_DYNAMIC_COLORS, true)
+        val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
         _state.update {
             it.copy(
                 maxLogs = savedLogs,
@@ -76,7 +96,10 @@ object CoreState {
                 routingMode = savedMode,
                 globalProxyGroup = savedGlobalGroup,
                 globalSelectedAppsOnly = savedGlobalSelectedApps,
-                autoStartOnOpen = savedAutoStart
+                autoStartOnOpen = savedAutoStart,
+                themeMode = savedThemeMode,
+                useDynamicColors = savedDynamicColors,
+                autoCheckUpdates = savedAutoCheckUpdates
             )
         }
     }
@@ -139,6 +162,30 @@ object CoreState {
             .putBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, enabled)
             .apply()
         _state.update { it.copy(globalSelectedAppsOnly = enabled) }
+    }
+
+    fun setThemeMode(context: Context, mode: AppThemeMode) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_THEME_MODE, mode.key)
+            .apply()
+        _state.update { it.copy(themeMode = mode) }
+    }
+
+    fun setUseDynamicColors(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_USE_DYNAMIC_COLORS, enabled)
+            .apply()
+        _state.update { it.copy(useDynamicColors = enabled) }
+    }
+
+    fun setAutoCheckUpdates(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_CHECK_UPDATES, enabled)
+            .apply()
+        _state.update { it.copy(autoCheckUpdates = enabled) }
     }
 
     fun setRunning(running: Boolean, status: String) {

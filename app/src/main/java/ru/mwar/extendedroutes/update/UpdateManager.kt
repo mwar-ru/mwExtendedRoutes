@@ -19,215 +19,313 @@ data class ReleaseUpdateInfo(
     val latestTag: String,
     val isNewer: Boolean,
     val directApkUrl: String,
+    val fallbackApkUrl: String = "",
     val releasePageUrl: String,
     val assetName: String,
     val assetSizeBytes: Long,
-    val releaseNotes: String
+    val releaseNotes: String,
+    val rateLimitNotice: String = ""
 )
 
 object UpdateManager {
+    private const val PREFS_NAME = "mw_updater_prefs"
+    private const val KEY_LAST_CHECK_MS = "last_check_ms"
+    private const val KEY_RATE_LIMIT_UNTIL_MS = "rate_limit_until_ms"
+    private const val KEY_CACHED_ETAG = "cached_etag"
+    private const val KEY_CACHED_TAG = "cached_tag"
+    private const val KEY_CACHED_APK_URL = "cached_apk_url"
+    private const val KEY_CACHED_FALLBACK_URL = "cached_fallback_url"
+    private const val KEY_CACHED_PAGE_URL = "cached_page_url"
+    private const val KEY_CACHED_ASSET_NAME = "cached_asset_name"
+    private const val KEY_CACHED_ASSET_SIZE = "cached_asset_size"
+    private const val KEY_CACHED_NOTES = "cached_notes"
+
+    private const val AUTO_CHECK_TTL_MS = 6L * 60L * 60L * 1000L // 6 часов
+    private const val PREDICTABLE_APK_NAME = "mwExtendedRoutes-latest.apk"
+
     val latestReleaseFallbackUrl: String =
         "https://github.com/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest"
 
     private val latestReleaseApiUrl: String =
         "https://api.github.com/repos/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest"
 
-    @Volatile
-    private var cachedEtag: String? = null
+    private val predictableLatestDownloadUrl: String =
+        "https://github.com/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest/download/$PREDICTABLE_APK_NAME"
 
-    @Volatile
-    private var cachedInfo: ReleaseUpdateInfo? = null
+    private val userAgent: String = "mwExtendedRoutes/${BuildConfig.VERSION_NAME} (Android)"
 
-    suspend fun checkLatestRelease(): Result<ReleaseUpdateInfo> = withContext(Dispatchers.IO) {
+    fun loadCachedRelease(context: Context): ReleaseUpdateInfo? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val tag = prefs.getString(KEY_CACHED_TAG, "").orEmpty()
+        if (tag.isBlank()) return null
+        val apkUrl = prefs.getString(KEY_CACHED_APK_URL, "").orEmpty().ifBlank { predictableLatestDownloadUrl }
+        val fallbackUrl = prefs.getString(KEY_CACHED_FALLBACK_URL, "").orEmpty()
+        val pageUrl = prefs.getString(KEY_CACHED_PAGE_URL, latestReleaseFallbackUrl).orEmpty()
+        val assetName = prefs.getString(KEY_CACHED_ASSET_NAME, PREDICTABLE_APK_NAME).orEmpty()
+        val assetSize = prefs.getLong(KEY_CACHED_ASSET_SIZE, 0L)
+        val notes = prefs.getString(KEY_CACHED_NOTES, "").orEmpty()
+        return ReleaseUpdateInfo(
+            latestTag = tag,
+            isNewer = isRemoteVersionNewer(tag, BuildConfig.VERSION_NAME),
+            directApkUrl = apkUrl,
+            fallbackApkUrl = fallbackUrl,
+            releasePageUrl = pageUrl,
+            assetName = assetName,
+            assetSizeBytes = assetSize,
+            releaseNotes = notes
+        )
+    }
+
+    private fun saveCachedRelease(context: Context, info: ReleaseUpdateInfo, etag: String? = null) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val edit = prefs.edit()
+            .putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis())
+            .putString(KEY_CACHED_TAG, info.latestTag)
+            .putString(KEY_CACHED_APK_URL, info.directApkUrl)
+            .putString(KEY_CACHED_FALLBACK_URL, info.fallbackApkUrl)
+            .putString(KEY_CACHED_PAGE_URL, info.releasePageUrl)
+            .putString(KEY_CACHED_ASSET_NAME, info.assetName)
+            .putLong(KEY_CACHED_ASSET_SIZE, info.assetSizeBytes)
+            .putString(KEY_CACHED_NOTES, info.releaseNotes)
+        if (!etag.isNullOrBlank()) {
+            edit.putString(KEY_CACHED_ETAG, etag)
+        }
+        edit.apply()
+    }
+
+    /**
+     * Основная проверка обновлений БЕЗ расхода квоты GitHub REST API:
+     * 1) При фоновой автопроверке (force = false) уважает 6-часовой TTL и rateLimitUntilMs.
+     * 2) Сначала делает HEAD/GET (без авторедиректа) на github.com/.../releases/latest
+     *    и извлекает тег v* из Location + предсказуемый URL releases/latest/download/mwExtendedRoutes-latest.apk.
+     * 3) Для release notes опционально запрашивает api.github.com с User-Agent, Accept и кэшированным ETag (If-None-Match).
+     *    При 403/429 учитывает Retry-After / X-RateLimit-Reset и возвращает уже найденный релиз с понятной пометкой.
+     */
+    suspend fun checkLatestRelease(
+        context: Context,
+        force: Boolean = true
+    ): Result<ReleaseUpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            val conn = (URL(latestReleaseApiUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-                setRequestProperty("User-Agent", "mwExtendedRoutes/${BuildConfig.VERSION_NAME} (Android)")
-                cachedEtag?.let { setRequestProperty("If-None-Match", it) }
-            }
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            val lastCheckMs = prefs.getLong(KEY_LAST_CHECK_MS, 0L)
+            val rateLimitUntilMs = prefs.getLong(KEY_RATE_LIMIT_UNTIL_MS, 0L)
+            val cached = loadCachedRelease(context)
 
-            val apiCode: Int
-            var apiResult: ReleaseUpdateInfo? = null
-            try {
-                apiCode = conn.responseCode
-                if (apiCode == 304 && cachedInfo != null) {
-                    val cached = cachedInfo!!
-                    CoreState.appendLog(
-                        "INFO",
-                        "Updater",
-                        "GitHub API 304 (кэш): ${cached.latestTag} (текущий v${BuildConfig.VERSION_NAME})"
-                    )
+            if (!force) {
+                if (now - lastCheckMs < AUTO_CHECK_TTL_MS && cached != null) {
                     return@runCatching cached
                 }
-                if (apiCode == 200) {
-                    val etag = conn.getHeaderField("ETag")
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val json = JSONObject(body)
-                    val tag = json.optString("tag_name", "")
-                    val htmlUrl = json.optString("html_url", latestReleaseFallbackUrl)
-                    val notes = json.optString("body", "")
-                    val assets = json.optJSONArray("assets")
-
-                    var apkUrl = ""
-                    var apkName = "mwExtendedRoutes-${tag.ifEmpty { "latest" }}-release.apk"
-                    var apkSize = 0L
-
-                    if (assets != null) {
-                        for (i in 0 until assets.length()) {
-                            val item = assets.getJSONObject(i)
-                            val name = item.optString("name", "")
-                            if (name.endsWith(".apk", ignoreCase = true)) {
-                                apkUrl = item.optString("browser_download_url", "")
-                                apkName = name
-                                apkSize = item.optLong("size", 0L)
-                                break
-                            }
-                        }
-                    }
-
-                    val finalApkUrl = apkUrl.ifBlank { htmlUrl }
-                    val newer = isRemoteVersionNewer(tag, BuildConfig.VERSION_NAME)
-
-                    CoreState.appendLog(
-                        "INFO",
-                        "Updater",
-                        "Последний релиз GitHub: $tag (текущий v${BuildConfig.VERSION_NAME}) · APK: $finalApkUrl"
-                    )
-
-                    val info = ReleaseUpdateInfo(
-                        latestTag = tag.ifBlank { "unknown" },
-                        isNewer = newer,
-                        directApkUrl = finalApkUrl,
-                        releasePageUrl = htmlUrl,
-                        assetName = apkName,
-                        assetSizeBytes = apkSize,
-                        releaseNotes = notes
-                    )
-                    if (!etag.isNullOrBlank()) {
-                        cachedEtag = etag
-                        cachedInfo = info
-                    }
-                    apiResult = info
+                if (now < rateLimitUntilMs) {
+                    if (cached != null) return@runCatching cached
+                    error("Фоновая проверка отложена до сброса лимита GitHub")
                 }
-            } finally {
-                conn.disconnect()
             }
 
-            if (apiResult != null) {
-                return@runCatching apiResult
-            }
+            // Шаг 1: Первичная проверка без траты квоты REST API через редирект /releases/latest
+            val webInfo = resolveViaLatestRedirect()
+            var finalInfo = webInfo
 
-            // Резервный канал без лимита GitHub REST API (спасает при HTTP 403/429 на общих VPN/CGNAT IP)
-            if (apiCode == 403 || apiCode == 429) {
-                CoreState.appendLog(
-                    "WARN",
-                    "Updater",
-                    "GitHub API вернул HTTP $apiCode (лимит IP) — переключение на резервную проверку через github.com/releases/latest"
+            // Если тег совпадает с кэшем и уже есть releaseNotes — не беспокоим REST API вообще
+            if (cached != null && cached.latestTag == webInfo.latestTag && cached.releaseNotes.isNotBlank()) {
+                finalInfo = webInfo.copy(
+                    releaseNotes = cached.releaseNotes,
+                    assetSizeBytes = cached.assetSizeBytes.takeIf { it > 0L } ?: webInfo.assetSizeBytes
                 )
-                return@runCatching checkLatestReleaseViaWebFallback()
+                saveCachedRelease(context, finalInfo)
+                CoreState.appendLog(
+                    "INFO",
+                    "Updater",
+                    "Проверка релиза (releases/latest + кэш): ${finalInfo.latestTag} (текущий v${BuildConfig.VERSION_NAME})"
+                )
+                return@runCatching finalInfo
             }
 
-            error("GitHub API вернул HTTP $apiCode (если репо приватный — используйте прямую ссылку в браузере)")
+            // Шаг 2: Опциональное обогащение release notes через GitHub API с ETag / If-None-Match
+            if (now >= rateLimitUntilMs) {
+                val savedEtag = prefs.getString(KEY_CACHED_ETAG, null)
+                val enriched = tryFetchReleaseNotesFromApi(prefs, webInfo, savedEtag, cached)
+                if (enriched != null) {
+                    finalInfo = enriched.first
+                    saveCachedRelease(context, finalInfo, enriched.second)
+                } else {
+                    saveCachedRelease(context, finalInfo)
+                }
+            } else {
+                val minsLeft = ((rateLimitUntilMs - now) / 60_000L).coerceAtLeast(1L)
+                finalInfo = finalInfo.copy(
+                    rateLimitNotice = "Описание изменений временно недоступно (лимит GitHub API ещё ~$minsLeft мин), но APK можно скачать напрямую."
+                )
+                saveCachedRelease(context, finalInfo)
+            }
+
+            CoreState.appendLog(
+                "INFO",
+                "Updater",
+                "Последний релиз GitHub: ${finalInfo.latestTag} (текущий v${BuildConfig.VERSION_NAME}) · APK: ${finalInfo.directApkUrl}"
+            )
+            finalInfo
         }
     }
 
-    private fun checkLatestReleaseViaWebFallback(): ReleaseUpdateInfo {
+    private fun resolveViaLatestRedirect(): ReleaseUpdateInfo {
         val owner = BuildConfig.GITHUB_OWNER
         val repo = BuildConfig.GITHUB_REPO
         val latestUrl = "https://github.com/$owner/$repo/releases/latest"
         var resolvedTag = ""
         var releasePageUrl = latestUrl
 
-        val redirectConn = (URL(latestUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = false
-            connectTimeout = 10_000
-            readTimeout = 10_000
-            setRequestProperty("User-Agent", "mwExtendedRoutes/${BuildConfig.VERSION_NAME} (Android)")
-        }
-        try {
-            val code = redirectConn.responseCode
-            val loc = redirectConn.getHeaderField("Location").orEmpty()
-            if (code in listOf(301, 302, 303, 307, 308) && loc.isNotBlank()) {
-                val absLoc = URL(URL(latestUrl), loc).toString()
-                releasePageUrl = absLoc
-                val tagMarker = "/releases/tag/"
-                val idx = absLoc.indexOf(tagMarker)
-                if (idx >= 0) {
-                    resolvedTag = absLoc.substring(idx + tagMarker.length)
-                        .substringBefore("?")
-                        .substringBefore("#")
-                        .trim('/')
-                }
-            } else if (code == 200) {
-                val html = redirectConn.inputStream.bufferedReader().use { it.readText() }
-                val m = Regex("/releases/tag/([^\"'?#/<>\\s]+)").find(html)
-                if (m != null) {
-                    resolvedTag = m.groupValues[1]
-                    releasePageUrl = "https://github.com/$owner/$repo/releases/tag/$resolvedTag"
-                }
-            } else {
-                error("Резервная проверка GitHub вернула HTTP $code")
+        // Сначала лёгкий HEAD без редиректа; если сервер не отдаёт Location на HEAD — пробуем GET
+        for (method in listOf("HEAD", "GET")) {
+            val conn = (URL(latestUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                instanceFollowRedirects = false
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", userAgent)
             }
-        } finally {
-            redirectConn.disconnect()
+            try {
+                val code = conn.responseCode
+                val loc = conn.getHeaderField("Location").orEmpty()
+                if (code in listOf(301, 302, 303, 307, 308) && loc.isNotBlank()) {
+                    val absLoc = URL(URL(latestUrl), loc).toString()
+                    releasePageUrl = absLoc
+                    val tagMarker = "/releases/tag/"
+                    val idx = absLoc.indexOf(tagMarker)
+                    if (idx >= 0) {
+                        resolvedTag = absLoc.substring(idx + tagMarker.length)
+                            .substringBefore("?")
+                            .substringBefore("#")
+                            .trim('/')
+                    }
+                    break
+                } else if (method == "GET" && code == 200) {
+                    val html = conn.inputStream.bufferedReader().use { it.readText() }
+                    val m = Regex("/releases/tag/([^\"'?#/<>\\s]+)").find(html)
+                    if (m != null) {
+                        resolvedTag = m.groupValues[1]
+                        releasePageUrl = "https://github.com/$owner/$repo/releases/tag/$resolvedTag"
+                    }
+                    break
+                } else if (method == "GET") {
+                    error("Проверка github.com/releases/latest вернула HTTP $code")
+                }
+            } finally {
+                conn.disconnect()
+            }
         }
 
         if (resolvedTag.isBlank()) {
-            error("Не удалось определить тег последнего релиза на github.com")
+            error("Не удалось определить тег последнего релиза на github.com (откройте Releases в браузере)")
         }
 
-        // Получаем список APK-файлов релиза через HTML-фрагмент expanded_assets (без лимита API)
-        var apkUrl = ""
-        var apkName = "$repo-$resolvedTag-release.apk"
-        val assetsUrl = "https://github.com/$owner/$repo/releases/expanded_assets/$resolvedTag"
-        runCatching {
-            val assetsConn = (URL(assetsUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty("User-Agent", "mwExtendedRoutes/${BuildConfig.VERSION_NAME} (Android)")
-            }
-            try {
-                if (assetsConn.responseCode == 200) {
-                    val html = assetsConn.inputStream.bufferedReader().use { it.readText() }
-                    val apkMatch = Regex("href=\"(/[^\"]+/releases/download/[^\"]+\\.apk)\"", RegexOption.IGNORE_CASE).find(html)
-                    if (apkMatch != null) {
-                        val relHref = apkMatch.groupValues[1]
-                        apkUrl = "https://github.com$relHref"
-                        apkName = relHref.substringAfterLast("/").ifBlank { apkName }
-                    }
-                }
-            } finally {
-                assetsConn.disconnect()
-            }
-        }
-
-        if (apkUrl.isBlank()) {
-            apkUrl = "https://github.com/$owner/$repo/releases/download/$resolvedTag/$apkName"
-        }
-
-        val newer = isRemoteVersionNewer(resolvedTag, BuildConfig.VERSION_NAME)
-        val info = ReleaseUpdateInfo(
+        val versionedName = "$repo-$resolvedTag-release.apk"
+        val versionedUrl = "https://github.com/$owner/$repo/releases/download/$resolvedTag/$versionedName"
+        return ReleaseUpdateInfo(
             latestTag = resolvedTag,
-            isNewer = newer,
-            directApkUrl = apkUrl,
+            isNewer = isRemoteVersionNewer(resolvedTag, BuildConfig.VERSION_NAME),
+            directApkUrl = predictableLatestDownloadUrl,
+            fallbackApkUrl = versionedUrl,
             releasePageUrl = releasePageUrl,
-            assetName = apkName,
+            assetName = versionedName,
             assetSizeBytes = 0L,
             releaseNotes = ""
         )
-        cachedInfo = info
-        CoreState.appendLog(
-            "INFO",
-            "Updater",
-            "Последний релиз (веб-фолбэк): $resolvedTag (текущий v${BuildConfig.VERSION_NAME}) · APK: $apkUrl"
-        )
-        return info
+    }
+
+    private fun tryFetchReleaseNotesFromApi(
+        prefs: android.content.SharedPreferences,
+        baseInfo: ReleaseUpdateInfo,
+        savedEtag: String?,
+        cached: ReleaseUpdateInfo?
+    ): Pair<ReleaseUpdateInfo, String?>? {
+        return runCatching {
+            val conn = (URL(latestReleaseApiUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("User-Agent", userAgent)
+                if (!savedEtag.isNullOrBlank()) {
+                    setRequestProperty("If-None-Match", savedEtag)
+                }
+            }
+            try {
+                val code = conn.responseCode
+                if (code == 304) {
+                    val notes = cached?.releaseNotes.orEmpty()
+                    val size = cached?.assetSizeBytes ?: baseInfo.assetSizeBytes
+                    return@runCatching Pair(
+                        baseInfo.copy(releaseNotes = notes, assetSizeBytes = size),
+                        savedEtag
+                    )
+                }
+                if (code == 200) {
+                    val etag = conn.getHeaderField("ETag")
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val json = JSONObject(body)
+                    val notes = json.optString("body", "")
+                    val htmlUrl = json.optString("html_url", baseInfo.releasePageUrl)
+                    val assets = json.optJSONArray("assets")
+                    var bestUrl = baseInfo.directApkUrl
+                    var fallbackUrl = baseInfo.fallbackApkUrl
+                    var assetName = baseInfo.assetName
+                    var assetSize = 0L
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val item = assets.getJSONObject(i)
+                            val name = item.optString("name", "")
+                            val dl = item.optString("browser_download_url", "")
+                            if (name.equals(PREDICTABLE_APK_NAME, ignoreCase = true) && dl.isNotBlank()) {
+                                bestUrl = dl
+                                assetSize = item.optLong("size", assetSize)
+                            } else if (name.endsWith(".apk", ignoreCase = true) && dl.isNotBlank()) {
+                                fallbackUrl = dl
+                                assetName = name
+                                if (assetSize == 0L) assetSize = item.optLong("size", 0L)
+                            }
+                        }
+                    }
+                    return@runCatching Pair(
+                        baseInfo.copy(
+                            directApkUrl = bestUrl,
+                            fallbackApkUrl = fallbackUrl,
+                            releasePageUrl = htmlUrl,
+                            assetName = assetName,
+                            assetSizeBytes = assetSize,
+                            releaseNotes = notes
+                        ),
+                        etag
+                    )
+                }
+                if (code == 403 || code == 429) {
+                    val retryAfterSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+                    val resetEpochSec = conn.getHeaderField("X-RateLimit-Reset")?.trim()?.toLongOrNull()
+                    val now = System.currentTimeMillis()
+                    val untilMs = when {
+                        retryAfterSec != null && retryAfterSec > 0 -> now + retryAfterSec * 1000L
+                        resetEpochSec != null && resetEpochSec * 1000L > now -> resetEpochSec * 1000L
+                        else -> now + 30L * 60L * 1000L
+                    }
+                    prefs.edit().putLong(KEY_RATE_LIMIT_UNTIL_MS, untilMs).apply()
+                    CoreState.appendLog(
+                        "WARN",
+                        "Updater",
+                        "GitHub API вернул HTTP $code — квота ограничена; используется прямой канал releases/latest"
+                    )
+                    return@runCatching Pair(
+                        baseInfo.copy(
+                            rateLimitNotice = "Лимит GitHub API (HTTP $code): версия и прямая ссылка на APK получены без API, подробности доступны на странице Releases."
+                        ),
+                        savedEtag
+                    )
+                }
+                null
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
     }
 
     suspend fun downloadApk(
@@ -236,69 +334,97 @@ object UpdateManager {
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            require(info.directApkUrl.endsWith(".apk", ignoreCase = true) || info.directApkUrl.contains("/releases/download/")) {
+            val candidates = listOf(info.directApkUrl, info.fallbackApkUrl)
+                .map { it.trim() }
+                .filter { it.isNotBlank() && (it.endsWith(".apk", ignoreCase = true) || it.contains("/releases/")) }
+                .distinct()
+            require(candidates.isNotEmpty()) {
                 "Прямая ссылка на .apk не найдена в релизе — откройте страницу релиза в браузере."
             }
 
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
             updatesDir.listFiles()?.forEach { it.delete() }
-            val outFile = File(updatesDir, info.assetName.ifBlank { "update.apk" })
+            val outFile = File(updatesDir, info.assetName.ifBlank { PREDICTABLE_APK_NAME })
 
-            var currentUrl = info.directApkUrl
-            var conn: HttpURLConnection? = null
-            for (hop in 0 until 5) {
-                val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = false
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                    setRequestProperty("User-Agent", "mwExtendedRoutes/${BuildConfig.VERSION_NAME}")
+            var lastError: Throwable? = null
+            for (candidateUrl in candidates) {
+                val attempt = runCatching {
+                    downloadSingleUrl(candidateUrl, outFile, info.assetSizeBytes, onProgress)
                 }
-                val code = c.responseCode
-                if (code in listOf(301, 302, 303, 307, 308)) {
-                    val loc = c.getHeaderField("Location")
-                    c.disconnect()
-                    if (loc.isNullOrBlank()) error("Пустой redirect при загрузке APK (HTTP $code)")
-                    currentUrl = URL(URL(currentUrl), loc).toString()
-                    continue
+                if (attempt.isSuccess) {
+                    return@runCatching attempt.getOrThrow()
                 }
-                conn = c
-                break
+                lastError = attempt.exceptionOrNull()
+                CoreState.appendLog(
+                    "WARN",
+                    "Updater",
+                    "Не удалось скачать $candidateUrl (${lastError?.message}), пробуем резервную ссылку..."
+                )
             }
+            throw lastError ?: IllegalStateException("Ошибка загрузки APK")
+        }
+    }
 
-            val activeConn = conn ?: error("Слишком много перенаправлений при загрузке APK")
-            try {
-                val code = activeConn.responseCode
-                if (code !in 200..299) {
-                    error("Ошибка загрузки APK: HTTP $code")
-                }
-                val total = activeConn.contentLengthLong.takeIf { it > 0 } ?: info.assetSizeBytes
-                var downloaded = 0L
-                var lastPct = -1
+    private suspend fun downloadSingleUrl(
+        startUrl: String,
+        outFile: File,
+        fallbackSizeBytes: Long,
+        onProgress: (Int) -> Unit
+    ): File {
+        var currentUrl = startUrl
+        var conn: HttpURLConnection? = null
+        for (hop in 0 until 6) {
+            val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                setRequestProperty("User-Agent", userAgent)
+            }
+            val code = c.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank()) error("Пустой redirect при загрузке APK (HTTP $code)")
+                currentUrl = URL(URL(currentUrl), loc).toString()
+                continue
+            }
+            conn = c
+            break
+        }
 
-                activeConn.inputStream.use { input ->
-                    FileOutputStream(outFile).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            if (total > 0) {
-                                val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                                if (pct != lastPct) {
-                                    lastPct = pct
-                                    withContext(Dispatchers.Main) { onProgress(pct) }
-                                }
+        val activeConn = conn ?: error("Слишком много перенаправлений при загрузке APK")
+        try {
+            val code = activeConn.responseCode
+            if (code !in 200..299) {
+                error("Ошибка загрузки APK: HTTP $code")
+            }
+            val total = activeConn.contentLengthLong.takeIf { it > 0 } ?: fallbackSizeBytes
+            var downloaded = 0L
+            var lastPct = -1
+
+            activeConn.inputStream.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        if (total > 0) {
+                            val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                withContext(Dispatchers.Main) { onProgress(pct) }
                             }
                         }
                     }
                 }
-                withContext(Dispatchers.Main) { onProgress(100) }
-                CoreState.appendLog("INFO", "Updater", "APK загружен: ${outFile.name} (${outFile.length() / 1024} КБ)")
-                outFile
-            } finally {
-                activeConn.disconnect()
             }
+            withContext(Dispatchers.Main) { onProgress(100) }
+            CoreState.appendLog("INFO", "Updater", "APK загружен: ${outFile.name} (${outFile.length() / 1024} КБ)")
+            return outFile
+        } finally {
+            activeConn.disconnect()
         }
     }
 

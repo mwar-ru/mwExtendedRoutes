@@ -70,7 +70,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -149,15 +152,18 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import ru.mwar.extendedroutes.data.AppThemeMode
 import ru.mwar.extendedroutes.data.ConfigHistoryManager
 import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.ConfigVersion
 import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.data.ParsedProxyLink
+import ru.mwar.extendedroutes.data.ProxyGroupRuleBackupPrefs
 import ru.mwar.extendedroutes.data.ProxyGroupYamlEntry
 import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.ProxyYamlEntry
 import ru.mwar.extendedroutes.data.RoutingMode
+import ru.mwar.extendedroutes.data.RuleRedirectBackup
 import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiPreset
 import ru.mwar.extendedroutes.service.ByeDpiSettings
@@ -572,8 +578,8 @@ private data class MwPalette(
     val navUnselectedText: Color
 )
 
-private fun buildMwPalette(isDark: Boolean): MwPalette {
-    return if (isDark) {
+private fun buildMwPalette(isDark: Boolean, dynamicScheme: ColorScheme? = null): MwPalette {
+    val base = if (isDark) {
         MwPalette(
             isDark = true,
             bg = Color(0xFF0B101B),
@@ -628,6 +634,24 @@ private fun buildMwPalette(isDark: Boolean): MwPalette {
             navUnselectedText = Color(0xFF475569)
         )
     }
+    if (dynamicScheme == null) return base
+    return base.copy(
+        bg = dynamicScheme.background,
+        surface = dynamicScheme.surfaceContainerLow,
+        surfaceAlt = dynamicScheme.surfaceVariant,
+        editorBg = dynamicScheme.surfaceContainerLowest,
+        border = dynamicScheme.outlineVariant,
+        divider = dynamicScheme.outlineVariant.copy(alpha = 0.7f),
+        textPrimary = dynamicScheme.onBackground,
+        textSecondary = dynamicScheme.onSurfaceVariant,
+        primary = dynamicScheme.primary,
+        primaryContent = dynamicScheme.onPrimary,
+        primarySoftBg = dynamicScheme.primaryContainer,
+        primarySoftText = dynamicScheme.onPrimaryContainer,
+        navBg = dynamicScheme.surfaceContainer,
+        navSelectedBg = dynamicScheme.primary,
+        navSelectedText = dynamicScheme.onPrimary
+    )
 }
 
 class MainActivity : ComponentActivity() {
@@ -674,7 +698,13 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val isDark = isSystemInDarkTheme()
+            val coreState by CoreState.state.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (coreState.themeMode) {
+                AppThemeMode.SYSTEM -> systemDark
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.DARK -> true
+            }
             val view = LocalView.current
             SideEffect {
                 @Suppress("DEPRECATION")
@@ -685,9 +715,14 @@ class MainActivity : ComponentActivity() {
                 insetsController.isAppearanceLightStatusBars = !isDark
                 insetsController.isAppearanceLightNavigationBars = !isDark
             }
-            val palette = remember(isDark) { buildMwPalette(isDark) }
-            val colorScheme = remember(isDark) {
-                if (isDark) {
+            val dynamicScheme = if (coreState.useDynamicColors && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (isDark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
+            } else {
+                null
+            }
+            val palette = remember(isDark, dynamicScheme) { buildMwPalette(isDark, dynamicScheme) }
+            val colorScheme = remember(isDark, dynamicScheme, palette) {
+                dynamicScheme ?: if (isDark) {
                     darkColorScheme(
                         primary = palette.primary,
                         onPrimary = Color.White,
@@ -1429,12 +1464,44 @@ private fun MwAppRoot(
                             configVersions = onSaveParts(updatedParts, true, logNote, false)
                         }
                     },
-                    onToggleProxyGroupByName = { groupName, enable ->
-                        val updatedRules = ProxyLinkParser.toggleProxyGroupBlockInRulesYaml(
+                    onToggleProxyGroupByName = { groupName, enable, redirectTarget, rememberBackup, restoreBackup ->
+                        var updatedRules = ProxyLinkParser.toggleProxyGroupBlockInRulesYaml(
                             rulesField.text,
                             groupName,
                             enable
                         )
+                        var extraLog = ""
+                        if (!enable && !redirectTarget.isNullOrBlank()) {
+                            val (redirectedYaml, prefixes) = ProxyLinkParser.redirectActiveRulesForGroup(
+                                updatedRules,
+                                groupName,
+                                redirectTarget
+                            )
+                            updatedRules = redirectedYaml
+                            if (prefixes.isNotEmpty()) {
+                                if (rememberBackup) {
+                                    ProxyGroupRuleBackupPrefs.saveBackup(
+                                        context,
+                                        RuleRedirectBackup(
+                                            disabledGroup = groupName,
+                                            redirectedTo = redirectTarget,
+                                            rulePrefixes = prefixes
+                                        )
+                                    )
+                                }
+                                extraLog = " · переведено правил: ${prefixes.size} → $redirectTarget"
+                            }
+                        } else if (enable && restoreBackup != null) {
+                            val (restoredYaml, restoredCount) = ProxyLinkParser.restoreRedirectedRulesForGroup(
+                                updatedRules,
+                                restoreBackup
+                            )
+                            updatedRules = restoredYaml
+                            ProxyGroupRuleBackupPrefs.clearBackup(context, groupName)
+                            if (restoredCount > 0) {
+                                extraLog = " · возвращено правил: $restoredCount"
+                            }
+                        }
                         if (updatedRules != rulesField.text) {
                             val updatedParts = ConfigParts(
                                 base = baseField.text,
@@ -1450,12 +1517,14 @@ private fun MwAppRoot(
                                     updatedParts.proxies,
                                     updatedParts.rules
                                 )
-                                CoreState.setGlobalProxyGroup(
-                                    context,
+                                val fallbackGlobal = if (!redirectTarget.isNullOrBlank() && remaining.any { it.enabled && it.name == redirectTarget }) {
+                                    redirectTarget
+                                } else {
                                     remaining.firstOrNull { it.enabled }?.name.orEmpty()
-                                )
+                                }
+                                CoreState.setGlobalProxyGroup(context, fallbackGlobal)
                             }
-                            val note = if (enable) "Группа вкл: $groupName" else "Группа выкл: $groupName"
+                            val note = (if (enable) "Группа вкл: $groupName" else "Группа выкл: $groupName") + extraLog
                             configVersions = onSaveParts(updatedParts, true, note, false)
                         }
                     },
@@ -2163,7 +2232,7 @@ private fun DashboardTab(
     onToggleProxyEnabled: (proxyName: String, enable: Boolean) -> Unit,
     onSaveEditedProxy: (oldProxyName: String?, newBlockYaml: String, enabled: Boolean, autoCreateGroup: Boolean, logNote: String) -> Unit,
     onDeleteProxyAndGroup: (proxyName: String, groupName: String, logNote: String) -> Unit,
-    onToggleProxyGroupByName: (groupName: String, enable: Boolean) -> Unit,
+    onToggleProxyGroupByName: (groupName: String, enable: Boolean, redirectTarget: String?, rememberBackup: Boolean, restoreBackup: RuleRedirectBackup?) -> Unit,
     onSaveEditedProxyGroup: (oldGroupName: String?, newBlockYaml: String, enabled: Boolean, logNote: String) -> Unit,
     onDeleteProxyGroupByName: (groupName: String) -> Unit,
     onCopyText: (String, String) -> Unit
@@ -2233,6 +2302,65 @@ private fun DashboardTab(
     var groupEditorYaml by remember { mutableStateOf("") }
     var groupEditorEnabled by remember { mutableStateOf(true) }
     var groupEditorRawMode by remember { mutableStateOf(false) }
+
+    // Диалоги переназначения правил при отключении прокси-группы и возврата при повторном включении
+    var pendingDisableGroupName by remember { mutableStateOf<String?>(null) }
+    var disableGroupRuleCount by remember { mutableIntStateOf(0) }
+    var disableGroupSelectedTarget by remember { mutableStateOf("DIRECT") }
+    var disableGroupRememberBackup by remember { mutableStateOf(true) }
+    var pendingRestoreBackup by remember { mutableStateOf<RuleRedirectBackup?>(null) }
+    var restoreBackupRuleCount by remember { mutableIntStateOf(0) }
+
+    fun openGroupEditorFor(grp: ProxyGroupYamlEntry) {
+        groupEditorOldName = grp.name
+        groupEditorName = grp.name
+        groupEditorType = grp.type
+        groupEditorSelectedMembers = grp.members
+        groupEditorYaml = grp.uncommentedBlock
+        groupEditorEnabled = grp.enabled
+        groupEditorRawMode = false
+        showGroupEditorModal = true
+    }
+
+    fun openNewGroupEditorForProxy(proxyName: String) {
+        val suggested = if (proxyName.isNotBlank()) "Proxy-$proxyName" else "Proxy-Custom"
+        groupEditorOldName = null
+        groupEditorName = suggested
+        groupEditorType = "select"
+        val initialMembers = if (proxyName.isNotBlank()) listOf(proxyName) else listOf(yamlProxies.firstOrNull { it.enabled }?.name ?: "DIRECT")
+        groupEditorSelectedMembers = initialMembers
+        groupEditorYaml = ProxyLinkParser.buildProxyGroupYaml(suggested, "select", initialMembers)
+        groupEditorEnabled = true
+        groupEditorRawMode = false
+        showGroupEditorModal = true
+    }
+
+    fun requestToggleProxyGroup(groupName: String, enable: Boolean) {
+        if (!enable) {
+            val activeRulesCount = ProxyLinkParser.countActiveRulesTargetingGroup(rulesYaml, groupName)
+            if (activeRulesCount > 0) {
+                val defaultReplacement = detailedProxyGroups
+                    .firstOrNull { it.enabled && it.name != groupName }
+                    ?.name ?: "DIRECT"
+                pendingDisableGroupName = groupName
+                disableGroupRuleCount = activeRulesCount
+                disableGroupSelectedTarget = defaultReplacement
+                disableGroupRememberBackup = true
+            } else {
+                onToggleProxyGroupByName(groupName, false, null, false, null)
+                unifiedProxyHint = "Группа $groupName закомментирована"
+            }
+        } else {
+            val backup = ProxyGroupRuleBackupPrefs.loadBackup(context, groupName)
+            val restorable = if (backup != null) ProxyLinkParser.countRestorableRules(rulesYaml, backup) else 0
+            onToggleProxyGroupByName(groupName, true, null, false, null)
+            unifiedProxyHint = "Группа $groupName включена"
+            if (backup != null && restorable > 0) {
+                pendingRestoreBackup = backup
+                restoreBackupRuleCount = restorable
+            }
+        }
+    }
 
     fun readClipboardText(): String {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
@@ -2542,28 +2670,60 @@ private fun DashboardTab(
         }
     }
 
-    fun runUpdateCheck() {
+    fun runUpdateCheck(force: Boolean) {
         checkingUpdate = true
-        updateStatus = "Запрос GitHub Releases..."
+        updateStatus = "Проверка GitHub Releases..."
         scope.launch {
-            val res = UpdateManager.checkLatestRelease()
+            val res = UpdateManager.checkLatestRelease(context, force = force)
             checkingUpdate = false
             res.onSuccess { info ->
                 updateInfo = info
                 downloadedApk = null
-                updateStatus = if (info.isNewer) {
+                val baseMsg = if (info.isNewer) {
                     "Доступна новая версия ${info.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
                 } else {
                     "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${info.latestTag})"
                 }
+                updateStatus = if (info.rateLimitNotice.isNotBlank()) {
+                    "$baseMsg · ${info.rateLimitNotice}"
+                } else {
+                    baseMsg
+                }
             }.onFailure { err ->
-                updateStatus = err.message ?: "Ошибка проверки обновления"
+                if (force) {
+                    updateStatus = err.message ?: "Ошибка проверки обновления"
+                } else {
+                    val cached = UpdateManager.loadCachedRelease(context)
+                    if (cached != null) {
+                        updateInfo = cached
+                        updateStatus = if (cached.isNewer) {
+                            "Доступна новая версия ${cached.latestTag} (кэш)"
+                        } else {
+                            "Актуальная версия v${BuildConfig.VERSION_NAME} (кэш ${cached.latestTag})"
+                        }
+                    } else {
+                        updateStatus = "Нажмите «Проверить» для поиска обновлений"
+                    }
+                }
             }
         }
     }
 
     LaunchedEffect(Unit) {
-        runUpdateCheck()
+        val cached = UpdateManager.loadCachedRelease(context)
+        if (cached != null) {
+            updateInfo = cached
+            updateStatus = if (cached.isNewer) {
+                "Доступна новая версия ${cached.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
+            } else {
+                "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${cached.latestTag})"
+            }
+        }
+        if (CoreState.state.value.autoCheckUpdates) {
+            runUpdateCheck(force = false)
+        } else if (cached == null) {
+            updateStatus = "Автопроверка отключена · нажмите «Проверить»"
+        }
     }
 
     // Список стандартных прокси из YAML (исключая ByeDPI и прокси, управляемые через PWDTT-профили)
@@ -2837,15 +2997,21 @@ private fun DashboardTab(
                                                     shape = RoundedCornerShape(6.dp)
                                                 )
                                                 .clickable { onSelectGlobalProxyGroup(entry) }
-                                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                                                .padding(horizontal = 8.dp, vertical = 5.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(7.dp)
                                         ) {
-                                            Text(
-                                                text = if (isChosen) "◉" else "○",
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (isChosen) palette.primary else palette.textMuted
+                                            Checkbox(
+                                                checked = entry.enabled,
+                                                onCheckedChange = { checked ->
+                                                    requestToggleProxyGroup(entry.name, checked)
+                                                },
+                                                colors = CheckboxDefaults.colors(
+                                                    checkedColor = palette.primary,
+                                                    uncheckedColor = palette.textMuted,
+                                                    checkmarkColor = Color.White
+                                                ),
+                                                modifier = Modifier.size(20.dp)
                                             )
                                             Text(
                                                 text = entry.name,
@@ -2862,7 +3028,7 @@ private fun DashboardTab(
                                             )
                                             if (!entry.enabled) {
                                                 Text(
-                                                    text = "# выкл (тап — вкл)",
+                                                    text = "# выкл",
                                                     fontSize = 10.sp,
                                                     fontFamily = FontFamily.Monospace,
                                                     color = palette.textMuted
@@ -3305,6 +3471,15 @@ private fun DashboardTab(
                         if (byeDpiHint.isNotEmpty()) {
                             Text(byeDpiHint, fontSize = 11.sp, color = palette.primarySoftText)
                         }
+                        LinkedProxyGroupsPanel(
+                            proxyName = "ByeDPI",
+                            detailedProxyGroups = detailedProxyGroups,
+                            rulesYaml = rulesYaml,
+                            palette = palette,
+                            onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
+                            onEditGroup = { grp -> openGroupEditorFor(grp) },
+                            onCreateGroup = { openNewGroupEditorForProxy("ByeDPI") }
+                        )
                     }
                 }
 
@@ -3525,8 +3700,75 @@ private fun DashboardTab(
             }
         }
 
-        // Карточка автообновления из GitHub Releases
-        val directUrl = updateInfo?.directApkUrl?.takeIf { it.isNotBlank() } ?: UpdateManager.latestReleaseFallbackUrl
+        // Карточка оформления: Светлая / Тёмная / Системная + Material You (Android 12+)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.surface, RoundedCornerShape(12.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Оформление",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.editorBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                AppThemeMode.entries.forEach { mode ->
+                    val selected = state.themeMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (selected) palette.primary else Color.Transparent)
+                            .clickable { CoreState.setThemeMode(context, mode) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = mode.label,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) palette.primaryContent else palette.textPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { CoreState.setUseDynamicColors(context, !state.useDynamicColors) }
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Динамические цвета ОС (Material You)",
+                        fontSize = 12.sp,
+                        color = palette.textPrimary
+                    )
+                    Switch(
+                        checked = state.useDynamicColors,
+                        onCheckedChange = { CoreState.setUseDynamicColors(context, it) }
+                    )
+                }
+            }
+        }
+
+        // Карточка автообновления из GitHub Releases (сначала releases/latest без лимитов API)
+        val directUrl = updateInfo?.releasePageUrl?.takeIf { it.isNotBlank() } ?: UpdateManager.latestReleaseFallbackUrl
         val hasNewVersion = updateInfo?.isNewer == true || downloadedApk != null
 
         Column(
@@ -3537,13 +3779,52 @@ private fun DashboardTab(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "Автообновление",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Автообновление",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { CoreState.setAutoCheckUpdates(context, !state.autoCheckUpdates) }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Checkbox(
+                        checked = state.autoCheckUpdates,
+                        onCheckedChange = { CoreState.setAutoCheckUpdates(context, it) },
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Авто (6 ч)",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                }
+            }
             Text(updateStatus, fontSize = 12.sp, color = palette.textSecondary)
+
+            val notesPreview = updateInfo?.releaseNotes?.trim().orEmpty()
+            if (hasNewVersion && notesPreview.isNotEmpty()) {
+                Text(
+                    text = notesPreview.take(420) + if (notesPreview.length > 420) "…" else "",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(6.dp))
+                        .border(1.dp, palette.divider, RoundedCornerShape(6.dp))
+                        .padding(8.dp)
+                )
+            }
 
             if (downloadingUpdate) {
                 LinearProgressIndicator(
@@ -3569,7 +3850,7 @@ private fun DashboardTab(
                                 .onFailure { updateStatus = "Не удалось открыть браузер: ${it.message}" }
                         },
                         onLongClick = {
-                            onCopyText("Ссылка APK", directUrl)
+                            onCopyText("Ссылка Releases", directUrl)
                             updateStatus = "Ссылка скопирована в буфер обмена"
                         }
                     )
@@ -3582,7 +3863,7 @@ private fun DashboardTab(
             ) {
                 OutlinedButton(
                     enabled = !checkingUpdate && !downloadingUpdate,
-                    onClick = { runUpdateCheck() },
+                    onClick = { runUpdateCheck(force = true) },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier
                         .weight(1f)
@@ -3648,7 +3929,7 @@ private fun DashboardTab(
                 } else {
                     OutlinedButton(
                         onClick = {
-                            onCopyText("Ссылка APK", directUrl)
+                            onCopyText("Ссылка Releases", directUrl)
                             updateStatus = "Ссылка скопирована в буфер обмена"
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
@@ -4553,6 +4834,15 @@ private fun DashboardTab(
                         modifier = Modifier.width(96.dp)
                     )
                 }
+                LinkedProxyGroupsPanel(
+                    proxyName = editingProfile.proxyName,
+                    detailedProxyGroups = detailedProxyGroups,
+                    rulesYaml = rulesYaml,
+                    palette = palette,
+                    onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
+                    onEditGroup = { grp -> openGroupEditorFor(grp) },
+                    onCreateGroup = { openNewGroupEditorForProxy(editingProfile.proxyName) }
+                )
             }
         }
     }
@@ -4847,6 +5137,18 @@ private fun DashboardTab(
                         color = palette.danger
                     )
                 }
+                if (!isCreating) {
+                    val linkedProxyName = extractedName.ifEmpty { proxyEditorOldName.orEmpty() }
+                    LinkedProxyGroupsPanel(
+                        proxyName = linkedProxyName,
+                        detailedProxyGroups = detailedProxyGroups,
+                        rulesYaml = rulesYaml,
+                        palette = palette,
+                        onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
+                        onEditGroup = { grp -> openGroupEditorFor(grp) },
+                        onCreateGroup = { openNewGroupEditorForProxy(linkedProxyName) }
+                    )
+                }
             }
         }
     }
@@ -4974,7 +5276,7 @@ private fun DashboardTab(
                             Switch(
                                 checked = grp.enabled,
                                 onCheckedChange = { checked ->
-                                    onToggleProxyGroupByName(grp.name, checked)
+                                    requestToggleProxyGroup(grp.name, checked)
                                 }
                             )
                         }
@@ -5168,6 +5470,171 @@ private fun DashboardTab(
         }
     }
 
+    // Диалог перенаправления правил при отключении прокси-группы
+    val disablingGroup = pendingDisableGroupName
+    if (disablingGroup != null) {
+        val candidateTargets = remember(detailedProxyGroups, disablingGroup) {
+            buildList {
+                detailedProxyGroups
+                    .filter { it.enabled && it.name != disablingGroup }
+                    .forEach { add(it.name) }
+                add("DIRECT")
+                add("REJECT")
+                add("") // Не менять правила
+            }
+        }
+        CompactModalDialog(
+            title = "Отключение группы: $disablingGroup",
+            palette = palette,
+            onDismiss = { pendingDisableGroupName = null },
+            footer = {
+                TextButton(onClick = { pendingDisableGroupName = null }) { Text("Отмена") }
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        val chosen = disableGroupSelectedTarget.ifBlank { null }
+                        onToggleProxyGroupByName(
+                            disablingGroup,
+                            false,
+                            chosen,
+                            disableGroupRememberBackup,
+                            null
+                        )
+                        unifiedProxyHint = if (chosen != null) {
+                            "Группа $disablingGroup выкл · $disableGroupRuleCount правил переведено на $chosen"
+                        } else {
+                            "Группа $disablingGroup закомментирована (правила не изменены)"
+                        }
+                        pendingDisableGroupName = null
+                    }
+                ) {
+                    Text("Применить", color = Color.White)
+                }
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Text(
+                    text = "Найдено активных правил с группой $disablingGroup: $disableGroupRuleCount. Выберите, куда перевести эти правила:",
+                    fontSize = 12.sp,
+                    color = palette.textPrimary
+                )
+                candidateTargets.forEach { target ->
+                    val isSelected = disableGroupSelectedTarget == target
+                    val label = if (target.isEmpty()) "Не менять правила (только закомментировать группу)" else target
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isSelected) palette.primarySoftBg else palette.editorBg)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) palette.primary else palette.border,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .clickable { disableGroupSelectedTarget = target }
+                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isSelected) "◉" else "○",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSelected) palette.primary else palette.textMuted
+                        )
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontFamily = if (target.isNotEmpty()) FontFamily.Monospace else FontFamily.Default,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) palette.primary else palette.textPrimary
+                        )
+                    }
+                }
+                if (disableGroupSelectedTarget.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { disableGroupRememberBackup = !disableGroupRememberBackup }
+                            .padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Checkbox(
+                            checked = disableGroupRememberBackup,
+                            onCheckedChange = { disableGroupRememberBackup = it },
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Запомнить исходные правила и предложить вернуть их при включении группы",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Диалог возврата ранее перенаправленных правил при повторном включении группы
+    val restoreBackup = pendingRestoreBackup
+    if (restoreBackup != null) {
+        CompactModalDialog(
+            title = "Вернуть правила на ${restoreBackup.disabledGroup}?",
+            palette = palette,
+            onDismiss = {
+                ProxyGroupRuleBackupPrefs.clearBackup(context, restoreBackup.disabledGroup)
+                pendingRestoreBackup = null
+            },
+            footer = {
+                TextButton(
+                    onClick = {
+                        ProxyGroupRuleBackupPrefs.clearBackup(context, restoreBackup.disabledGroup)
+                        pendingRestoreBackup = null
+                    }
+                ) {
+                    Text("Оставить как есть")
+                }
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        onToggleProxyGroupByName(
+                            restoreBackup.disabledGroup,
+                            true,
+                            null,
+                            false,
+                            restoreBackup
+                        )
+                        unifiedProxyHint = "Возвращено правил на ${restoreBackup.disabledGroup}: $restoreBackupRuleCount"
+                        pendingRestoreBackup = null
+                    }
+                ) {
+                    Text("Вернуть ($restoreBackupRuleCount)", color = Color.White)
+                }
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "При отключении группы ${restoreBackup.disabledGroup} правила были временно переведены на ${restoreBackup.redirectedTo}.",
+                    fontSize = 12.sp,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "Найдено правил для возврата: $restoreBackupRuleCount. Вернуть их обратно на ${restoreBackup.disabledGroup}?",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+            }
+        }
+    }
+
     if (showInstallPermDialog) {
         CompactModalDialog(
             title = "Разрешение на установку APK",
@@ -5186,6 +5653,124 @@ private fun DashboardTab(
                 fontSize = 12.sp,
                 color = palette.textSecondary
             )
+        }
+    }
+}
+
+@Composable
+private fun LinkedProxyGroupsPanel(
+    proxyName: String,
+    detailedProxyGroups: List<ProxyGroupYamlEntry>,
+    rulesYaml: String,
+    palette: MwPalette,
+    onToggleGroup: (String, Boolean) -> Unit,
+    onEditGroup: (ProxyGroupYamlEntry) -> Unit,
+    onCreateGroup: () -> Unit
+) {
+    val linkedGroups = remember(detailedProxyGroups, proxyName) {
+        if (proxyName.isBlank()) emptyList()
+        else detailedProxyGroups.filter { grp ->
+            grp.members.any { it.equals(proxyName, ignoreCase = true) }
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.editorBg, RoundedCornerShape(8.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Связанные прокси-группы (${linkedGroups.size})",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            OutlinedButton(
+                onClick = onCreateGroup,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.height(26.dp)
+            ) {
+                Text("+ Группа", fontSize = 10.sp, color = palette.primary)
+            }
+        }
+        if (linkedGroups.isEmpty()) {
+            Text(
+                text = "Прокси «$proxyName» пока не добавлен ни в одну proxy-group.",
+                fontSize = 11.sp,
+                color = palette.textMuted
+            )
+        } else {
+            linkedGroups.forEach { grp ->
+                val ruleCount = remember(rulesYaml, grp.name) {
+                    ProxyLinkParser.countActiveRulesTargetingGroup(rulesYaml, grp.name)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surface, RoundedCornerShape(6.dp))
+                        .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = grp.name,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (grp.enabled) palette.textPrimary else palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = grp.type,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.primary,
+                                modifier = Modifier
+                                    .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                        Text(
+                            text = (if (grp.enabled) "Вкл" else "Выкл (#)") +
+                                " · Правил: $ruleCount · " +
+                                grp.members.joinToString(", ").ifEmpty { "—" },
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            .clickable { onEditGroup(grp) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("⚙", fontSize = 13.sp, color = palette.primary)
+                    }
+                    Switch(
+                        checked = grp.enabled,
+                        onCheckedChange = { checked -> onToggleGroup(grp.name, checked) }
+                    )
+                }
+            }
         }
     }
 }

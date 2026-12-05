@@ -2,7 +2,6 @@ package ru.mwar.extendedroutes.data
 
 import android.util.Base64
 import org.json.JSONObject
-import java.net.URI
 import java.net.URLDecoder
 
 data class ParsedProxyLink(
@@ -12,7 +11,47 @@ data class ParsedProxyLink(
     val buildYamlForName: (String) -> String
 )
 
+data class ProxyYamlEntry(
+    val name: String,
+    val type: String,
+    val server: String,
+    val port: Int,
+    val enabled: Boolean,
+    val rawBlock: String
+) {
+    val serverSummary: String
+        get() = when {
+            server.isNotEmpty() && port > 0 -> "$server:$port"
+            server.isNotEmpty() -> server
+            else -> ""
+        }
+
+    val uncommentedBlock: String
+        get() = ProxyLinkParser.uncommentYamlBlock(rawBlock)
+}
+
+data class ProxyGroupYamlEntry(
+    val name: String,
+    val type: String,
+    val members: List<String>,
+    val enabled: Boolean,
+    val rawBlock: String
+) {
+    val uncommentedBlock: String
+        get() = ProxyLinkParser.uncommentYamlBlock(rawBlock)
+}
+
 object ProxyLinkParser {
+
+    private data class SplitUri(
+        val scheme: String,
+        val userInfo: String,
+        val host: String,
+        val port: Int,
+        val path: String,
+        val query: Map<String, String>,
+        val fragment: String
+    )
 
     fun sanitizeProxyName(raw: String): String {
         return raw.trim()
@@ -48,31 +87,32 @@ object ProxyLinkParser {
             "tuic" -> parseTuic(raw)
             "socks5", "socks" -> parseSocksOrHttp(raw, "socks5")
             "http", "https" -> parseSocksOrHttp(raw, "http")
-            else -> error("Неподдерживаемая схема: ${scheme.ifEmpty { "неизвестно" }}. Поддерживаются vless://, hy2://, wg://, awg://, trojan://, ss://, vmess://, tuic://, socks5://")
+            else -> error("Неподдерживаемая схема: ${scheme.ifEmpty { "неизвестно" }}. Поддерживаются vless://, hy2://, wg://, awg://, wdtt://, trojan://, ss://, vmess://, tuic://, socks5://")
         }
     }
 
     private fun parseVless(raw: String): ParsedProxyLink {
-        val uri = parseLooseUri(raw)
-        val uuid = decodeUrl(uri.userInfo.orEmpty()).trim()
-        val host = stripBrackets(uri.host.orEmpty())
-        val port = if (uri.port > 0) uri.port else 443
+        val u = splitStandardUri(raw, 443)
+        val uuid = u.userInfo.trim()
+        val host = u.host
+        val port = u.port
         require(uuid.isNotEmpty() && host.isNotEmpty()) { "Некорректная ссылка vless:// (ожидается vless://uuid@host:port)" }
 
-        val q = parseQuery(uri.rawQuery)
+        val q = u.query
         val security = q["security"].orEmpty().lowercase()
-        val netType = q["type"].orEmpty().lowercase().ifEmpty { "tcp" }
-        val sni = q["sni"].orEmpty().ifEmpty { q["servername"].orEmpty() }
-        val fp = q["fp"].orEmpty().ifEmpty { q["fingerprint"].orEmpty() }
+        val netType = (q["type"] ?: q["net"]).orEmpty().lowercase().ifEmpty { "tcp" }
+        val sni = (q["sni"] ?: q["servername"] ?: q["peer"]).orEmpty()
+        val fp = (q["fp"] ?: q["fingerprint"] ?: q["clientfingerprint"]).orEmpty()
         val flow = q["flow"].orEmpty()
-        val pbk = q["pbk"].orEmpty()
-        val sid = q["sid"].orEmpty()
-        val path = q["path"].orEmpty()
-        val wsHost = q["host"].orEmpty()
-        val serviceName = q["serviceName"].orEmpty().ifEmpty { q["servicename"].orEmpty() }
+        val pbk = (q["pbk"] ?: q["publickey"]).orEmpty()
+        val sid = (q["sid"] ?: q["shortid"]).orEmpty()
+        val path = (q["path"] ?: u.path.takeIf { it.isNotEmpty() && it != "/" }).orEmpty()
+        val wsHost = (q["host"] ?: q["wshost"] ?: q["obfsparam"]).orEmpty()
+        val serviceName = (q["servicename"] ?: q["path"]).orEmpty()
+        val packetEncoding = q["packetencoding"].orEmpty()
         val alpnList = q["alpn"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        val insecure = q["allowinsecure"] == "1" || q["insecure"] == "1" || q["allowinsecure"].equals("true", true)
-        val remark = decodeUrl(uri.rawFragment.orEmpty()).trim()
+        val insecure = isTruthy(q["allowinsecure"]) || isTruthy(q["insecure"]) || isTruthy(q["skipcertverify"])
+        val remark = u.fragment.trim()
 
         return ParsedProxyLink(
             protocolLabel = "VLESS",
@@ -87,11 +127,14 @@ object ProxyLinkParser {
                     appendLine("    port: $port")
                     appendLine("    uuid: ${yamlQuote(uuid)}")
                     appendLine("    udp: true")
-                    if (security == "tls" || security == "reality") {
+                    if (security == "tls" || security == "reality" || security == "xtls") {
                         appendLine("    tls: true")
                     }
                     if (flow.isNotEmpty()) {
                         appendLine("    flow: ${yamlQuote(flow)}")
+                    }
+                    if (packetEncoding.isNotEmpty()) {
+                        appendLine("    packet-encoding: ${yamlQuote(packetEncoding)}")
                     }
                     if (sni.isNotEmpty()) {
                         appendLine("    servername: ${yamlQuote(sni)}")
@@ -106,7 +149,7 @@ object ProxyLinkParser {
                         appendLine("    alpn:")
                         alpnList.forEach { appendLine("      - ${yamlQuote(it)}") }
                     }
-                    if (security == "reality" && pbk.isNotEmpty()) {
+                    if ((security == "reality" || pbk.isNotEmpty()) && pbk.isNotEmpty()) {
                         appendLine("    reality-opts:")
                         appendLine("      public-key: ${yamlQuote(pbk)}")
                         if (sid.isNotEmpty()) {
@@ -149,21 +192,23 @@ object ProxyLinkParser {
     }
 
     private fun parseHysteria2(raw: String): ParsedProxyLink {
-        val uri = parseLooseUri(raw)
-        val password = decodeUrl(uri.userInfo.orEmpty()).trim()
-        val host = stripBrackets(uri.host.orEmpty())
-        val port = if (uri.port > 0) uri.port else 443
+        val u = splitStandardUri(raw, 443)
+        val q = u.query
+        val password = u.userInfo.trim().ifEmpty { (q["password"] ?: q["auth"]).orEmpty().trim() }
+        val host = u.host
+        val port = u.port
         require(password.isNotEmpty() && host.isNotEmpty()) { "Некорректная ссылка hy2:// (ожидается hy2://password@host:port)" }
 
-        val q = parseQuery(uri.rawQuery)
-        val sni = q["sni"].orEmpty()
+        val sni = (q["sni"] ?: q["peer"] ?: q["servername"]).orEmpty()
         val obfs = q["obfs"].orEmpty()
-        val obfsPass = q["obfs-password"].orEmpty()
-        val insecure = q["insecure"] == "1" || q["allowinsecure"] == "1" || q["insecure"].equals("true", true)
+        val obfsPass = q["obfspassword"].orEmpty()
+        val mport = (q["mport"] ?: q["ports"]).orEmpty()
+        val pinSha256 = q["pinsha256"].orEmpty()
+        val insecure = isTruthy(q["insecure"]) || isTruthy(q["allowinsecure"]) || isTruthy(q["skipcertverify"])
         val alpnList = q["alpn"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        val up = q["up"].orEmpty().ifEmpty { q["upmbps"].orEmpty() }
-        val down = q["down"].orEmpty().ifEmpty { q["downmbps"].orEmpty() }
-        val remark = decodeUrl(uri.rawFragment.orEmpty()).trim()
+        val up = (q["up"] ?: q["upmbps"]).orEmpty()
+        val down = (q["down"] ?: q["downmbps"]).orEmpty()
+        val remark = u.fragment.trim()
 
         return ParsedProxyLink(
             protocolLabel = "Hysteria2",
@@ -176,9 +221,11 @@ object ProxyLinkParser {
                     appendLine("    type: hysteria2")
                     appendLine("    server: $host")
                     appendLine("    port: $port")
+                    if (mport.isNotEmpty()) appendLine("    ports: ${yamlQuote(mport)}")
                     appendLine("    password: ${yamlQuote(password)}")
                     if (sni.isNotEmpty()) appendLine("    sni: ${yamlQuote(sni)}")
                     if (insecure) appendLine("    skip-cert-verify: true")
+                    if (pinSha256.isNotEmpty()) appendLine("    fingerprint: ${yamlQuote(pinSha256)}")
                     if (alpnList.isNotEmpty()) {
                         appendLine("    alpn:")
                         alpnList.forEach { appendLine("      - ${yamlQuote(it)}") }
@@ -195,36 +242,43 @@ object ProxyLinkParser {
     }
 
     private fun parseWireGuard(raw: String, scheme: String): ParsedProxyLink {
-        // Поддерживаем wg://privateKey@host:port?... И wg://host:port?privateKey=...&publicKey=...
-        val afterScheme = raw.substringAfter("://")
-        val fragment = afterScheme.substringAfter('#', "")
-        val withoutFrag = afterScheme.substringBefore('#')
-        val authority = withoutFrag.substringBefore('?').trimEnd('/')
-        val rawQuery = withoutFrag.substringAfter('?', "")
-        val q = parseQuery(rawQuery)
+        // Полная поддержка NekoBox, Sing-box, AmneziaWG и стандартных wg:// ссылок:
+        // wg://81.11.11.111:51820?private_key=...&peer_public_key=...&local_address=11.44.55.55/32#name
+        // wg://privateKey@host:port?publicKey=...&address=...
+        val u = splitStandardUri(raw, 51820)
+        val q = u.query
+        val host = u.host
+        val port = u.port
 
-        val userPart: String
-        val hostPortPart: String
-        val atIdx = authority.lastIndexOf('@')
-        if (atIdx >= 0) {
-            userPart = decodeUrl(authority.substring(0, atIdx)).trim()
-            hostPortPart = authority.substring(atIdx + 1).trim()
-        } else {
-            userPart = ""
-            hostPortPart = authority.trim()
-        }
+        val privKey = u.userInfo.ifEmpty {
+            (q["privatekey"] ?: q["privkey"] ?: q["secretkey"] ?: q["secret"]).orEmpty()
+        }.trim()
+        val pubKey = (
+            q["publickey"]
+                ?: q["peerpublickey"]
+                ?: q["serverpublickey"]
+                ?: q["pubkey"]
+                ?: q["pk"]
+                ?: q["peerkey"]
+            ).orEmpty().trim()
+        val psk = (
+            q["presharedkey"]
+                ?: q["psk"]
+                ?: q["sharedkey"]
+            ).orEmpty().trim()
+        val addressRaw = (
+            q["localaddress"]
+                ?: q["address"]
+                ?: q["ip"]
+                ?: q["clientip"]
+                ?: q["addresses"]
+            ).orEmpty().ifEmpty { "10.8.0.2/32" }
 
-        val (host, port) = splitHostPort(hostPortPart, 51820)
-        val privKey = userPart.ifEmpty {
-            q["privatekey"].orEmpty().ifEmpty { q["private-key"].orEmpty().ifEmpty { q["secretkey"].orEmpty() } }
-        }
-        val pubKey = q["publickey"].orEmpty().ifEmpty { q["public-key"].orEmpty().ifEmpty { q["pubkey"].orEmpty().ifEmpty { q["pk"].orEmpty() } } }
-        val psk = q["presharedkey"].orEmpty().ifEmpty { q["pre-shared-key"].orEmpty().ifEmpty { q["psk"].orEmpty() } }
-        val addressRaw = q["address"].orEmpty().ifEmpty { q["ip"].orEmpty() }.ifEmpty { "10.8.0.2/32" }
-        val ipv4 = addressRaw.split(',').map { it.trim() }.firstOrNull { !it.contains(':') && it.isNotEmpty() } ?: "10.8.0.2/32"
-        val ipv6 = addressRaw.split(',').map { it.trim() }.firstOrNull { it.contains(':') && it.isNotEmpty() }.orEmpty()
-        val mtu = q["mtu"]?.toIntOrNull()?.coerceIn(576, 1500) ?: 1420
-        val keepalive = q["keepalive"]?.toIntOrNull() ?: q["persistent-keepalive"]?.toIntOrNull() ?: 25
+        val addrParts = addressRaw.split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
+        val ipv4 = addrParts.firstOrNull { !it.contains(':') } ?: "10.8.0.2/32"
+        val ipv6 = addrParts.firstOrNull { it.contains(':') }.orEmpty()
+        val mtu = q["mtu"]?.toIntOrNull()?.coerceIn(576, 9000) ?: 1420
+        val keepalive = (q["persistentkeepalive"] ?: q["keepalive"])?.toIntOrNull() ?: 25
         val reservedRaw = q["reserved"].orEmpty()
 
         val jc = q["jc"].orEmpty()
@@ -240,10 +294,10 @@ object ProxyLinkParser {
             listOf(jc, jmin, jmax, s1, s2, h1, h2, h3, h4).any { it.isNotEmpty() }
 
         require(host.isNotEmpty() && privKey.isNotEmpty() && pubKey.isNotEmpty()) {
-            "Некорректная ссылка WireGuard (нужны host:port, privateKey и publicKey)"
+            "Некорректная ссылка WireGuard (нужны host:port, private_key и peer_public_key/publicKey)"
         }
 
-        val remark = decodeUrl(fragment).trim()
+        val remark = u.fragment.trim()
         val label = if (isAmnezia) "AmneziaWG" else "WireGuard"
 
         return ParsedProxyLink(
@@ -263,7 +317,7 @@ object ProxyLinkParser {
                     appendLine("    public-key: ${yamlQuote(pubKey)}")
                     if (psk.isNotEmpty()) appendLine("    pre-shared-key: ${yamlQuote(psk)}")
                     if (reservedRaw.isNotEmpty()) {
-                        val nums = reservedRaw.split(',').mapNotNull { it.trim().toIntOrNull() }
+                        val nums = reservedRaw.split(',', ' ').mapNotNull { it.trim().toIntOrNull() }
                         if (nums.size == 3) {
                             appendLine("    reserved: [${nums.joinToString(", ")}]")
                         }
@@ -291,21 +345,22 @@ object ProxyLinkParser {
     }
 
     private fun parseTrojan(raw: String): ParsedProxyLink {
-        val uri = parseLooseUri(raw)
-        val password = decodeUrl(uri.userInfo.orEmpty()).trim()
-        val host = stripBrackets(uri.host.orEmpty())
-        val port = if (uri.port > 0) uri.port else 443
+        val u = splitStandardUri(raw, 443)
+        val q = u.query
+        val password = u.userInfo.trim().ifEmpty { q["password"].orEmpty().trim() }
+        val host = u.host
+        val port = u.port
         require(password.isNotEmpty() && host.isNotEmpty()) { "Некорректная ссылка trojan://" }
 
-        val q = parseQuery(uri.rawQuery)
-        val sni = q["sni"].orEmpty().ifEmpty { q["peer"].orEmpty() }
-        val fp = q["fp"].orEmpty()
-        val netType = q["type"].orEmpty().lowercase()
-        val path = q["path"].orEmpty()
-        val wsHost = q["host"].orEmpty()
+        val sni = (q["sni"] ?: q["peer"] ?: q["servername"]).orEmpty()
+        val fp = (q["fp"] ?: q["fingerprint"] ?: q["clientfingerprint"]).orEmpty()
+        val netType = (q["type"] ?: q["net"]).orEmpty().lowercase()
+        val path = (q["path"] ?: u.path.takeIf { it.isNotEmpty() && it != "/" }).orEmpty()
+        val wsHost = (q["host"] ?: q["wshost"]).orEmpty()
         val serviceName = q["servicename"].orEmpty()
-        val insecure = q["allowinsecure"] == "1" || q["insecure"] == "1"
-        val remark = decodeUrl(uri.rawFragment.orEmpty()).trim()
+        val alpnList = q["alpn"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val insecure = isTruthy(q["allowinsecure"]) || isTruthy(q["insecure"]) || isTruthy(q["skipcertverify"])
+        val remark = u.fragment.trim()
 
         return ParsedProxyLink(
             protocolLabel = "Trojan",
@@ -323,7 +378,11 @@ object ProxyLinkParser {
                     if (sni.isNotEmpty()) appendLine("    sni: ${yamlQuote(sni)}")
                     if (fp.isNotEmpty()) appendLine("    client-fingerprint: ${yamlQuote(fp)}")
                     if (insecure) appendLine("    skip-cert-verify: true")
-                    if (netType == "ws") {
+                    if (alpnList.isNotEmpty()) {
+                        appendLine("    alpn:")
+                        alpnList.forEach { appendLine("      - ${yamlQuote(it)}") }
+                    }
+                    if (netType == "ws" || netType == "httpupgrade") {
                         appendLine("    network: ws")
                         appendLine("    ws-opts:")
                         appendLine("      path: ${yamlQuote(path.ifEmpty { "/" })}")
@@ -346,7 +405,7 @@ object ProxyLinkParser {
     private fun parseShadowsocks(raw: String): ParsedProxyLink {
         val after = raw.substringAfter("://")
         val remark = decodeUrl(after.substringAfter('#', "")).trim()
-        val body = after.substringBefore('#').substringBefore('?')
+        val body = after.substringBefore('#').substringBefore('?').trimEnd('/')
 
         val method: String
         val password: String
@@ -354,18 +413,22 @@ object ProxyLinkParser {
         val port: Int
 
         if (body.contains('@')) {
-            val userRaw = body.substringBefore('@')
-            val hp = body.substringAfter('@')
+            val userRaw = body.substringBeforeLast('@')
+            val hp = body.substringAfterLast('@')
             val pair = splitHostPort(hp, 8388)
             host = pair.first
             port = pair.second
-            val decodedUser = if (userRaw.contains(':')) decodeUrl(userRaw) else decodeBase64String(userRaw)
+            val decodedUser = if (userRaw.contains(':')) {
+                decodeUrl(userRaw)
+            } else {
+                runCatching { decodeBase64String(decodeUrl(userRaw)) }.getOrElse { decodeUrl(userRaw) }
+            }
             val colon = decodedUser.indexOf(':')
             require(colon > 0) { "Некорректные учётные данные ss://" }
             method = decodedUser.substring(0, colon)
             password = decodedUser.substring(colon + 1)
         } else {
-            val decoded = decodeBase64String(body)
+            val decoded = decodeBase64String(decodeUrl(body))
             val at = decoded.lastIndexOf('@')
             require(at > 0) { "Некорректная ссылка ss://" }
             val creds = decoded.substring(0, at)
@@ -401,8 +464,42 @@ object ProxyLinkParser {
     }
 
     private fun parseVmess(raw: String): ParsedProxyLink {
-        val encoded = raw.substringAfter("://").substringBefore('#').trim()
-        val jsonStr = decodeBase64String(encoded)
+        val after = raw.substringAfter("://")
+        // Поддержка как стандартного vmess://base64(json), так и URI-формата vmess://uuid@host:port?...
+        if (after.contains('@') && !after.substringBefore('@').startsWith("{")) {
+            val u = splitStandardUri(raw, 443)
+            val userPart = if (u.userInfo.contains(':')) u.userInfo.substringAfter(':') else u.userInfo
+            val host = u.host
+            val port = u.port
+            val q = u.query
+            val netType = (q["type"] ?: q["net"]).orEmpty().lowercase().ifEmpty { "tcp" }
+            val security = (q["security"] ?: q["tls"]).orEmpty().lowercase()
+            val tls = security == "tls" || isTruthy(q["tls"])
+            val sni = (q["sni"] ?: q["servername"] ?: q["peer"]).orEmpty()
+            val wsHost = (q["host"] ?: q["wshost"]).orEmpty()
+            val path = (q["path"] ?: u.path.takeIf { it.isNotEmpty() && it != "/" }).orEmpty()
+            val fp = (q["fp"] ?: q["fingerprint"]).orEmpty()
+            val remark = u.fragment.trim()
+            require(host.isNotEmpty() && userPart.isNotEmpty()) { "Некорректная ссылка vmess://" }
+            return buildVmessParsed(
+                host = host,
+                port = port,
+                uuid = userPart,
+                aid = q["aid"]?.toIntOrNull() ?: 0,
+                cipher = (q["scy"] ?: q["cipher"]).orEmpty().ifEmpty { "auto" },
+                netType = netType,
+                tls = tls,
+                sni = sni,
+                wsHost = wsHost,
+                path = path,
+                fp = fp,
+                insecure = isTruthy(q["allowinsecure"]) || isTruthy(q["insecure"]),
+                remark = remark
+            )
+        }
+
+        val encoded = after.substringBefore('#').trim()
+        val jsonStr = decodeBase64String(decodeUrl(encoded))
         val obj = JSONObject(jsonStr)
         val host = obj.optString("add", "").trim()
         val port = obj.optString("port", "443").toIntOrNull() ?: 443
@@ -418,6 +515,24 @@ object ProxyLinkParser {
         val remark = obj.optString("ps", "").trim()
         require(host.isNotEmpty() && uuid.isNotEmpty()) { "Некорректная ссылка vmess://" }
 
+        return buildVmessParsed(host, port, uuid, aid, cipher, netType, tls, sni, wsHost, path, fp, false, remark)
+    }
+
+    private fun buildVmessParsed(
+        host: String,
+        port: Int,
+        uuid: String,
+        aid: Int,
+        cipher: String,
+        netType: String,
+        tls: Boolean,
+        sni: String,
+        wsHost: String,
+        path: String,
+        fp: String,
+        insecure: Boolean,
+        remark: String
+    ): ParsedProxyLink {
         return ParsedProxyLink(
             protocolLabel = "VMess",
             suggestedName = sanitizeProxyName(remark).ifEmpty { "vmess-$host" },
@@ -437,8 +552,9 @@ object ProxyLinkParser {
                         appendLine("    tls: true")
                         if (sni.isNotEmpty()) appendLine("    servername: ${yamlQuote(sni)}")
                         if (fp.isNotEmpty()) appendLine("    client-fingerprint: ${yamlQuote(fp)}")
+                        if (insecure) appendLine("    skip-cert-verify: true")
                     }
-                    if (netType == "ws") {
+                    if (netType == "ws" || netType == "httpupgrade") {
                         appendLine("    network: ws")
                         appendLine("    ws-opts:")
                         appendLine("      path: ${yamlQuote(path.ifEmpty { "/" })}")
@@ -459,20 +575,25 @@ object ProxyLinkParser {
     }
 
     private fun parseTuic(raw: String): ParsedProxyLink {
-        val uri = parseLooseUri(raw)
-        val userInfo = decodeUrl(uri.userInfo.orEmpty())
-        val uuid = userInfo.substringBefore(':').trim()
-        val password = userInfo.substringAfter(':', "").trim()
-        val host = stripBrackets(uri.host.orEmpty())
-        val port = if (uri.port > 0) uri.port else 443
+        val u = splitStandardUri(raw, 443)
+        val q = u.query
+        val userInfo = u.userInfo
+        val uuid = userInfo.substringBefore(':').trim().ifEmpty { q["uuid"].orEmpty().trim() }
+        val password = if (userInfo.contains(':')) {
+            userInfo.substringAfter(':').trim()
+        } else {
+            q["password"].orEmpty().trim()
+        }
+        val host = u.host
+        val port = u.port
         require(uuid.isNotEmpty() && host.isNotEmpty()) { "Некорректная ссылка tuic://" }
 
-        val q = parseQuery(uri.rawQuery)
-        val sni = q["sni"].orEmpty()
-        val cc = q["congestion_control"].orEmpty().ifEmpty { "bbr" }
+        val sni = (q["sni"] ?: q["servername"] ?: q["peer"]).orEmpty()
+        val cc = q["congestioncontrol"].orEmpty().ifEmpty { "bbr" }
+        val udpMode = q["udprelaymode"].orEmpty()
         val alpnList = q["alpn"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        val insecure = q["allow_insecure"] == "1" || q["insecure"] == "1"
-        val remark = decodeUrl(uri.rawFragment.orEmpty()).trim()
+        val insecure = isTruthy(q["allowinsecure"]) || isTruthy(q["insecure"]) || isTruthy(q["skipcertverify"])
+        val remark = u.fragment.trim()
 
         return ParsedProxyLink(
             protocolLabel = "TUIC",
@@ -488,6 +609,7 @@ object ProxyLinkParser {
                     appendLine("    uuid: ${yamlQuote(uuid)}")
                     appendLine("    password: ${yamlQuote(password)}")
                     appendLine("    congestion-controller: ${yamlQuote(cc)}")
+                    if (udpMode.isNotEmpty()) appendLine("    udp-relay-mode: ${yamlQuote(udpMode)}")
                     if (sni.isNotEmpty()) appendLine("    sni: ${yamlQuote(sni)}")
                     if (insecure) appendLine("    skip-cert-verify: true")
                     if (alpnList.isNotEmpty()) {
@@ -500,15 +622,24 @@ object ProxyLinkParser {
     }
 
     private fun parseSocksOrHttp(raw: String, type: String): ParsedProxyLink {
-        val uri = parseLooseUri(raw)
-        val host = stripBrackets(uri.host.orEmpty())
         val defaultPort = if (type == "socks5") 1080 else 8080
-        val port = if (uri.port > 0) uri.port else defaultPort
+        val u = splitStandardUri(raw, defaultPort)
+        val host = u.host
+        val port = u.port
         require(host.isNotEmpty()) { "Некорректная ссылка $type://" }
-        val userInfo = decodeUrl(uri.userInfo.orEmpty())
-        val user = if (userInfo.contains(':')) userInfo.substringBefore(':') else userInfo
-        val pass = if (userInfo.contains(':')) userInfo.substringAfter(':') else ""
-        val remark = decodeUrl(uri.rawFragment.orEmpty()).trim()
+
+        val rawUser = u.userInfo
+        val decodedUser = if (rawUser.isNotEmpty() && !rawUser.contains(':')) {
+            runCatching {
+                val b64 = decodeBase64String(rawUser)
+                if (b64.contains(':')) b64 else rawUser
+            }.getOrElse { rawUser }
+        } else {
+            rawUser
+        }
+        val user = if (decodedUser.contains(':')) decodedUser.substringBefore(':') else decodedUser
+        val pass = if (decodedUser.contains(':')) decodedUser.substringAfter(':') else ""
+        val remark = u.fragment.trim()
 
         return ParsedProxyLink(
             protocolLabel = type.uppercase(),
@@ -530,22 +661,707 @@ object ProxyLinkParser {
         )
     }
 
+    private val YAML_ITEM_NAME_REGEX = Regex("""^\s*(#\s*)?-\s*(?:\{\s*)?name\s*:\s*(.+)$""")
+    private val YAML_KV_REGEX = Regex("""^([a-zA-Z0-9_.-]+)\s*:\s*(.*)$""")
+
+    private fun extractYamlScalarName(rawAfterColon: String): String {
+        val trimmed = rawAfterColon.trim()
+        return when {
+            trimmed.startsWith("\"") -> {
+                val end = trimmed.indexOf('"', 1)
+                if (end > 1) trimmed.substring(1, end).trim() else trimmed.trim('"').trim()
+            }
+            trimmed.startsWith("'") -> {
+                val end = trimmed.indexOf('\'', 1)
+                if (end > 1) trimmed.substring(1, end).trim() else trimmed.trim('\'').trim()
+            }
+            else -> trimmed.substringBefore(" #").substringBefore(",").substringBefore("}").trim()
+        }
+    }
+
+    private fun isCommentedYamlItemBodyLine(line: String): Boolean {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("#")) return false
+        val body = trimmed.removePrefix("#").trimStart()
+        if (body.isEmpty() || body.startsWith("-") && body.startsWith("---")) return false
+        if (body.startsWith("- ")) return true
+        val kv = YAML_KV_REGEX.matchEntire(body) ?: return false
+        val key = kv.groupValues[1]
+        return key.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == '.' }
+    }
+
+    fun uncommentYamlBlock(block: String): String {
+        return block.replace("\r\n", "\n")
+            .split("\n")
+            .joinToString("\n") { line ->
+                val trimmed = line.trimStart()
+                if (!trimmed.startsWith("#")) {
+                    line
+                } else {
+                    val lead = line.takeWhile { it == ' ' || it == '\t' }
+                    val afterHash = trimmed.removePrefix("#")
+                    val stripped = if (afterHash.startsWith(" ")) afterHash.substring(1) else afterHash
+                    lead + stripped
+                }
+            }.trimEnd()
+    }
+
+    fun commentYamlBlock(block: String): String {
+        val clean = uncommentYamlBlock(block)
+        return clean.split("\n").joinToString("\n") { line ->
+            if (line.isBlank()) {
+                line
+            } else if (line.startsWith("  ")) {
+                "  # " + line.substring(2)
+            } else {
+                "# $line"
+            }
+        }
+    }
+
+    fun extractFirstNameFromYamlBlock(block: String): String {
+        val clean = uncommentYamlBlock(block)
+        for (line in clean.lines()) {
+            val m = YAML_ITEM_NAME_REGEX.matchEntire(line)
+            if (m != null) {
+                val n = extractYamlScalarName(m.groupValues[2])
+                if (n.isNotEmpty()) return n
+            }
+        }
+        return ""
+    }
+
+    fun buildManualProxyYaml(
+        name: String,
+        type: String,
+        server: String,
+        port: Int,
+        username: String = "",
+        password: String = ""
+    ): String {
+        val safeName = sanitizeProxyName(name)
+        val safeType = type.trim().lowercase().ifEmpty { "socks5" }
+        val safeServer = server.trim().ifEmpty { "127.0.0.1" }
+        val safePort = port.coerceIn(1, 65535)
+        return buildString {
+            appendLine("  - name: ${yamlQuote(safeName)}")
+            appendLine("    type: $safeType")
+            appendLine("    server: $safeServer")
+            appendLine("    port: $safePort")
+            if (username.isNotBlank()) appendLine("    username: ${yamlQuote(username.trim())}")
+            if (password.isNotBlank()) appendLine("    password: ${yamlQuote(password.trim())}")
+            if (safeType == "socks5" || safeType == "vless" || safeType == "trojan" || safeType == "ss" || safeType == "wireguard") {
+                appendLine("    udp: true")
+            }
+        }.trimEnd()
+    }
+
+    fun buildProxyGroupYaml(
+        name: String,
+        type: String,
+        members: List<String>,
+        testUrl: String = "",
+        intervalSec: Int = 300
+    ): String {
+        val safeName = sanitizeProxyName(name)
+        val safeType = type.trim().lowercase().ifEmpty { "select" }
+        val cleanMembers = members.map { sanitizeProxyName(it) }.filter { it.isNotEmpty() }.distinct()
+            .ifEmpty { listOf("DIRECT") }
+        return buildString {
+            appendLine("  - name: ${yamlQuote(safeName)}")
+            appendLine("    type: $safeType")
+            appendLine("    proxies:")
+            cleanMembers.forEach { m ->
+                appendLine("      - ${yamlQuote(m)}")
+            }
+            if (safeType == "url-test" || safeType == "fallback" || safeType == "load-balance") {
+                val url = testUrl.trim().ifEmpty { "https://www.gstatic.com/generate_204" }
+                appendLine("    url: ${yamlQuote(url)}")
+                appendLine("    interval: ${intervalSec.coerceIn(30, 3600)}")
+            }
+        }.trimEnd()
+    }
+
+    /**
+     * Извлекает список всех прокси (активных и закомментированных, блочных и inline { ... })
+     * из раздела «2. Прокси» (proxies:) для полноценного отображения, переключения и редактирования.
+     */
+    fun extractProxiesFromYaml(proxiesYaml: String): List<ProxyYamlEntry> {
+        val lines = proxiesYaml.replace("\r\n", "\n").split("\n")
+        val result = mutableListOf<ProxyYamlEntry>()
+        val inlineTypeRegex = Regex("""\btype\s*:\s*["']?([^"',}\s]+)["']?""", RegexOption.IGNORE_CASE)
+        val inlineServerRegex = Regex("""\bserver\s*:\s*["']?([^"',}\s]+)["']?""", RegexOption.IGNORE_CASE)
+        val inlinePortRegex = Regex("""\bport\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
+
+        var inProxies = false
+        var curName: String? = null
+        var curEnabled = true
+        var curType = ""
+        var curServer = ""
+        var curPort = 0
+        var curIsInline = false
+        val curBlock = mutableListOf<String>()
+
+        fun flushCurrent() {
+            val name = curName?.trim().orEmpty()
+            if (name.isNotEmpty()) {
+                result.add(
+                    ProxyYamlEntry(
+                        name = name,
+                        type = curType.ifEmpty { "proxy" },
+                        server = curServer,
+                        port = curPort,
+                        enabled = curEnabled,
+                        rawBlock = curBlock.joinToString("\n").trimEnd()
+                    )
+                )
+            }
+            curName = null
+            curType = ""
+            curServer = ""
+            curPort = 0
+            curIsInline = false
+            curBlock.clear()
+        }
+
+        for (line in lines) {
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                if (trimmed.startsWith("proxies:")) {
+                    inProxies = true
+                    continue
+                } else if (inProxies) {
+                    flushCurrent()
+                    inProxies = false
+                }
+            }
+            if (!inProxies) continue
+
+            val nameMatch = YAML_ITEM_NAME_REGEX.matchEntire(line)
+            if (nameMatch != null) {
+                flushCurrent()
+                curEnabled = nameMatch.groupValues[1].isBlank()
+                curName = extractYamlScalarName(nameMatch.groupValues[2])
+                curBlock.add(line)
+                val body = trimmed.removePrefix("#").trimStart()
+                if (body.startsWith("- {") || body.startsWith("-{")) {
+                    curIsInline = true
+                    inlineTypeRegex.find(body)?.let { curType = it.groupValues[1].trim() }
+                    inlineServerRegex.find(body)?.let { curServer = it.groupValues[1].trim() }
+                    inlinePortRegex.find(body)?.let { curPort = it.groupValues[1].toIntOrNull() ?: 0 }
+                    flushCurrent()
+                }
+                continue
+            }
+
+            if (curName != null && !curIsInline) {
+                if (trimmed.isEmpty()) {
+                    flushCurrent()
+                    continue
+                }
+                if (curEnabled) {
+                    if (trimmed.startsWith("#")) {
+                        // Не глотаем внешние комментарии-разделители между блоками
+                        if (!line.startsWith("    ")) {
+                            flushCurrent()
+                            continue
+                        }
+                        curBlock.add(line)
+                        continue
+                    }
+                    curBlock.add(line)
+                    val kv = YAML_KV_REGEX.matchEntire(trimmed)
+                    if (kv != null) {
+                        val k = kv.groupValues[1].lowercase()
+                        val v = extractYamlScalarName(kv.groupValues[2])
+                        when (k) {
+                            "type" -> if (curType.isEmpty()) curType = v
+                            "server" -> if (curServer.isEmpty()) curServer = v
+                            "port" -> if (curPort == 0) curPort = v.toIntOrNull() ?: 0
+                        }
+                    }
+                } else {
+                    if (!isCommentedYamlItemBodyLine(line)) {
+                        flushCurrent()
+                        continue
+                    }
+                    curBlock.add(line)
+                    val body = trimmed.removePrefix("#").trimStart()
+                    val kv = YAML_KV_REGEX.matchEntire(body)
+                    if (kv != null) {
+                        val k = kv.groupValues[1].lowercase()
+                        val v = extractYamlScalarName(kv.groupValues[2])
+                        when (k) {
+                            "type" -> if (curType.isEmpty()) curType = v
+                            "server" -> if (curServer.isEmpty()) curServer = v
+                            "port" -> if (curPort == 0) curPort = v.toIntOrNull() ?: 0
+                        }
+                    }
+                }
+            }
+        }
+        flushCurrent()
+        return result
+    }
+
+    /**
+     * Извлекает все proxy-groups (активные и закомментированные, ручные и созданные автоматически).
+     */
+    fun extractProxyGroupsDetailed(rulesYaml: String): List<ProxyGroupYamlEntry> {
+        val lines = rulesYaml.replace("\r\n", "\n").split("\n")
+        val result = mutableListOf<ProxyGroupYamlEntry>()
+        val inlineTypeRegex = Regex("""\btype\s*:\s*["']?([^"',}\s]+)["']?""", RegexOption.IGNORE_CASE)
+        val inlineProxiesRegex = Regex("""\bproxies\s*:\s*\[([^\]]*)\]""", RegexOption.IGNORE_CASE)
+
+        var inGroups = false
+        var curName: String? = null
+        var curEnabled = true
+        var curType = ""
+        var curInMembers = false
+        val curMembers = mutableListOf<String>()
+        val curBlock = mutableListOf<String>()
+
+        fun flushCurrent() {
+            val name = curName?.trim().orEmpty()
+            if (name.isNotEmpty()) {
+                result.add(
+                    ProxyGroupYamlEntry(
+                        name = name,
+                        type = curType.ifEmpty { "select" },
+                        members = curMembers.toList(),
+                        enabled = curEnabled,
+                        rawBlock = curBlock.joinToString("\n").trimEnd()
+                    )
+                )
+            }
+            curName = null
+            curType = ""
+            curInMembers = false
+            curMembers.clear()
+            curBlock.clear()
+        }
+
+        for (line in lines) {
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                if (trimmed.startsWith("proxy-groups:")) {
+                    inGroups = true
+                    continue
+                } else if (inGroups) {
+                    flushCurrent()
+                    inGroups = false
+                }
+            }
+            if (!inGroups) continue
+
+            val nameMatch = YAML_ITEM_NAME_REGEX.matchEntire(line)
+            if (nameMatch != null) {
+                flushCurrent()
+                curEnabled = nameMatch.groupValues[1].isBlank()
+                curName = extractYamlScalarName(nameMatch.groupValues[2])
+                curBlock.add(line)
+                val body = trimmed.removePrefix("#").trimStart()
+                if (body.startsWith("- {") || body.startsWith("-{")) {
+                    inlineTypeRegex.find(body)?.let { curType = it.groupValues[1].trim() }
+                    inlineProxiesRegex.find(body)?.let { pm ->
+                        pm.groupValues[1].split(",").forEach { token ->
+                            val clean = token.trim().trim('"', '\'')
+                            if (clean.isNotEmpty()) curMembers.add(clean)
+                        }
+                    }
+                    flushCurrent()
+                }
+                continue
+            }
+
+            if (curName != null) {
+                if (trimmed.isEmpty()) {
+                    flushCurrent()
+                    continue
+                }
+                val body = if (curEnabled) {
+                    if (trimmed.startsWith("#")) {
+                        if (!line.startsWith("    ")) {
+                            flushCurrent()
+                            continue
+                        }
+                        curBlock.add(line)
+                        continue
+                    }
+                    curBlock.add(line)
+                    trimmed
+                } else {
+                    if (!isCommentedYamlItemBodyLine(line)) {
+                        flushCurrent()
+                        continue
+                    }
+                    curBlock.add(line)
+                    trimmed.removePrefix("#").trimStart()
+                }
+
+                if (body.startsWith("- ")) {
+                    if (curInMembers) {
+                        val member = extractYamlScalarName(body.removePrefix("-").trim())
+                        if (member.isNotEmpty()) curMembers.add(member)
+                    }
+                } else {
+                    val kv = YAML_KV_REGEX.matchEntire(body)
+                    if (kv != null) {
+                        val k = kv.groupValues[1].lowercase()
+                        val v = kv.groupValues[2].trim()
+                        when (k) {
+                            "type" -> {
+                                curInMembers = false
+                                if (curType.isEmpty()) curType = extractYamlScalarName(v)
+                            }
+                            "proxies" -> {
+                                curInMembers = true
+                                if (v.startsWith("[")) {
+                                    v.trim('[', ']').split(",").forEach { token ->
+                                        val clean = token.trim().trim('"', '\'')
+                                        if (clean.isNotEmpty()) curMembers.add(clean)
+                                    }
+                                    curInMembers = false
+                                }
+                            }
+                            else -> curInMembers = false
+                        }
+                    }
+                }
+            }
+        }
+        flushCurrent()
+        return result
+    }
+
+    /**
+     * Комментирует или раскомментирует блок конкретного прокси в разделе «2. Прокси».
+     */
+    fun toggleProxyEnabledInYaml(proxiesYaml: String, proxyName: String, enable: Boolean): String {
+        val lines = proxiesYaml.replace("\r\n", "\n").split("\n").toMutableList()
+        val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxies:", proxyName)
+        if (startIdx < 0) return proxiesYaml
+        val block = lines.subList(startIdx, endIdx).joinToString("\n")
+        val nextLines = (if (enable) uncommentYamlBlock(block) else commentYamlBlock(block)).split("\n")
+        val updated = ArrayList<String>(lines.size)
+        updated.addAll(lines.subList(0, startIdx))
+        updated.addAll(nextLines)
+        updated.addAll(lines.subList(endIdx, lines.size))
+        return updated.joinToString("\n")
+    }
+
+    /**
+     * Синхронно включает/выключает связанную proxy-group при переключении прокси:
+     * - группу с именем Proxy-<proxyName>
+     * - либо любую группу, у которой этот прокси является единственным участником (не считая DIRECT/REJECT).
+     */
+    fun syncProxyGroupsForProxyToggle(rulesYaml: String, proxyName: String, enable: Boolean): String {
+        val groups = extractProxyGroupsDetailed(rulesYaml)
+        var updated = rulesYaml
+        val builtins = setOf("DIRECT", "REJECT")
+        for (g in groups) {
+            val nonBuiltin = g.members.filterNot { it.uppercase() in builtins }
+            val matchesDefaultName = g.name.equals("Proxy-$proxyName", ignoreCase = true)
+            val isSoleMember = nonBuiltin.size == 1 && nonBuiltin.first().equals(proxyName, ignoreCase = true)
+            if (matchesDefaultName || isSoleMember) {
+                updated = toggleProxyGroupBlockInRulesYaml(updated, g.name, enable)
+            }
+        }
+        return updated
+    }
+
+    fun toggleProxyGroupBlockInRulesYaml(rulesYaml: String, groupName: String, enable: Boolean): String {
+        val lines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
+        val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxy-groups:", groupName)
+        if (startIdx < 0) return rulesYaml
+        val block = lines.subList(startIdx, endIdx).joinToString("\n")
+        val nextLines = (if (enable) uncommentYamlBlock(block) else commentYamlBlock(block)).split("\n")
+        val updated = ArrayList<String>(lines.size)
+        updated.addAll(lines.subList(0, startIdx))
+        updated.addAll(nextLines)
+        updated.addAll(lines.subList(endIdx, lines.size))
+        return updated.joinToString("\n")
+    }
+
+    /**
+     * Заменяет или добавляет блок прокси в разделе «2. Прокси» (поддерживает переименование и смену вкл/выкл).
+     */
+    fun replaceOrUpsertProxyBlock(
+        proxiesYaml: String,
+        oldProxyName: String?,
+        rawNewBlock: String,
+        enabled: Boolean
+    ): Pair<String, String> {
+        val cleanBlock = uncommentYamlBlock(rawNewBlock).trimEnd()
+        val finalName = extractFirstNameFromYamlBlock(cleanBlock).ifEmpty { oldProxyName.orEmpty().trim() }
+        val formattedBlock = if (enabled) cleanBlock else commentYamlBlock(cleanBlock)
+        val lookupName = oldProxyName?.trim().takeIf { !it.isNullOrEmpty() } ?: finalName
+        val normalized = proxiesYaml.replace("\r\n", "\n")
+        val lines = normalized.split("\n").toMutableList()
+        val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxies:", lookupName)
+        if (startIdx >= 0) {
+            val blockLines = formattedBlock.split("\n")
+            val updated = ArrayList<String>(lines.size + blockLines.size)
+            updated.addAll(lines.subList(0, startIdx))
+            updated.addAll(blockLines)
+            updated.addAll(lines.subList(endIdx, lines.size))
+            return updated.joinToString("\n") to finalName
+        }
+        return upsertProxyInProxiesYaml(normalized, finalName, formattedBlock) to finalName
+    }
+
+    /**
+     * Заменяет или добавляет блок proxy-group в разделе «3. Группы и правила».
+     */
+    fun replaceOrUpsertProxyGroupBlock(
+        rulesYaml: String,
+        oldGroupName: String?,
+        rawNewBlock: String,
+        enabled: Boolean
+    ): Pair<String, String> {
+        val cleanBlock = uncommentYamlBlock(rawNewBlock).trimEnd()
+        val finalName = extractFirstNameFromYamlBlock(cleanBlock).ifEmpty { oldGroupName.orEmpty().trim() }
+        val formattedBlock = if (enabled) cleanBlock else commentYamlBlock(cleanBlock)
+        val lookupName = oldGroupName?.trim().takeIf { !it.isNullOrEmpty() } ?: finalName
+        val normalized = rulesYaml.replace("\r\n", "\n")
+        val lines = normalized.split("\n").toMutableList()
+        val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxy-groups:", lookupName)
+        val blockLines = formattedBlock.split("\n")
+        if (startIdx >= 0) {
+            val updated = ArrayList<String>(lines.size + blockLines.size)
+            updated.addAll(lines.subList(0, startIdx))
+            updated.addAll(blockLines)
+            updated.addAll(lines.subList(endIdx, lines.size))
+            return updated.joinToString("\n") to finalName
+        }
+
+        // Вставка новой группы в конец секции proxy-groups: или перед rules:
+        var inGroups = false
+        var groupsHeaderIdx = -1
+        var groupsEndIdx = -1
+        var rulesHeaderIdx = -1
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                when {
+                    trimmed.startsWith("proxy-groups:") -> {
+                        inGroups = true
+                        groupsHeaderIdx = i
+                    }
+                    trimmed.startsWith("rules:") -> {
+                        if (inGroups && groupsEndIdx < 0) groupsEndIdx = i
+                        inGroups = false
+                        rulesHeaderIdx = i
+                    }
+                    else -> {
+                        if (inGroups && groupsEndIdx < 0) groupsEndIdx = i
+                        inGroups = false
+                    }
+                }
+            }
+        }
+        if (groupsHeaderIdx >= 0) {
+            var insertAt = if (groupsEndIdx >= 0) groupsEndIdx else lines.size
+            while (insertAt > groupsHeaderIdx + 1 && lines[insertAt - 1].isBlank()) {
+                insertAt--
+            }
+            val updated = ArrayList<String>(lines.size + blockLines.size + 2)
+            updated.addAll(lines.subList(0, insertAt))
+            if (insertAt > groupsHeaderIdx + 1 && lines[insertAt - 1].isNotBlank()) updated.add("")
+            updated.addAll(blockLines)
+            if (insertAt < lines.size && lines[insertAt].isNotBlank()) updated.add("")
+            updated.addAll(lines.subList(insertAt, lines.size))
+            return updated.joinToString("\n") to finalName
+        }
+        val insertAt = if (rulesHeaderIdx >= 0) rulesHeaderIdx else 0
+        val updated = ArrayList<String>(lines.size + blockLines.size + 3)
+        updated.addAll(lines.subList(0, insertAt))
+        updated.add("proxy-groups:")
+        updated.addAll(blockLines)
+        updated.add("")
+        updated.addAll(lines.subList(insertAt, lines.size))
+        return updated.joinToString("\n") to finalName
+    }
+
+    /**
+     * Обновляет ссылки на имя прокси внутри секции proxy-groups: при переименовании прокси.
+     */
+    fun renameProxyReferencesInRulesYaml(rulesYaml: String, oldName: String, newName: String): String {
+        if (oldName.isBlank() || newName.isBlank() || oldName == newName) return rulesYaml
+        val lines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
+        var inGroups = false
+        val memberRegex = Regex("""^(\s*(?:#\s*)?-\s*)(["']?)${Regex.escape(oldName)}(["']?)(\s*(?:#.*)?)$""")
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                inGroups = trimmed.startsWith("proxy-groups:")
+                continue
+            }
+            if (!inGroups) continue
+            val m = memberRegex.matchEntire(line)
+            if (m != null) {
+                val qOpen = m.groupValues[2]
+                val qClose = m.groupValues[3]
+                val replaced = if (qOpen.isNotEmpty() && qClose.isNotEmpty()) {
+                    "${m.groupValues[1]}$qOpen$newName$qClose${m.groupValues[4]}"
+                } else {
+                    "${m.groupValues[1]}${yamlQuote(newName)}${m.groupValues[4]}"
+                }
+                lines[i] = replaced
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    /**
+     * Обновляет ссылки на имя proxy-group в секции rules: при переименовании группы.
+     */
+    fun renameProxyGroupReferencesInRulesYaml(rulesYaml: String, oldGroupName: String, newGroupName: String): String {
+        if (oldGroupName.isBlank() || newGroupName.isBlank() || oldGroupName == newGroupName) return rulesYaml
+        val lines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
+        var inRules = false
+        val suffixRegex = Regex("""(,)(\s*)${Regex.escape(oldGroupName)}(\s*(?:,no-resolve)?\s*(?:#.*)?)$""")
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                inRules = trimmed.startsWith("rules:")
+                continue
+            }
+            if (!inRules) continue
+            if (suffixRegex.containsMatchIn(line)) {
+                lines[i] = suffixRegex.replace(line) { m ->
+                    "${m.groupValues[1]}${m.groupValues[2]}$newGroupName${m.groupValues[3]}"
+                }
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    /**
+     * Удаляет блок прокси из раздела «2. Прокси».
+     */
+    fun deleteProxyFromYaml(proxiesYaml: String, proxyName: String): String {
+        val lines = proxiesYaml.replace("\r\n", "\n").split("\n").toMutableList()
+        val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxies:", proxyName)
+        if (startIdx < 0) return proxiesYaml
+        val updated = ArrayList<String>(lines.size)
+        updated.addAll(lines.subList(0, startIdx))
+        updated.addAll(lines.subList(endIdx, lines.size))
+        return updated.joinToString("\n")
+    }
+
+    /**
+     * Удаляет proxy-group из раздела «3. Группы и правила».
+     */
+    fun deleteProxyGroupFromRulesYaml(rulesYaml: String, groupName: String): String {
+        val lines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
+        val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxy-groups:", groupName)
+        if (startIdx < 0) return rulesYaml
+        val updated = ArrayList<String>(lines.size)
+        updated.addAll(lines.subList(0, startIdx))
+        updated.addAll(lines.subList(endIdx, lines.size))
+        return updated.joinToString("\n")
+    }
+
+    private fun findProxyBlockRange(lines: List<String>, proxyName: String): Pair<Int, Int> =
+        findSectionItemBlockRange(lines, "proxies:", proxyName)
+
+    private fun findSectionItemBlockRange(lines: List<String>, sectionHeader: String, itemName: String): Pair<Int, Int> {
+        var inSection = false
+        var sectionEnd = lines.size
+        var matchStart = -1
+        var matchCommented = false
+        var matchInline = false
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                if (trimmed.startsWith(sectionHeader)) {
+                    inSection = true
+                    continue
+                } else if (inSection) {
+                    sectionEnd = i
+                    inSection = false
+                }
+            }
+            if (!inSection) continue
+
+            val m = YAML_ITEM_NAME_REGEX.matchEntire(line)
+            if (m != null) {
+                val found = extractYamlScalarName(m.groupValues[2])
+                if (matchStart >= 0) {
+                    return matchStart to trimTrailingBlankLines(lines, matchStart, i)
+                }
+                if (found == itemName) {
+                    matchStart = i
+                    matchCommented = m.groupValues[1].isNotBlank()
+                    val body = trimmed.removePrefix("#").trimStart()
+                    matchInline = body.startsWith("- {") || body.startsWith("-{")
+                    if (matchInline) {
+                        return matchStart to (matchStart + 1)
+                    }
+                }
+                continue
+            }
+
+            if (matchStart >= 0) {
+                if (trimmed.isEmpty()) {
+                    return matchStart to i
+                }
+                if (matchCommented) {
+                    if (!isCommentedYamlItemBodyLine(line)) {
+                        return matchStart to i
+                    }
+                } else {
+                    if (trimmed.startsWith("#") && !line.startsWith("    ")) {
+                        return matchStart to i
+                    }
+                }
+            }
+        }
+        if (matchStart < 0) return -1 to -1
+        return matchStart to trimTrailingBlankLines(lines, matchStart, sectionEnd)
+    }
+
+    private fun trimTrailingBlankLines(lines: List<String>, startIdx: Int, endExclusive: Int): Int {
+        var cleanEnd = endExclusive
+        while (cleanEnd > startIdx + 1 && lines[cleanEnd - 1].isBlank()) {
+            cleanEnd--
+        }
+        return cleanEnd
+    }
+
     /**
      * Вставляет или обновляет прокси в разделе «2. Прокси» (proxies:).
-     * Если прокси с таким именем уже есть — заменяет его блок на месте.
+     * Если прокси с таким именем уже есть (вкл или закомментирован) — заменяет его блок на месте.
      */
     fun upsertProxyInProxiesYaml(proxiesYaml: String, proxyName: String, proxyBlockYaml: String): String {
         val normalized = proxiesYaml.replace("\r\n", "\n")
         val lines = normalized.split("\n").toMutableList()
         val blockLines = proxyBlockYaml.trimEnd().split("\n")
 
-        val nameLineRegex = Regex("""^\s*-\s*name\s*:\s*["']?([^"'#]+?)["']?\s*(#.*)?$""")
-        var inProxies = false
+        val (matchStart, matchEnd) = findProxyBlockRange(lines, proxyName)
+        if (matchStart >= 0) {
+            val updated = ArrayList<String>(lines.size + blockLines.size)
+            updated.addAll(lines.subList(0, matchStart))
+            updated.addAll(blockLines)
+            updated.addAll(lines.subList(matchEnd, lines.size))
+            return updated.joinToString("\n")
+        }
+
         var proxiesHeaderIdx = -1
         var proxiesEndIdx = lines.size
-        var matchStart = -1
-        var matchEnd = -1
-
+        var inProxies = false
         for (i in lines.indices) {
             val line = lines[i]
             val trimmed = line.trim()
@@ -554,38 +1370,11 @@ object ProxyLinkParser {
                 if (trimmed.startsWith("proxies:")) {
                     inProxies = true
                     proxiesHeaderIdx = i
-                    continue
                 } else if (inProxies) {
                     proxiesEndIdx = i
-                    inProxies = false
+                    break
                 }
             }
-            if (inProxies) {
-                val m = nameLineRegex.find(line)
-                if (m != null) {
-                    val found = m.groupValues[1].trim()
-                    if (matchStart >= 0 && matchEnd < 0) {
-                        matchEnd = i
-                    }
-                    if (found == proxyName && matchStart < 0) {
-                        matchStart = i
-                    }
-                }
-            }
-        }
-        if (matchStart >= 0 && matchEnd < 0) {
-            matchEnd = proxiesEndIdx
-        }
-
-        if (matchStart >= 0) {
-            while (matchEnd > matchStart + 1 && lines[matchEnd - 1].isBlank()) {
-                matchEnd--
-            }
-            val updated = ArrayList<String>(lines.size + blockLines.size)
-            updated.addAll(lines.subList(0, matchStart))
-            updated.addAll(blockLines)
-            updated.addAll(lines.subList(matchEnd, lines.size))
-            return updated.joinToString("\n")
         }
 
         if (proxiesHeaderIdx < 0) {
@@ -609,12 +1398,12 @@ object ProxyLinkParser {
 
     /**
      * Вставляет новую proxy-group (Proxy-<Имя>) в раздел «3. Группы и правила» перед rules:.
-     * Если группа с таким именем уже существует и активна — оставляет её как есть.
+     * Если группа с таким именем уже существует — оставляет её как есть.
      */
     fun upsertProxyGroupInRulesYaml(rulesYaml: String, groupName: String, proxyName: String): String {
         val normalized = rulesYaml.replace("\r\n", "\n")
         val lines = normalized.split("\n").toMutableList()
-        val groupLineRegex = Regex("""^\s*-\s*name\s*:\s*["']?([^"'#]+?)["']?\s*(#.*)?$""")
+        val groupLineRegex = Regex("""^\s*(?:#\s*)?-\s*name\s*:\s*["']?([^"'#]+?)["']?\s*(#.*)?$""")
 
         var inGroups = false
         var groupsHeaderIdx = -1
@@ -687,13 +1476,38 @@ object ProxyLinkParser {
         return updated.joinToString("\n")
     }
 
-    private fun parseLooseUri(raw: String): URI {
-        return try {
-            URI(raw)
-        } catch (_: Throwable) {
-            val sanitized = raw.replace(" ", "%20").replace("|", "%7C")
-            URI(sanitized)
-        }
+    /**
+     * Надёжный парсер URI без java.net.URI (не падает на кириллице, пробелах, скобках и не портит '+' в Base64-ключах).
+     */
+    private fun splitStandardUri(raw: String, defaultPort: Int): SplitUri {
+        val scheme = raw.substringBefore("://", "").lowercase()
+        val afterScheme = raw.substringAfter("://")
+        val hashIdx = afterScheme.indexOf('#')
+        val fragmentRaw = if (hashIdx >= 0) afterScheme.substring(hashIdx + 1) else ""
+        val beforeHash = if (hashIdx >= 0) afterScheme.substring(0, hashIdx) else afterScheme
+
+        val qIdx = beforeHash.indexOf('?')
+        val queryRaw = if (qIdx >= 0) beforeHash.substring(qIdx + 1) else ""
+        val authorityAndPath = if (qIdx >= 0) beforeHash.substring(0, qIdx) else beforeHash
+
+        val slashIdx = authorityAndPath.indexOf('/')
+        val authority = if (slashIdx >= 0) authorityAndPath.substring(0, slashIdx) else authorityAndPath
+        val path = if (slashIdx >= 0) authorityAndPath.substring(slashIdx) else ""
+
+        val atIdx = authority.lastIndexOf('@')
+        val userInfoRaw = if (atIdx >= 0) authority.substring(0, atIdx) else ""
+        val hostPortRaw = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
+
+        val (host, port) = splitHostPort(hostPortRaw, defaultPort)
+        return SplitUri(
+            scheme = scheme,
+            userInfo = decodeUrl(userInfoRaw),
+            host = stripBrackets(host),
+            port = port,
+            path = decodeUrl(path),
+            query = parseQuery(queryRaw),
+            fragment = decodeUrl(fragmentRaw)
+        )
     }
 
     private fun parseQuery(rawQuery: String?): Map<String, String> {
@@ -703,16 +1517,23 @@ object ProxyLinkParser {
             if (pair.isBlank()) return@forEach
             val eq = pair.indexOf('=')
             if (eq > 0) {
-                val k = decodeUrl(pair.substring(0, eq)).lowercase()
-                val v = decodeUrl(pair.substring(eq + 1))
-                out[k] = v
+                val rawKey = decodeUrl(pair.substring(0, eq)).trim().lowercase()
+                val normKey = rawKey.replace("_", "").replace("-", "")
+                val v = decodeUrl(pair.substring(eq + 1)).trim()
+                out[rawKey] = v
+                out[normKey] = v
             }
         }
         return out
     }
 
+    private fun isTruthy(v: String?): Boolean {
+        if (v == null) return false
+        return v == "1" || v.equals("true", ignoreCase = true) || v.equals("yes", ignoreCase = true)
+    }
+
     private fun splitHostPort(hp: String, defaultPort: Int): Pair<String, Int> {
-        val clean = hp.trim()
+        val clean = hp.trim().trimEnd('/')
         if (clean.startsWith("[")) {
             val end = clean.indexOf(']')
             if (end > 0) {
@@ -732,8 +1553,11 @@ object ProxyLinkParser {
     private fun stripBrackets(host: String): String =
         host.removePrefix("[").removeSuffix("]")
 
+    /**
+     * Декодирует %XX в URI, СОХРАНЯЯ символ '+' (чтобы Base64-ключи private_key / peer_public_key не повреждались).
+     */
     private fun decodeUrl(s: String): String =
-        runCatching { URLDecoder.decode(s, "UTF-8") }.getOrElse { s }
+        runCatching { URLDecoder.decode(s.replace("+", "%2B"), "UTF-8") }.getOrElse { s }
 
     private fun decodeBase64String(input: String): String {
         val clean = input.trim().replace('-', '+').replace('_', '/')

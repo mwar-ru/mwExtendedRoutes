@@ -7,26 +7,111 @@ import ru.mwar.extendedroutes.data.CoreState
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
+import java.net.URL
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ByeDpiPreset(
     val title: String,
     val description: String,
     val args: String,
-    val isCustom: Boolean = false
+    val isCustom: Boolean = false,
+    val isSynced: Boolean = false
+)
+
+data class ByeDpiSiteCheckResult(
+    val domain: String,
+    val ok: Boolean,
+    val statusLabel: String,
+    val latencyMs: Long
+)
+
+data class ByeDpiStrategyTestResult(
+    val title: String,
+    val args: String,
+    val resolvedArgs: String,
+    val sni: String,
+    val successCount: Int,
+    val totalCount: Int,
+    val scorePercent: Int,
+    val avgLatencyMs: Long,
+    val siteResults: List<ByeDpiSiteCheckResult>
+)
+
+data class ByeDpiGithubSyncResult(
+    val ok: Boolean,
+    val addedStrategies: Int,
+    val totalSyncedStrategies: Int,
+    val addedTestSites: Int,
+    val totalTestSites: Int,
+    val message: String
 )
 
 data class ByeDpiSettings(
     val enabled: Boolean = true,
-    val args: String = DEFAULT_ARGS
+    val args: String = DEFAULT_ARGS,
+    val selectedSni: String = DEFAULT_FAKE_SNI
 ) {
     companion object {
         const val LISTEN_HOST = "127.0.0.1"
         const val LISTEN_PORT = 10809
+        const val TEST_PORT = 10819
         const val DEFAULT_ARGS = "--split 1 --disorder 3 --oob 1 --tlsrec 3+h"
-        const val DEFAULT_FAKE_SNI = "google.com"
+        const val DEFAULT_FAKE_SNI = "gosuslugi.ru"
+
+        // 5 закреплённых рекомендуемых SNI (неудаляемые, всегда вверху списка)
+        val PINNED_RECOMMENDED_SNI: List<String> = listOf(
+            "gosuslugi.ru",
+            "ya.ru",
+            "vk.com",
+            "st.ozone.ru",
+            "google.com"
+        )
+
+        val DEFAULT_SNI_LIST: List<String> = PINNED_RECOMMENDED_SNI + listOf(
+            "yandex.ru",
+            "sberbank.ru",
+            "mail.ru",
+            "rutube.ru",
+            "ok.ru",
+            "rzd.ru",
+            "wb.ru",
+            "avito.ru",
+            "dzen.ru",
+            "2gis.ru",
+            "hh.ru",
+            "lenta.ru",
+            "www.google.com",
+            "gstatic.com",
+            "www.gstatic.com",
+            "googleapis.com",
+            "cloudflare.com",
+            "one.one.one.one"
+        )
+
+        // Базовый набор проверочных сайтов из romanvht/ByeByeDPI (proxytest_*.sites)
+        val DEFAULT_TEST_SITES: List<String> = listOf(
+            "youtube.com",
+            "www.youtube.com",
+            "youtu.be",
+            "i.ytimg.com",
+            "yt3.ggpht.com",
+            "manifest.googlevideo.com",
+            "redirector.googlevideo.com",
+            "discord.com",
+            "discord.gg",
+            "cdn.discordapp.com",
+            "rutracker.org",
+            "x.com",
+            "instagram.com",
+            "cloudflare-ech.com"
+        )
 
         private val BASE_PRESETS = listOf(
             ByeDpiPreset(
@@ -129,12 +214,45 @@ data class ByeDpiSettings(
             ByeDpiPreset(
                 title = "ByeByeDPI #$lineNum",
                 description = if (hasSni) {
-                    "Стратегия #$lineNum из proxytest_strategies.list (Fake SNI: $DEFAULT_FAKE_SNI)"
+                    "Стратегия #$lineNum из proxytest_strategies.list (поддерживает смену Fake SNI)"
                 } else {
                     "Стратегия #$lineNum из romanvht/ByeByeDPI (proxytest_strategies.list)"
                 },
                 args = resolvedArgs
             )
+        }
+
+        fun applySniToArgs(rawArgs: String, sni: String, injectIfMissing: Boolean = false): String {
+            val cleanSni = sni.trim().ifEmpty { DEFAULT_FAKE_SNI }
+            val trimmed = rawArgs.trim()
+            if (trimmed.contains("{sni}")) {
+                return trimmed.replace("{sni}", cleanSni)
+            }
+            val dashNRegex = Regex("(^|\\s)(-n|--fake-sni)\\s+([^\\s]+)")
+            if (dashNRegex.containsMatchIn(trimmed)) {
+                return dashNRegex.replace(trimmed) { m ->
+                    "${m.groupValues[1]}${m.groupValues[2]} $cleanSni"
+                }
+            }
+            return if (injectIfMissing) {
+                if (trimmed.isEmpty()) "-n $cleanSni -Qr -f-1 -a1" else "$trimmed -n $cleanSni"
+            } else {
+                trimmed
+            }
+        }
+
+        fun extractSniFromArgs(rawArgs: String, fallbackSni: String = DEFAULT_FAKE_SNI): String {
+            val dashNRegex = Regex("(^|\\s)(?:-n|--fake-sni)\\s+([^\\s]+)")
+            val match = dashNRegex.find(rawArgs) ?: return fallbackSni
+            val token = match.groupValues[2].trim().trim('"', '\'')
+            return if (token.isNotEmpty() && token != "{sni}") token else fallbackSni
+        }
+
+        fun normalizeStrategyTemplate(args: String): String {
+            val dashNRegex = Regex("(^|\\s)(?:-n|--fake-sni)\\s+([^\\s]+)")
+            return dashNRegex.replace(args.trim().replace(Regex("\\s+"), " ")) { m ->
+                "${m.groupValues[1]}-n {sni}"
+            }
         }
     }
 }
@@ -143,7 +261,14 @@ object ByeDpiPrefs {
     private const val PREF_NAME = "mw_byedpi_prefs"
     private const val KEY_ENABLED = "enabled"
     private const val KEY_ARGS = "args"
+    private const val KEY_SELECTED_SNI = "selected_sni"
     private const val KEY_CUSTOM_PRESETS = "custom_presets_json"
+    private const val KEY_SYNCED_PRESETS = "synced_presets_json"
+    private const val KEY_RECENT_PRESETS = "recent_presets_json"
+    private const val KEY_FAVORITE_PRESETS = "favorite_presets_json"
+    private const val KEY_SNI_LIST = "sni_list_json"
+    private const val KEY_FAVORITE_SNI = "favorite_sni_json"
+    private const val KEY_TEST_SITES = "test_sites_json"
 
     fun load(context: Context): ByeDpiSettings {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -152,7 +277,9 @@ object ByeDpiPrefs {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: ByeDpiSettings.DEFAULT_ARGS
-        return ByeDpiSettings(enabled = enabled, args = args)
+        val savedSni = prefs.getString(KEY_SELECTED_SNI, null)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: ByeDpiSettings.extractSniFromArgs(args, ByeDpiSettings.DEFAULT_FAKE_SNI)
+        return ByeDpiSettings(enabled = enabled, args = args, selectedSni = savedSni)
     }
 
     fun save(context: Context, settings: ByeDpiSettings) {
@@ -160,6 +287,194 @@ object ByeDpiPrefs {
         prefs.edit()
             .putBoolean(KEY_ENABLED, settings.enabled)
             .putString(KEY_ARGS, settings.args.trim().ifEmpty { ByeDpiSettings.DEFAULT_ARGS })
+            .putString(KEY_SELECTED_SNI, settings.selectedSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI })
+            .apply()
+    }
+
+    fun isPinnedSni(sni: String): Boolean =
+        ByeDpiSettings.PINNED_RECOMMENDED_SNI.any { it.equals(sni.trim(), ignoreCase = true) }
+
+    fun loadSniList(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_SNI_LIST, null)
+        val out = LinkedHashSet<String>(ByeDpiSettings.PINNED_RECOMMENDED_SNI)
+        if (raw.isNullOrBlank()) {
+            out.addAll(ByeDpiSettings.DEFAULT_SNI_LIST)
+            return out.toList()
+        }
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i).trim().lowercase()
+                if (item.isNotEmpty()) out.add(item)
+            }
+        }
+        return out.toList()
+    }
+
+    fun addCustomSni(context: Context, rawSni: String): List<String> {
+        val clean = rawSni.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore(":")
+            .trim()
+            .lowercase()
+        if (clean.isEmpty() || !clean.contains(".")) return loadSniList(context)
+        val pinned = ByeDpiSettings.PINNED_RECOMMENDED_SNI
+        val others = loadSniList(context).filterNot { item ->
+            pinned.any { it.equals(item, ignoreCase = true) } || item.equals(clean, ignoreCase = true)
+        }
+        val updated = if (isPinnedSni(clean)) {
+            pinned + others
+        } else {
+            pinned + listOf(clean) + others
+        }
+        persistStringList(context, KEY_SNI_LIST, updated)
+        return updated
+    }
+
+    fun removeSni(context: Context, sni: String): List<String> {
+        if (isPinnedSni(sni)) return loadSniList(context)
+        val current = loadSniList(context)
+        val updated = current.filterNot { it.equals(sni, ignoreCase = true) }
+        persistStringList(context, KEY_SNI_LIST, updated)
+        val favs = loadFavoriteSniSet(context)
+        if (favs.any { it.equals(sni, ignoreCase = true) }) {
+            persistStringList(context, KEY_FAVORITE_SNI, favs.filterNot { it.equals(sni, ignoreCase = true) })
+        }
+        return updated
+    }
+
+    fun resetDefaultSniList(context: Context): List<String> {
+        val merged = LinkedHashSet<String>(ByeDpiSettings.PINNED_RECOMMENDED_SNI)
+        merged.addAll(loadSniList(context))
+        merged.addAll(ByeDpiSettings.DEFAULT_SNI_LIST)
+        val list = merged.toList()
+        persistStringList(context, KEY_SNI_LIST, list)
+        return list
+    }
+
+    fun loadFavoriteSniSet(context: Context): Set<String> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_FAVORITE_SNI, null) ?: return emptySet()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i).trim().lowercase()
+                if (item.isNotEmpty() && !isPinnedSni(item)) out.add(item)
+            }
+            out
+        }.getOrDefault(emptySet())
+    }
+
+    fun toggleFavoriteSni(context: Context, sni: String): Set<String> {
+        val clean = sni.trim().lowercase()
+        if (clean.isEmpty() || isPinnedSni(clean)) return loadFavoriteSniSet(context)
+        val current = LinkedHashSet<String>(loadFavoriteSniSet(context))
+        if (!current.remove(clean)) {
+            current.add(clean)
+        }
+        persistStringList(context, KEY_FAVORITE_SNI, current.toList())
+        return current
+    }
+
+    fun loadRecentPresets(context: Context): List<ByeDpiPreset> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_RECENT_PRESETS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<ByeDpiPreset>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val title = obj.optString("title").trim()
+                val args = obj.optString("args").trim()
+                if (title.isNotEmpty() && args.isNotEmpty()) {
+                    list.add(
+                        ByeDpiPreset(
+                            title = title,
+                            description = "Недавно выбранный пресет",
+                            args = args
+                        )
+                    )
+                }
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    fun recordRecentPreset(context: Context, title: String, args: String): List<ByeDpiPreset> {
+        val cleanArgs = args.trim()
+        val cleanTitle = title.trim().ifEmpty { "Пресет ByeDPI" }
+        if (cleanArgs.isEmpty()) return loadRecentPresets(context)
+        val normKey = ByeDpiSettings.normalizeStrategyTemplate(cleanArgs)
+        val filtered = loadRecentPresets(context).filterNot {
+            ByeDpiSettings.normalizeStrategyTemplate(it.args) == normKey
+        }
+        val updated = (listOf(ByeDpiPreset(cleanTitle, "Недавно выбранный пресет", cleanArgs)) + filtered).take(6)
+        val arr = JSONArray()
+        for (p in updated) {
+            val obj = JSONObject()
+            obj.put("title", p.title)
+            obj.put("args", p.args)
+            arr.put(obj)
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RECENT_PRESETS, arr.toString())
+            .apply()
+        return updated
+    }
+
+    fun loadFavoritePresetKeys(context: Context): Set<String> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_FAVORITE_PRESETS, null) ?: return emptySet()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i).trim()
+                if (item.isNotEmpty()) out.add(item)
+            }
+            out
+        }.getOrDefault(emptySet())
+    }
+
+    fun toggleFavoritePreset(context: Context, args: String): Set<String> {
+        val normKey = ByeDpiSettings.normalizeStrategyTemplate(args)
+        if (normKey.isEmpty()) return loadFavoritePresetKeys(context)
+        val current = LinkedHashSet<String>(loadFavoritePresetKeys(context))
+        if (!current.remove(normKey)) {
+            current.add(normKey)
+        }
+        persistStringList(context, KEY_FAVORITE_PRESETS, current.toList())
+        return current
+    }
+
+    fun loadTestSites(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_TEST_SITES, null)
+        if (raw.isNullOrBlank()) return ByeDpiSettings.DEFAULT_TEST_SITES
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i).trim().lowercase()
+                if (item.isNotEmpty()) out.add(item)
+            }
+            if (out.isEmpty()) ByeDpiSettings.DEFAULT_TEST_SITES else out.toList()
+        }.getOrDefault(ByeDpiSettings.DEFAULT_TEST_SITES)
+    }
+
+    private fun persistStringList(context: Context, key: String, items: List<String>) {
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(item)
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(key, arr.toString())
             .apply()
     }
 
@@ -186,6 +501,188 @@ object ByeDpiPrefs {
             }
             list
         }.getOrDefault(emptyList())
+    }
+
+    fun loadSyncedPresets(context: Context): List<ByeDpiPreset> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_SYNCED_PRESETS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<ByeDpiPreset>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val title = obj.optString("title").trim()
+                val description = obj.optString("description").trim().ifEmpty { "Синхронизировано с GitHub (ByeByeDPI)" }
+                val args = obj.optString("args").trim()
+                if (title.isNotEmpty() && args.isNotEmpty()) {
+                    list.add(
+                        ByeDpiPreset(
+                            title = title,
+                            description = description,
+                            args = args,
+                            isCustom = false,
+                            isSynced = true
+                        )
+                    )
+                }
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistSyncedPresets(context: Context, presets: List<ByeDpiPreset>) {
+        val arr = JSONArray()
+        for (p in presets) {
+            val obj = JSONObject()
+            obj.put("title", p.title)
+            obj.put("description", p.description)
+            obj.put("args", p.args)
+            arr.put(obj)
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SYNCED_PRESETS, arr.toString())
+            .apply()
+    }
+
+    fun syncFromGithub(context: Context, activeSni: String = ByeDpiSettings.DEFAULT_FAKE_SNI): ByeDpiGithubSyncResult {
+        val strategiesUrls = listOf(
+            "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_strategies.list",
+            "https://raw.githubusercontent.com/romanvht/ByeByeDPI/main/app/src/main/assets/proxytest_strategies.list"
+        )
+        val siteListUrls = listOf(
+            "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_general.sites",
+            "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_youtube.sites",
+            "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_discord.sites",
+            "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_googlevideo.sites",
+            "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_social.sites",
+            "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_cloudflare.sites"
+        )
+
+        return try {
+            var strategiesBody: String? = null
+            var lastErr = ""
+            for (u in strategiesUrls) {
+                val res = fetchTextUrl(u)
+                if (res.first != null) {
+                    strategiesBody = res.first
+                    break
+                } else {
+                    lastErr = res.second
+                }
+            }
+            if (strategiesBody.isNullOrBlank()) {
+                return ByeDpiGithubSyncResult(
+                    ok = false,
+                    addedStrategies = 0,
+                    totalSyncedStrategies = loadSyncedPresets(context).size,
+                    addedTestSites = 0,
+                    totalTestSites = loadTestSites(context).size,
+                    message = "Не удалось загрузить proxytest_strategies.list: $lastErr"
+                )
+            }
+
+            val existingTemplates = HashSet<String>()
+            for (p in ByeDpiSettings.PRESETS) {
+                existingTemplates.add(ByeDpiSettings.normalizeStrategyTemplate(p.args))
+            }
+            val currentSynced = loadSyncedPresets(context).toMutableList()
+            for (p in currentSynced) {
+                existingTemplates.add(ByeDpiSettings.normalizeStrategyTemplate(p.args))
+            }
+
+            var addedStrategies = 0
+            val lines = strategiesBody.replace("\r\n", "\n").lines()
+            for ((idx, rawLine) in lines.withIndex()) {
+                val lineNum = idx + 1
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                val norm = ByeDpiSettings.normalizeStrategyTemplate(trimmed)
+                if (norm !in existingTemplates) {
+                    existingTemplates.add(norm)
+                    val resolved = trimmed.replace("{sni}", activeSni.ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI })
+                    currentSynced.add(
+                        ByeDpiPreset(
+                            title = "GitHub ByeByeDPI #$lineNum",
+                            description = "Новая стратегия #$lineNum из romanvht/ByeByeDPI (GitHub)",
+                            args = resolved,
+                            isCustom = false,
+                            isSynced = true
+                        )
+                    )
+                    addedStrategies++
+                }
+            }
+            persistSyncedPresets(context, currentSynced)
+
+            // Подтягиваем также списки тестовых доменов из ByeByeDPI
+            val currentSites = LinkedHashSet<String>(loadTestSites(context))
+            val beforeSites = currentSites.size
+            for (siteUrl in siteListUrls) {
+                val body = fetchTextUrl(siteUrl).first ?: continue
+                for (rawDomain in body.replace("\r\n", "\n").lines()) {
+                    val domain = rawDomain.trim()
+                        .removePrefix("https://")
+                        .removePrefix("http://")
+                        .substringBefore("/")
+                        .trim()
+                        .lowercase()
+                    if (domain.isNotEmpty() && !domain.startsWith("#") && domain.contains(".")) {
+                        currentSites.add(domain)
+                    }
+                }
+            }
+            val addedSites = (currentSites.size - beforeSites).coerceAtLeast(0)
+            persistStringList(context, KEY_TEST_SITES, currentSites.toList())
+            resetDefaultSniList(context)
+
+            val msg = if (addedStrategies > 0 || addedSites > 0) {
+                "Синхронизировано с GitHub: новых стратегий +$addedStrategies, доменов проверки +$addedSites"
+            } else {
+                "Список стратегий актуален (совпадает с romanvht/ByeByeDPI на GitHub, проверено ${lines.count { it.trim().isNotEmpty() }} шт.)"
+            }
+            ByeDpiGithubSyncResult(
+                ok = true,
+                addedStrategies = addedStrategies,
+                totalSyncedStrategies = currentSynced.size,
+                addedTestSites = addedSites,
+                totalTestSites = currentSites.size,
+                message = msg
+            )
+        } catch (t: Throwable) {
+            ByeDpiGithubSyncResult(
+                ok = false,
+                addedStrategies = 0,
+                totalSyncedStrategies = loadSyncedPresets(context).size,
+                addedTestSites = 0,
+                totalTestSites = loadTestSites(context).size,
+                message = "Ошибка синхронизации с GitHub: ${t.message}"
+            )
+        }
+    }
+
+    private fun fetchTextUrl(urlStr: String): Pair<String?, String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 7000
+                readTimeout = 7000
+                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.4.2")
+                setRequestProperty("Accept", "text/plain,*/*")
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                text to ""
+            } else {
+                null to "HTTP $code"
+            }
+        } catch (t: Throwable) {
+            null to (t.message ?: t.javaClass.simpleName)
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
     }
 
     fun saveCustomPreset(context: Context, title: String, args: String): List<ByeDpiPreset> {
@@ -226,6 +723,191 @@ object ByeDpiPrefs {
     }
 }
 
+object ByeDpiTester {
+    private val testLock = Any()
+
+    fun testSingleStrategy(
+        context: Context,
+        title: String,
+        rawArgs: String,
+        sni: String,
+        sites: List<String> = ByeDpiPrefs.loadTestSites(context),
+        cancelFlag: AtomicBoolean? = null
+    ): ByeDpiStrategyTestResult {
+        synchronized(testLock) {
+            val cleanSni = sni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+            val resolvedArgs = ByeDpiSettings.applySniToArgs(rawArgs, cleanSni, injectIfMissing = false)
+            val bin = File(context.applicationInfo.nativeLibraryDir, "libciadpi.so")
+            if (!bin.exists()) {
+                return ByeDpiStrategyTestResult(
+                    title = title,
+                    args = rawArgs,
+                    resolvedArgs = resolvedArgs,
+                    sni = cleanSni,
+                    successCount = 0,
+                    totalCount = sites.size,
+                    scorePercent = 0,
+                    avgLatencyMs = 0L,
+                    siteResults = sites.map {
+                        ByeDpiSiteCheckResult(it, false, "libciadpi.so не найден", 0L)
+                    }
+                )
+            }
+
+            val parsedExtraArgs = ByeDpiManager.sanitizeArgsStatic(
+                ByeDpiManager.splitShellArgsStatic(resolvedArgs),
+                cleanSni
+            )
+            val cmd = mutableListOf(
+                bin.absolutePath,
+                "--ip", ByeDpiSettings.LISTEN_HOST,
+                "--port", ByeDpiSettings.TEST_PORT.toString()
+            )
+            cmd.addAll(parsedExtraArgs)
+
+            var proc: Process? = null
+            return try {
+                proc = ProcessBuilder(cmd)
+                    .directory(context.filesDir)
+                    .redirectErrorStream(true)
+                    .start()
+
+                var listening = false
+                for (attempt in 0 until 10) {
+                    if (cancelFlag?.get() == true) break
+                    if (!proc.isAlive) break
+                    if (ByeDpiManager.probePortStatic(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.TEST_PORT)) {
+                        listening = true
+                        break
+                    }
+                    Thread.sleep(40)
+                }
+
+                if (!listening || !proc.isAlive) {
+                    val code = runCatching { proc.exitValue() }.getOrDefault(-1)
+                    return ByeDpiStrategyTestResult(
+                        title = title,
+                        args = rawArgs,
+                        resolvedArgs = resolvedArgs,
+                        sni = cleanSni,
+                        successCount = 0,
+                        totalCount = sites.size,
+                        scorePercent = 0,
+                        avgLatencyMs = 0L,
+                        siteResults = sites.map {
+                            ByeDpiSiteCheckResult(it, false, "Ошибка аргументов (код $code)", 0L)
+                        }
+                    )
+                }
+
+                val targetSites = sites.distinct().take(16).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
+                val pool = Executors.newFixedThreadPool(6)
+                val tasks = targetSites.map { domain ->
+                    Callable {
+                        if (cancelFlag?.get() == true) {
+                            ByeDpiSiteCheckResult(domain, false, "Отменено", 0L)
+                        } else {
+                            checkSiteThroughSocks(domain, ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.TEST_PORT)
+                        }
+                    }
+                }
+                val siteResults = try {
+                    pool.invokeAll(tasks, 12, TimeUnit.SECONDS).mapIndexed { index, fut ->
+                        runCatching { fut.get() }.getOrElse {
+                            ByeDpiSiteCheckResult(targetSites[index], false, "Таймаут", 4000L)
+                        }
+                    }
+                } finally {
+                    pool.shutdownNow()
+                }
+
+                val okResults = siteResults.filter { it.ok }
+                val successCount = okResults.size
+                val totalCount = siteResults.size.coerceAtLeast(1)
+                val scorePercent = ((successCount * 100.0) / totalCount).toInt()
+                val avgLatency = if (okResults.isNotEmpty()) {
+                    okResults.sumOf { it.latencyMs } / okResults.size
+                } else {
+                    0L
+                }
+
+                ByeDpiStrategyTestResult(
+                    title = title,
+                    args = rawArgs,
+                    resolvedArgs = resolvedArgs,
+                    sni = cleanSni,
+                    successCount = successCount,
+                    totalCount = totalCount,
+                    scorePercent = scorePercent,
+                    avgLatencyMs = avgLatency,
+                    siteResults = siteResults
+                )
+            } catch (t: Throwable) {
+                ByeDpiStrategyTestResult(
+                    title = title,
+                    args = rawArgs,
+                    resolvedArgs = resolvedArgs,
+                    sni = cleanSni,
+                    successCount = 0,
+                    totalCount = sites.size,
+                    scorePercent = 0,
+                    avgLatencyMs = 0L,
+                    siteResults = sites.map {
+                        ByeDpiSiteCheckResult(it, false, "Ошибка: ${t.message}", 0L)
+                    }
+                )
+            } finally {
+                if (proc != null) {
+                    runCatching {
+                        proc.destroy()
+                        if (!proc.waitFor(250, TimeUnit.MILLISECONDS)) {
+                            proc.destroyForcibly()
+                            proc.waitFor(150, TimeUnit.MILLISECONDS)
+                        }
+                    }
+                    for (attempt in 0 until 6) {
+                        if (!ByeDpiManager.probePortStatic(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.TEST_PORT)) break
+                        runCatching { Thread.sleep(35) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun checkSiteThroughSocks(domain: String, socksHost: String, socksPort: Int): ByeDpiSiteCheckResult {
+        val startNs = System.nanoTime()
+        var conn: HttpURLConnection? = null
+        return try {
+            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort))
+            val url = URL("https://$domain/")
+            conn = (url.openConnection(proxy) as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = 3500
+                readTimeout = 3500
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36")
+                setRequestProperty("Connection", "close")
+            }
+            val code = conn.responseCode
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            if (code in 100..599) {
+                ByeDpiSiteCheckResult(domain, true, "HTTP $code", elapsedMs)
+            } else {
+                ByeDpiSiteCheckResult(domain, false, "Код $code", elapsedMs)
+            }
+        } catch (t: Throwable) {
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            val errShort = (t.message ?: t.javaClass.simpleName)
+                .substringAfterLast(":")
+                .trim()
+                .take(32)
+            ByeDpiSiteCheckResult(domain, false, errShort.ifEmpty { "Сбой TLS/TCP" }, elapsedMs)
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+}
+
 class ByeDpiManager(private val context: Context) {
     @Volatile
     private var process: Process? = null
@@ -250,7 +932,7 @@ class ByeDpiManager(private val context: Context) {
             return false
         }
 
-        val parsedExtraArgs = sanitizeUserArgs(splitShellArgs(settings.args))
+        val parsedExtraArgs = sanitizeArgsStatic(splitShellArgsStatic(settings.args), settings.selectedSni)
         val cmd = mutableListOf(
             bin.absolutePath,
             "--ip", ByeDpiSettings.LISTEN_HOST,
@@ -298,7 +980,7 @@ class ByeDpiManager(private val context: Context) {
             var listening = false
             for (attempt in 0 until 9) {
                 if (!proc.isAlive) break
-                if (probePort(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LISTEN_PORT)) {
+                if (probePortStatic(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LISTEN_PORT)) {
                     listening = true
                     break
                 }
@@ -341,7 +1023,7 @@ class ByeDpiManager(private val context: Context) {
             }
             // Ждём фактического освобождения локального порта 10809, чтобы быстрый перезапуск не ловил EADDRINUSE
             for (attempt in 0 until 6) {
-                if (!probePort(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LISTEN_PORT)) {
+                if (!probePortStatic(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LISTEN_PORT)) {
                     break
                 }
                 runCatching { Thread.sleep(50) }
@@ -355,67 +1037,70 @@ class ByeDpiManager(private val context: Context) {
         CoreState.setByeDpiState(false, "Остановлен")
     }
 
-    private fun probePort(host: String, port: Int): Boolean {
-        return try {
-            Socket().use { s ->
-                s.connect(InetSocketAddress(host, port), 120)
-                true
+    companion object {
+        fun probePortStatic(host: String, port: Int): Boolean {
+            return try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(host, port), 120)
+                    true
+                }
+            } catch (_: Throwable) {
+                false
             }
-        } catch (_: Throwable) {
-            false
         }
-    }
 
-    private fun sanitizeUserArgs(tokens: List<String>): List<String> {
-        val out = mutableListOf<String>()
-        var i = 0
-        if (tokens.isNotEmpty() && (tokens[0] == "ciadpi" || tokens[0] == "./ciadpi" || tokens[0].endsWith("libciadpi.so"))) {
-            i = 1
-        }
-        while (i < tokens.size) {
-            val t = tokens[i]
-            // Не даём переопределить локальный адрес/порт 127.0.0.1:10809 из конфига mihomo
-            if (t == "-i" || t == "--ip" || t == "-p" || t == "--port") {
-                i += 2
-                continue
+        fun sanitizeArgsStatic(tokens: List<String>, activeSni: String = ByeDpiSettings.DEFAULT_FAKE_SNI): List<String> {
+            val cleanSni = activeSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+            val out = mutableListOf<String>()
+            var i = 0
+            if (tokens.isNotEmpty() && (tokens[0] == "ciadpi" || tokens[0] == "./ciadpi" || tokens[0].endsWith("libciadpi.so"))) {
+                i = 1
             }
-            if (t.startsWith("--ip=") || t.startsWith("--port=")) {
+            while (i < tokens.size) {
+                val t = tokens[i]
+                // Не даём переопределить локальный адрес/порт из аргументов
+                if (t == "-i" || t == "--ip" || t == "-p" || t == "--port") {
+                    i += 2
+                    continue
+                }
+                if (t.startsWith("--ip=") || t.startsWith("--port=")) {
+                    i += 1
+                    continue
+                }
+                val cleanedToken = if (t == "{sni}" || t == "\"{sni}\"") {
+                    cleanSni
+                } else {
+                    t.replace("{sni}", cleanSni)
+                }
+                out.add(cleanedToken)
                 i += 1
-                continue
             }
-            val cleanedToken = if (t == "{sni}" || t == "\"{sni}\"") {
-                ByeDpiSettings.DEFAULT_FAKE_SNI
-            } else {
-                t.replace("{sni}", ByeDpiSettings.DEFAULT_FAKE_SNI)
-            }
-            out.add(cleanedToken)
-            i += 1
+            return out
         }
-        return out
-    }
 
-    private fun splitShellArgs(raw: String): List<String> {
-        val tokens = mutableListOf<String>()
-        val cur = StringBuilder()
-        var quote: Char? = null
-        for (ch in raw.trim()) {
-            when {
-                quote != null -> {
-                    if (ch == quote) quote = null else cur.append(ch)
-                }
-                ch == '"' || ch == '\'' -> quote = ch
-                ch.isWhitespace() -> {
-                    if (cur.isNotEmpty()) {
-                        tokens.add(cur.toString())
-                        cur.setLength(0)
+        fun splitShellArgsStatic(raw: String): List<String> {
+            val tokens = mutableListOf<String>()
+            val cur = StringBuilder()
+            var quote: Char? = null
+            for (ch in raw.trim()) {
+                when {
+                    quote != null -> {
+                        if (ch == quote) quote = null else cur.append(ch)
                     }
+                    ch == '"' || ch == '\'' -> quote = ch
+                    ch.isWhitespace() -> {
+                        if (cur.isNotEmpty()) {
+                            tokens.add(cur.toString())
+                            cur.setLength(0)
+                        }
+                    }
+                    else -> cur.append(ch)
                 }
-                else -> cur.append(ch)
             }
+            if (cur.isNotEmpty()) {
+                tokens.add(cur.toString())
+            }
+            return tokens
         }
-        if (cur.isNotEmpty()) {
-            tokens.add(cur.toString())
-        }
-        return tokens
     }
 }

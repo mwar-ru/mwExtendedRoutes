@@ -41,14 +41,20 @@ func VersionString() string {
 	return fmt.Sprintf("mihomo %s (gvisor)", constant.Version)
 }
 
+func stopLocked() {
+	activeTunFd = 0
+	// ВАЖНО: executor.Shutdown() сам закрывает tunFd внутри sing-tun.
+	// Повторный syscall.Close(oldFd) на Android 10+ вызывает краш fdsan (SIGABRT) при переиспользовании fd!
+	executor.Shutdown()
+	time.Sleep(250 * time.Millisecond)
+}
+
 func Start(tunFd int, homeDir string, configYaml string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
 	if activeTunFd > 0 {
-		executor.Shutdown()
-		activeTunFd = 0
-		time.Sleep(150 * time.Millisecond)
+		stopLocked()
 	}
 
 	constant.SetHomeDir(homeDir)
@@ -83,9 +89,7 @@ func Reload(configYaml string) error {
 func Stop() {
 	mu.Lock()
 	defer mu.Unlock()
-	executor.Shutdown()
-	activeTunFd = 0
-	time.Sleep(150 * time.Millisecond)
+	stopLocked()
 }
 
 // injectAndroidTunBlock гарантирует корректный блок tun: с file-descriptor от Android VpnService.

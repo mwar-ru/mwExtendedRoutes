@@ -134,6 +134,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
@@ -152,11 +154,16 @@ import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.ConfigVersion
 import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.data.ParsedProxyLink
+import ru.mwar.extendedroutes.data.ProxyGroupYamlEntry
 import ru.mwar.extendedroutes.data.ProxyLinkParser
+import ru.mwar.extendedroutes.data.ProxyYamlEntry
 import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiPreset
 import ru.mwar.extendedroutes.service.ByeDpiSettings
+import ru.mwar.extendedroutes.service.ByeDpiSiteCheckResult
+import ru.mwar.extendedroutes.service.ByeDpiStrategyTestResult
+import ru.mwar.extendedroutes.service.ByeDpiTester
 import ru.mwar.extendedroutes.service.MwVpnService
 import ru.mwar.extendedroutes.service.ParsedWdttLink
 import ru.mwar.extendedroutes.service.PwdttPrefs
@@ -167,6 +174,7 @@ import ru.mwar.extendedroutes.update.ReleaseUpdateInfo
 import ru.mwar.extendedroutes.update.UpdateManager
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -1266,6 +1274,8 @@ private fun MwAppRoot(
             when (tab) {
                 0 -> DashboardTab(
                     palette = palette,
+                    proxiesYaml = proxiesField.text,
+                    rulesYaml = rulesField.text,
                     proxyGroupEntries = proxyGroupEntries,
                     onToggleVpn = onToggleVpn,
                     onRestartVpn = onRestartVpn,
@@ -1292,16 +1302,10 @@ private fun MwAppRoot(
                             onRestartVpn()
                         }
                     },
-                    onToggleProxyGroupComment = { entry, enable ->
-                        val updatedParts = mutateProxyGroupEnabled(entry, enable = enable, markRestart = true)
-                        if (!enable && CoreState.state.value.globalProxyGroup == entry.name) {
-                            val remaining = extractProxyGroupEntriesFromParts(
-                                updatedParts.base,
-                                updatedParts.proxies,
-                                updatedParts.rules
-                            )
-                            val fallback = remaining.firstOrNull { it.enabled }?.name.orEmpty()
-                            CoreState.setGlobalProxyGroup(context, fallback)
+                    onToggleGlobalSelectedAppsOnly = { enabled ->
+                        CoreState.setGlobalSelectedAppsOnly(context, enabled)
+                        if (CoreState.state.value.running && CoreState.state.value.routingMode == RoutingMode.GLOBAL) {
+                            onRestartVpn()
                         }
                     },
                     onAddProxyAndGroup = { proxyName, groupName, proxyYamlBlock, logNote ->
@@ -1325,6 +1329,190 @@ private fun MwAppRoot(
                         rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
                         savedParts = updatedParts
                         configVersions = onSaveParts(updatedParts, true, logNote, false)
+                    },
+                    onToggleProxyEnabled = { proxyName, enable ->
+                        val updatedProxies = ProxyLinkParser.toggleProxyEnabledInYaml(
+                            proxiesField.text,
+                            proxyName,
+                            enable
+                        )
+                        val updatedRules = ProxyLinkParser.syncProxyGroupsForProxyToggle(
+                            rulesField.text,
+                            proxyName,
+                            enable
+                        )
+                        if (updatedProxies != proxiesField.text || updatedRules != rulesField.text) {
+                            val updatedParts = ConfigParts(
+                                base = baseField.text,
+                                proxies = updatedProxies,
+                                rules = updatedRules
+                            )
+                            pushUndoSnapshot(currentSnapshot())
+                            proxiesField = TextFieldValue(updatedProxies, TextRange(updatedProxies.length))
+                            rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+                            savedParts = updatedParts
+                            val remaining = extractProxyGroupEntriesFromParts(
+                                updatedParts.base,
+                                updatedParts.proxies,
+                                updatedParts.rules
+                            )
+                            val curGlobal = CoreState.state.value.globalProxyGroup
+                            if (curGlobal.isNotEmpty() && remaining.none { it.enabled && it.name == curGlobal }) {
+                                CoreState.setGlobalProxyGroup(
+                                    context,
+                                    remaining.firstOrNull { it.enabled }?.name.orEmpty()
+                                )
+                            }
+                            val note = if (enable) "Прокси вкл: $proxyName" else "Прокси выкл: $proxyName"
+                            configVersions = onSaveParts(updatedParts, true, note, false)
+                        }
+                    },
+                    onSaveEditedProxy = { oldProxyName, newBlockYaml, enabled, autoCreateGroup, logNote ->
+                        val (updatedProxies, finalName) = ProxyLinkParser.replaceOrUpsertProxyBlock(
+                            proxiesField.text,
+                            oldProxyName,
+                            newBlockYaml,
+                            enabled
+                        )
+                        var updatedRules = rulesField.text
+                        if (!oldProxyName.isNullOrBlank() && finalName.isNotBlank() && oldProxyName != finalName) {
+                            updatedRules = ProxyLinkParser.renameProxyReferencesInRulesYaml(
+                                updatedRules,
+                                oldProxyName,
+                                finalName
+                            )
+                        }
+                        if (autoCreateGroup && finalName.isNotBlank()) {
+                            updatedRules = ProxyLinkParser.upsertProxyGroupInRulesYaml(
+                                updatedRules,
+                                "Proxy-$finalName",
+                                finalName
+                            )
+                            if (!enabled) {
+                                updatedRules = ProxyLinkParser.toggleProxyGroupBlockInRulesYaml(
+                                    updatedRules,
+                                    "Proxy-$finalName",
+                                    false
+                                )
+                            }
+                        }
+                        val updatedParts = ConfigParts(
+                            base = baseField.text,
+                            proxies = updatedProxies,
+                            rules = updatedRules
+                        )
+                        pushUndoSnapshot(currentSnapshot())
+                        proxiesField = TextFieldValue(updatedProxies, TextRange(updatedProxies.length))
+                        rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+                        savedParts = updatedParts
+                        configVersions = onSaveParts(updatedParts, true, logNote, false)
+                    },
+                    onDeleteProxyAndGroup = { proxyName, groupName, logNote ->
+                        val updatedProxies = ProxyLinkParser.deleteProxyFromYaml(
+                            proxiesField.text,
+                            proxyName
+                        )
+                        val updatedRules = ProxyLinkParser.deleteProxyGroupFromRulesYaml(
+                            rulesField.text,
+                            groupName
+                        )
+                        if (updatedProxies != proxiesField.text || updatedRules != rulesField.text) {
+                            val updatedParts = ConfigParts(
+                                base = baseField.text,
+                                proxies = updatedProxies,
+                                rules = updatedRules
+                            )
+                            pushUndoSnapshot(currentSnapshot())
+                            proxiesField = TextFieldValue(updatedProxies, TextRange(updatedProxies.length))
+                            rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+                            savedParts = updatedParts
+                            configVersions = onSaveParts(updatedParts, true, logNote, false)
+                        }
+                    },
+                    onToggleProxyGroupByName = { groupName, enable ->
+                        val updatedRules = ProxyLinkParser.toggleProxyGroupBlockInRulesYaml(
+                            rulesField.text,
+                            groupName,
+                            enable
+                        )
+                        if (updatedRules != rulesField.text) {
+                            val updatedParts = ConfigParts(
+                                base = baseField.text,
+                                proxies = proxiesField.text,
+                                rules = updatedRules
+                            )
+                            pushUndoSnapshot(currentSnapshot())
+                            rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+                            savedParts = updatedParts
+                            if (!enable && CoreState.state.value.globalProxyGroup == groupName) {
+                                val remaining = extractProxyGroupEntriesFromParts(
+                                    updatedParts.base,
+                                    updatedParts.proxies,
+                                    updatedParts.rules
+                                )
+                                CoreState.setGlobalProxyGroup(
+                                    context,
+                                    remaining.firstOrNull { it.enabled }?.name.orEmpty()
+                                )
+                            }
+                            val note = if (enable) "Группа вкл: $groupName" else "Группа выкл: $groupName"
+                            configVersions = onSaveParts(updatedParts, true, note, false)
+                        }
+                    },
+                    onSaveEditedProxyGroup = { oldGroupName, newBlockYaml, enabled, logNote ->
+                        var (updatedRules, finalGroupName) = ProxyLinkParser.replaceOrUpsertProxyGroupBlock(
+                            rulesField.text,
+                            oldGroupName,
+                            newBlockYaml,
+                            enabled
+                        )
+                        if (!oldGroupName.isNullOrBlank() && finalGroupName.isNotBlank() && oldGroupName != finalGroupName) {
+                            updatedRules = ProxyLinkParser.renameProxyGroupReferencesInRulesYaml(
+                                updatedRules,
+                                oldGroupName,
+                                finalGroupName
+                            )
+                            if (CoreState.state.value.globalProxyGroup == oldGroupName) {
+                                CoreState.setGlobalProxyGroup(context, finalGroupName)
+                            }
+                        }
+                        val updatedParts = ConfigParts(
+                            base = baseField.text,
+                            proxies = proxiesField.text,
+                            rules = updatedRules
+                        )
+                        pushUndoSnapshot(currentSnapshot())
+                        rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+                        savedParts = updatedParts
+                        configVersions = onSaveParts(updatedParts, true, logNote, false)
+                    },
+                    onDeleteProxyGroupByName = { groupName ->
+                        val updatedRules = ProxyLinkParser.deleteProxyGroupFromRulesYaml(
+                            rulesField.text,
+                            groupName
+                        )
+                        if (updatedRules != rulesField.text) {
+                            val updatedParts = ConfigParts(
+                                base = baseField.text,
+                                proxies = proxiesField.text,
+                                rules = updatedRules
+                            )
+                            pushUndoSnapshot(currentSnapshot())
+                            rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+                            savedParts = updatedParts
+                            if (CoreState.state.value.globalProxyGroup == groupName) {
+                                val remaining = extractProxyGroupEntriesFromParts(
+                                    updatedParts.base,
+                                    updatedParts.proxies,
+                                    updatedParts.rules
+                                )
+                                CoreState.setGlobalProxyGroup(
+                                    context,
+                                    remaining.firstOrNull { it.enabled }?.name.orEmpty()
+                                )
+                            }
+                            configVersions = onSaveParts(updatedParts, true, "Удалена группа: $groupName", false)
+                        }
                     },
                     onCopyText = onCopyText
                 )
@@ -1899,17 +2087,85 @@ private fun loadInstalledApps(context: Context): List<DeviceAppItem> {
     }.sortedBy { it.label.lowercase() }
 }
 
+@Composable
+private fun CompactModalDialog(
+    title: String,
+    palette: MwPalette,
+    onDismiss: () -> Unit,
+    headerAction: (@Composable () -> Unit)? = null,
+    footer: @Composable () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .padding(vertical = 10.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = palette.surface,
+            border = BorderStroke(1.dp, palette.border)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = title,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (headerAction != null) {
+                        headerAction()
+                    }
+                }
+                HorizontalDivider(color = palette.divider)
+                content()
+                HorizontalDivider(color = palette.divider)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    footer()
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DashboardTab(
     palette: MwPalette,
+    proxiesYaml: String,
+    rulesYaml: String,
     proxyGroupEntries: List<ProxyGroupEntry>,
     onToggleVpn: (Boolean) -> Unit,
     onRestartVpn: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
-    onToggleProxyGroupComment: (ProxyGroupEntry, Boolean) -> Unit,
+    onToggleGlobalSelectedAppsOnly: (Boolean) -> Unit,
     onAddProxyAndGroup: (proxyName: String, groupName: String, proxyYamlBlock: String, logNote: String) -> Unit,
+    onToggleProxyEnabled: (proxyName: String, enable: Boolean) -> Unit,
+    onSaveEditedProxy: (oldProxyName: String?, newBlockYaml: String, enabled: Boolean, autoCreateGroup: Boolean, logNote: String) -> Unit,
+    onDeleteProxyAndGroup: (proxyName: String, groupName: String, logNote: String) -> Unit,
+    onToggleProxyGroupByName: (groupName: String, enable: Boolean) -> Unit,
+    onSaveEditedProxyGroup: (oldGroupName: String?, newBlockYaml: String, enabled: Boolean, logNote: String) -> Unit,
+    onDeleteProxyGroupByName: (groupName: String) -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
     val state by CoreState.state.collectAsState()
@@ -1917,6 +2173,11 @@ private fun DashboardTab(
     val scope = rememberCoroutineScope()
     val scroll = rememberScrollState()
     var globalListExpanded by rememberSaveable { mutableStateOf(true) }
+    var showGlobalAppsTooltip by remember { mutableStateOf(false) }
+
+    // По умолчанию блок «Прокси и подключения» и настройки ByeDPI компактны (свёрнуты)
+    var proxiesBlockExpanded by rememberSaveable { mutableStateOf(false) }
+    var byeDpiBlockExpanded by rememberSaveable { mutableStateOf(false) }
 
     var checkingUpdate by remember { mutableStateOf(false) }
     var downloadingUpdate by remember { mutableStateOf(false) }
@@ -1926,10 +2187,18 @@ private fun DashboardTab(
     var downloadedApk by remember { mutableStateOf<File?>(null) }
     var showInstallPermDialog by remember { mutableStateOf(false) }
 
-    // Встроенный PWDTT (libpwdtt.so, luminescq/PWDTT) — 1-й профиль PWDTT/:10808, 2-й+ с выбором имени и авто-портом
+    // Единый блок «Прокси и подключения»: ByeDPI + PWDTT + любые прокси и proxy-groups из конфига
     var pwdttProfiles by remember { mutableStateOf(PwdttPrefs.loadProfiles(context)) }
-    var pwdttLinkInput by remember { mutableStateOf("") }
-    var pwdttHint by remember { mutableStateOf("") }
+    val yamlProxies = remember(proxiesYaml) { ProxyLinkParser.extractProxiesFromYaml(proxiesYaml) }
+    val detailedProxyGroups = remember(rulesYaml) { ProxyLinkParser.extractProxyGroupsDetailed(rulesYaml) }
+    val activeNonDirectAppCount = remember(rulesYaml) {
+        extractAppRuleStatuses(rulesYaml).count { (_, st) ->
+            st.enabled && !st.target.equals("DIRECT", ignoreCase = true) && !st.target.equals("REJECT", ignoreCase = true)
+        }
+    }
+    var unifiedLinkInput by remember { mutableStateOf("") }
+    var unifiedProxyHint by remember { mutableStateOf("") }
+
     var pendingWdttLink by remember { mutableStateOf<Pair<ParsedWdttLink, String>?>(null) }
     var pendingWdttIsFirst by remember { mutableStateOf(false) }
     var pendingWdttName by remember { mutableStateOf("") }
@@ -1940,11 +2209,30 @@ private fun DashboardTab(
     var editPwdttTurnTcp by remember { mutableStateOf(false) }
     var editPwdttWorkers by remember { mutableStateOf("18") }
 
-    // Универсальный импорт любых прокси по ссылке (vless, hy2, wg, awg, trojan, ss, vmess, tuic, socks5, http)
-    var proxyLinkInput by remember { mutableStateOf("") }
-    var proxyLinkHint by remember { mutableStateOf("") }
     var pendingProxyLink by remember { mutableStateOf<ParsedProxyLink?>(null) }
     var pendingProxyName by remember { mutableStateOf("") }
+
+    // Полноценное создание / редактирование любого прокси (ручного, импортированного, закомментированного)
+    var showProxyEditorModal by remember { mutableStateOf(false) }
+    var proxyEditorOldName by remember { mutableStateOf<String?>(null) }
+    var proxyEditorYaml by remember { mutableStateOf("") }
+    var proxyEditorEnabled by remember { mutableStateOf(true) }
+    var proxyEditorAutoGroup by remember { mutableStateOf(true) }
+    var proxyEditorQuickName by remember { mutableStateOf("") }
+    var proxyEditorQuickType by remember { mutableStateOf("socks5") }
+    var proxyEditorQuickServer by remember { mutableStateOf("") }
+    var proxyEditorQuickPort by remember { mutableStateOf("1080") }
+
+    // Менеджер и редактор всех proxy-groups (вкл и закомментированных)
+    var showGroupsManagerModal by remember { mutableStateOf(false) }
+    var showGroupEditorModal by remember { mutableStateOf(false) }
+    var groupEditorOldName by remember { mutableStateOf<String?>(null) }
+    var groupEditorName by remember { mutableStateOf("") }
+    var groupEditorType by remember { mutableStateOf("select") }
+    var groupEditorSelectedMembers by remember { mutableStateOf<List<String>>(emptyList()) }
+    var groupEditorYaml by remember { mutableStateOf("") }
+    var groupEditorEnabled by remember { mutableStateOf(true) }
+    var groupEditorRawMode by remember { mutableStateOf(false) }
 
     fun readClipboardText(): String {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
@@ -1973,7 +2261,7 @@ private fun DashboardTab(
             ProxyLinkParser.sanitizeProxyName(proxyNameInput)
         }
         if (cleanName.isEmpty()) {
-            pwdttHint = "Укажите имя прокси"
+            unifiedProxyHint = "Укажите имя прокси"
             return
         }
         val groupName = if (isFirstStandard) {
@@ -2015,58 +2303,101 @@ private fun DashboardTab(
         val proxyYaml = ProxyLinkParser.buildSocks5ProxyYaml(cleanName, localPort, "127.0.0.1", true)
         onAddProxyAndGroup(cleanName, groupName, proxyYaml, "PWDTT: $cleanName (:$localPort)")
         notifyServiceRestartPwdtt()
-        pwdttLinkInput = ""
-        pwdttHint = if (state.running) {
-            "Добавлен $cleanName (127.0.0.1:$localPort, группа $groupName) — перезапустите VPN для применения конфига"
+        unifiedLinkInput = ""
+        unifiedProxyHint = if (state.running) {
+            "Добавлен $cleanName (127.0.0.1:$localPort → $groupName) — перезапустите VPN для применения"
         } else {
-            "Добавлен $cleanName (127.0.0.1:$localPort, группа $groupName)"
+            "Добавлен $cleanName (127.0.0.1:$localPort → $groupName)"
         }
     }
 
-    fun handleWdttLinkSubmit(raw: String) {
+    fun handleUnifiedLinkSubmit(raw: String) {
         val trimmed = raw.trim()
-        val parsed = PwdttPrefs.parseWdttLink(trimmed)
-        if (parsed == null) {
-            pwdttHint = "Неверный формат ссылки. Ожидается wdtt://IP:DTLS:WG:PROXY:PASS:HASH или qwdtt://config?..."
+        if (trimmed.isEmpty()) return
+        if (trimmed.startsWith("wdtt://", ignoreCase = true) || trimmed.startsWith("qwdtt://", ignoreCase = true)) {
+            val parsed = PwdttPrefs.parseWdttLink(trimmed)
+            if (parsed == null) {
+                unifiedProxyHint = "Неверный формат wdtt://. Ожидается wdtt://IP:DTLS:WG:PROXY:PASS:HASH или qwdtt://config?..."
+                return
+            }
+            val isFirst = pwdttProfiles.isEmpty()
+            if (isFirst && parsed.hashes.isNotEmpty()) {
+                commitPwdttProfile(
+                    parsed = parsed,
+                    rawLink = trimmed,
+                    proxyNameInput = PwdttPrefs.DEFAULT_FIRST_PROXY_NAME,
+                    hashesOverride = parsed.hashes,
+                    isFirstStandard = true
+                )
+            } else {
+                pendingWdttLink = parsed to trimmed
+                pendingWdttIsFirst = isFirst
+                pendingWdttName = if (isFirst) {
+                    PwdttPrefs.DEFAULT_FIRST_PROXY_NAME
+                } else {
+                    ProxyLinkParser.sanitizeProxyName(parsed.suggestedName)
+                        .ifEmpty { "PWDTT-${pwdttProfiles.size + 1}" }
+                }
+                pendingWdttHashes = parsed.hashes.joinToString(", ")
+            }
             return
         }
-        val isFirst = pwdttProfiles.isEmpty()
-        if (isFirst && parsed.hashes.isNotEmpty()) {
-            commitPwdttProfile(
-                parsed = parsed,
-                rawLink = trimmed,
-                proxyNameInput = PwdttPrefs.DEFAULT_FIRST_PROXY_NAME,
-                hashesOverride = parsed.hashes,
-                isFirstStandard = true
-            )
-        } else {
-            pendingWdttLink = parsed to trimmed
-            pendingWdttIsFirst = isFirst
-            pendingWdttName = if (isFirst) {
-                PwdttPrefs.DEFAULT_FIRST_PROXY_NAME
-            } else {
-                ProxyLinkParser.sanitizeProxyName(parsed.suggestedName)
-                    .ifEmpty { "PWDTT-${pwdttProfiles.size + 1}" }
-            }
-            pendingWdttHashes = parsed.hashes.joinToString(", ")
+
+        val res = ProxyLinkParser.parseProxyLink(trimmed)
+        res.onSuccess { parsed ->
+            unifiedProxyHint = ""
+            pendingProxyLink = parsed
+            pendingProxyName = parsed.suggestedName
+        }.onFailure { err ->
+            unifiedProxyHint = err.message ?: "Не удалось распознать ссылку"
         }
     }
 
-    // Настройки и пользовательские пресеты встроенного ByeDPI (libciadpi.so :10809)
+    // Настройки, пресеты, список SNI, синхронизация с GitHub и тестер стратегий встроенного ByeDPI (libciadpi.so :10809)
     val initialByeDpi = remember { ByeDpiPrefs.load(context) }
     var byeDpiEnabled by remember { mutableStateOf(initialByeDpi.enabled) }
     var byeDpiArgs by remember { mutableStateOf(initialByeDpi.args) }
+    var byeDpiSni by remember { mutableStateOf(initialByeDpi.selectedSni) }
     var byeDpiHint by remember { mutableStateOf("") }
+
     var showByeDpiPresets by remember { mutableStateOf(false) }
     var customPresets by remember { mutableStateOf(ByeDpiPrefs.loadCustomPresets(context)) }
+    var syncedPresets by remember { mutableStateOf(ByeDpiPrefs.loadSyncedPresets(context)) }
+    var recentPresets by remember { mutableStateOf(ByeDpiPrefs.loadRecentPresets(context)) }
+    var favoritePresetKeys by remember { mutableStateOf(ByeDpiPrefs.loadFavoritePresetKeys(context)) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var newPresetTitle by remember { mutableStateOf("") }
 
-    fun applyByeDpiSettings(enabled: Boolean, args: String, message: String) {
-        val cleanArgs = args.trim().ifEmpty { ByeDpiSettings.DEFAULT_ARGS }
+    var showSniModal by remember { mutableStateOf(false) }
+    var sniList by remember { mutableStateOf(ByeDpiPrefs.loadSniList(context)) }
+    var favoriteSniSet by remember { mutableStateOf(ByeDpiPrefs.loadFavoriteSniSet(context)) }
+    var newSniInput by remember { mutableStateOf("") }
+
+    var syncingGithub by remember { mutableStateOf(false) }
+
+    // Состояние тестера стратегий ByeDPI (:10819)
+    var showStrategyTesterModal by remember { mutableStateOf(false) }
+    var testerRunning by remember { mutableStateOf(false) }
+    var testerIsMassMode by remember { mutableStateOf(false) }
+    var testerProgressDone by remember { mutableIntStateOf(0) }
+    var testerProgressTotal by remember { mutableIntStateOf(1) }
+    var testerCurrentLabel by remember { mutableStateOf("") }
+    var testerResults by remember { mutableStateOf<List<ByeDpiStrategyTestResult>>(emptyList()) }
+    var testerExpandedTitle by remember { mutableStateOf<String?>(null) }
+    var testerJob by remember { mutableStateOf<Job?>(null) }
+    val testerCancelFlag = remember { AtomicBoolean(false) }
+
+    fun applyByeDpiSettings(enabled: Boolean, args: String, sni: String, message: String) {
+        val cleanSni = sni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        val cleanArgs = ByeDpiSettings.applySniToArgs(
+            rawArgs = args.trim().ifEmpty { ByeDpiSettings.DEFAULT_ARGS },
+            sni = cleanSni,
+            injectIfMissing = false
+        )
         byeDpiEnabled = enabled
         byeDpiArgs = cleanArgs
-        ByeDpiPrefs.save(context, ByeDpiSettings(enabled = enabled, args = cleanArgs))
+        byeDpiSni = cleanSni
+        ByeDpiPrefs.save(context, ByeDpiSettings(enabled = enabled, args = cleanArgs, selectedSni = cleanSni))
         if (state.running) {
             context.startService(
                 Intent(context, MwVpnService::class.java)
@@ -2075,6 +2406,120 @@ private fun DashboardTab(
             byeDpiHint = "$message — перезапуск ByeDPI :10809 без разрыва VPN"
         } else {
             byeDpiHint = "$message — применится при запуске VPN"
+        }
+    }
+
+    fun triggerGithubSync() {
+        if (syncingGithub) return
+        syncingGithub = true
+        byeDpiHint = "Синхронизация стратегий и списков с GitHub (romanvht/ByeByeDPI)..."
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                ByeDpiPrefs.syncFromGithub(context, byeDpiSni)
+            }
+            syncingGithub = false
+            syncedPresets = ByeDpiPrefs.loadSyncedPresets(context)
+            sniList = ByeDpiPrefs.loadSniList(context)
+            byeDpiHint = res.message
+        }
+    }
+
+    fun stopStrategyTester() {
+        testerCancelFlag.set(true)
+        testerJob?.cancel()
+        testerRunning = false
+        testerCurrentLabel = "Остановлено пользователем"
+    }
+
+    fun startSingleStrategyTest() {
+        stopStrategyTester()
+        testerCancelFlag.set(false)
+        testerIsMassMode = false
+        testerRunning = true
+        testerProgressDone = 0
+        testerProgressTotal = 1
+        testerResults = emptyList()
+        testerExpandedTitle = "Текущая стратегия"
+        testerCurrentLabel = "Проверка текущей стратегии через 127.0.0.1:10819..."
+        showStrategyTesterModal = true
+
+        val currentArgs = byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS }
+        val currentSni = byeDpiSni.ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        testerJob = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                ByeDpiTester.testSingleStrategy(
+                    context = context,
+                    title = "Текущая стратегия",
+                    rawArgs = currentArgs,
+                    sni = currentSni,
+                    cancelFlag = testerCancelFlag
+                )
+            }
+            testerResults = listOf(result)
+            testerProgressDone = 1
+            testerRunning = false
+            testerCurrentLabel = "Готово: ${result.successCount}/${result.totalCount} (${result.scorePercent}%) · ср. отклик ${result.avgLatencyMs} мс"
+        }
+    }
+
+    fun startMassStrategyTest() {
+        stopStrategyTester()
+        testerCancelFlag.set(false)
+        testerIsMassMode = true
+        testerRunning = true
+        val currentSni = byeDpiSni.ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        val allCandidates = buildList {
+            add(
+                ByeDpiPreset(
+                    title = "★ Текущая стратегия",
+                    description = "Выбранные сейчас аргументы",
+                    args = byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS }
+                )
+            )
+            addAll(customPresets)
+            addAll(ByeDpiSettings.PRESETS)
+            addAll(syncedPresets)
+        }.distinctBy { ByeDpiSettings.applySniToArgs(it.args, currentSni, false).trim() }
+
+        testerProgressDone = 0
+        testerProgressTotal = allCandidates.size.coerceAtLeast(1)
+        testerResults = emptyList()
+        testerExpandedTitle = null
+        testerCurrentLabel = "Подготовка массового теста (${allCandidates.size} стратегий)..."
+        showStrategyTesterModal = true
+
+        testerJob = scope.launch {
+            val targetSites = withContext(Dispatchers.IO) { ByeDpiPrefs.loadTestSites(context) }
+            val accumulated = mutableListOf<ByeDpiStrategyTestResult>()
+            for ((idx, preset) in allCandidates.withIndex()) {
+                if (testerCancelFlag.get()) break
+                testerCurrentLabel = "[${idx + 1}/${allCandidates.size}] Проверка: ${preset.title}..."
+                val res = withContext(Dispatchers.IO) {
+                    ByeDpiTester.testSingleStrategy(
+                        context = context,
+                        title = preset.title,
+                        rawArgs = preset.args,
+                        sni = currentSni,
+                        sites = targetSites,
+                        cancelFlag = testerCancelFlag
+                    )
+                }
+                if (testerCancelFlag.get()) break
+                accumulated.add(res)
+                testerProgressDone = idx + 1
+                testerResults = accumulated.sortedWith(
+                    compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
+                        .thenByDescending { it.successCount }
+                        .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
+                )
+            }
+            testerRunning = false
+            val best = testerResults.firstOrNull()
+            testerCurrentLabel = if (best != null) {
+                "Завершено (${testerProgressDone}/${testerProgressTotal}) · Лучшая: ${best.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс)"
+            } else {
+                "Тест остановлен"
+            }
         }
     }
 
@@ -2119,6 +2564,18 @@ private fun DashboardTab(
 
     LaunchedEffect(Unit) {
         runUpdateCheck()
+    }
+
+    // Список стандартных прокси из YAML (исключая ByeDPI и прокси, управляемые через PWDTT-профили)
+    val pwdttNamesLower = remember(pwdttProfiles) {
+        pwdttProfiles.map { it.proxyName.lowercase() }.toSet()
+    }
+    val nonPwdttYamlProxies = remember(yamlProxies, pwdttNamesLower) {
+        yamlProxies.filterNot { entry ->
+            entry.name.equals("ByeDPI", ignoreCase = true) ||
+                entry.name.lowercase() in pwdttNamesLower ||
+                (entry.name.equals("PWDTT", ignoreCase = true) && pwdttProfiles.isEmpty() && entry.serverSummary == "127.0.0.1:10808")
+        }
     }
 
     Column(
@@ -2313,8 +2770,7 @@ private fun DashboardTab(
                     }
                 }
 
-                // В режиме Global: выпадающий список всех proxy-groups с чекбоксами комментирования/раскомментирования
-                // Список после выбора не скрывается — можно переключать в любой момент
+                // В режиме Global: выбор proxy-group (без дублирующих галочек) + опция «Туннелировать только выбранные приложения»
                 if (state.routingMode == RoutingMode.GLOBAL) {
                     Column(
                         modifier = Modifier
@@ -2381,24 +2837,18 @@ private fun DashboardTab(
                                                     shape = RoundedCornerShape(6.dp)
                                                 )
                                                 .clickable { onSelectGlobalProxyGroup(entry) }
-                                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                                                .padding(horizontal = 9.dp, vertical = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp)
                                         ) {
-                                            Checkbox(
-                                                checked = entry.enabled,
-                                                onCheckedChange = { checked ->
-                                                    onToggleProxyGroupComment(entry, checked)
-                                                },
-                                                colors = CheckboxDefaults.colors(
-                                                    checkedColor = palette.primary,
-                                                    uncheckedColor = palette.textMuted,
-                                                    checkmarkColor = Color.White
-                                                ),
-                                                modifier = Modifier.size(22.dp)
+                                            Text(
+                                                text = if (isChosen) "◉" else "○",
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isChosen) palette.primary else palette.textMuted
                                             )
                                             Text(
-                                                text = if (isChosen) "✓ ${entry.name}" else entry.name,
+                                                text = entry.name,
                                                 fontSize = 12.sp,
                                                 fontWeight = if (isChosen) FontWeight.SemiBold else FontWeight.Normal,
                                                 color = when {
@@ -2412,7 +2862,7 @@ private fun DashboardTab(
                                             )
                                             if (!entry.enabled) {
                                                 Text(
-                                                    text = "# выкл",
+                                                    text = "# выкл (тап — вкл)",
                                                     fontSize = 10.sp,
                                                     fontFamily = FontFamily.Monospace,
                                                     color = palette.textMuted
@@ -2434,112 +2884,448 @@ private fun DashboardTab(
                             }
                         }
                     }
+
+                    // Галочка раздельного проксирования приложений в Global + подсказка «?»
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                            .clickable { onToggleGlobalSelectedAppsOnly(!state.globalSelectedAppsOnly) }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Checkbox(
+                            checked = state.globalSelectedAppsOnly,
+                            onCheckedChange = { checked -> onToggleGlobalSelectedAppsOnly(checked) },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = palette.primary,
+                                uncheckedColor = palette.textMuted,
+                                checkmarkColor = Color.White
+                            ),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Туннелировать только выбранные приложения",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = if (activeNonDirectAppCount > 0) {
+                                    "Активных приложений в правилах: $activeNonDirectAppCount (остальные → DIRECT)"
+                                } else {
+                                    "Нет активных PROCESS-NAME правил не-DIRECT"
+                                },
+                                fontSize = 10.sp,
+                                color = palette.textMuted
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.primarySoftBg)
+                                .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                                .clickable { showGlobalAppsTooltip = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "?",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primary
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        // Карточка встроенного PWDTT (VK Calls TURN, libpwdtt.so -> локальный SOCKS5)
+        // ЕДИНЫЙ СВОРАЧИВАЕМЫЙ БЛОК: «Прокси и подключения» (ByeDPI + PWDTT + все ручные/импортированные прокси + группы)
+        val totalProxyItems = 1 + pwdttProfiles.size + nonPwdttYamlProxies.size
+        val enabledProxyItems = (if (byeDpiEnabled) 1 else 0) + pwdttProfiles.count { it.enabled } + nonPwdttYamlProxies.count { it.enabled }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.surface, RoundedCornerShape(12.dp))
                 .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                .padding(14.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column {
-                Text(
-                    text = "Встроенный PWDTT (VK TURN)",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary
-                )
-                val pwdttSubtitle = when {
-                    state.pwdttRunning -> state.pwdttStatus
-                    pwdttProfiles.isEmpty() -> "Не настроен · первый профиль: PWDTT (:10808)"
-                    pwdttProfiles.none { it.enabled } -> "Все профили отключены (${pwdttProfiles.size})"
-                    else -> "Профилей: ${pwdttProfiles.count { it.enabled }}/${pwdttProfiles.size} · ожидает запуска VPN"
-                }
-                Text(
-                    text = pwdttSubtitle,
-                    fontSize = 12.sp,
-                    color = if (state.pwdttRunning) palette.success else palette.textMuted
-                )
-            }
-
-            OutlinedTextField(
-                value = pwdttLinkInput,
-                onValueChange = { pwdttLinkInput = it },
-                label = { Text("Ссылка wdtt:// или qwdtt://", fontSize = 11.sp) },
-                placeholder = { Text("wdtt://IP:56000:56001:9000:pass:hash", fontSize = 11.sp) },
-                singleLine = true,
-                textStyle = TextStyle(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = palette.textPrimary
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
-
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { proxiesBlockExpanded = !proxiesBlockExpanded }
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                OutlinedButton(
-                    onClick = {
-                        val clip = readClipboardText()
-                        if (clip.isNotEmpty()) {
-                            pwdttLinkInput = clip
-                            pwdttHint = ""
-                        } else {
-                            pwdttHint = "Буфер обмена пуст"
-                        }
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                ) {
-                    Text("Из буфера", fontSize = 12.sp, color = palette.textPrimary, maxLines = 1)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Прокси и подключения",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = "Активно: $enabledProxyItems/$totalProxyItems · Групп: ${detailedProxyGroups.size} · ByeDPI / PWDTT / YAML",
+                        fontSize = 11.sp,
+                        color = if (enabledProxyItems > 0) palette.primary else palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
-                Button(
-                    enabled = pwdttLinkInput.isNotBlank(),
-                    onClick = { handleWdttLinkSubmit(pwdttLinkInput) },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.primary,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (proxiesBlockExpanded) palette.primarySoftBg else palette.editorBg)
+                        .border(1.dp, if (proxiesBlockExpanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = if (pwdttProfiles.isEmpty()) "Добавить PWDTT" else "Добавить +",
-                        fontSize = 12.sp,
+                        text = if (proxiesBlockExpanded) "Свернуть ▴" else "+ Добавить ▾",
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
+                        color = if (proxiesBlockExpanded) palette.primary else palette.textPrimary
                     )
                 }
             }
 
-            if (pwdttProfiles.isNotEmpty()) {
+            // Панель добавления (ссылка + вручную + менеджер групп) показывается когда блок развёрнут
+            if (proxiesBlockExpanded) {
                 HorizontalDivider(color = palette.divider)
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    pwdttProfiles.forEach { profile ->
-                        Row(
+                OutlinedTextField(
+                    value = unifiedLinkInput,
+                    onValueChange = { unifiedLinkInput = it },
+                    label = { Text("Ссылка (wdtt://, wg://, vless://, hy2://, trojan://, ss://...)", fontSize = 11.sp) },
+                    placeholder = { Text("wdtt://... / wg://... / vless://... / hy2://...", fontSize = 11.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = palette.textPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val clip = readClipboardText()
+                            if (clip.isNotEmpty()) {
+                                unifiedLinkInput = clip
+                                unifiedProxyHint = ""
+                            } else {
+                                unifiedProxyHint = "Буфер обмена пуст"
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                    ) {
+                        Text("Из буфера", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                    }
+                    Button(
+                        enabled = unifiedLinkInput.isNotBlank(),
+                        onClick = { handleUnifiedLinkSubmit(unifiedLinkInput) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.primary,
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                    ) {
+                        Text("+ По ссылке", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            proxyEditorOldName = null
+                            proxyEditorQuickName = "MyProxy"
+                            proxyEditorQuickType = "socks5"
+                            proxyEditorQuickServer = "127.0.0.1"
+                            proxyEditorQuickPort = "1080"
+                            proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml("MyProxy", "socks5", "127.0.0.1", 1080)
+                            proxyEditorEnabled = true
+                            proxyEditorAutoGroup = true
+                            showProxyEditorModal = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                    ) {
+                        Text("+ Прокси вручную", fontSize = 11.sp, color = palette.primary, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { showGroupsManagerModal = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                    ) {
+                        Text("Группы (${detailedProxyGroups.size})", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                    }
+                }
+            }
+
+            // Список всех подключений (ByeDPI + PWDTT + все YAML-прокси, включая ручные и закомментированные)
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                // 1. Встроенный ByeDPI (ciadpi :10809) прямо в списке «Прокси и подключения»
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(
+                            1.dp,
+                            if (byeDpiBlockExpanded) palette.primary.copy(alpha = 0.7f) else palette.border.copy(alpha = 0.7f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { byeDpiBlockExpanded = !byeDpiBlockExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "ByeDPI",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (byeDpiEnabled) palette.textPrimary else palette.textMuted,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "DPI :10809",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (state.byeDpiRunning) palette.success else palette.primary,
+                                    modifier = Modifier
+                                        .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                                Text(
+                                    text = if (byeDpiBlockExpanded) "▴" else "▾",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Text(
+                                text = buildString {
+                                    append(
+                                        when {
+                                            state.byeDpiRunning -> "Активен"
+                                            !byeDpiEnabled -> "Выкл"
+                                            else -> state.byeDpiStatus
+                                        }
+                                    )
+                                    append(" · SNI: $byeDpiSni")
+                                },
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (state.byeDpiRunning) palette.success else palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!byeDpiBlockExpanded) {
+                                Text(
+                                    text = byeDpiArgs,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (byeDpiBlockExpanded) palette.primarySoftBg else palette.surface)
+                                .border(1.dp, if (byeDpiBlockExpanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable { byeDpiBlockExpanded = !byeDpiBlockExpanded },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("⚙", fontSize = 13.sp, color = palette.primary)
+                        }
+                        Switch(
+                            checked = byeDpiEnabled,
+                            onCheckedChange = { enabled ->
+                                applyByeDpiSettings(
+                                    enabled = enabled,
+                                    args = byeDpiArgs,
+                                    sni = byeDpiSni,
+                                    message = if (enabled) "ByeDPI включён" else "ByeDPI отключён"
+                                )
+                            }
+                        )
+                    }
+
+                    if (byeDpiBlockExpanded) {
+                        HorizontalDivider(color = palette.divider)
+                        OutlinedTextField(
+                            value = byeDpiArgs,
+                            onValueChange = { byeDpiArgs = it },
+                            label = { Text("Аргументы ciadpi (:10809, {sni} → выбранный SNI)", fontSize = 11.sp) },
+                            textStyle = TextStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                color = palette.textPrimary
+                            ),
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { showByeDpiPresets = true },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1.05f)
+                                    .height(34.dp)
+                            ) {
+                                Text("Пресеты ▾", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { showSniModal = true },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1.15f)
+                                    .height(34.dp)
+                            ) {
+                                Text(
+                                    text = "SNI: $byeDpiSni ▾",
+                                    fontSize = 11.sp,
+                                    color = palette.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    newPresetTitle = ""
+                                    showSavePresetDialog = true
+                                },
+                                enabled = byeDpiArgs.isNotBlank(),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(0.85f)
+                                    .height(34.dp)
+                            ) {
+                                Text("+ Сохр.", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                            }
+                            Button(
+                                onClick = {
+                                    applyByeDpiSettings(
+                                        enabled = byeDpiEnabled,
+                                        args = byeDpiArgs,
+                                        sni = byeDpiSni,
+                                        message = "Стратегия сохранена"
+                                    )
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.primary,
+                                    contentColor = Color.White
+                                ),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(0.95f)
+                                    .height(34.dp)
+                            ) {
+                                Text("Применить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            OutlinedButton(
+                                onClick = { startSingleStrategyTest() },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp)
+                            ) {
+                                Text("⚡ Тест текущей", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { startMassStrategyTest() },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1.1f)
+                                    .height(34.dp)
+                            ) {
+                                Text("🔍 Массовый тест", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.primary, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                enabled = !syncingGithub,
+                                onClick = { triggerGithubSync() },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(0.85f)
+                                    .height(34.dp)
+                            ) {
                                 Text(
-                                    text = "${profile.proxyName} · 127.0.0.1:${profile.localPort}",
+                                    text = if (syncingGithub) "Синхр..." else "↻ GitHub",
+                                    fontSize = 11.sp,
+                                    color = palette.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        if (byeDpiHint.isNotEmpty()) {
+                            Text(byeDpiHint, fontSize = 11.sp, color = palette.primarySoftText)
+                        }
+                    }
+                }
+
+                // 2. Профили PWDTT (VK TURN)
+                pwdttProfiles.forEach { profile ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = profile.proxyName,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = if (profile.enabled) palette.textPrimary else palette.textMuted,
@@ -2547,268 +3333,195 @@ private fun DashboardTab(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${profile.groupName} · ${profile.peerAddr} · ${profile.obfsMode} · ${profile.hashes.size} хеш.",
+                                    text = "PWDTT :${profile.localPort}",
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = palette.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    color = if (profile.enabled) palette.primary else palette.textMuted,
+                                    modifier = Modifier
+                                        .background(if (profile.enabled) palette.primarySoftBg else palette.surface, RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
                                 )
                             }
-                            Switch(
-                                checked = profile.enabled,
-                                onCheckedChange = { checked ->
-                                    val updated = pwdttProfiles.map {
-                                        if (it.id == profile.id) it.copy(enabled = checked) else it
-                                    }
-                                    pwdttProfiles = updated
-                                    PwdttPrefs.saveProfiles(context, updated)
-                                    notifyServiceRestartPwdtt()
-                                    pwdttHint = if (checked) {
-                                        "Профиль ${profile.proxyName} включён"
-                                    } else {
-                                        "Профиль ${profile.proxyName} отключён"
-                                    }
-                                }
+                            Text(
+                                text = (if (profile.enabled) "Вкл" else "Выкл (#)") +
+                                    " · ${profile.groupName} · ${profile.peerAddr} · ${profile.hashes.size} хеш.",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            TextButton(
-                                onClick = {
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.surface)
+                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                .clickable {
                                     editingPwdttProfile = profile
                                     editPwdttHashes = profile.hashes.joinToString(", ")
                                     editPwdttObfs = profile.obfsMode
                                     editPwdttTurnTcp = profile.turnTcp
                                     editPwdttWorkers = profile.workers.toString()
                                 },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(32.dp)
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("⚙", fontSize = 13.sp, color = palette.primary)
+                        }
+                        if (proxiesBlockExpanded) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        val updated = pwdttProfiles.filterNot { it.id == profile.id }
+                                        pwdttProfiles = updated
+                                        PwdttPrefs.saveProfiles(context, updated)
+                                        notifyServiceRestartPwdtt()
+                                        onDeleteProxyAndGroup(
+                                            profile.proxyName,
+                                            profile.groupName,
+                                            "Удалён PWDTT: ${profile.proxyName}"
+                                        )
+                                        unifiedProxyHint = "Профиль ${profile.proxyName} удалён"
+                                    },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text("⚙", fontSize = 14.sp, color = palette.primary)
+                                Text("✕", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.danger)
                             }
-                            TextButton(
-                                onClick = {
-                                    val updated = pwdttProfiles.filterNot { it.id == profile.id }
-                                    pwdttProfiles = updated
-                                    PwdttPrefs.saveProfiles(context, updated)
-                                    notifyServiceRestartPwdtt()
-                                    pwdttHint = "Профиль ${profile.proxyName} удалён из PWDTT"
+                        }
+                        Switch(
+                            checked = profile.enabled,
+                            onCheckedChange = { checked ->
+                                val updated = pwdttProfiles.map {
+                                    if (it.id == profile.id) it.copy(enabled = checked) else it
+                                }
+                                pwdttProfiles = updated
+                                PwdttPrefs.saveProfiles(context, updated)
+                                notifyServiceRestartPwdtt()
+                                onToggleProxyEnabled(profile.proxyName, checked)
+                                unifiedProxyHint = if (checked) {
+                                    "PWDTT ${profile.proxyName} включён (прокси и группа раскомментированы)"
+                                } else {
+                                    "PWDTT ${profile.proxyName} отключён (прокси и группа закомментированы)"
+                                }
+                            }
+                        )
+                    }
+                }
+
+                // 3. Все остальные прокси из 2. Прокси (включая ручные и закомментированные!)
+                nonPwdttYamlProxies.forEach { entry ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = entry.name,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (entry.enabled) palette.textPrimary else palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = entry.type.uppercase(),
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (entry.enabled) palette.primary else palette.textMuted,
+                                    modifier = Modifier
+                                        .background(
+                                            if (entry.enabled) palette.primarySoftBg else palette.surface,
+                                            RoundedCornerShape(4.dp)
+                                        )
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                            Text(
+                                text = buildString {
+                                    append(if (entry.enabled) "Вкл" else "Выкл (# в конфиге)")
+                                    if (entry.serverSummary.isNotEmpty()) {
+                                        append(" · ${entry.serverSummary}")
+                                    }
                                 },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(32.dp)
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.surface)
+                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                .clickable {
+                                    proxyEditorOldName = entry.name
+                                    proxyEditorQuickName = entry.name
+                                    proxyEditorQuickType = entry.type
+                                    proxyEditorQuickServer = entry.server
+                                    proxyEditorQuickPort = if (entry.port > 0) entry.port.toString() else ""
+                                    proxyEditorYaml = entry.uncommentedBlock
+                                    proxyEditorEnabled = entry.enabled
+                                    proxyEditorAutoGroup = false
+                                    showProxyEditorModal = true
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("⚙", fontSize = 13.sp, color = palette.primary)
+                        }
+                        if (proxiesBlockExpanded) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        onDeleteProxyAndGroup(
+                                            entry.name,
+                                            "Proxy-${entry.name}",
+                                            "Удалён прокси: ${entry.name}"
+                                        )
+                                        unifiedProxyHint = "Прокси ${entry.name} удалён из конфига"
+                                    },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text("✕", fontSize = 13.sp, color = palette.danger)
+                                Text("✕", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.danger)
                             }
                         }
-                    }
-                }
-            }
-
-            if (pwdttHint.isNotEmpty()) {
-                Text(pwdttHint, fontSize = 11.sp, color = palette.primarySoftText)
-            }
-        }
-
-        // Карточка универсального добавления прокси по ссылке (vless, hy2, wg, awg, trojan, ss, vmess, tuic, socks5, http)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.surface, RoundedCornerShape(12.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Column {
-                Text(
-                    text = "Добавить прокси по ссылке",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary
-                )
-                Text(
-                    text = "vless:// · hy2:// · wg:// · awg:// · trojan:// · ss:// · vmess:// · tuic:// · socks5://",
-                    fontSize = 11.sp,
-                    color = palette.textMuted
-                )
-            }
-
-            OutlinedTextField(
-                value = proxyLinkInput,
-                onValueChange = { proxyLinkInput = it },
-                label = { Text("Ссылка подключения", fontSize = 11.sp) },
-                placeholder = { Text("vless://... / hy2://... / wg://... / trojan://...", fontSize = 11.sp) },
-                singleLine = true,
-                textStyle = TextStyle(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = palette.textPrimary
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        val clip = readClipboardText()
-                        if (clip.isNotEmpty()) {
-                            proxyLinkInput = clip
-                            proxyLinkHint = ""
-                        } else {
-                            proxyLinkHint = "Буфер обмена пуст"
-                        }
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                ) {
-                    Text("Из буфера", fontSize = 12.sp, color = palette.textPrimary, maxLines = 1)
-                }
-                Button(
-                    enabled = proxyLinkInput.isNotBlank(),
-                    onClick = {
-                        val trimmed = proxyLinkInput.trim()
-                        if (trimmed.startsWith("wdtt://", ignoreCase = true) || trimmed.startsWith("qwdtt://", ignoreCase = true)) {
-                            proxyLinkInput = ""
-                            handleWdttLinkSubmit(trimmed)
-                            return@Button
-                        }
-                        val res = ProxyLinkParser.parseProxyLink(trimmed)
-                        res.onSuccess { parsed ->
-                            proxyLinkHint = ""
-                            pendingProxyLink = parsed
-                            pendingProxyName = parsed.suggestedName
-                        }.onFailure { err ->
-                            proxyLinkHint = err.message ?: "Не удалось распознать ссылку"
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.primary,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                ) {
-                    Text("Добавить", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
-                }
-            }
-
-            if (proxyLinkHint.isNotEmpty()) {
-                Text(proxyLinkHint, fontSize = 11.sp, color = palette.primarySoftText)
-            }
-        }
-
-        // Карточка встроенного ByeDPI (libciadpi.so на 127.0.0.1:10809)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.surface, RoundedCornerShape(12.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Встроенный ByeDPI (ciadpi)",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary
-                    )
-                    Text(
-                        text = if (state.byeDpiRunning) {
-                            state.byeDpiStatus
-                        } else if (!byeDpiEnabled) {
-                            "Отключён · 127.0.0.1:10809"
-                        } else {
-                            "${state.byeDpiStatus} · 127.0.0.1:10809"
-                        },
-                        fontSize = 12.sp,
-                        color = if (state.byeDpiRunning) palette.success else palette.textMuted
-                    )
-                }
-                Switch(
-                    checked = byeDpiEnabled,
-                    onCheckedChange = { enabled ->
-                        applyByeDpiSettings(
-                            enabled = enabled,
-                            args = byeDpiArgs,
-                            message = if (enabled) "ByeDPI включён" else "ByeDPI отключён"
+                        Switch(
+                            checked = entry.enabled,
+                            onCheckedChange = { checked ->
+                                onToggleProxyEnabled(entry.name, checked)
+                                unifiedProxyHint = if (checked) {
+                                    "Прокси ${entry.name} и его группа раскомментированы в конфиге"
+                                } else {
+                                    "Прокси ${entry.name} и его группа закомментированы в конфиге"
+                                }
+                            }
                         )
                     }
-                )
-            }
-
-            OutlinedTextField(
-                value = byeDpiArgs,
-                onValueChange = { byeDpiArgs = it },
-                label = { Text("Аргументы ciadpi (порт :10809 фиксирован)", fontSize = 11.sp) },
-                textStyle = TextStyle(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = palette.textPrimary
-                ),
-                minLines = 2,
-                maxLines = 4,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { showByeDpiPresets = true },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                ) {
-                    Text("Пресеты ▾", fontSize = 12.sp, color = palette.textPrimary, maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = {
-                        newPresetTitle = ""
-                        showSavePresetDialog = true
-                    },
-                    enabled = byeDpiArgs.isNotBlank(),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                ) {
-                    Text("+ Сохранить", fontSize = 12.sp, color = palette.textPrimary, maxLines = 1)
-                }
-                Button(
-                    onClick = {
-                        applyByeDpiSettings(
-                            enabled = byeDpiEnabled,
-                            args = byeDpiArgs,
-                            message = "Стратегия сохранена"
-                        )
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.primary,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                ) {
-                    Text("Применить", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                 }
             }
 
-            if (byeDpiHint.isNotEmpty()) {
-                Text(byeDpiHint, fontSize = 11.sp, color = palette.primarySoftText)
+            if (unifiedProxyHint.isNotEmpty()) {
+                Text(unifiedProxyHint, fontSize = 11.sp, color = palette.primarySoftText)
             }
         }
 
@@ -2839,7 +3552,6 @@ private fun DashboardTab(
                 )
             }
 
-            // Только кликабельная ссылка (тап — открыть в браузере, долгое нажатие — скопировать)
             Text(
                 text = directUrl,
                 fontSize = 11.sp,
@@ -2864,7 +3576,6 @@ private fun DashboardTab(
                     .padding(horizontal = 10.dp, vertical = 8.dp)
             )
 
-            // Две кнопки в один ряд: Проверить + (Скачать и установить / Установить APK при наличии обновления, иначе Копировать ссылку)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2958,102 +3669,653 @@ private fun DashboardTab(
         }
     }
 
-    // Диалог выбора пресетов ByeDPI (Мои пресеты + Встроенные) с подсветкой текущего
+    // КОМПАКТНОЕ МОДАЛЬНОЕ ОКНО: Пресеты ByeDPI (Выбранный → Недавние до 3 → Избранные пресеты → GitHub → Встроенные)
     if (showByeDpiPresets) {
         val normalizedCurrentArgs = normalizeByeDpiArgs(byeDpiArgs)
-        AlertDialog(
-            onDismissRequest = { showByeDpiPresets = false },
-            title = { Text("Пресеты ByeDPI", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+        val currentTemplateKey = ByeDpiSettings.normalizeStrategyTemplate(byeDpiArgs)
+        val allCatalogPresets = customPresets + syncedPresets + ByeDpiSettings.PRESETS
+        val matchedActivePreset = allCatalogPresets.firstOrNull { p ->
+            normalizeByeDpiArgs(ByeDpiSettings.applySniToArgs(p.args, byeDpiSni, false)) == normalizedCurrentArgs
+        } ?: ByeDpiPreset(
+            title = "Текущая стратегия",
+            description = "Активные аргументы ciadpi",
+            args = byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS }
+        )
+        val recentTop3 = recentPresets
+            .filterNot { ByeDpiSettings.normalizeStrategyTemplate(it.args) == currentTemplateKey }
+            .distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
+            .take(3)
+        val starredNonCustom = (syncedPresets + ByeDpiSettings.PRESETS)
+            .filter { ByeDpiSettings.normalizeStrategyTemplate(it.args) in favoritePresetKeys }
+            .distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
+        val favoriteDisplayList = buildList {
+            addAll(customPresets)
+            val customKeys = customPresets.map { ByeDpiSettings.normalizeStrategyTemplate(it.args) }.toSet()
+            starredNonCustom.forEach { p ->
+                if (ByeDpiSettings.normalizeStrategyTemplate(p.args) !in customKeys) {
+                    add(p)
+                }
+            }
+        }
+        val totalPresetsCount = customPresets.size + syncedPresets.size + ByeDpiSettings.PRESETS.size
+
+        fun selectPresetItem(preset: ByeDpiPreset) {
+            val resolved = ByeDpiSettings.applySniToArgs(preset.args, byeDpiSni, false)
+            recentPresets = ByeDpiPrefs.recordRecentPreset(context, preset.title, resolved)
+            showByeDpiPresets = false
+            applyByeDpiSettings(true, resolved, byeDpiSni, "Пресет «${preset.title}»")
+        }
+
+        CompactModalDialog(
+            title = "Пресеты ByeDPI ($totalPresetsCount)",
+            palette = palette,
+            onDismiss = { showByeDpiPresets = false },
+            headerAction = {
+                OutlinedButton(
+                    enabled = !syncingGithub,
+                    onClick = { triggerGithubSync() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
                 ) {
-                    if (customPresets.isNotEmpty()) {
-                        Text(
-                            "★ Мои пресеты",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.primary
-                        )
-                        customPresets.forEach { preset ->
-                            PresetItemCard(
-                                preset = preset,
-                                isSelected = normalizeByeDpiArgs(preset.args) == normalizedCurrentArgs,
-                                palette = palette,
-                                onSelect = {
-                                    showByeDpiPresets = false
-                                    applyByeDpiSettings(true, preset.args, "Пресет «${preset.title}»")
-                                },
-                                onDelete = {
-                                    customPresets = ByeDpiPrefs.deleteCustomPreset(context, preset.title)
-                                }
-                            )
-                        }
-                        HorizontalDivider(color = palette.divider)
-                    }
                     Text(
-                        "Встроенные пресеты",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textMuted
+                        text = if (syncingGithub) "Синхр..." else "↻ С GitHub",
+                        fontSize = 11.sp,
+                        color = palette.primary
                     )
-                    ByeDpiSettings.PRESETS.forEach { preset ->
+                }
+            },
+            footer = {
+                TextButton(onClick = { showByeDpiPresets = false }) { Text("Закрыть") }
+            }
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 440.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                // 1. Текущий выбранный пресет всегда в самом верху
+                item(key = "hdr_active") {
+                    Text(
+                        "✓ Выбранный пресет",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primary
+                    )
+                }
+                item(key = "active_current") {
+                    val activeResolved = ByeDpiSettings.applySniToArgs(matchedActivePreset.args, byeDpiSni, false)
+                    val activeNormKey = ByeDpiSettings.normalizeStrategyTemplate(activeResolved)
+                    PresetItemCard(
+                        preset = matchedActivePreset.copy(args = activeResolved),
+                        isSelected = true,
+                        isFavorite = matchedActivePreset.isCustom || activeNormKey in favoritePresetKeys,
+                        palette = palette,
+                        onSelect = { showByeDpiPresets = false },
+                        onToggleFavorite = if (matchedActivePreset.isCustom) null else {
+                            { favoritePresetKeys = ByeDpiPrefs.toggleFavoritePreset(context, activeResolved) }
+                        },
+                        onDelete = null
+                    )
+                }
+
+                // 2. Недавно выбранные (до 3), выше «Избранных пресетов»
+                if (recentTop3.isNotEmpty()) {
+                    item(key = "hdr_recent") {
+                        Text(
+                            "🕒 Недавно выбранные (${recentTop3.size})",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textSecondary
+                        )
+                    }
+                    items(recentTop3, key = { "recent_${ByeDpiSettings.normalizeStrategyTemplate(it.args)}" }) { preset ->
+                        val resolved = ByeDpiSettings.applySniToArgs(preset.args, byeDpiSni, false)
+                        val normKey = ByeDpiSettings.normalizeStrategyTemplate(resolved)
                         PresetItemCard(
-                            preset = preset,
-                            isSelected = normalizeByeDpiArgs(preset.args) == normalizedCurrentArgs,
+                            preset = preset.copy(args = resolved),
+                            isSelected = normalizeByeDpiArgs(resolved) == normalizedCurrentArgs,
+                            isFavorite = normKey in favoritePresetKeys || customPresets.any {
+                                ByeDpiSettings.normalizeStrategyTemplate(it.args) == normKey
+                            },
                             palette = palette,
-                            onSelect = {
-                                showByeDpiPresets = false
-                                applyByeDpiSettings(true, preset.args, "Пресет «${preset.title}»")
+                            onSelect = { selectPresetItem(preset) },
+                            onToggleFavorite = {
+                                favoritePresetKeys = ByeDpiPrefs.toggleFavoritePreset(context, resolved)
                             },
                             onDelete = null
                         )
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showByeDpiPresets = false }) { Text("Закрыть") }
+
+                // 3. Избранные пресеты (добавленные вручную + отмеченные ★)
+                if (favoriteDisplayList.isNotEmpty()) {
+                    item(key = "hdr_favorites") {
+                        Text(
+                            "★ Избранные пресеты (${favoriteDisplayList.size})",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.warning
+                        )
+                    }
+                    items(favoriteDisplayList, key = { "fav_${it.isCustom}_${it.title}_${ByeDpiSettings.normalizeStrategyTemplate(it.args)}" }) { preset ->
+                        val resolved = ByeDpiSettings.applySniToArgs(preset.args, byeDpiSni, false)
+                        PresetItemCard(
+                            preset = preset.copy(args = resolved),
+                            isSelected = normalizeByeDpiArgs(resolved) == normalizedCurrentArgs,
+                            isFavorite = true,
+                            palette = palette,
+                            onSelect = { selectPresetItem(preset) },
+                            onToggleFavorite = if (preset.isCustom) null else {
+                                { favoritePresetKeys = ByeDpiPrefs.toggleFavoritePreset(context, resolved) }
+                            },
+                            onDelete = if (preset.isCustom) {
+                                { customPresets = ByeDpiPrefs.deleteCustomPreset(context, preset.title) }
+                            } else null
+                        )
+                    }
+                }
+
+                // 4. Синхронизированные с GitHub
+                if (syncedPresets.isNotEmpty()) {
+                    item(key = "hdr_synced") {
+                        Text(
+                            "Обновлённые с GitHub (${syncedPresets.size})",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.success
+                        )
+                    }
+                    items(syncedPresets, key = { "sync_${it.title}" }) { preset ->
+                        val resolved = ByeDpiSettings.applySniToArgs(preset.args, byeDpiSni, false)
+                        val normKey = ByeDpiSettings.normalizeStrategyTemplate(resolved)
+                        PresetItemCard(
+                            preset = preset.copy(args = resolved),
+                            isSelected = normalizeByeDpiArgs(resolved) == normalizedCurrentArgs,
+                            isFavorite = normKey in favoritePresetKeys,
+                            palette = palette,
+                            onSelect = { selectPresetItem(preset) },
+                            onToggleFavorite = {
+                                favoritePresetKeys = ByeDpiPrefs.toggleFavoritePreset(context, resolved)
+                            },
+                            onDelete = null
+                        )
+                    }
+                }
+
+                // 5. Встроенные пресеты
+                item(key = "hdr_builtin") {
+                    Text(
+                        "Встроенные пресеты (${ByeDpiSettings.PRESETS.size})",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textMuted
+                    )
+                }
+                items(ByeDpiSettings.PRESETS, key = { "builtin_${it.title}" }) { preset ->
+                    val resolved = ByeDpiSettings.applySniToArgs(preset.args, byeDpiSni, false)
+                    val normKey = ByeDpiSettings.normalizeStrategyTemplate(resolved)
+                    PresetItemCard(
+                        preset = preset.copy(args = resolved),
+                        isSelected = normalizeByeDpiArgs(resolved) == normalizedCurrentArgs,
+                        isFavorite = normKey in favoritePresetKeys,
+                        palette = palette,
+                        onSelect = { selectPresetItem(preset) },
+                        onToggleFavorite = {
+                            favoritePresetKeys = ByeDpiPrefs.toggleFavoritePreset(context, resolved)
+                        },
+                        onDelete = null
+                    )
+                }
             }
-        )
+        }
     }
 
-    // Диалог сохранения пользовательского пресета ByeDPI
-    if (showSavePresetDialog) {
-        AlertDialog(
-            onDismissRequest = { showSavePresetDialog = false },
-            title = { Text("Сохранить пресет ByeDPI", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Текущие аргументы будут сохранены в список «Мои пресеты»:",
-                        fontSize = 12.sp,
-                        color = palette.textSecondary
-                    )
-                    Text(
-                        byeDpiArgs.trim(),
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.textMuted,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.editorBg, RoundedCornerShape(6.dp))
-                            .padding(8.dp)
-                    )
+    // КОМПАКТНОЕ МОДАЛЬНОЕ ОКНО: Список Fake SNI (-n) — 5 закреплённых рекомендуемых + Избранные SNI + Остальные
+    if (showSniModal) {
+        val pinnedSni = ByeDpiSettings.PINNED_RECOMMENDED_SNI
+        val favoriteSniDisplay = sniList.filter { !ByeDpiPrefs.isPinnedSni(it) && it.lowercase() in favoriteSniSet }
+        val otherSniDisplay = sniList.filter { !ByeDpiPrefs.isPinnedSni(it) && it.lowercase() !in favoriteSniSet }
+
+        CompactModalDialog(
+            title = "Fake SNI для ByeDPI (-n)",
+            palette = palette,
+            onDismiss = { showSniModal = false },
+            headerAction = {
+                OutlinedButton(
+                    onClick = {
+                        sniList = ByeDpiPrefs.resetDefaultSniList(context)
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("+ Базовые", fontSize = 11.sp, color = palette.primary)
+                }
+            },
+            footer = {
+                TextButton(
+                    onClick = {
+                        val withDashN = ByeDpiSettings.applySniToArgs(byeDpiArgs, byeDpiSni, injectIfMissing = true)
+                        showSniModal = false
+                        applyByeDpiSettings(byeDpiEnabled, withDashN, byeDpiSni, "Вставлен -n $byeDpiSni")
+                    }
+                ) {
+                    Text("Вставить -n в аргументы", fontSize = 12.sp, color = palette.primary)
+                }
+                TextButton(onClick = { showSniModal = false }) { Text("Закрыть") }
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     OutlinedTextField(
-                        value = newPresetTitle,
-                        onValueChange = { newPresetTitle = it },
+                        value = newSniInput,
+                        onValueChange = { newSniInput = it },
                         singleLine = true,
-                        label = { Text("Название пресета", fontSize = 12.sp) },
-                        placeholder = { Text("Например: МТС YouTube 4G", fontSize = 12.sp) },
+                        label = { Text("Добавить свой домен SNI", fontSize = 11.sp) },
+                        placeholder = { Text("например: rutube.ru", fontSize = 11.sp) },
+                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        enabled = newSniInput.trim().contains("."),
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        onClick = {
+                            val candidate = newSniInput.trim()
+                            sniList = ByeDpiPrefs.addCustomSni(context, candidate)
+                            val cleanAdded = candidate.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":").trim().lowercase()
+                            newSniInput = ""
+                            if (cleanAdded.isNotEmpty()) {
+                                applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, cleanAdded, "SNI: $cleanAdded")
+                            }
+                        },
+                        modifier = Modifier.height(42.dp)
+                    ) {
+                        Text("+", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    }
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    // 1. 5 закреплённых рекомендуемых SNI (неудаляемые)
+                    item(key = "sni_hdr_pinned") {
+                        Text(
+                            "📌 Рекомендуемые (закреплены, 5)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primary
+                        )
+                    }
+                    items(pinnedSni, key = { "sni_pin_$it" }) { domain ->
+                        val selected = domain.equals(byeDpiSni, ignoreCase = true)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(if (selected) palette.primarySoftBg else palette.editorBg)
+                                .border(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) palette.primary else palette.border,
+                                    shape = RoundedCornerShape(7.dp)
+                                )
+                                .clickable {
+                                    showSniModal = false
+                                    applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
+                                }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (selected) "✓ $domain" else domain,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) palette.primary else palette.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (selected) "Выбран · 📌" else "📌",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (selected) palette.primary else palette.textMuted
+                            )
+                        }
+                    }
+
+                    // 2. Избранные SNI (сразу под закреплёнными)
+                    if (favoriteSniDisplay.isNotEmpty()) {
+                        item(key = "sni_hdr_fav") {
+                            Text(
+                                "★ Избранные SNI (${favoriteSniDisplay.size})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.warning,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                        items(favoriteSniDisplay, key = { "sni_fav_$it" }) { domain ->
+                            val selected = domain.equals(byeDpiSni, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (selected) palette.primarySoftBg else palette.editorBg)
+                                    .border(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) palette.primary else palette.border,
+                                        shape = RoundedCornerShape(7.dp)
+                                    )
+                                    .clickable {
+                                        showSniModal = false
+                                        applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = if (selected) "✓ $domain" else domain,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) palette.primary else palette.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "★",
+                                    fontSize = 15.sp,
+                                    color = palette.warning,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            favoriteSniSet = ByeDpiPrefs.toggleFavoriteSni(context, domain)
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                )
+                                Text(
+                                    text = "✕",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.danger,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            sniList = ByeDpiPrefs.removeSni(context, domain)
+                                            favoriteSniSet = ByeDpiPrefs.loadFavoriteSniSet(context)
+                                            if (selected) {
+                                                byeDpiSni = sniList.firstOrNull() ?: ByeDpiSettings.DEFAULT_FAKE_SNI
+                                            }
+                                        }
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. Остальные SNI (удаляемые, с кнопкой ☆ в избранное)
+                    if (otherSniDisplay.isNotEmpty()) {
+                        item(key = "sni_hdr_other") {
+                            Text(
+                                "Остальные SNI (${otherSniDisplay.size})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textMuted,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                        items(otherSniDisplay, key = { "sni_oth_$it" }) { domain ->
+                            val selected = domain.equals(byeDpiSni, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (selected) palette.primarySoftBg else palette.editorBg)
+                                    .border(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) palette.primary else palette.border,
+                                        shape = RoundedCornerShape(7.dp)
+                                    )
+                                    .clickable {
+                                        showSniModal = false
+                                        applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = if (selected) "✓ $domain" else domain,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) palette.primary else palette.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "☆",
+                                    fontSize = 15.sp,
+                                    color = palette.textMuted,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            favoriteSniSet = ByeDpiPrefs.toggleFavoriteSni(context, domain)
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                )
+                                Text(
+                                    text = "✕",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.danger,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            sniList = ByeDpiPrefs.removeSni(context, domain)
+                                            favoriteSniSet = ByeDpiPrefs.loadFavoriteSniSet(context)
+                                            if (selected) {
+                                                byeDpiSni = sniList.firstOrNull() ?: ByeDpiSettings.DEFAULT_FAKE_SNI
+                                            }
+                                        }
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // КОМПАКТНОЕ МОДАЛЬНОЕ ОКНО: Тестер стратегий ByeDPI (одиночный и массовый тест через :10819)
+    if (showStrategyTesterModal) {
+        CompactModalDialog(
+            title = if (testerIsMassMode) "Массовый тест стратегий" else "Проверка стратегии ByeDPI",
+            palette = palette,
+            onDismiss = {
+                if (!testerRunning) showStrategyTesterModal = false
+            },
+            headerAction = {
+                if (testerRunning) {
+                    Button(
+                        onClick = { stopStrategyTester() },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text("Стоп", fontSize = 11.sp, color = Color.White)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            if (testerIsMassMode) startMassStrategyTest() else startSingleStrategyTest()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text("↻ Повторить", fontSize = 11.sp, color = palette.primary)
+                    }
+                }
+            },
+            footer = {
+                if (!testerIsMassMode && !testerRunning) {
+                    TextButton(onClick = { startMassStrategyTest() }) {
+                        Text("🔍 Массовый тест всех", fontSize = 12.sp, color = palette.primary)
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        if (testerRunning) stopStrategyTester()
+                        showStrategyTesterModal = false
+                    }
+                ) {
+                    Text("Закрыть")
+                }
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = testerCurrentLabel,
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
+                )
+                if (testerRunning || testerIsMassMode) {
+                    LinearProgressIndicator(
+                        progress = {
+                            (testerProgressDone.toFloat() / testerProgressTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-            },
-            confirmButton = {
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 410.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    items(testerResults, key = { "${it.title}_${it.resolvedArgs}" }) { res ->
+                        val isExpanded = testerExpandedTitle == res.title || !testerIsMassMode
+                        val scoreColor = when {
+                            res.scorePercent >= 70 -> palette.success
+                            res.scorePercent >= 35 -> palette.warning
+                            else -> palette.danger
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, scoreColor.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                                .clickable {
+                                    testerExpandedTitle = if (testerExpandedTitle == res.title) null else res.title
+                                }
+                                .padding(horizontal = 9.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = res.title,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${res.successCount}/${res.totalCount} (${res.scorePercent}%) · ${res.avgLatencyMs} мс",
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = scoreColor
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        if (testerRunning) stopStrategyTester()
+                                        recentPresets = ByeDpiPrefs.recordRecentPreset(context, res.title, res.resolvedArgs)
+                                        showStrategyTesterModal = false
+                                        applyByeDpiSettings(
+                                            enabled = true,
+                                            args = res.resolvedArgs,
+                                            sni = res.sni,
+                                            message = "Применена «${res.title}» (${res.scorePercent}%)"
+                                        )
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.primary,
+                                        contentColor = Color.White
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text("Применить", fontSize = 11.sp, color = Color.White)
+                                }
+                            }
+                            Text(
+                                text = res.resolvedArgs,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textMuted,
+                                maxLines = if (isExpanded) 3 else 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (isExpanded && res.siteResults.isNotEmpty()) {
+                                HorizontalDivider(color = palette.divider)
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    res.siteResults.forEach { site ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = (if (site.ok) "✓ " else "✗ ") + site.domain,
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = if (site.ok) palette.success else palette.danger,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = "${site.statusLabel} · ${site.latencyMs} мс",
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = palette.textMuted
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Компактный диалог сохранения пользовательского пресета ByeDPI
+    if (showSavePresetDialog) {
+        CompactModalDialog(
+            title = "Сохранить пресет ByeDPI",
+            palette = palette,
+            onDismiss = { showSavePresetDialog = false },
+            footer = {
+                TextButton(onClick = { showSavePresetDialog = false }) { Text("Отмена") }
                 Button(
                     enabled = newPresetTitle.isNotBlank() && byeDpiArgs.isNotBlank(),
                     colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
@@ -3066,14 +4328,32 @@ private fun DashboardTab(
                 ) {
                     Text("Сохранить", color = Color.White)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSavePresetDialog = false }) { Text("Отмена") }
             }
-        )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    byeDpiArgs.trim(),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textMuted,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(6.dp))
+                        .padding(8.dp)
+                )
+                OutlinedTextField(
+                    value = newPresetTitle,
+                    onValueChange = { newPresetTitle = it },
+                    singleLine = true,
+                    label = { Text("Название пресета", fontSize = 12.sp) },
+                    placeholder = { Text("Например: МТС YouTube 4G", fontSize = 12.sp) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
     }
 
-    // Диалог именования / ввода VK-хешей для PWDTT (2-е и последующие подключения, либо если в 1-й ссылке нет хешей)
+    // Компактный диалог именования / ввода VK-хешей для PWDTT
     val wdttDialogState = pendingWdttLink
     if (wdttDialogState != null) {
         val (parsedWdtt, rawWdtt) = wdttDialogState
@@ -3098,59 +4378,12 @@ private fun DashboardTab(
             existingPort ?: PwdttPrefs.nextAvailablePort(pwdttProfiles)
         }
         val parsedHashesList = PwdttPrefs.parseHashesInput(pendingWdttHashes)
-        AlertDialog(
-            onDismissRequest = { pendingWdttLink = null },
-            title = {
-                Text(
-                    if (pendingWdttIsFirst) "Настройка PWDTT" else "Новое подключение PWDTT",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Сервер: ${parsedWdtt.peerAddr}",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.textSecondary
-                    )
-                    if (!pendingWdttIsFirst) {
-                        OutlinedTextField(
-                            value = pendingWdttName,
-                            onValueChange = { pendingWdttName = it },
-                            singleLine = true,
-                            label = { Text("Имя прокси", fontSize = 12.sp) },
-                            placeholder = { Text("Например: PWDTT-2", fontSize = 12.sp) },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Text(
-                        text = "Прокси: ${previewName.ifEmpty { "..." }} · Группа: $previewGroup · 127.0.0.1:$previewPort",
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.primary
-                    )
-                    OutlinedTextField(
-                        value = pendingWdttHashes,
-                        onValueChange = { pendingWdttHashes = it },
-                        label = { Text("VK-хеши или ссылки звонков (через запятую)", fontSize = 11.sp) },
-                        placeholder = { Text("https://vk.com/call/join/...", fontSize = 11.sp) },
-                        minLines = 1,
-                        maxLines = 3,
-                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (parsedHashesList.isEmpty()) {
-                        Text(
-                            text = "Для подключения через VK TURN нужен хотя бы один хеш звонка.",
-                            fontSize = 11.sp,
-                            color = palette.danger
-                        )
-                    }
-                }
-            },
-            confirmButton = {
+        CompactModalDialog(
+            title = if (pendingWdttIsFirst) "Настройка PWDTT" else "Новое подключение PWDTT",
+            palette = palette,
+            onDismiss = { pendingWdttLink = null },
+            footer = {
+                TextButton(onClick = { pendingWdttLink = null }) { Text("Отмена") }
                 Button(
                     enabled = previewName.isNotEmpty() && parsedHashesList.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
@@ -3167,95 +4400,62 @@ private fun DashboardTab(
                 ) {
                     Text("Добавить", color = Color.White)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingWdttLink = null }) { Text("Отмена") }
             }
-        )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Сервер: ${parsedWdtt.peerAddr}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textSecondary
+                )
+                if (!pendingWdttIsFirst) {
+                    OutlinedTextField(
+                        value = pendingWdttName,
+                        onValueChange = { pendingWdttName = it },
+                        singleLine = true,
+                        label = { Text("Имя прокси", fontSize = 12.sp) },
+                        placeholder = { Text("Например: PWDTT-2", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Text(
+                    text = "Прокси: ${previewName.ifEmpty { "..." }} · Группа: $previewGroup · 127.0.0.1:$previewPort",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.primary
+                )
+                OutlinedTextField(
+                    value = pendingWdttHashes,
+                    onValueChange = { pendingWdttHashes = it },
+                    label = { Text("VK-хеши или ссылки звонков (через запятую)", fontSize = 11.sp) },
+                    placeholder = { Text("https://vk.com/call/join/...", fontSize = 11.sp) },
+                    minLines = 1,
+                    maxLines = 3,
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (parsedHashesList.isEmpty()) {
+                    Text(
+                        text = "Для подключения через VK TURN нужен хотя бы один хеш звонка.",
+                        fontSize = 11.sp,
+                        color = palette.danger
+                    )
+                }
+            }
+        }
     }
 
-    // Диалог редактирования параметров существующего профиля PWDTT
+    // Компактный диалог редактирования параметров существующего профиля PWDTT
     val editingProfile = editingPwdttProfile
     if (editingProfile != null) {
-        AlertDialog(
-            onDismissRequest = { editingPwdttProfile = null },
-            title = { Text("PWDTT: ${editingProfile.proxyName}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "127.0.0.1:${editingProfile.localPort} · ${editingProfile.peerAddr}",
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.textMuted
-                    )
-                    OutlinedTextField(
-                        value = editPwdttHashes,
-                        onValueChange = { editPwdttHashes = it },
-                        label = { Text("VK-хеши звонков (1..4, через запятую)", fontSize = 11.sp) },
-                        minLines = 2,
-                        maxLines = 4,
-                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        listOf("audio" to "Audio (DTLS)", "video" to "Video (DTLS)").forEach { (modeKey, modeLabel) ->
-                            val selected = editPwdttObfs == modeKey
-                            OutlinedButton(
-                                onClick = { editPwdttObfs = modeKey },
-                                colors = if (selected) {
-                                    ButtonDefaults.outlinedButtonColors(containerColor = palette.primarySoftBg)
-                                } else {
-                                    ButtonDefaults.outlinedButtonColors()
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp)
-                            ) {
-                                Text(
-                                    modeLabel,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (selected) palette.primary else palette.textPrimary
-                                )
-                            }
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { editPwdttTurnTcp = !editPwdttTurnTcp }
-                        ) {
-                            Checkbox(
-                                checked = editPwdttTurnTcp,
-                                onCheckedChange = { editPwdttTurnTcp = it },
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("TURN TCP", fontSize = 12.sp, color = palette.textPrimary)
-                        }
-                        OutlinedTextField(
-                            value = editPwdttWorkers,
-                            onValueChange = { editPwdttWorkers = it.filter { ch -> ch.isDigit() }.take(3) },
-                            singleLine = true,
-                            label = { Text("Воркеры", fontSize = 10.sp) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.width(96.dp)
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                val nextHashes = PwdttPrefs.parseHashesInput(editPwdttHashes)
+        val nextHashes = PwdttPrefs.parseHashesInput(editPwdttHashes)
+        CompactModalDialog(
+            title = "PWDTT: ${editingProfile.proxyName}",
+            palette = palette,
+            onDismiss = { editingPwdttProfile = null },
+            footer = {
+                TextButton(onClick = { editingPwdttProfile = null }) { Text("Отмена") }
                 Button(
                     enabled = nextHashes.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
@@ -3275,52 +4475,99 @@ private fun DashboardTab(
                         PwdttPrefs.saveProfiles(context, updated)
                         notifyServiceRestartPwdtt()
                         editingPwdttProfile = null
-                        pwdttHint = "Параметры ${editingProfile.proxyName} обновлены"
+                        unifiedProxyHint = "Параметры ${editingProfile.proxyName} обновлены"
                     }
                 ) {
                     Text("Сохранить", color = Color.White)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingPwdttProfile = null }) { Text("Отмена") }
             }
-        )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "127.0.0.1:${editingProfile.localPort} · ${editingProfile.peerAddr}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textMuted
+                )
+                OutlinedTextField(
+                    value = editPwdttHashes,
+                    onValueChange = { editPwdttHashes = it },
+                    label = { Text("VK-хеши звонков (1..4, через запятую)", fontSize = 11.sp) },
+                    minLines = 2,
+                    maxLines = 4,
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("audio" to "Audio (DTLS)", "video" to "Video (DTLS)").forEach { (modeKey, modeLabel) ->
+                        val selected = editPwdttObfs == modeKey
+                        OutlinedButton(
+                            onClick = { editPwdttObfs = modeKey },
+                            colors = if (selected) {
+                                ButtonDefaults.outlinedButtonColors(containerColor = palette.primarySoftBg)
+                            } else {
+                                ButtonDefaults.outlinedButtonColors()
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                        ) {
+                            Text(
+                                modeLabel,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) palette.primary else palette.textPrimary
+                            )
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { editPwdttTurnTcp = !editPwdttTurnTcp }
+                    ) {
+                        Checkbox(
+                            checked = editPwdttTurnTcp,
+                            onCheckedChange = { editPwdttTurnTcp = it },
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("TURN TCP", fontSize = 12.sp, color = palette.textPrimary)
+                    }
+                    OutlinedTextField(
+                        value = editPwdttWorkers,
+                        onValueChange = { editPwdttWorkers = it.filter { ch -> ch.isDigit() }.take(3) },
+                        singleLine = true,
+                        label = { Text("Воркеры", fontSize = 10.sp) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.width(96.dp)
+                    )
+                }
+            }
+        }
     }
 
-    // Диалог ввода имени для нового прокси по ссылке (группа Proxy-<Имя> создаётся автоматически)
+    // Компактный диалог ввода имени для нового прокси по ссылке (группа Proxy-<Имя> создаётся автоматически)
     val parsedProxy = pendingProxyLink
     if (parsedProxy != null) {
         val cleanName = ProxyLinkParser.sanitizeProxyName(pendingProxyName)
         val autoGroup = if (cleanName.isNotEmpty()) "Proxy-$cleanName" else "Proxy-..."
-        AlertDialog(
-            onDismissRequest = { pendingProxyLink = null },
-            title = { Text("Добавить ${parsedProxy.protocolLabel}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Сервер: ${parsedProxy.serverSummary}",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.textSecondary
-                    )
-                    OutlinedTextField(
-                        value = pendingProxyName,
-                        onValueChange = { pendingProxyName = it },
-                        singleLine = true,
-                        label = { Text("Имя прокси", fontSize = 12.sp) },
-                        placeholder = { Text("Например: Finland-VLESS", fontSize = 12.sp) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text(
-                        text = "Прокси-группа: $autoGroup",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.primary
-                    )
-                }
-            },
-            confirmButton = {
+        CompactModalDialog(
+            title = "Добавить ${parsedProxy.protocolLabel}",
+            palette = palette,
+            onDismiss = { pendingProxyLink = null },
+            footer = {
+                TextButton(onClick = { pendingProxyLink = null }) { Text("Отмена") }
                 Button(
                     enabled = cleanName.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
@@ -3333,8 +4580,8 @@ private fun DashboardTab(
                             "Прокси ${parsedProxy.protocolLabel}: $cleanName"
                         )
                         pendingProxyLink = null
-                        proxyLinkInput = ""
-                        proxyLinkHint = if (state.running) {
+                        unifiedLinkInput = ""
+                        unifiedProxyHint = if (state.running) {
                             "Добавлен $cleanName → $autoGroup (перезапустите VPN для применения)"
                         } else {
                             "Добавлен $cleanName → $autoGroup"
@@ -3343,30 +4590,603 @@ private fun DashboardTab(
                 ) {
                     Text("Добавить", color = Color.White)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingProxyLink = null }) { Text("Отмена") }
             }
-        )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Сервер: ${parsedProxy.serverSummary}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textSecondary
+                )
+                OutlinedTextField(
+                    value = pendingProxyName,
+                    onValueChange = { pendingProxyName = it },
+                    singleLine = true,
+                    label = { Text("Имя прокси", fontSize = 12.sp) },
+                    placeholder = { Text("Например: WG-NekoBox", fontSize = 12.sp) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "Прокси-группа: $autoGroup",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.primary
+                )
+            }
+        }
+    }
+
+    // Подсказка «?» для опции Global «Туннелировать только выбранные приложения»
+    if (showGlobalAppsTooltip) {
+        CompactModalDialog(
+            title = "Только выбранные приложения",
+            palette = palette,
+            onDismiss = { showGlobalAppsTooltip = false },
+            footer = {
+                TextButton(onClick = { showGlobalAppsTooltip = false }) { Text("Понятно") }
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "В режиме Global с этой галочкой через выбранную прокси-группу идут только те приложения, для которых в конфиге есть активное (незакомментированное) правило PROCESS-NAME с любой группой кроме DIRECT и REJECT.",
+                    fontSize = 12.sp,
+                    color = palette.textPrimary
+                )
+                Text(
+                    "Неважно, какая именно прокси-группа прописана для приложения в конфиге — все такие приложения временно направляются через выбранную Global-группу, а остальные приложения и системный трафик идут напрямую (DIRECT).",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Text(
+                    "Ваш исходный config.yaml на диске при этом не изменяется.",
+                    fontSize = 11.sp,
+                    color = palette.primary
+                )
+            }
+        }
+    }
+
+    // Полноценный редактор / конструктор любого прокси (ручного, импортированного, закомментированного)
+    if (showProxyEditorModal) {
+        val isCreating = proxyEditorOldName == null
+        val extractedName = ProxyLinkParser.extractFirstNameFromYamlBlock(proxyEditorYaml)
+        CompactModalDialog(
+            title = if (isCreating) "Создать прокси вручную" else "Редактировать: ${proxyEditorOldName}",
+            palette = palette,
+            onDismiss = { showProxyEditorModal = false },
+            footer = {
+                if (!isCreating && proxyEditorOldName != null) {
+                    TextButton(
+                        onClick = {
+                            val target = proxyEditorOldName!!
+                            onDeleteProxyAndGroup(target, "Proxy-$target", "Удалён прокси: $target")
+                            showProxyEditorModal = false
+                            unifiedProxyHint = "Прокси $target удалён"
+                        }
+                    ) {
+                        Text("Удалить", fontSize = 12.sp, color = palette.danger)
+                    }
+                }
+                TextButton(onClick = { showProxyEditorModal = false }) { Text("Отмена") }
+                Button(
+                    enabled = extractedName.isNotEmpty() && proxyEditorYaml.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        onSaveEditedProxy(
+                            proxyEditorOldName,
+                            proxyEditorYaml,
+                            proxyEditorEnabled,
+                            proxyEditorAutoGroup,
+                            if (isCreating) "Создан прокси: $extractedName" else "Изменён прокси: $extractedName"
+                        )
+                        showProxyEditorModal = false
+                        unifiedProxyHint = if (isCreating) {
+                            "Прокси $extractedName добавлен в конфиг"
+                        } else {
+                            "Прокси $extractedName сохранён"
+                        }
+                    }
+                ) {
+                    Text("Сохранить", color = Color.White)
+                }
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 440.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                if (isCreating) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = proxyEditorQuickName,
+                            onValueChange = {
+                                proxyEditorQuickName = it
+                                proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml(
+                                    name = it.ifBlank { "MyProxy" },
+                                    type = proxyEditorQuickType,
+                                    server = proxyEditorQuickServer.ifBlank { "127.0.0.1" },
+                                    port = proxyEditorQuickPort.toIntOrNull() ?: 1080
+                                )
+                            },
+                            singleLine = true,
+                            label = { Text("Имя", fontSize = 11.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = proxyEditorQuickPort,
+                            onValueChange = { rawP ->
+                                val digits = rawP.filter { it.isDigit() }.take(5)
+                                proxyEditorQuickPort = digits
+                                proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml(
+                                    name = proxyEditorQuickName.ifBlank { "MyProxy" },
+                                    type = proxyEditorQuickType,
+                                    server = proxyEditorQuickServer.ifBlank { "127.0.0.1" },
+                                    port = digits.toIntOrNull() ?: 1080
+                                )
+                            },
+                            singleLine = true,
+                            label = { Text("Порт", fontSize = 11.sp) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(88.dp)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = proxyEditorQuickServer,
+                        onValueChange = {
+                            proxyEditorQuickServer = it
+                            proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml(
+                                name = proxyEditorQuickName.ifBlank { "MyProxy" },
+                                type = proxyEditorQuickType,
+                                server = it.ifBlank { "127.0.0.1" },
+                                port = proxyEditorQuickPort.toIntOrNull() ?: 1080
+                            )
+                        },
+                        singleLine = true,
+                        label = { Text("Сервер (IP или домен)", fontSize = 11.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf("socks5", "http", "wireguard", "vless", "hysteria2").forEach { proto ->
+                            val sel = proxyEditorQuickType == proto
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (sel) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        proxyEditorQuickType = proto
+                                        proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml(
+                                            name = proxyEditorQuickName.ifBlank { "MyProxy" },
+                                            type = proto,
+                                            server = proxyEditorQuickServer.ifBlank { "127.0.0.1" },
+                                            port = proxyEditorQuickPort.toIntOrNull() ?: 1080
+                                        )
+                                    }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (proto == "wireguard") "wg" else if (proto == "hysteria2") "hy2" else proto,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (sel) Color.White else palette.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (proxyEditorEnabled) "Активен в config.yaml" else "Закомментирован (#)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (proxyEditorEnabled) palette.success else palette.textMuted
+                    )
+                    Switch(
+                        checked = proxyEditorEnabled,
+                        onCheckedChange = { proxyEditorEnabled = it }
+                    )
+                }
+
+                if (isCreating) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { proxyEditorAutoGroup = !proxyEditorAutoGroup },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Checkbox(
+                            checked = proxyEditorAutoGroup,
+                            onCheckedChange = { proxyEditorAutoGroup = it },
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            "Автоматически создать группу Proxy-${extractedName.ifEmpty { "..." }}",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = proxyEditorYaml,
+                    onValueChange = { proxyEditorYaml = it },
+                    label = { Text("YAML-блок прокси (любые поля mihomo)", fontSize = 11.sp) },
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = palette.textPrimary
+                    ),
+                    minLines = 6,
+                    maxLines = 14,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (extractedName.isEmpty()) {
+                    Text(
+                        "В YAML-блоке должна присутствовать строка «  - name: ...»",
+                        fontSize = 11.sp,
+                        color = palette.danger
+                    )
+                }
+            }
+        }
+    }
+
+    // Менеджер всех proxy-groups (вкл и закомментированных)
+    if (showGroupsManagerModal) {
+        CompactModalDialog(
+            title = "Прокси-группы (${detailedProxyGroups.size})",
+            palette = palette,
+            onDismiss = { showGroupsManagerModal = false },
+            headerAction = {
+                Button(
+                    onClick = {
+                        groupEditorOldName = null
+                        groupEditorName = "Proxy-Custom"
+                        groupEditorType = "select"
+                        val firstProxy = yamlProxies.firstOrNull { it.enabled }?.name ?: "DIRECT"
+                        groupEditorSelectedMembers = listOf(firstProxy)
+                        groupEditorYaml = ProxyLinkParser.buildProxyGroupYaml("Proxy-Custom", "select", listOf(firstProxy))
+                        groupEditorEnabled = true
+                        groupEditorRawMode = false
+                        showGroupEditorModal = true
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("+ Группа", fontSize = 11.sp, color = Color.White)
+                }
+            },
+            footer = {
+                TextButton(onClick = { showGroupsManagerModal = false }) { Text("Закрыть") }
+            }
+        ) {
+            if (detailedProxyGroups.isEmpty()) {
+                Text(
+                    "В разделе «3. Группы и правила» пока нет proxy-groups.",
+                    fontSize = 12.sp,
+                    color = palette.textMuted,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 400.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    items(detailedProxyGroups, key = { "grp_${it.name}" }) { grp ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text(
+                                        text = grp.name,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (grp.enabled) palette.textPrimary else palette.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = grp.type,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.primary,
+                                        modifier = Modifier
+                                            .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    )
+                                }
+                                Text(
+                                    text = (if (grp.enabled) "Вкл" else "Выкл (#)") + " · " +
+                                        grp.members.joinToString(", ").ifEmpty { "—" },
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        groupEditorOldName = grp.name
+                                        groupEditorName = grp.name
+                                        groupEditorType = grp.type
+                                        groupEditorSelectedMembers = grp.members
+                                        groupEditorYaml = grp.uncommentedBlock
+                                        groupEditorEnabled = grp.enabled
+                                        groupEditorRawMode = false
+                                        showGroupEditorModal = true
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("⚙", fontSize = 13.sp, color = palette.primary)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        onDeleteProxyGroupByName(grp.name)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("✕", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                            }
+                            Switch(
+                                checked = grp.enabled,
+                                onCheckedChange = { checked ->
+                                    onToggleProxyGroupByName(grp.name, checked)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Редактор / конструктор конкретной proxy-group (визуальный выбор участников + YAML-режим)
+    if (showGroupEditorModal) {
+        val isNewGroup = groupEditorOldName == null
+        val allCandidateMembers = remember(yamlProxies, detailedProxyGroups, groupEditorOldName) {
+            buildList {
+                yamlProxies.forEach { add(it.name) }
+                detailedProxyGroups.forEach { g ->
+                    if (g.name != groupEditorOldName) add(g.name)
+                }
+                add("DIRECT")
+                add("REJECT")
+            }.distinct()
+        }
+        val effectiveGroupYaml = if (groupEditorRawMode) {
+            groupEditorYaml
+        } else {
+            ProxyLinkParser.buildProxyGroupYaml(
+                name = groupEditorName.ifBlank { "Proxy-Group" },
+                type = groupEditorType,
+                members = groupEditorSelectedMembers
+            )
+        }
+        val parsedGrpName = ProxyLinkParser.extractFirstNameFromYamlBlock(effectiveGroupYaml)
+
+        CompactModalDialog(
+            title = if (isNewGroup) "Новая proxy-group" else "Группа: ${groupEditorOldName}",
+            palette = palette,
+            onDismiss = { showGroupEditorModal = false },
+            headerAction = {
+                OutlinedButton(
+                    onClick = {
+                        if (!groupEditorRawMode) {
+                            groupEditorYaml = effectiveGroupYaml
+                        }
+                        groupEditorRawMode = !groupEditorRawMode
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text(
+                        text = if (groupEditorRawMode) "Конструктор" else "YAML",
+                        fontSize = 11.sp,
+                        color = palette.primary
+                    )
+                }
+            },
+            footer = {
+                TextButton(onClick = { showGroupEditorModal = false }) { Text("Отмена") }
+                Button(
+                    enabled = parsedGrpName.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        onSaveEditedProxyGroup(
+                            groupEditorOldName,
+                            effectiveGroupYaml,
+                            groupEditorEnabled,
+                            if (isNewGroup) "Создана группа: $parsedGrpName" else "Изменена группа: $parsedGrpName"
+                        )
+                        showGroupEditorModal = false
+                        unifiedProxyHint = "Группа $parsedGrpName сохранена"
+                    }
+                ) {
+                    Text("Сохранить", color = Color.White)
+                }
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 430.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (groupEditorEnabled) "Активна в config.yaml" else "Закомментирована (#)",
+                        fontSize = 12.sp,
+                        color = if (groupEditorEnabled) palette.success else palette.textMuted
+                    )
+                    Switch(
+                        checked = groupEditorEnabled,
+                        onCheckedChange = { groupEditorEnabled = it }
+                    )
+                }
+
+                if (groupEditorRawMode) {
+                    OutlinedTextField(
+                        value = groupEditorYaml,
+                        onValueChange = { groupEditorYaml = it },
+                        label = { Text("YAML-блок proxy-group", fontSize = 11.sp) },
+                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.textPrimary),
+                        minLines = 6,
+                        maxLines = 14,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = groupEditorName,
+                        onValueChange = { groupEditorName = it },
+                        singleLine = true,
+                        label = { Text("Имя proxy-group", fontSize = 11.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf("select", "url-test", "fallback", "load-balance").forEach { gType ->
+                            val sel = groupEditorType == gType
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (sel) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable { groupEditorType = gType }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (gType == "load-balance") "balance" else gType,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (sel) Color.White else palette.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Участники группы (${groupEditorSelectedMembers.size}):",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textSecondary
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        allCandidateMembers.forEach { member ->
+                            val chosen = member in groupEditorSelectedMembers
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (chosen) palette.primarySoftBg else palette.editorBg)
+                                    .border(1.dp, if (chosen) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        groupEditorSelectedMembers = if (chosen) {
+                                            groupEditorSelectedMembers.filterNot { it == member }
+                                        } else {
+                                            groupEditorSelectedMembers + member
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Checkbox(
+                                    checked = chosen,
+                                    onCheckedChange = { ck ->
+                                        groupEditorSelectedMembers = if (ck) {
+                                            (groupEditorSelectedMembers + member).distinct()
+                                        } else {
+                                            groupEditorSelectedMembers.filterNot { it == member }
+                                        }
+                                    },
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = member,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (chosen) palette.primary else palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (showInstallPermDialog) {
-        AlertDialog(
-            onDismissRequest = { showInstallPermDialog = false },
-            title = { Text("Разрешение на установку APK") },
-            text = {
-                Text("Чтобы устанавливать обновления прямо из приложения, разрешите «Установку неизвестных приложений» для mwExtendedRoutes.")
-            },
-            confirmButton = {
+        CompactModalDialog(
+            title = "Разрешение на установку APK",
+            palette = palette,
+            onDismiss = { showInstallPermDialog = false },
+            footer = {
+                TextButton(onClick = { showInstallPermDialog = false }) { Text("Отмена") }
                 TextButton(onClick = {
                     showInstallPermDialog = false
                     installPermLauncher.launch(UpdateManager.createInstallPermissionIntent(context))
                 }) { Text("Открыть настройки") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showInstallPermDialog = false }) { Text("Отмена") }
             }
-        )
+        ) {
+            Text(
+                "Чтобы устанавливать обновления прямо из приложения, разрешите «Установку неизвестных приложений» для mwExtendedRoutes.",
+                fontSize = 12.sp,
+                color = palette.textSecondary
+            )
+        }
     }
 }
 
@@ -3374,23 +5194,25 @@ private fun DashboardTab(
 private fun PresetItemCard(
     preset: ByeDpiPreset,
     isSelected: Boolean,
+    isFavorite: Boolean,
     palette: MwPalette,
     onSelect: () -> Unit,
+    onToggleFavorite: (() -> Unit)?,
     onDelete: (() -> Unit)?
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(7.dp))
             .background(if (isSelected) palette.primarySoftBg else palette.editorBg)
             .border(
                 width = if (isSelected) 1.5.dp else 1.dp,
                 color = if (isSelected) palette.primary else palette.border,
-                shape = RoundedCornerShape(8.dp)
+                shape = RoundedCornerShape(7.dp)
             )
             .clickable(onClick = onSelect)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -3399,7 +5221,7 @@ private fun PresetItemCard(
         ) {
             Text(
                 text = if (isSelected) "✓ ${preset.title}" else preset.title,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                 color = if (isSelected) palette.primarySoftText else palette.textPrimary,
                 modifier = Modifier.weight(1f),
@@ -3415,27 +5237,37 @@ private fun PresetItemCard(
                     modifier = Modifier.padding(horizontal = 4.dp)
                 )
             }
+            if (onToggleFavorite != null) {
+                Text(
+                    text = if (isFavorite) "★" else "☆",
+                    fontSize = 15.sp,
+                    color = if (isFavorite) palette.warning else palette.textMuted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable(onClick = onToggleFavorite)
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
             if (onDelete != null) {
                 Text(
                     text = "✕",
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.danger,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
                         .clickable(onClick = onDelete)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
                 )
             }
         }
-        if (!preset.isCustom) {
-            Text(preset.description, fontSize = 11.sp, color = palette.textMuted)
-        }
         Text(
             preset.args,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
-            color = palette.primary
+            color = palette.primary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -4060,8 +5892,6 @@ private fun ConfigTab(
     var overflowMenuOpen by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
-    var showFontSizeDialog by remember { mutableStateOf(false) }
-    var fontSizeInput by remember { mutableStateOf(editorFontSizeSp.toString()) }
     var renamingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var deletingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
@@ -4713,14 +6543,64 @@ private fun ConfigTab(
                             )
                         }
                         HorizontalDivider(color = palette.divider)
-                        DropdownMenuItem(
-                            text = { Text("Размер шрифта (${editorFontSizeSp} sp)", fontSize = 13.sp) },
-                            onClick = {
-                                overflowMenuOpen = false
-                                fontSizeInput = editorFontSizeSp.toString()
-                                showFontSizeDialog = true
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Шрифт", fontSize = 13.sp, color = palette.textPrimary)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surfaceAlt)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .clickable(enabled = editorFontSizeSp > 8) {
+                                            onEditorFontSizeChange((editorFontSizeSp - 1).coerceIn(8, 28))
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "−",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (editorFontSizeSp > 8) palette.textPrimary else palette.textMuted
+                                    )
+                                }
+                                Text(
+                                    text = "$editorFontSizeSp",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.primary
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surfaceAlt)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .clickable(enabled = editorFontSizeSp < 28) {
+                                            onEditorFontSizeChange((editorFontSizeSp + 1).coerceIn(8, 28))
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "+",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (editorFontSizeSp < 28) palette.textPrimary else palette.textMuted
+                                    )
+                                }
                             }
-                        )
+                        }
+                        HorizontalDivider(color = palette.divider)
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -4911,14 +6791,64 @@ private fun ConfigTab(
                             )
                         }
                         HorizontalDivider(color = palette.divider)
-                        DropdownMenuItem(
-                            text = { Text("Размер шрифта (${editorFontSizeSp} sp)", fontSize = 13.sp) },
-                            onClick = {
-                                overflowMenuOpen = false
-                                fontSizeInput = editorFontSizeSp.toString()
-                                showFontSizeDialog = true
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Шрифт", fontSize = 13.sp, color = palette.textPrimary)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surfaceAlt)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .clickable(enabled = editorFontSizeSp > 8) {
+                                            onEditorFontSizeChange((editorFontSizeSp - 1).coerceIn(8, 28))
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "−",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (editorFontSizeSp > 8) palette.textPrimary else palette.textMuted
+                                    )
+                                }
+                                Text(
+                                    text = "$editorFontSizeSp",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.primary
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surfaceAlt)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .clickable(enabled = editorFontSizeSp < 28) {
+                                            onEditorFontSizeChange((editorFontSizeSp + 1).coerceIn(8, 28))
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "+",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (editorFontSizeSp < 28) palette.textPrimary else palette.textMuted
+                                    )
+                                }
                             }
-                        )
+                        }
+                        HorizontalDivider(color = palette.divider)
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -5884,46 +7814,6 @@ private fun ConfigTab(
             },
             dismissButton = {
                 TextButton(onClick = { deletingVersion = null }) { Text("Отмена") }
-            }
-        )
-    }
-
-    // Диалог настройки размера шрифта в редакторе конфига
-    if (showFontSizeDialog) {
-        AlertDialog(
-            onDismissRequest = { showFontSizeDialog = false },
-            title = { Text("Размер шрифта конфига", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Укажите размер шрифта в sp (от 8 до 28, по умолчанию 12):",
-                        fontSize = 12.sp,
-                        color = palette.textSecondary
-                    )
-                    OutlinedTextField(
-                        value = fontSizeInput,
-                        onValueChange = { s -> fontSizeInput = s.filter { it.isDigit() }.take(2) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        label = { Text("Размер (sp)", fontSize = 12.sp) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
-                    onClick = {
-                        val parsed = fontSizeInput.toIntOrNull() ?: CoreState.DEFAULT_EDITOR_FONT_SIZE
-                        val applied = parsed.coerceIn(8, 28)
-                        onEditorFontSizeChange(applied)
-                        showStatusBanner("Размер шрифта: $applied sp")
-                        showFontSizeDialog = false
-                    }
-                ) { Text("Применить", color = Color.White) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showFontSizeDialog = false }) { Text("Отмена") }
             }
         )
     }

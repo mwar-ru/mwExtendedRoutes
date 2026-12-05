@@ -41,6 +41,7 @@ data class CoreUiState(
     val autoStartOnOpen: Boolean = false,
     val routingMode: RoutingMode = RoutingMode.RULE,
     val globalProxyGroup: String = "",
+    val globalSelectedAppsOnly: Boolean = false,
     val maxLogs: Int = 300,
     val logs: List<CoreLogItem> = emptyList()
 )
@@ -51,6 +52,7 @@ object CoreState {
     private const val KEY_EDITOR_FONT_SIZE = "editor_font_size_sp"
     private const val KEY_ROUTING_MODE = "routing_mode"
     private const val KEY_GLOBAL_PROXY_GROUP = "global_proxy_group"
+    private const val KEY_GLOBAL_SELECTED_APPS_ONLY = "global_selected_apps_only"
     private const val KEY_AUTO_START_ON_OPEN = "auto_start_on_open"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
@@ -65,6 +67,7 @@ object CoreState {
         val savedLogs = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
         val savedMode = RoutingMode.fromKey(prefs.getString(KEY_ROUTING_MODE, RoutingMode.RULE.key))
         val savedGlobalGroup = prefs.getString(KEY_GLOBAL_PROXY_GROUP, "").orEmpty()
+        val savedGlobalSelectedApps = prefs.getBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, false)
         val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_ON_OPEN, false)
         _state.update {
             it.copy(
@@ -72,6 +75,7 @@ object CoreState {
                 logs = it.logs.take(savedLogs),
                 routingMode = savedMode,
                 globalProxyGroup = savedGlobalGroup,
+                globalSelectedAppsOnly = savedGlobalSelectedApps,
                 autoStartOnOpen = savedAutoStart
             )
         }
@@ -127,6 +131,14 @@ object CoreState {
             .putString(KEY_GLOBAL_PROXY_GROUP, clean)
             .apply()
         _state.update { it.copy(globalProxyGroup = clean) }
+    }
+
+    fun setGlobalSelectedAppsOnly(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, enabled)
+            .apply()
+        _state.update { it.copy(globalSelectedAppsOnly = enabled) }
     }
 
     fun setRunning(running: Boolean, status: String) {

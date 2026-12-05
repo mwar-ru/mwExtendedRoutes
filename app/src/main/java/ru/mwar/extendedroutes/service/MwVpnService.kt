@@ -23,12 +23,14 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class MwVpnService : VpnService() {
 
     private var tunInterface: ParcelFileDescriptor? = null
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
     private val executor = Executors.newSingleThreadExecutor()
+    private val sessionGen = AtomicInteger(0)
     private lateinit var connectivityManager: ConnectivityManager
     private val byeDpiManager by lazy { ByeDpiManager(this) }
     private val pwdttManager by lazy { PwdttManager(this) }
@@ -43,15 +45,26 @@ class MwVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                val gen = sessionGen.incrementAndGet()
                 executor.execute {
+                    if (sessionGen.get() != gen) return@execute
                     stopEngine("Остановлен")
                     teardownForeground()
                 }
                 return START_NOT_STICKY
             }
             ACTION_RESTART -> {
+                val gen = sessionGen.incrementAndGet()
                 startInForeground("Перезапуск mihomo + ByeDPI + PWDTT...")
-                executor.execute { startEngine() }
+                executor.execute {
+                    if (sessionGen.get() != gen) return@execute
+                    CoreState.appendLog("INFO", "VpnService", "Полный перезапуск: остановка текущих туннелей и закрытие tun0...")
+                    stopEngine("Перезапуск...", silent = false)
+                    runCatching { Thread.sleep(450) }
+                    if (sessionGen.get() != gen) return@execute
+                    updateNotification("Запуск mihomo + ByeDPI + PWDTT...")
+                    startEngine(skipPreStop = true, expectedGen = gen)
+                }
                 return START_STICKY
             }
             ACTION_RELOAD -> {
@@ -67,14 +80,19 @@ class MwVpnService : VpnService() {
                 return START_STICKY
             }
             else -> {
+                val gen = sessionGen.incrementAndGet()
                 startInForeground("Запуск mihomo + ByeDPI + PWDTT...")
-                executor.execute { startEngine() }
+                executor.execute {
+                    if (sessionGen.get() != gen) return@execute
+                    startEngine(skipPreStop = false, expectedGen = gen)
+                }
                 return START_STICKY
             }
         }
     }
 
-    private fun startEngine() {
+    private fun startEngine(skipPreStop: Boolean = false, expectedGen: Int = sessionGen.get()) {
+        if (sessionGen.get() != expectedGen) return
         if (!CoreBridge.isNativeLoaded()) {
             CoreState.appendLog("ERROR", "VpnService", "Библиотека libmwcore.so не загружена")
             stopEngine("Ошибка: libmwcore.so не найден")
@@ -83,12 +101,14 @@ class MwVpnService : VpnService() {
         }
 
         try {
-            val wasActive = (tunInterface != null) || CoreState.state.value.running
-            stopEngine("Перезапуск...", silent = true)
-            if (wasActive) {
-                // Даём Android netd / ConnectivityService и Go-ядру полностью освободить старый tun0, DNS и сокеты
-                runCatching { Thread.sleep(400) }
+            if (!skipPreStop) {
+                val wasActive = (tunInterface != null) || CoreState.state.value.running
+                stopEngine("Перезапуск...", silent = true)
+                if (wasActive) {
+                    runCatching { Thread.sleep(400) }
+                }
             }
+            if (sessionGen.get() != expectedGen) return
 
             val configFile = ensureConfigFile()
             val rawYaml = configFile.readText()
@@ -96,7 +116,8 @@ class MwVpnService : VpnService() {
             val (runtimeYaml, modeLabel) = buildRuntimeYaml(
                 rawYaml = rawYaml,
                 mode = uiState.routingMode,
-                globalGroup = uiState.globalProxyGroup
+                globalGroup = uiState.globalProxyGroup,
+                globalSelectedAppsOnly = uiState.globalSelectedAppsOnly
             )
 
             // Регистрируем JNI-коллбеки и поднимаем локальный ByeDPI (:10809) ДО создания tun0,
@@ -218,7 +239,8 @@ class MwVpnService : VpnService() {
         val (runtimeYaml, _) = buildRuntimeYaml(
             rawYaml = configFile.readText(),
             mode = uiState.routingMode,
-            globalGroup = uiState.globalProxyGroup
+            globalGroup = uiState.globalProxyGroup,
+            globalSelectedAppsOnly = uiState.globalSelectedAppsOnly
         )
         val err = CoreBridge.nativeReloadYaml(runtimeYaml)
         if (err.isNotEmpty()) {
@@ -353,9 +375,34 @@ class MwVpnService : VpnService() {
         return lines.joinToString("\n")
     }
 
-    private fun replaceTopLevelRulesSection(yamlText: String, singleRule: String): String {
+    private fun extractActiveNonDirectProcessApps(yamlText: String): List<String> {
+        val regex = Regex("^\\s*-\\s*PROCESS-NAME\\s*,\\s*([^,\\s#]+)\\s*,\\s*([^,\\s#]+)")
+        val result = LinkedHashSet<String>()
+        var inRules = false
+        for (line in yamlText.replace("\r\n", "\n").lines()) {
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                inRules = trimmed.startsWith("rules:")
+                continue
+            }
+            if (!inRules || trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val m = regex.find(line) ?: continue
+            val pkg = m.groupValues[1].trim()
+            val target = m.groupValues[2].trim()
+            if (pkg.isNotEmpty() &&
+                !target.equals("DIRECT", ignoreCase = true) &&
+                !target.equals("REJECT", ignoreCase = true)
+            ) {
+                result.add(pkg)
+            }
+        }
+        return result.toList()
+    }
+
+    private fun replaceTopLevelRulesSection(yamlText: String, ruleLines: List<String>): String {
         val lines = yamlText.replace("\r\n", "\n").split("\n")
-        val out = ArrayList<String>(lines.size + 4)
+        val out = ArrayList<String>(lines.size + ruleLines.size + 4)
         var skippingRules = false
         for (line in lines) {
             val trimmed = line.trim()
@@ -371,14 +418,20 @@ class MwVpnService : VpnService() {
                 out.add(line)
             }
         }
-        return out.joinToString("\n") + "\nrules:\n  - $singleRule\n"
+        val rendered = ruleLines.joinToString("\n") { "  - $it" }
+        return out.joinToString("\n") + "\nrules:\n$rendered\n"
     }
 
     /**
      * Собирает рабочий YAML в памяти под выбранный режим (Rules / Global / Direct),
      * не изменяя пользовательский config.yaml на диске.
      */
-    private fun buildRuntimeYaml(rawYaml: String, mode: RoutingMode, globalGroup: String): Pair<String, String> {
+    private fun buildRuntimeYaml(
+        rawYaml: String,
+        mode: RoutingMode,
+        globalGroup: String,
+        globalSelectedAppsOnly: Boolean = false
+    ): Pair<String, String> {
         return when (mode) {
             RoutingMode.RULE -> replaceOrPrependTopLevelMode(rawYaml, "rule") to "Rules"
             RoutingMode.DIRECT -> replaceOrPrependTopLevelMode(rawYaml, "direct") to "Direct"
@@ -388,8 +441,17 @@ class MwVpnService : VpnService() {
                     ?: activeGroups.firstOrNull()
                     ?: "DIRECT"
                 val baseRuleYaml = replaceOrPrependTopLevelMode(rawYaml, "rule")
-                val globalYaml = replaceTopLevelRulesSection(baseRuleYaml, "MATCH,$chosen")
-                globalYaml to "Global: $chosen"
+                if (globalSelectedAppsOnly) {
+                    val apps = extractActiveNonDirectProcessApps(rawYaml)
+                    val syntheticRules = ArrayList<String>(apps.size + 1)
+                    apps.forEach { pkg -> syntheticRules.add("PROCESS-NAME,$pkg,$chosen") }
+                    syntheticRules.add("MATCH,DIRECT")
+                    val globalAppsYaml = replaceTopLevelRulesSection(baseRuleYaml, syntheticRules)
+                    globalAppsYaml to "Global (прил. ${apps.size}): $chosen"
+                } else {
+                    val globalYaml = replaceTopLevelRulesSection(baseRuleYaml, listOf("MATCH,$chosen"))
+                    globalYaml to "Global: $chosen"
+                }
             }
         }
     }

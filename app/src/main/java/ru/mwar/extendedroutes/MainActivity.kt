@@ -1307,7 +1307,6 @@ private fun MwAppRoot(
     // Баннер конкретных ошибок запуска/перезапуска прокси в шапке всех экранов с управлением прокси (Главная, Приложения, Конфиг):
     // держится минимум 5 секунд, затем исчезает при первом тапе вне его области (как уведомление в Конфиге).
     val activeErrorBanner by CoreState.errorBanner.collectAsState()
-    val showErrorBannerInHeader = tab in 0..2 && activeErrorBanner != null
     var errorBannerReadyToDismiss by remember { mutableStateOf(false) }
     var errorBannerBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
     var appRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -1365,15 +1364,16 @@ private fun MwAppRoot(
                 ),
             verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            if (showErrorBannerInHeader && activeErrorBanner != null) {
+            val currentErrorBanner = activeErrorBanner
+            if (tab in 0..2 && currentErrorBanner != null) {
                 ProxyErrorBanner(
-                    banner = activeErrorBanner,
+                    banner = currentErrorBanner,
                     palette = palette,
                     onOpenLogs = {
                         tab = 3
                     },
                     onDismiss = {
-                        CoreState.clearErrorBanner(activeErrorBanner.seq)
+                        CoreState.clearErrorBanner(currentErrorBanner.seq)
                     },
                     onBoundsChanged = { rect ->
                         errorBannerBoundsInRoot = rect

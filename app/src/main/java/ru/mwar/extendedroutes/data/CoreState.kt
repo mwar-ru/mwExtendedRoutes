@@ -239,9 +239,6 @@ object CoreState {
     fun reportErrorBanner(source: String, message: String) {
         val cleanSource = source.trim().ifEmpty { "Прокси" }
         val cleanMessage = message
-            .replace("
-", "
-")
             .lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() }

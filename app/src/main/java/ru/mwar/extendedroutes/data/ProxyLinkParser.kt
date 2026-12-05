@@ -18,7 +18,14 @@ data class ProxyYamlEntry(
     val port: Int,
     val enabled: Boolean,
     val rawBlock: String
-)
+) {
+    val serverSummary: String
+        get() = when {
+            server.isNotEmpty() && port > 0 -> "$server:$port"
+            server.isNotEmpty() -> server
+            else -> ""
+        }
+}
 
 object ProxyLinkParser {
 

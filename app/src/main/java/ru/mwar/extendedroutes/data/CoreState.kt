@@ -59,6 +59,7 @@ data class CoreUiState(
     val autoStartOnOpen: Boolean = false,
     val routingMode: RoutingMode = RoutingMode.RULE,
     val globalProxyGroup: String = "",
+    val globalProxyChain: List<String> = emptyList(),
     val globalSelectedAppsOnly: Boolean = false,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val useDynamicColors: Boolean = true,
@@ -74,6 +75,7 @@ object CoreState {
     private const val KEY_EDITOR_FONT_SIZE = "editor_font_size_sp"
     private const val KEY_ROUTING_MODE = "routing_mode"
     private const val KEY_GLOBAL_PROXY_GROUP = "global_proxy_group"
+    private const val KEY_GLOBAL_PROXY_CHAIN = "global_proxy_chain"
     private const val KEY_GLOBAL_SELECTED_APPS_ONLY = "global_selected_apps_only"
     private const val KEY_AUTO_START_ON_OPEN = "auto_start_on_open"
     private const val KEY_THEME_MODE = "app_theme_mode"
@@ -96,6 +98,10 @@ object CoreState {
         val savedLogs = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
         val savedMode = RoutingMode.fromKey(prefs.getString(KEY_ROUTING_MODE, RoutingMode.RULE.key))
         val savedGlobalGroup = prefs.getString(KEY_GLOBAL_PROXY_GROUP, "").orEmpty()
+        val savedGlobalChain = prefs.getString(KEY_GLOBAL_PROXY_CHAIN, "").orEmpty()
+            .split("|")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
         val savedGlobalSelectedApps = prefs.getBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, false)
         val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_ON_OPEN, false)
         val savedThemeMode = AppThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.key))
@@ -107,6 +113,7 @@ object CoreState {
                 logs = it.logs.take(savedLogs),
                 routingMode = savedMode,
                 globalProxyGroup = savedGlobalGroup,
+                globalProxyChain = savedGlobalChain,
                 globalSelectedAppsOnly = savedGlobalSelectedApps,
                 autoStartOnOpen = savedAutoStart,
                 themeMode = savedThemeMode,
@@ -166,6 +173,15 @@ object CoreState {
             .putString(KEY_GLOBAL_PROXY_GROUP, clean)
             .apply()
         _state.update { it.copy(globalProxyGroup = clean) }
+    }
+
+    fun setGlobalProxyChain(context: Context, hops: List<String>) {
+        val clean = hops.map { it.trim() }.filter { it.isNotEmpty() }.take(5)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GLOBAL_PROXY_CHAIN, clean.joinToString("|"))
+            .apply()
+        _state.update { it.copy(globalProxyChain = clean) }
     }
 
     fun setGlobalSelectedAppsOnly(context: Context, enabled: Boolean) {

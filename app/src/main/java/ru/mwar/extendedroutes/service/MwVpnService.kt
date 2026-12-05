@@ -17,6 +17,7 @@ import android.system.OsConstants
 import ru.mwar.extendedroutes.MainActivity
 import ru.mwar.extendedroutes.R
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.jni.CoreBridge
 import java.io.File
@@ -120,7 +121,8 @@ class MwVpnService : VpnService() {
                 rawYaml = rawYaml,
                 mode = uiState.routingMode,
                 globalGroup = uiState.globalProxyGroup,
-                globalSelectedAppsOnly = uiState.globalSelectedAppsOnly
+                globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
+                globalProxyChain = uiState.globalProxyChain
             )
 
             // Регистрируем JNI-коллбеки и поднимаем локальный ByeDPI (:10809) ДО создания tun0,
@@ -250,7 +252,8 @@ class MwVpnService : VpnService() {
                 rawYaml = configFile.readText(),
                 mode = uiState.routingMode,
                 globalGroup = uiState.globalProxyGroup,
-                globalSelectedAppsOnly = uiState.globalSelectedAppsOnly
+                globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
+                globalProxyChain = uiState.globalProxyChain
             )
             val err = CoreBridge.nativeReloadYaml(runtimeYaml)
             if (err.isNotEmpty()) {
@@ -446,30 +449,62 @@ class MwVpnService : VpnService() {
         rawYaml: String,
         mode: RoutingMode,
         globalGroup: String,
-        globalSelectedAppsOnly: Boolean = false
+        globalSelectedAppsOnly: Boolean = false,
+        globalProxyChain: List<String> = emptyList()
     ): Pair<String, String> {
-        return when (mode) {
+        val (candidateYaml, label) = when (mode) {
             RoutingMode.RULE -> replaceOrPrependTopLevelMode(rawYaml, "rule") to "Rules"
-            RoutingMode.DIRECT -> replaceOrPrependTopLevelMode(rawYaml, "direct") to "Direct"
+            RoutingMode.DIRECT -> return replaceOrPrependTopLevelMode(rawYaml, "direct") to "Direct"
             RoutingMode.GLOBAL -> {
                 val activeGroups = extractActiveProxyGroupNames(rawYaml)
+                val activeProxyNames = ProxyLinkParser.extractProxiesFromYaml(rawYaml)
+                    .filter { it.enabled }
+                    .map { it.name }
+                    .toSet()
+                val validChain = globalProxyChain.filter { hop ->
+                    hop in activeGroups || hop in activeProxyNames
+                }
                 val chosen = globalGroup.takeIf { it.isNotBlank() && it in activeGroups }
                     ?: activeGroups.firstOrNull()
                     ?: "DIRECT"
+                val useChain = validChain.size >= 2
+                val targetExpr = if (useChain) validChain.joinToString(",") else chosen
+                val chainDisplay = validChain.joinToString(" → ")
                 val baseRuleYaml = replaceOrPrependTopLevelMode(rawYaml, "rule")
                 if (globalSelectedAppsOnly) {
                     val apps = extractActiveNonDirectProcessApps(rawYaml)
                     val syntheticRules = ArrayList<String>(apps.size + 1)
-                    apps.forEach { pkg -> syntheticRules.add("PROCESS-NAME,$pkg,$chosen") }
+                    apps.forEach { pkg -> syntheticRules.add("PROCESS-NAME,$pkg,$targetExpr") }
                     syntheticRules.add("MATCH,DIRECT")
                     val globalAppsYaml = replaceTopLevelRulesSection(baseRuleYaml, syntheticRules)
-                    globalAppsYaml to "Global (прил. ${apps.size}): $chosen"
+                    val lbl = if (useChain) {
+                        "Global (прил. ${apps.size} · цепь): $chainDisplay"
+                    } else {
+                        "Global (прил. ${apps.size}): $chosen"
+                    }
+                    globalAppsYaml to lbl
                 } else {
-                    val globalYaml = replaceTopLevelRulesSection(baseRuleYaml, listOf("MATCH,$chosen"))
-                    globalYaml to "Global: $chosen"
+                    val globalYaml = replaceTopLevelRulesSection(baseRuleYaml, listOf("MATCH,$targetExpr"))
+                    val lbl = if (useChain) "Global (цепь): $chainDisplay" else "Global: $chosen"
+                    globalYaml to lbl
                 }
             }
         }
+
+        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(candidateYaml)
+        expanded.warnings.forEach { warn ->
+            CoreState.appendLog("WARN", "Chain", warn)
+        }
+        val err = expanded.errorMessage
+        if (!err.isNullOrBlank()) {
+            CoreState.appendLog("ERROR", "Chain", err)
+            CoreState.reportErrorBanner("Цепочка прокси", err)
+            throw IllegalStateException(err)
+        }
+        if (expanded.expandedChainsCount > 0) {
+            CoreState.appendLog("INFO", "Chain", "Развёрнуто цепочек прокси (dialer-proxy): ${expanded.expandedChainsCount}")
+        }
+        return expanded.yaml to label
     }
 
     private fun teardownForeground() {

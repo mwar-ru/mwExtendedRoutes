@@ -98,6 +98,24 @@ data class ProxyGroupYamlEntry(
         get() = ProxyLinkParser.uncommentYamlBlock(rawBlock)
 }
 
+data class EditableRuleEntry(
+    val lineIndex: Int,
+    val enabled: Boolean,
+    val ruleType: String,
+    val value: String,
+    val target: String,
+    val modifiers: String,
+    val inlineComment: String,
+    val rawLine: String
+)
+
+data class ProxyChainExpandResult(
+    val yaml: String,
+    val expandedChainsCount: Int,
+    val warnings: List<String> = emptyList(),
+    val errorMessage: String? = null
+)
+
 object ProxyLinkParser {
 
     private data class SplitUri(
@@ -1697,6 +1715,417 @@ object ProxyLinkParser {
             }
         }
         return lines.joinToString("\n") to restored
+    }
+
+    val SUPPORTED_RULE_TYPES: List<String> = listOf(
+        "DOMAIN-SUFFIX",
+        "DOMAIN",
+        "DOMAIN-KEYWORD",
+        "DOMAIN-REGEX",
+        "PROCESS-NAME",
+        "IP-CIDR",
+        "IP-CIDR6",
+        "GEOIP",
+        "GEOSITE",
+        "DST-PORT",
+        "RULE-SET",
+        "MATCH"
+    )
+
+    private val RULE_TRAILING_MODIFIERS = setOf("no-resolve", "src")
+
+    private fun splitTopLevelCommas(raw: String): List<String> {
+        val out = mutableListOf<String>()
+        val sb = StringBuilder()
+        var parenDepth = 0
+        var inSingle = false
+        var inDouble = false
+        for (ch in raw) {
+            when {
+                ch == '\'' && !inDouble -> {
+                    inSingle = !inSingle
+                    sb.append(ch)
+                }
+                ch == '\"' && !inSingle -> {
+                    inDouble = !inDouble
+                    sb.append(ch)
+                }
+                ch == '(' && !inSingle && !inDouble -> {
+                    parenDepth++
+                    sb.append(ch)
+                }
+                ch == ')' && !inSingle && !inDouble -> {
+                    if (parenDepth > 0) parenDepth--
+                    sb.append(ch)
+                }
+                ch == ',' && parenDepth == 0 && !inSingle && !inDouble -> {
+                    out.add(sb.toString())
+                    sb.setLength(0)
+                }
+                else -> sb.append(ch)
+            }
+        }
+        out.add(sb.toString())
+        return out
+    }
+
+    private fun splitRuleBodyAndInlineComment(rest: String): Pair<String, String> {
+        var inSingle = false
+        var inDouble = false
+        var commentIdx = -1
+        for (i in rest.indices) {
+            val ch = rest[i]
+            if (ch == '\'' && !inDouble) inSingle = !inSingle
+            else if (ch == '\"' && !inSingle) inDouble = !inDouble
+            else if (ch == '#' && !inSingle && !inDouble && (i == 0 || rest[i - 1].isWhitespace())) {
+                commentIdx = i
+                break
+            }
+        }
+        if (commentIdx < 0) return rest.trimEnd() to ""
+        val before = rest.substring(0, commentIdx)
+        val bodyRaw = before.trimEnd()
+        val trailingWsLen = before.length - bodyRaw.length
+        val inlineComment = rest.substring(commentIdx - trailingWsLen)
+        return bodyRaw to inlineComment
+    }
+
+    /**
+     * Парсит строку правила mihomo (активную или закомментированную '#'),
+     * включая многозвенные цепочки прокси: - DOMAIN-SUFFIX,google.com,Proxy-1,Proxy-2,Proxy-3
+     */
+    fun parseRuleLineAny(line: String, lineIndex: Int): EditableRuleEntry? {
+        val trimmedStart = line.trimStart()
+        if (trimmedStart.isEmpty()) return null
+        val enabled = !trimmedStart.startsWith("#")
+        val afterComment = if (enabled) trimmedStart else trimmedStart.removePrefix("#").trimStart()
+        if (!afterComment.startsWith("-")) return null
+        val rest = afterComment.substring(1).trimStart()
+        if (rest.isEmpty()) return null
+
+        val (bodyRaw, inlineComment) = splitRuleBodyAndInlineComment(rest)
+        if (bodyRaw.isEmpty()) return null
+
+        val quoteChar = when {
+            bodyRaw.length >= 2 && bodyRaw.startsWith("\"") && bodyRaw.endsWith("\"") -> "\""
+            bodyRaw.length >= 2 && bodyRaw.startsWith("'") && bodyRaw.endsWith("'") -> "'"
+            else -> ""
+        }
+        val inner = if (quoteChar.isNotEmpty()) bodyRaw.substring(1, bodyRaw.length - 1) else bodyRaw
+        val parts = splitTopLevelCommas(inner)
+        if (parts.size < 2) return null
+
+        val ruleType = parts[0].trim().uppercase()
+        if (ruleType.isEmpty() || !ruleType.all { it.isLetterOrDigit() || it == '-' }) return null
+        if (ruleType != "MATCH" && parts.size < 3) return null
+
+        val targetStartIdx = if (ruleType == "MATCH") 1 else 2
+        var targetEndIdx = parts.lastIndex
+        val modList = mutableListOf<String>()
+        while (targetEndIdx > targetStartIdx && parts[targetEndIdx].trim().lowercase() in RULE_TRAILING_MODIFIERS) {
+            modList.add(0, parts[targetEndIdx].trim())
+            targetEndIdx--
+        }
+
+        val value = if (ruleType == "MATCH") "" else parts[1].trim()
+        val targetHops = parts.subList(targetStartIdx, targetEndIdx + 1).map { it.trim() }.filter { it.isNotEmpty() }
+        if (targetHops.isEmpty()) return null
+
+        return EditableRuleEntry(
+            lineIndex = lineIndex,
+            enabled = enabled,
+            ruleType = ruleType,
+            value = value,
+            target = targetHops.joinToString(","),
+            modifiers = modList.joinToString(","),
+            inlineComment = inlineComment,
+            rawLine = line
+        )
+    }
+
+    /**
+     * Возвращает ВСЕ правила (активные и закомментированные), обращающиеся к данному подключению
+     * или к любой из его связанных прокси-групп (включая цепочки прокси).
+     */
+    fun extractRulesForConnection(
+        rulesYaml: String,
+        proxyName: String,
+        linkedGroupNames: List<String>
+    ): List<EditableRuleEntry> {
+        val targetsLower = LinkedHashSet<String>()
+        if (proxyName.isNotBlank()) targetsLower.add(proxyName.trim().lowercase())
+        linkedGroupNames.forEach { g ->
+            if (g.isNotBlank()) targetsLower.add(g.trim().lowercase())
+        }
+        if (targetsLower.isEmpty()) return emptyList()
+
+        val lines = rulesYaml.replace("\r\n", "\n").split('\n')
+        val range = findRulesSectionRange(lines) ?: return emptyList()
+        val out = mutableListOf<EditableRuleEntry>()
+        for (i in range) {
+            val parsed = parseRuleLineAny(lines[i], i) ?: continue
+            val hops = parsed.target.split(',').map { it.trim().lowercase() }
+            if (hops.any { it in targetsLower }) {
+                out.add(parsed)
+            }
+        }
+        return out
+    }
+
+    fun formatRuleLine(
+        enabled: Boolean,
+        ruleType: String,
+        value: String,
+        target: String,
+        modifiers: String = "",
+        inlineComment: String = ""
+    ): String {
+        val cleanType = ruleType.trim().uppercase().ifEmpty { "DOMAIN-SUFFIX" }
+        val cleanVal = value.trim()
+        val cleanTarget = target.trim().ifEmpty { "DIRECT" }
+        val cleanMods = modifiers.trim().trimStart(',')
+        val body = buildString {
+            append(cleanType)
+            if (cleanType != "MATCH") {
+                append(',')
+                append(cleanVal)
+            }
+            append(',')
+            append(cleanTarget)
+            if (cleanMods.isNotEmpty()) {
+                append(',')
+                append(cleanMods)
+            }
+        }
+        val prefix = if (enabled) "  - " else "  # - "
+        return "$prefix$body$inlineComment"
+    }
+
+    fun updateRuleLineAt(
+        rulesYaml: String,
+        lineIndex: Int,
+        enabled: Boolean,
+        ruleType: String,
+        value: String,
+        target: String,
+        modifiers: String = "",
+        inlineComment: String = ""
+    ): String {
+        val lines = rulesYaml.replace("\r\n", "\n").split('\n').toMutableList()
+        if (lineIndex !in lines.indices) return rulesYaml
+        lines[lineIndex] = formatRuleLine(
+            enabled = enabled,
+            ruleType = ruleType,
+            value = value,
+            target = target,
+            modifiers = modifiers,
+            inlineComment = inlineComment
+        )
+        return lines.joinToString("\n")
+    }
+
+    /**
+     * Вставляет новое правило СТРОГО в следующую строку после afterLineIndex.
+     * Если afterLineIndex < 0, вставляет в начало секции rules: (перед MATCH).
+     */
+    fun insertRuleLineAfter(
+        rulesYaml: String,
+        afterLineIndex: Int,
+        ruleType: String,
+        value: String,
+        target: String,
+        enabled: Boolean = true
+    ): String {
+        val normalized = rulesYaml.replace("\r\n", "\n")
+        val lines = normalized.split('\n').toMutableList()
+        val newLine = formatRuleLine(
+            enabled = enabled,
+            ruleType = ruleType,
+            value = value,
+            target = target
+        )
+        if (afterLineIndex in lines.indices) {
+            lines.add(afterLineIndex + 1, newLine)
+            return lines.joinToString("\n")
+        }
+        val range = findRulesSectionRange(lines)
+        if (range != null) {
+            val matchIdx = range.firstOrNull { idx ->
+                val p = parseRuleLineAny(lines[idx], idx)
+                p != null && p.ruleType == "MATCH"
+            }
+            val insertAt = matchIdx ?: (range.last + 1).coerceAtMost(lines.size)
+            lines.add(insertAt, newLine)
+            return lines.joinToString("\n")
+        }
+        val prefix = if (normalized.isBlank()) "" else normalized.trimEnd() + "\n\n"
+        return prefix + "rules:\n$newLine\n"
+    }
+
+    fun deleteRuleLineAt(rulesYaml: String, lineIndex: Int): String {
+        val lines = rulesYaml.replace("\r\n", "\n").split('\n').toMutableList()
+        if (lineIndex !in lines.indices) return rulesYaml
+        lines.removeAt(lineIndex)
+        return lines.joinToString("\n")
+    }
+
+    private fun cloneProxyBlockWithDialer(
+        uncommentedBlock: String,
+        newName: String,
+        dialerProxyName: String
+    ): String {
+        val lines = uncommentedBlock.replace("\r\n", "\n").split('\n').filter { it.isNotBlank() }
+        if (lines.isEmpty()) return uncommentedBlock
+        val firstTrimmed = lines.first().trim()
+        if (lines.size == 1 && (firstTrimmed.startsWith("- {") || firstTrimmed.startsWith("-{"))) {
+            var inline = firstTrimmed
+            inline = Regex("""(\bname\s*:\s*)(?:"[^"]*"|'[^']*'|[^,}]+)""")
+                .replaceFirst(inline) { m -> "${m.groupValues[1]}${yamlQuote(newName)}" }
+            inline = Regex(""",\s*dialer-proxy\s*:\s*(?:"[^"]*"|'[^']*'|[^,}]+)""", RegexOption.IGNORE_CASE)
+                .replace(inline, "")
+            val closeBrace = inline.lastIndexOf('}')
+            return if (closeBrace > 0) {
+                "  " + inline.substring(0, closeBrace).trimEnd() + ", dialer-proxy: ${yamlQuote(dialerProxyName)} }"
+            } else {
+                "  $inline"
+            }
+        }
+
+        val out = mutableListOf<String>()
+        var nameReplaced = false
+        var fieldIndent = "    "
+        val nameKeyRegex = Regex("""^(\s*-\s*name\s*:\s*)(.+)$""")
+        val dialerKeyRegex = Regex("""^\s*dialer-proxy\s*:""", RegexOption.IGNORE_CASE)
+        for ((idx, rawLine) in lines.withIndex()) {
+            if (dialerKeyRegex.containsMatchIn(rawLine)) continue
+            if (!nameReplaced && nameKeyRegex.containsMatchIn(rawLine)) {
+                out.add(nameKeyRegex.replaceFirst(rawLine) { m -> "${m.groupValues[1]}${yamlQuote(newName)}" })
+                nameReplaced = true
+            } else {
+                if (idx > 0 && rawLine.trim().isNotEmpty() && !rawLine.trimStart().startsWith("#") && !rawLine.trimStart().startsWith("-")) {
+                    val spaces = rawLine.takeWhile { it == ' ' }
+                    if (spaces.length >= 2 && spaces.length < fieldIndent.length) {
+                        fieldIndent = spaces
+                    } else if (spaces.length >= 2 && idx == 1) {
+                        fieldIndent = spaces
+                    }
+                }
+                out.add(rawLine)
+            }
+        }
+        out.add("${fieldIndent}dialer-proxy: ${yamlQuote(dialerProxyName)}")
+        return out.joinToString("\n")
+    }
+
+    /**
+     * Разворачивает цепочки прокси в правилах (- TYPE,VAL,Proxy-1,Proxy-2,Proxy-3)
+     * в нативные mihomo-цепочки через dialer-proxy только в памяти (runtimeYaml),
+     * не изменяя исходный config.yaml пользователя.
+     */
+    fun expandProxyChainsInRuntimeYaml(fullYaml: String): ProxyChainExpandResult {
+        val normalized = fullYaml.replace("\r\n", "\n")
+        val lines = normalized.split('\n').toMutableList()
+        val rulesRange = findRulesSectionRange(lines)
+            ?: return ProxyChainExpandResult(yaml = normalized, expandedChainsCount = 0)
+
+        val activeProxies = extractProxiesFromYaml(normalized).filter { it.enabled }
+        val activeGroups = extractProxyGroupsDetailed(normalized).filter { it.enabled }
+        val proxyByName = activeProxies.associateBy { it.name }
+        val groupByName = activeGroups.associateBy { it.name }
+        val builtins = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS")
+
+        fun resolveConcreteProxy(hopName: String, visited: MutableSet<String> = HashSet()): ProxyYamlEntry? {
+            if (hopName in proxyByName) return proxyByName[hopName]
+            if (!visited.add(hopName)) return null
+            val grp = groupByName[hopName] ?: return null
+            for (member in grp.members) {
+                if (member.uppercase() in builtins) continue
+                val resolved = resolveConcreteProxy(member, visited)
+                if (resolved != null) return resolved
+            }
+            return null
+        }
+
+        val generatedBlocks = mutableListOf<String>()
+        val chainTargetByKey = LinkedHashMap<String, String>()
+        val warnings = mutableListOf<String>()
+        var chainCounter = 0
+
+        for (i in rulesRange) {
+            val line = lines[i]
+            val parsed = parseRuleLineAny(line, i) ?: continue
+            if (!parsed.enabled) continue
+            val hops = parsed.target.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            if (hops.size < 2) continue
+
+            val chainKey = hops.joinToString("->")
+            val finalTarget = chainTargetByKey[chainKey] ?: run {
+                val firstHop = hops.first()
+                val firstValid = firstHop.uppercase() in builtins ||
+                    firstHop in proxyByName ||
+                    firstHop in groupByName
+                if (!firstValid) {
+                    return ProxyChainExpandResult(
+                        yaml = normalized,
+                        expandedChainsCount = chainCounter,
+                        warnings = warnings,
+                        errorMessage = "Цепочка прокси: первый узел «$firstHop» не найден среди активных прокси/групп"
+                    )
+                }
+
+                chainCounter++
+                var prevDialer = firstHop
+                for (hopIdx in 1 until hops.size) {
+                    val hopName = hops[hopIdx]
+                    val concrete = resolveConcreteProxy(hopName)
+                        ?: return ProxyChainExpandResult(
+                            yaml = normalized,
+                            expandedChainsCount = chainCounter,
+                            warnings = warnings,
+                            errorMessage = "Цепочка прокси: узел #${hopIdx + 1} «$hopName» не найден среди активных прокси/групп"
+                        )
+                    if (concrete.server == "127.0.0.1" || concrete.server.equals("localhost", ignoreCase = true)) {
+                        warnings.add("Узел #${hopIdx + 1} «$hopName» локальный (127.0.0.1) — локальные ByeDPI/PWDTT работают только первым звеном цепочки")
+                    }
+                    val syntheticName = "__mw_chain_${chainCounter}_h${hopIdx + 1}"
+                    val cloned = cloneProxyBlockWithDialer(
+                        uncommentedBlock = concrete.uncommentedBlock,
+                        newName = syntheticName,
+                        dialerProxyName = prevDialer
+                    )
+                    generatedBlocks.add(cloned)
+                    prevDialer = syntheticName
+                }
+                chainTargetByKey[chainKey] = prevDialer
+                prevDialer
+            }
+
+            lines[i] = formatRuleLine(
+                enabled = true,
+                ruleType = parsed.ruleType,
+                value = parsed.value,
+                target = finalTarget,
+                modifiers = parsed.modifiers,
+                inlineComment = parsed.inlineComment
+            )
+        }
+
+        if (generatedBlocks.isEmpty()) {
+            return ProxyChainExpandResult(yaml = normalized, expandedChainsCount = 0)
+        }
+
+        var updatedYaml = lines.joinToString("\n")
+        for ((idx, block) in generatedBlocks.withIndex()) {
+            val synthName = extractFirstNameFromYamlBlock(block).ifEmpty { "__mw_chain_gen_$idx" }
+            updatedYaml = upsertProxyInProxiesYaml(updatedYaml, synthName, block)
+        }
+
+        return ProxyChainExpandResult(
+            yaml = updatedYaml,
+            expandedChainsCount = chainCounter,
+            warnings = warnings.distinct(),
+            errorMessage = null
+        )
     }
 
     /**

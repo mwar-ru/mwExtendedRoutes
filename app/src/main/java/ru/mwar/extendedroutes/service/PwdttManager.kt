@@ -272,15 +272,20 @@ class PwdttManager(private val context: Context) {
         if (bin == null) {
             CoreState.appendLog("WARN", "PWDTT", "Бинарник libpwdtt.so не найден в nativeLibraryDir")
             CoreState.setPwdttState(false, "libpwdtt.so не найден")
+            CoreState.reportErrorBanner("PWDTT", "Бинарник libpwdtt.so не найден")
             return 0
         }
 
         var startedCount = 0
+        var reportedError = false
         val startedLabels = mutableListOf<String>()
 
         for (profile in activeProfiles) {
             if (profile.hashes.isEmpty()) {
-                CoreState.appendLog("WARN", "PWDTT", "Профиль ${profile.proxyName} пропущен: не заданы VK-хеши звонка")
+                val msg = "Профиль ${profile.proxyName}: не заданы VK-хеши звонка"
+                CoreState.appendLog("WARN", "PWDTT", msg)
+                CoreState.reportErrorBanner("PWDTT · ${profile.proxyName}", "Не заданы VK-хеши звонка (ссылка wdtt://)")
+                reportedError = true
                 continue
             }
             val listenAddr = "127.0.0.1:${profile.localPort}"
@@ -304,14 +309,24 @@ class PwdttManager(private val context: Context) {
                     .directory(context.filesDir)
                     .redirectErrorStream(true)
                 val proc = pb.start()
+                val lastErrorLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
+                val lastOutputLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
                 val readerThread = Thread {
                     try {
                         proc.inputStream.bufferedReader().useLines { lines ->
                             lines.forEach { line ->
                                 val trimmed = line.trim()
                                 if (trimmed.isNotEmpty()) {
+                                    lastOutputLine.set(trimmed)
+                                    val isErr = trimmed.contains("[ERROR]") ||
+                                        trimmed.contains("fatal", ignoreCase = true) ||
+                                        trimmed.contains("panic", ignoreCase = true) ||
+                                        trimmed.contains("address already in use", ignoreCase = true)
+                                    if (isErr) {
+                                        lastErrorLine.set(trimmed.removePrefix("[ERROR]").trim())
+                                    }
                                     val lvl = when {
-                                        trimmed.contains("[ERROR]") -> "ERROR"
+                                        isErr -> "ERROR"
                                         trimmed.contains("[WARN]") -> "WARN"
                                         else -> "INFO"
                                     }
@@ -338,7 +353,17 @@ class PwdttManager(private val context: Context) {
                 }
 
                 if (!proc.isAlive) {
-                    CoreState.appendLog("ERROR", "PWDTT", "Процесс ${profile.proxyName} завершился сразу (код ${proc.exitValue()})")
+                    runCatching { readerThread.join(100) }
+                    val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
+                    val detail = lastErrorLine.get() ?: lastOutputLine.get()
+                    val reason = if (!detail.isNullOrBlank()) {
+                        "$detail (код $exitCode)"
+                    } else {
+                        "Процесс завершился сразу (код $exitCode)"
+                    }
+                    CoreState.appendLog("ERROR", "PWDTT", "Процесс ${profile.proxyName} не запустился: $reason")
+                    CoreState.reportErrorBanner("PWDTT · ${profile.proxyName}", reason)
+                    reportedError = true
                 } else {
                     running[profile.id] = RunningProc(profile, proc, readerThread)
                     startedCount++
@@ -350,7 +375,10 @@ class PwdttManager(private val context: Context) {
                     )
                 }
             }.onFailure { t ->
-                CoreState.appendLog("ERROR", "PWDTT", "Сбой запуска ${profile.proxyName}: ${t.message}")
+                val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                CoreState.appendLog("ERROR", "PWDTT", "Сбой запуска ${profile.proxyName}: $errText")
+                CoreState.reportErrorBanner("PWDTT · ${profile.proxyName}", errText)
+                reportedError = true
             }
         }
 
@@ -358,6 +386,9 @@ class PwdttManager(private val context: Context) {
             CoreState.setPwdttState(true, "Активен · ${startedLabels.joinToString(", ")}")
         } else {
             CoreState.setPwdttState(false, "Ошибка запуска")
+            if (!reportedError) {
+                CoreState.reportErrorBanner("PWDTT", "Не удалось запустить туннель PWDTT")
+            }
         }
         return startedCount
     }

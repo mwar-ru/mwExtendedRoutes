@@ -156,6 +156,7 @@ import ru.mwar.extendedroutes.data.AppThemeMode
 import ru.mwar.extendedroutes.data.ConfigHistoryManager
 import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.ConfigVersion
+import ru.mwar.extendedroutes.data.CoreErrorBannerEvent
 import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.data.ParsedProxyLink
 import ru.mwar.extendedroutes.data.ProxyGroupRuleBackupPrefs
@@ -667,6 +668,7 @@ class MainActivity : ComponentActivity() {
             startVpnService()
         } else {
             CoreState.appendLog("WARN", "UI", "Пользователь отклонил разрешение VpnService")
+            CoreState.reportErrorBanner("VpnService", "Разрешение на запуск VPN отклонено пользователем")
         }
     }
 
@@ -836,8 +838,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVpnService() {
-        val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_START)
-        startForegroundService(intent)
+        runCatching {
+            val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_START)
+            startForegroundService(intent)
+        }.onFailure { t ->
+            val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            CoreState.appendLog("ERROR", "VpnService", "Не удалось запустить службу: $errText")
+            CoreState.reportErrorBanner("VpnService", "Не удалось запустить службу: $errText")
+        }
     }
 
     private fun restartVpnService() {
@@ -846,8 +854,14 @@ class MainActivity : ComponentActivity() {
             awaitingVpnConsent = true
             vpnPermissionLauncher.launch(prep)
         } else {
-            val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_RESTART)
-            startForegroundService(intent)
+            runCatching {
+                val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_RESTART)
+                startForegroundService(intent)
+            }.onFailure { t ->
+                val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                CoreState.appendLog("ERROR", "VpnService", "Не удалось перезапустить службу: $errText")
+                CoreState.reportErrorBanner("VpnService", "Не удалось перезапустить службу: $errText")
+            }
         }
     }
 
@@ -1290,12 +1304,56 @@ private fun MwAppRoot(
         maxOf(navBarHeightPx, imeBottomPx).toDp()
     }
 
+    // Баннер конкретных ошибок запуска/перезапуска прокси в шапке всех экранов с управлением прокси (Главная, Приложения, Конфиг):
+    // держится минимум 5 секунд, затем исчезает при первом тапе вне его области (как уведомление в Конфиге).
+    val activeErrorBanner by CoreState.errorBanner.collectAsState()
+    val showErrorBannerInHeader = tab in 0..2 && activeErrorBanner != null
+    var errorBannerReadyToDismiss by remember { mutableStateOf(false) }
+    var errorBannerBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
+    var appRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    LaunchedEffect(activeErrorBanner?.seq) {
+        if (activeErrorBanner != null) {
+            errorBannerReadyToDismiss = false
+            delay(5_000L)
+            errorBannerReadyToDismiss = true
+        } else {
+            errorBannerReadyToDismiss = false
+            errorBannerBoundsInRoot = null
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.bg)
+            .onGloballyPositioned { coords -> appRootCoords = coords }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val currentBanner = CoreState.errorBanner.value
+                        if (event.type == PointerEventType.Press && tab in 0..2 && currentBanner != null && errorBannerReadyToDismiss) {
+                            val change = event.changes.firstOrNull()
+                            if (change != null) {
+                                val rootCoords = appRootCoords
+                                val bannerRect = errorBannerBoundsInRoot
+                                val touchInRoot = if (rootCoords != null && rootCoords.isAttached) {
+                                    rootCoords.localToRoot(change.position)
+                                } else {
+                                    null
+                                }
+                                val insideBanner = touchInRoot != null && bannerRect != null && bannerRect.contains(touchInRoot)
+                                if (!insideBanner) {
+                                    CoreState.clearErrorBanner(currentBanner.seq)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
@@ -1304,9 +1362,30 @@ private fun MwAppRoot(
                     end = 10.dp,
                     top = 6.dp,
                     bottom = contentBottomPaddingDp + 4.dp
-                )
+                ),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            when (tab) {
+            if (showErrorBannerInHeader && activeErrorBanner != null) {
+                ProxyErrorBanner(
+                    banner = activeErrorBanner,
+                    palette = palette,
+                    onOpenLogs = {
+                        tab = 3
+                    },
+                    onDismiss = {
+                        CoreState.clearErrorBanner(activeErrorBanner.seq)
+                    },
+                    onBoundsChanged = { rect ->
+                        errorBannerBoundsInRoot = rect
+                    }
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                when (tab) {
                 0 -> DashboardTab(
                     palette = palette,
                     proxiesYaml = proxiesField.text,
@@ -1761,6 +1840,7 @@ private fun MwAppRoot(
                     palette = palette,
                     onCopyLogs = { onCopyText("mwExtendedRoutes.log", it) }
                 )
+                }
             }
         }
 
@@ -6297,6 +6377,72 @@ private fun AppsTab(
             confirmButton = {
                 TextButton(onClick = { proxyPickerApp = null }) { Text("Закрыть") }
             }
+        )
+    }
+}
+
+@Composable
+private fun ProxyErrorBanner(
+    banner: CoreErrorBannerEvent,
+    palette: MwPalette,
+    onOpenLogs: () -> Unit,
+    onDismiss: () -> Unit,
+    onBoundsChanged: (Rect) -> Unit
+) {
+    val accentRed = if (palette.isDark) Color(0xFFFCA5A5) else palette.danger
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) {
+                    onBoundsChanged(coords.boundsInRoot())
+                }
+            }
+            .background(palette.dangerSoftBg, RoundedCornerShape(7.dp))
+            .border(1.dp, palette.danger.copy(alpha = 0.65f), RoundedCornerShape(7.dp))
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = "⚠ Ошибка (${banner.source})",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = accentRed,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = banner.message,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                color = palette.textPrimary,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "Логи",
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = accentRed,
+            modifier = Modifier
+                .clip(RoundedCornerShape(5.dp))
+                .border(1.dp, palette.danger.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                .clickable(onClick = onOpenLogs)
+                .padding(horizontal = 6.dp, vertical = 3.dp)
+        )
+        Text(
+            text = "✕",
+            fontSize = 12.sp,
+            color = palette.textMuted,
+            modifier = Modifier
+                .clickable(onClick = onDismiss)
+                .padding(horizontal = 3.dp, vertical = 2.dp)
         )
     }
 }

@@ -668,7 +668,7 @@ object ByeDpiPrefs {
                 requestMethod = "GET"
                 connectTimeout = 7000
                 readTimeout = 7000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.4.2")
+                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.4.3")
                 setRequestProperty("Accept", "text/plain,*/*")
             }
             val code = conn.responseCode
@@ -929,6 +929,7 @@ class ByeDpiManager(private val context: Context) {
             val msg = "Бинарник libciadpi.so не найден в ${context.applicationInfo.nativeLibraryDir}"
             CoreState.appendLog("ERROR", "ByeDPI", msg)
             CoreState.setByeDpiState(false, "Ошибка: libciadpi.so не найден")
+            CoreState.reportErrorBanner("ByeDPI", "Бинарник libciadpi.so не найден")
             return false
         }
 
@@ -947,6 +948,9 @@ class ByeDpiManager(private val context: Context) {
                 .redirectErrorStream(true)
                 .start()
             process = proc
+            val lastErrorLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val lastOutputLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val startedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
 
             val reader = Thread({
                 try {
@@ -955,7 +959,18 @@ class ByeDpiManager(private val context: Context) {
                         while (br.readLine().also { line = it } != null) {
                             val text = line?.trim().orEmpty()
                             if (text.isNotEmpty()) {
-                                val lvl = if (text.contains("error", ignoreCase = true) || text.contains("invalid", ignoreCase = true)) "ERROR" else "INFO"
+                                lastOutputLine.set(text)
+                                val isErr = text.contains("error", ignoreCase = true) ||
+                                    text.contains("invalid", ignoreCase = true) ||
+                                    text.contains("unrecognized", ignoreCase = true) ||
+                                    text.contains("unknown", ignoreCase = true) ||
+                                    text.contains("fail", ignoreCase = true) ||
+                                    text.contains("cannot", ignoreCase = true) ||
+                                    text.contains("address already in use", ignoreCase = true)
+                                if (isErr) {
+                                    lastErrorLine.set(text)
+                                }
+                                val lvl = if (isErr) "ERROR" else "INFO"
                                 CoreState.appendLog(lvl, "ByeDPI", text)
                             }
                         }
@@ -967,6 +982,15 @@ class ByeDpiManager(private val context: Context) {
                         if (code != null) {
                             CoreState.setByeDpiState(false, "Завершён (код $code)")
                             CoreState.appendLog("WARN", "ByeDPI", "Процесс libciadpi.so завершился (код $code)")
+                            if (startedFlag.get() && code != 0) {
+                                val detail = lastErrorLine.get() ?: lastOutputLine.get()
+                                val reason = if (!detail.isNullOrBlank()) {
+                                    "$detail (код $code)"
+                                } else {
+                                    "Процесс libciadpi.so завершился неожиданно (код $code)"
+                                }
+                                CoreState.reportErrorBanner("ByeDPI", reason)
+                            }
                         }
                     }
                 }
@@ -988,11 +1012,20 @@ class ByeDpiManager(private val context: Context) {
             }
 
             if (!proc.isAlive) {
+                runCatching { reader.join(100) }
                 val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
+                val detail = lastErrorLine.get() ?: lastOutputLine.get()
+                val reason = if (!detail.isNullOrBlank()) {
+                    "$detail (код $exitCode)"
+                } else {
+                    "Некорректные аргументы запуска (код $exitCode)"
+                }
                 CoreState.setByeDpiState(false, "Ошибка аргументов (код $exitCode)")
-                CoreState.appendLog("ERROR", "ByeDPI", "Не удалось запустить ByeDPI (код $exitCode) — проверьте аргументы в Логах")
+                CoreState.appendLog("ERROR", "ByeDPI", "Не удалось запустить ByeDPI: $reason")
+                CoreState.reportErrorBanner("ByeDPI", reason)
                 false
             } else {
+                startedFlag.set(true)
                 val statusLabel = if (listening) {
                     "Активен · 127.0.0.1:10809"
                 } else {
@@ -1003,8 +1036,10 @@ class ByeDpiManager(private val context: Context) {
                 true
             }
         } catch (t: Throwable) {
-            CoreState.appendLog("ERROR", "ByeDPI", "Сбой запуска: ${t.message}")
-            CoreState.setByeDpiState(false, "Ошибка: ${t.message}")
+            val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            CoreState.appendLog("ERROR", "ByeDPI", "Сбой запуска: $errText")
+            CoreState.setByeDpiState(false, "Ошибка: $errText")
+            CoreState.reportErrorBanner("ByeDPI", errText)
             false
         }
     }

@@ -93,8 +93,11 @@ class MwVpnService : VpnService() {
 
     private fun startEngine(skipPreStop: Boolean = false, expectedGen: Int = sessionGen.get()) {
         if (sessionGen.get() != expectedGen) return
+        CoreState.clearErrorBanner()
         if (!CoreBridge.isNativeLoaded()) {
-            CoreState.appendLog("ERROR", "VpnService", "Библиотека libmwcore.so не загружена")
+            val msg = "Библиотека libmwcore.so не загружена (проверьте ABI устройства)"
+            CoreState.appendLog("ERROR", "VpnService", msg)
+            CoreState.reportErrorBanner("VpnService", msg)
             stopEngine("Ошибка: libmwcore.so не найден")
             teardownForeground()
             return
@@ -174,6 +177,7 @@ class MwVpnService : VpnService() {
             val err = CoreBridge.nativeStartCore(coreTunFd, filesDir.absolutePath, runtimeYaml)
             if (err.isNotEmpty()) {
                 CoreState.appendLog("ERROR", "mihomo", "Ошибка запуска: $err")
+                CoreState.reportErrorBanner("mihomo", err)
                 stopEngine("Ошибка YAML / ядра")
                 teardownForeground()
                 return
@@ -185,8 +189,10 @@ class MwVpnService : VpnService() {
             updateNotification(buildActiveNotificationText(modeLabel, byeDpiOk, pwdttCount > 0))
             requestTileSync()
         } catch (t: Throwable) {
-            CoreState.appendLog("ERROR", "VpnService", "Сбой запуска: ${t.message}")
-            stopEngine("Ошибка: ${t.message}")
+            val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            CoreState.appendLog("ERROR", "VpnService", "Сбой запуска: $errText")
+            CoreState.reportErrorBanner("VpnService", errText)
+            stopEngine("Ошибка: $errText")
             teardownForeground()
         }
     }
@@ -203,6 +209,7 @@ class MwVpnService : VpnService() {
     }
 
     private fun restartByeDpiOnly() {
+        CoreState.clearErrorBanner()
         if (!CoreState.state.value.running) {
             val settings = ByeDpiPrefs.load(this)
             CoreState.setByeDpiState(
@@ -218,6 +225,7 @@ class MwVpnService : VpnService() {
     }
 
     private fun restartPwdttOnly() {
+        CoreState.clearErrorBanner()
         val profiles = PwdttPrefs.loadProfiles(this)
         if (!CoreState.state.value.running) {
             val status = when {
@@ -234,20 +242,28 @@ class MwVpnService : VpnService() {
     }
 
     private fun reloadYaml() {
-        val configFile = ensureConfigFile()
-        val uiState = CoreState.state.value
-        val (runtimeYaml, _) = buildRuntimeYaml(
-            rawYaml = configFile.readText(),
-            mode = uiState.routingMode,
-            globalGroup = uiState.globalProxyGroup,
-            globalSelectedAppsOnly = uiState.globalSelectedAppsOnly
-        )
-        val err = CoreBridge.nativeReloadYaml(runtimeYaml)
-        if (err.isNotEmpty()) {
-            CoreState.appendLog("ERROR", "mihomo", "ReloadYaml ошибка: $err")
-        } else {
-            CoreState.setConfigNeedsRestart(false)
-            CoreState.appendLog("INFO", "mihomo", "Конфигурация config.yaml применена")
+        CoreState.clearErrorBanner()
+        try {
+            val configFile = ensureConfigFile()
+            val uiState = CoreState.state.value
+            val (runtimeYaml, _) = buildRuntimeYaml(
+                rawYaml = configFile.readText(),
+                mode = uiState.routingMode,
+                globalGroup = uiState.globalProxyGroup,
+                globalSelectedAppsOnly = uiState.globalSelectedAppsOnly
+            )
+            val err = CoreBridge.nativeReloadYaml(runtimeYaml)
+            if (err.isNotEmpty()) {
+                CoreState.appendLog("ERROR", "mihomo", "ReloadYaml ошибка: $err")
+                CoreState.reportErrorBanner("mihomo", err)
+            } else {
+                CoreState.setConfigNeedsRestart(false)
+                CoreState.appendLog("INFO", "mihomo", "Конфигурация config.yaml применена")
+            }
+        } catch (t: Throwable) {
+            val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            CoreState.appendLog("ERROR", "mihomo", "ReloadYaml сбой: $errText")
+            CoreState.reportErrorBanner("mihomo", errText)
         }
     }
 

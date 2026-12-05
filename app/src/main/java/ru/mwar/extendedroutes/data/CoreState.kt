@@ -8,11 +8,18 @@ import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 data class CoreLogItem(
     val time: String,
     val level: String,
     val tag: String,
+    val message: String
+)
+
+data class CoreErrorBannerEvent(
+    val seq: Long,
+    val source: String,
     val message: String
 )
 
@@ -57,6 +64,7 @@ data class CoreUiState(
     val useDynamicColors: Boolean = true,
     val autoCheckUpdates: Boolean = true,
     val maxLogs: Int = 300,
+    val errorBanner: CoreErrorBannerEvent? = null,
     val logs: List<CoreLogItem> = emptyList()
 )
 
@@ -77,6 +85,10 @@ object CoreState {
     private val _state = MutableStateFlow(CoreUiState())
     val state: StateFlow<CoreUiState> = _state.asStateFlow()
 
+    private val _errorBanner = MutableStateFlow<CoreErrorBannerEvent?>(null)
+    val errorBanner: StateFlow<CoreErrorBannerEvent?> = _errorBanner.asStateFlow()
+
+    private val errorBannerCounter = AtomicLong(0L)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     fun initPrefs(context: Context) {
@@ -221,6 +233,43 @@ object CoreState {
         )
         _state.update { current ->
             current.copy(logs = (listOf(entry) + current.logs).take(current.maxLogs))
+        }
+    }
+
+    fun reportErrorBanner(source: String, message: String) {
+        val cleanSource = source.trim().ifEmpty { "Прокси" }
+        val cleanMessage = message
+            .replace("
+", "
+")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" · ")
+            .take(360)
+            .ifEmpty { "Неизвестная ошибка запуска" }
+        val seq = errorBannerCounter.incrementAndGet()
+        val event = CoreErrorBannerEvent(seq = seq, source = cleanSource, message = cleanMessage)
+        _errorBanner.value = event
+        _state.update {
+            it.copy(errorBanner = event)
+        }
+    }
+
+    fun clearErrorBanner(seq: Long? = null) {
+        val currentBanner = _errorBanner.value
+        if (currentBanner != null && (seq == null || currentBanner.seq == seq)) {
+            _errorBanner.value = null
+        }
+        _state.update { current ->
+            val active = current.errorBanner
+            if (active == null) {
+                current
+            } else if (seq == null || active.seq == seq) {
+                current.copy(errorBanner = null)
+            } else {
+                current
+            }
         }
     }
 

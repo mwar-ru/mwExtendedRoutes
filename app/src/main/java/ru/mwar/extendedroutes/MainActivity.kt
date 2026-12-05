@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,6 +47,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -93,6 +95,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -131,6 +134,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -169,7 +173,12 @@ import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiPreset
 import ru.mwar.extendedroutes.service.ByeDpiSettings
 import ru.mwar.extendedroutes.service.ByeDpiSiteCheckResult
+import ru.mwar.extendedroutes.service.ByeDpiSniSummaryItem
+import ru.mwar.extendedroutes.service.ByeDpiStrategyGroupResult
 import ru.mwar.extendedroutes.service.ByeDpiStrategyTestResult
+import ru.mwar.extendedroutes.service.ByeDpiTestPlanItem
+import ru.mwar.extendedroutes.service.ByeDpiTestScope
+import ru.mwar.extendedroutes.service.ByeDpiTestSniMode
 import ru.mwar.extendedroutes.service.ByeDpiTester
 import ru.mwar.extendedroutes.service.MwVpnService
 import ru.mwar.extendedroutes.service.ParsedWdttLink
@@ -2236,11 +2245,158 @@ private fun loadInstalledApps(context: Context): List<DeviceAppItem> {
     }.sortedBy { it.label.lowercase() }
 }
 
+private fun Modifier.verticalLazyScrollbar(
+    state: LazyListState,
+    thumbColor: Color,
+    trackColor: Color,
+    widthDp: Dp = 4.dp
+): Modifier = drawWithContent {
+    drawContent()
+    val layoutInfo = state.layoutInfo
+    val totalItems = layoutInfo.totalItemsCount
+    val visibleItems = layoutInfo.visibleItemsInfo
+    if (totalItems <= 0 || visibleItems.isEmpty()) return@drawWithContent
+    if (visibleItems.size >= totalItems && !state.canScrollForward && !state.canScrollBackward) return@drawWithContent
+
+    val barWidth = widthDp.toPx()
+    val barX = size.width - barWidth - 1.dp.toPx()
+    val trackTop = 2.dp.toPx()
+    val trackHeight = (size.height - 4.dp.toPx()).coerceAtLeast(1f)
+    val radius = CornerRadius(barWidth / 2f, barWidth / 2f)
+
+    drawRoundRect(
+        color = trackColor,
+        topLeft = Offset(barX, trackTop),
+        size = Size(barWidth, trackHeight),
+        cornerRadius = radius
+    )
+
+    val avgItemSize = visibleItems.sumOf { it.size }.toFloat() / visibleItems.size.coerceAtLeast(1)
+    val estimatedTotalPx = (avgItemSize * totalItems).coerceAtLeast(size.height)
+    val firstVisible = visibleItems.first()
+    val estimatedScrollPx = (firstVisible.index * avgItemSize - firstVisible.offset).coerceAtLeast(0f)
+    val viewportFraction = (size.height / estimatedTotalPx).coerceIn(0.08f, 1f)
+    val thumbHeight = (trackHeight * viewportFraction).coerceAtLeast(22.dp.toPx()).coerceAtMost(trackHeight)
+    val maxScrollPx = (estimatedTotalPx - size.height).coerceAtLeast(1f)
+    val scrollFraction = (estimatedScrollPx / maxScrollPx).coerceIn(0f, 1f)
+    val thumbTop = trackTop + (trackHeight - thumbHeight) * scrollFraction
+
+    drawRoundRect(
+        color = thumbColor,
+        topLeft = Offset(barX, thumbTop),
+        size = Size(barWidth, thumbHeight),
+        cornerRadius = radius
+    )
+}
+
+@Composable
+private fun SniListRow(
+    domain: String,
+    selected: Boolean,
+    enabled: Boolean,
+    isPinned: Boolean,
+    isFavorite: Boolean,
+    canDelete: Boolean,
+    palette: MwPalette,
+    onSelect: () -> Unit,
+    onToggleEnabled: () -> Unit,
+    onToggleFavorite: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null
+) {
+    val rowBg = when {
+        selected -> palette.primarySoftBg
+        !enabled -> palette.surfaceAlt.copy(alpha = 0.5f)
+        else -> palette.editorBg
+    }
+    val rowBorder = when {
+        selected -> palette.primary
+        !enabled -> palette.divider
+        else -> palette.border
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(7.dp))
+            .background(rowBg)
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = rowBorder,
+                shape = RoundedCornerShape(7.dp)
+            )
+            .clickable(onClick = onSelect)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = if (enabled) "Вкл" else "Выкл",
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (enabled) palette.success else palette.textMuted,
+            modifier = Modifier
+                .clip(RoundedCornerShape(5.dp))
+                .background(if (enabled) palette.successSoftBg else palette.surface)
+                .border(
+                    width = 1.dp,
+                    color = if (enabled) palette.success.copy(alpha = 0.55f) else palette.border,
+                    shape = RoundedCornerShape(5.dp)
+                )
+                .clickable(onClick = onToggleEnabled)
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+        Text(
+            text = if (selected) "✓ $domain" else domain,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            textDecoration = if (!enabled) TextDecoration.LineThrough else TextDecoration.None,
+            color = when {
+                selected -> palette.primary
+                !enabled -> palette.textMuted
+                else -> palette.textPrimary
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (isPinned) {
+            Text(
+                text = "📌",
+                fontSize = 11.sp,
+                color = if (selected) palette.primary else palette.textMuted
+            )
+        } else if (onToggleFavorite != null) {
+            Text(
+                text = if (isFavorite) "★" else "☆",
+                fontSize = 15.sp,
+                color = if (isFavorite) palette.warning else palette.textMuted,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(onClick = onToggleFavorite)
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            )
+        }
+        if (canDelete && onDelete != null) {
+            Text(
+                text = "✕",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.danger,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(onClick = onDelete)
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            )
+        }
+    }
+}
+
 @Composable
 private fun CompactModalDialog(
     title: String,
     palette: MwPalette,
     onDismiss: () -> Unit,
+    fillHeightFraction: Float? = null,
     headerAction: (@Composable () -> Unit)? = null,
     footer: @Composable () -> Unit,
     content: @Composable () -> Unit
@@ -2249,18 +2405,32 @@ private fun CompactModalDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            modifier = Modifier
+        val surfaceMod = if (fillHeightFraction != null) {
+            Modifier
+                .fillMaxWidth(0.96f)
+                .fillMaxHeight(fillHeightFraction)
+                .padding(vertical = 6.dp)
+        } else {
+            Modifier
                 .fillMaxWidth(0.94f)
-                .padding(vertical = 10.dp),
+                .padding(vertical = 10.dp)
+        }
+        Surface(
+            modifier = surfaceMod,
             shape = RoundedCornerShape(12.dp),
             color = palette.surface,
             border = BorderStroke(1.dp, palette.border)
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp),
+                modifier = if (fillHeightFraction != null) {
+                    Modifier
+                        .fillMaxSize()
+                        .padding(12.dp)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp)
+                },
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
@@ -2282,7 +2452,17 @@ private fun CompactModalDialog(
                     }
                 }
                 HorizontalDivider(color = palette.divider)
-                content()
+                if (fillHeightFraction != null) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        content()
+                    }
+                } else {
+                    content()
+                }
                 HorizontalDivider(color = palette.divider)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2579,19 +2759,24 @@ private fun DashboardTab(
     var showSniModal by remember { mutableStateOf(false) }
     var sniList by remember { mutableStateOf(ByeDpiPrefs.loadSniList(context)) }
     var favoriteSniSet by remember { mutableStateOf(ByeDpiPrefs.loadFavoriteSniSet(context)) }
+    var disabledSniSet by remember { mutableStateOf(ByeDpiPrefs.loadDisabledSniSet(context)) }
     var newSniInput by remember { mutableStateOf("") }
 
     var syncingGithub by remember { mutableStateOf(false) }
 
-    // Состояние тестера стратегий ByeDPI (:10819)
+    // Состояние тестера стратегий ByeDPI (4 параллельных воркера :10819..:10822 + перебор SNI)
     var showStrategyTesterModal by remember { mutableStateOf(false) }
     var testerRunning by remember { mutableStateOf(false) }
-    var testerIsMassMode by remember { mutableStateOf(false) }
+    var testerScope by remember { mutableStateOf(ByeDpiTestScope.ALL) }
+    var testerSniMode by remember { mutableStateOf(ByeDpiTestSniMode.ENABLED) }
+    var testerResultTab by remember { mutableIntStateOf(0) }
     var testerProgressDone by remember { mutableIntStateOf(0) }
-    var testerProgressTotal by remember { mutableIntStateOf(1) }
-    var testerCurrentLabel by remember { mutableStateOf("") }
-    var testerResults by remember { mutableStateOf<List<ByeDpiStrategyTestResult>>(emptyList()) }
-    var testerExpandedTitle by remember { mutableStateOf<String?>(null) }
+    var testerProgressTotal by remember { mutableIntStateOf(0) }
+    var testerCurrentLabel by remember { mutableStateOf("Выберите стратегии и режим SNI, затем нажмите «▶ Запустить»") }
+    var testerGroupedResults by remember { mutableStateOf<List<ByeDpiStrategyGroupResult>>(emptyList()) }
+    var testerSniSummaries by remember { mutableStateOf<List<ByeDpiSniSummaryItem>>(emptyList()) }
+    var testerExpandedKey by remember { mutableStateOf<String?>(null) }
+    var testerSelectedSniByStrategy by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var testerJob by remember { mutableStateOf<Job?>(null) }
     val testerCancelFlag = remember { AtomicBoolean(false) }
 
@@ -2628,105 +2813,212 @@ private fun DashboardTab(
             syncingGithub = false
             syncedPresets = ByeDpiPrefs.loadSyncedPresets(context)
             sniList = ByeDpiPrefs.loadSniList(context)
+            disabledSniSet = ByeDpiPrefs.loadDisabledSniSet(context)
             byeDpiHint = res.message
         }
     }
 
-    fun stopStrategyTester() {
-        testerCancelFlag.set(true)
-        testerJob?.cancel()
-        testerRunning = false
-        testerCurrentLabel = "Остановлено пользователем"
-    }
-
-    fun startSingleStrategyTest() {
-        stopStrategyTester()
-        testerCancelFlag.set(false)
-        testerIsMassMode = false
-        testerRunning = true
-        testerProgressDone = 0
-        testerProgressTotal = 1
-        testerResults = emptyList()
-        testerExpandedTitle = "Текущая стратегия"
-        testerCurrentLabel = "Проверка текущей стратегии через 127.0.0.1:10819..."
-        showStrategyTesterModal = true
-
+    fun buildStrategyCandidates(scopeMode: ByeDpiTestScope): List<ByeDpiPreset> {
         val currentArgs = byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS }
-        val currentSni = byeDpiSni.ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI }
-        testerJob = scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                ByeDpiTester.testSingleStrategy(
-                    context = context,
-                    title = "Текущая стратегия",
-                    rawArgs = currentArgs,
-                    sni = currentSni,
-                    cancelFlag = testerCancelFlag
+        if (scopeMode == ByeDpiTestScope.CURRENT) {
+            return listOf(
+                ByeDpiPreset(
+                    title = "★ Текущая стратегия",
+                    description = "Выбранные сейчас аргументы",
+                    args = currentArgs
                 )
-            }
-            testerResults = listOf(result)
-            testerProgressDone = 1
-            testerRunning = false
-            testerCurrentLabel = "Готово: ${result.successCount}/${result.totalCount} (${result.scorePercent}%) · ср. отклик ${result.avgLatencyMs} мс"
+            )
         }
-    }
-
-    fun startMassStrategyTest() {
-        stopStrategyTester()
-        testerCancelFlag.set(false)
-        testerIsMassMode = true
-        testerRunning = true
-        val currentSni = byeDpiSni.ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI }
-        val allCandidates = buildList {
+        return buildList {
             add(
                 ByeDpiPreset(
                     title = "★ Текущая стратегия",
                     description = "Выбранные сейчас аргументы",
-                    args = byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS }
+                    args = currentArgs
                 )
             )
             addAll(customPresets)
             addAll(ByeDpiSettings.PRESETS)
             addAll(syncedPresets)
-        }.distinctBy { ByeDpiSettings.applySniToArgs(it.args, currentSni, false).trim() }
+        }.distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
+    }
 
+    fun resolveTargetSnis(mode: ByeDpiTestSniMode): List<String> {
+        val currentSni = byeDpiSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        return when (mode) {
+            ByeDpiTestSniMode.CURRENT -> listOf(currentSni)
+            ByeDpiTestSniMode.ENABLED -> sniList
+                .filter { it.lowercase() !in disabledSniSet }
+                .ifEmpty { listOf(currentSni) }
+            ByeDpiTestSniMode.ALL -> sniList.ifEmpty { listOf(currentSni) }
+        }
+    }
+
+    fun buildTestPlan(scopeMode: ByeDpiTestScope, sniMode: ByeDpiTestSniMode): List<ByeDpiTestPlanItem> {
+        val candidates = buildStrategyCandidates(scopeMode)
+        val targetSnis = resolveTargetSnis(sniMode)
+        val currentSni = byeDpiSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        return buildList {
+            for (preset in candidates) {
+                val strategyKey = ByeDpiSettings.normalizeStrategyTemplate(preset.args)
+                val usesSni = ByeDpiSettings.usesFakeSni(preset.args)
+                if (usesSni) {
+                    for (sni in targetSnis) {
+                        add(
+                            ByeDpiTestPlanItem(
+                                strategyKey = strategyKey,
+                                title = preset.title,
+                                rawArgs = preset.args,
+                                sni = sni,
+                                usesSni = true
+                            )
+                        )
+                    }
+                } else {
+                    add(
+                        ByeDpiTestPlanItem(
+                            strategyKey = strategyKey,
+                            title = preset.title,
+                            rawArgs = preset.args,
+                            sni = currentSni,
+                            usesSni = false
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun buildAggregatedResults(
+        entries: List<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>
+    ): Pair<List<ByeDpiStrategyGroupResult>, List<ByeDpiSniSummaryItem>> {
+        val runComparator = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
+            .thenByDescending { it.successCount }
+            .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
+
+        val grouped = entries
+            .groupBy { it.first.strategyKey }
+            .values
+            .map { bucket ->
+                val firstItem = bucket.first().first
+                val sortedRuns = bucket.map { it.second }.sortedWith(runComparator)
+                ByeDpiStrategyGroupResult(
+                    strategyKey = firstItem.strategyKey,
+                    title = firstItem.title,
+                    templateArgs = firstItem.rawArgs,
+                    usesSni = firstItem.usesSni,
+                    bestResult = sortedRuns.first(),
+                    sniResults = sortedRuns
+                )
+            }
+            .sortedWith(
+                compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.scorePercent }
+                    .thenByDescending { it.bestResult.successCount }
+                    .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
+            )
+
+        val sniSummaries = entries
+            .filter { it.first.usesSni && it.second.sni.isNotBlank() }
+            .groupBy { it.second.sni.lowercase() }
+            .map { (_, list) ->
+                val displaySni = list.first().second.sni
+                val scores = list.map { it.second.scorePercent }
+                val latencies = list.map { it.second.avgLatencyMs }.filter { it > 0L }
+                ByeDpiSniSummaryItem(
+                    sni = displaySni,
+                    runsCount = list.size,
+                    avgScorePercent = if (scores.isNotEmpty()) scores.sum() / scores.size else 0,
+                    bestScorePercent = scores.maxOrNull() ?: 0,
+                    avgLatencyMs = if (latencies.isNotEmpty()) latencies.sum() / latencies.size else 0L
+                )
+            }
+            .sortedWith(
+                compareByDescending<ByeDpiSniSummaryItem> { it.avgScorePercent }
+                    .thenByDescending { it.bestScorePercent }
+                    .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
+            )
+
+        return grouped to sniSummaries
+    }
+
+    fun stopStrategyTester() {
+        testerCancelFlag.set(true)
+        testerJob?.cancel()
+        testerJob = null
+        if (testerRunning) {
+            testerRunning = false
+            testerCurrentLabel = "Остановлено пользователем ($testerProgressDone/$testerProgressTotal)"
+        }
+    }
+
+    fun startConfiguredStrategyTest() {
+        stopStrategyTester()
+        val plan = buildTestPlan(testerScope, testerSniMode)
+        if (plan.isEmpty()) {
+            testerCurrentLabel = "Нет стратегий для проверки"
+            return
+        }
+
+        testerCancelFlag.set(false)
+        testerRunning = true
         testerProgressDone = 0
-        testerProgressTotal = allCandidates.size.coerceAtLeast(1)
-        testerResults = emptyList()
-        testerExpandedTitle = null
-        testerCurrentLabel = "Подготовка массового теста (${allCandidates.size} стратегий)..."
+        testerProgressTotal = plan.size
+        testerGroupedResults = emptyList()
+        testerSniSummaries = emptyList()
+        testerResultTab = 0
+        testerSelectedSniByStrategy = emptyMap()
+        testerExpandedKey = if (testerScope == ByeDpiTestScope.CURRENT) plan.firstOrNull()?.strategyKey else null
+        testerCurrentLabel = "Запуск проверки: ${plan.size} тестов в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока..."
         showStrategyTesterModal = true
 
         testerJob = scope.launch {
-            val targetSites = withContext(Dispatchers.IO) { ByeDpiPrefs.loadTestSites(context) }
-            val accumulated = mutableListOf<ByeDpiStrategyTestResult>()
-            for ((idx, preset) in allCandidates.withIndex()) {
-                if (testerCancelFlag.get()) break
-                testerCurrentLabel = "[${idx + 1}/${allCandidates.size}] Проверка: ${preset.title}..."
-                val res = withContext(Dispatchers.IO) {
-                    ByeDpiTester.testSingleStrategy(
-                        context = context,
-                        title = preset.title,
-                        rawArgs = preset.args,
-                        sni = currentSni,
-                        sites = targetSites,
-                        cancelFlag = testerCancelFlag
-                    )
-                }
-                if (testerCancelFlag.get()) break
-                accumulated.add(res)
-                testerProgressDone = idx + 1
-                testerResults = accumulated.sortedWith(
-                    compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
-                        .thenByDescending { it.successCount }
-                        .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
-                )
+            val targetSites = withContext(Dispatchers.IO) {
+                ByeDpiPrefs.loadTestSites(context).distinct().take(18).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
             }
-            testerRunning = false
-            val best = testerResults.firstOrNull()
-            testerCurrentLabel = if (best != null) {
-                "Завершено (${testerProgressDone}/${testerProgressTotal}) · Лучшая: ${best.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс)"
-            } else {
-                "Тест остановлен"
+            val resultLock = Any()
+            val collected = mutableListOf<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>()
+
+            withContext(Dispatchers.IO) {
+                ByeDpiTester.runParallelPlan(
+                    context = context,
+                    plan = plan,
+                    sites = targetSites,
+                    cancelFlag = testerCancelFlag,
+                    workerCount = ByeDpiSettings.TEST_PARALLEL_WORKERS
+                ) { done, total, item, res ->
+                    val snapshot = synchronized(resultLock) {
+                        collected.add(item to res)
+                        buildAggregatedResults(collected.toList())
+                    }
+                    val sniLabel = if (item.usesSni && res.sni.isNotBlank()) " · SNI: ${res.sni}" else ""
+                    scope.launch(Dispatchers.Main) {
+                        if (!testerCancelFlag.get()) {
+                            testerProgressDone = done
+                            testerProgressTotal = total
+                            testerGroupedResults = snapshot.first
+                            testerSniSummaries = snapshot.second
+                            testerCurrentLabel = "[$done/$total] ${item.title}$sniLabel → ${res.scorePercent}% (${res.avgLatencyMs} мс)"
+                        }
+                    }
+                }
+            }
+
+            if (!testerCancelFlag.get()) {
+                val finalSnapshot = synchronized(resultLock) {
+                    buildAggregatedResults(collected.toList())
+                }
+                testerGroupedResults = finalSnapshot.first
+                testerSniSummaries = finalSnapshot.second
+                testerProgressDone = collected.size
+                testerRunning = false
+                val bestGroup = finalSnapshot.first.firstOrNull()
+                testerCurrentLabel = if (bestGroup != null) {
+                    val best = bestGroup.bestResult
+                    val bestSniNote = if (bestGroup.usesSni && best.sni.isNotBlank()) " · SNI: ${best.sni}" else ""
+                    "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$bestSniNote)"
+                } else {
+                    "Проверка завершена без результатов"
+                }
             }
         }
     }
@@ -3515,29 +3807,20 @@ private fun DashboardTab(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             OutlinedButton(
-                                onClick = { startSingleStrategyTest() },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                onClick = { showStrategyTesterModal = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .weight(1.45f)
                                     .height(34.dp)
                             ) {
-                                Text("⚡ Тест текущей", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = { startMassStrategyTest() },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .weight(1.1f)
-                                    .height(34.dp)
-                            ) {
-                                Text("🔍 Массовый тест", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.primary, maxLines = 1)
+                                Text("⚡ Тесты стратегий", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1)
                             }
                             OutlinedButton(
                                 enabled = !syncingGithub,
                                 onClick = { triggerGithubSync() },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier
-                                    .weight(0.85f)
+                                    .weight(0.9f)
                                     .height(34.dp)
                             ) {
                                 Text(
@@ -4232,14 +4515,16 @@ private fun DashboardTab(
         }
     }
 
-    // КОМПАКТНОЕ МОДАЛЬНОЕ ОКНО: Список Fake SNI (-n) — 5 закреплённых рекомендуемых + Избранные SNI + Остальные
+    // МОДАЛЬНОЕ ОКНО: Список Fake SNI (-n) — стандартные не удаляются, но ЛЮБОЙ SNI можно отключить/включить
     if (showSniModal) {
         val pinnedSni = ByeDpiSettings.PINNED_RECOMMENDED_SNI
         val favoriteSniDisplay = sniList.filter { !ByeDpiPrefs.isPinnedSni(it) && it.lowercase() in favoriteSniSet }
         val otherSniDisplay = sniList.filter { !ByeDpiPrefs.isPinnedSni(it) && it.lowercase() !in favoriteSniSet }
+        val enabledSniCount = sniList.count { it.lowercase() !in disabledSniSet }
+        val sniScrollState = rememberLazyListState()
 
         CompactModalDialog(
-            title = "Fake SNI для ByeDPI (-n)",
+            title = "Fake SNI (вкл $enabledSniCount/${sniList.size})",
             palette = palette,
             onDismiss = { showSniModal = false },
             headerAction = {
@@ -4267,6 +4552,12 @@ private fun DashboardTab(
             }
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Стандартные SNI защищены от удаления, но любой SNI можно выключить кнопкой «Вкл/Выкл» — он не будет участвовать в тестах включённых SNI.",
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                    color = palette.textMuted
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -4288,6 +4579,7 @@ private fun DashboardTab(
                         onClick = {
                             val candidate = newSniInput.trim()
                             sniList = ByeDpiPrefs.addCustomSni(context, candidate)
+                            disabledSniSet = ByeDpiPrefs.loadDisabledSniSet(context)
                             val cleanAdded = candidate.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":").trim().lowercase()
                             newSniInput = ""
                             if (cleanAdded.isNotEmpty()) {
@@ -4301,15 +4593,22 @@ private fun DashboardTab(
                 }
 
                 LazyColumn(
+                    state = sniScrollState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 380.dp),
+                        .heightIn(max = 390.dp)
+                        .verticalLazyScrollbar(
+                            state = sniScrollState,
+                            thumbColor = palette.primary.copy(alpha = 0.55f),
+                            trackColor = palette.divider.copy(alpha = 0.45f)
+                        ),
+                    contentPadding = PaddingValues(end = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // 1. 5 закреплённых рекомендуемых SNI (неудаляемые)
+                    // 1. 5 закреплённых рекомендуемых SNI (не удаляются, но можно отключать)
                     item(key = "sni_hdr_pinned") {
                         Text(
-                            "📌 Рекомендуемые (закреплены, 5)",
+                            "📌 Рекомендуемые (5)",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.primary
@@ -4317,42 +4616,26 @@ private fun DashboardTab(
                     }
                     items(pinnedSni, key = { "sni_pin_$it" }) { domain ->
                         val selected = domain.equals(byeDpiSni, ignoreCase = true)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(if (selected) palette.primarySoftBg else palette.editorBg)
-                                .border(
-                                    width = if (selected) 1.5.dp else 1.dp,
-                                    color = if (selected) palette.primary else palette.border,
-                                    shape = RoundedCornerShape(7.dp)
-                                )
-                                .clickable {
-                                    showSniModal = false
-                                    applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
-                                }
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = if (selected) "✓ $domain" else domain,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) palette.primary else palette.textPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = if (selected) "Выбран · 📌" else "📌",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (selected) palette.primary else palette.textMuted
-                            )
-                        }
+                        val isEnabled = domain.lowercase() !in disabledSniSet
+                        SniListRow(
+                            domain = domain,
+                            selected = selected,
+                            enabled = isEnabled,
+                            isPinned = true,
+                            isFavorite = false,
+                            canDelete = false,
+                            palette = palette,
+                            onSelect = {
+                                showSniModal = false
+                                applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
+                            },
+                            onToggleEnabled = {
+                                disabledSniSet = ByeDpiPrefs.toggleSniEnabled(context, domain)
+                            }
+                        )
                     }
 
-                    // 2. Избранные SNI (сразу под закреплёнными)
+                    // 2. Избранные SNI
                     if (favoriteSniDisplay.isNotEmpty()) {
                         item(key = "sni_hdr_fav") {
                             Text(
@@ -4365,64 +4648,41 @@ private fun DashboardTab(
                         }
                         items(favoriteSniDisplay, key = { "sni_fav_$it" }) { domain ->
                             val selected = domain.equals(byeDpiSni, ignoreCase = true)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(if (selected) palette.primarySoftBg else palette.editorBg)
-                                    .border(
-                                        width = if (selected) 1.5.dp else 1.dp,
-                                        color = if (selected) palette.primary else palette.border,
-                                        shape = RoundedCornerShape(7.dp)
-                                    )
-                                    .clickable {
-                                        showSniModal = false
-                                        applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
+                            val isEnabled = domain.lowercase() !in disabledSniSet
+                            val canDelete = ByeDpiPrefs.isCustomSni(domain)
+                            SniListRow(
+                                domain = domain,
+                                selected = selected,
+                                enabled = isEnabled,
+                                isPinned = false,
+                                isFavorite = true,
+                                canDelete = canDelete,
+                                palette = palette,
+                                onSelect = {
+                                    showSniModal = false
+                                    applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
+                                },
+                                onToggleEnabled = {
+                                    disabledSniSet = ByeDpiPrefs.toggleSniEnabled(context, domain)
+                                },
+                                onToggleFavorite = {
+                                    favoriteSniSet = ByeDpiPrefs.toggleFavoriteSni(context, domain)
+                                },
+                                onDelete = if (canDelete) {
+                                    {
+                                        sniList = ByeDpiPrefs.removeSni(context, domain)
+                                        favoriteSniSet = ByeDpiPrefs.loadFavoriteSniSet(context)
+                                        disabledSniSet = ByeDpiPrefs.loadDisabledSniSet(context)
+                                        if (selected) {
+                                            byeDpiSni = sniList.firstOrNull() ?: ByeDpiSettings.DEFAULT_FAKE_SNI
+                                        }
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = if (selected) "✓ $domain" else domain,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) palette.primary else palette.textPrimary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = "★",
-                                    fontSize = 15.sp,
-                                    color = palette.warning,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .clickable {
-                                            favoriteSniSet = ByeDpiPrefs.toggleFavoriteSni(context, domain)
-                                        }
-                                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                                )
-                                Text(
-                                    text = "✕",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.danger,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .clickable {
-                                            sniList = ByeDpiPrefs.removeSni(context, domain)
-                                            favoriteSniSet = ByeDpiPrefs.loadFavoriteSniSet(context)
-                                            if (selected) {
-                                                byeDpiSni = sniList.firstOrNull() ?: ByeDpiSettings.DEFAULT_FAKE_SNI
-                                            }
-                                        }
-                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                )
-                            }
+                                } else null
+                            )
                         }
                     }
 
-                    // 3. Остальные SNI (удаляемые, с кнопкой ☆ в избранное)
+                    // 3. Остальные SNI (стандартные — только вкл/выкл, добавленные вручную — ещё и удаление ✕)
                     if (otherSniDisplay.isNotEmpty()) {
                         item(key = "sni_hdr_other") {
                             Text(
@@ -4435,60 +4695,37 @@ private fun DashboardTab(
                         }
                         items(otherSniDisplay, key = { "sni_oth_$it" }) { domain ->
                             val selected = domain.equals(byeDpiSni, ignoreCase = true)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(if (selected) palette.primarySoftBg else palette.editorBg)
-                                    .border(
-                                        width = if (selected) 1.5.dp else 1.dp,
-                                        color = if (selected) palette.primary else palette.border,
-                                        shape = RoundedCornerShape(7.dp)
-                                    )
-                                    .clickable {
-                                        showSniModal = false
-                                        applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
+                            val isEnabled = domain.lowercase() !in disabledSniSet
+                            val canDelete = ByeDpiPrefs.isCustomSni(domain)
+                            SniListRow(
+                                domain = domain,
+                                selected = selected,
+                                enabled = isEnabled,
+                                isPinned = false,
+                                isFavorite = false,
+                                canDelete = canDelete,
+                                palette = palette,
+                                onSelect = {
+                                    showSniModal = false
+                                    applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, domain, "Выбран SNI: $domain")
+                                },
+                                onToggleEnabled = {
+                                    disabledSniSet = ByeDpiPrefs.toggleSniEnabled(context, domain)
+                                },
+                                onToggleFavorite = {
+                                    favoriteSniSet = ByeDpiPrefs.toggleFavoriteSni(context, domain)
+                                },
+                                onDelete = if (canDelete) {
+                                    {
+                                        sniList = ByeDpiPrefs.removeSni(context, domain)
+                                        favoriteSniSet = ByeDpiPrefs.loadFavoriteSniSet(context)
+                                        disabledSniSet = ByeDpiPrefs.loadDisabledSniSet(context)
+                                        if (selected) {
+                                            byeDpiSni = sniList.firstOrNull() ?: ByeDpiSettings.DEFAULT_FAKE_SNI
+                                        }
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = if (selected) "✓ $domain" else domain,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) palette.primary else palette.textPrimary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = "☆",
-                                    fontSize = 15.sp,
-                                    color = palette.textMuted,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .clickable {
-                                            favoriteSniSet = ByeDpiPrefs.toggleFavoriteSni(context, domain)
-                                        }
-                                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                                )
-                                Text(
-                                    text = "✕",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.danger,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .clickable {
-                                            sniList = ByeDpiPrefs.removeSni(context, domain)
-                                            favoriteSniSet = ByeDpiPrefs.loadFavoriteSniSet(context)
-                                            if (selected) {
-                                                byeDpiSni = sniList.firstOrNull() ?: ByeDpiSettings.DEFAULT_FAKE_SNI
-                                            }
-                                        }
-                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                )
-                            }
+                                } else null
+                            )
                         }
                     }
                 }
@@ -4496,11 +4733,28 @@ private fun DashboardTab(
         }
     }
 
-    // КОМПАКТНОЕ МОДАЛЬНОЕ ОКНО: Тестер стратегий ByeDPI (одиночный и массовый тест через :10819)
+    // ПОЛНОЭКРАННОЕ ПО ВЫСОТЕ МОДАЛЬНОЕ ОКНО: Тестер стратегий ByeDPI (4 потока, выбор стратегий и режима SNI, визуальный скроллбар)
     if (showStrategyTesterModal) {
+        val allStrategyCount = remember(byeDpiArgs, customPresets, syncedPresets) {
+            buildStrategyCandidates(ByeDpiTestScope.ALL).size
+        }
+        val enabledSniCount = remember(sniList, disabledSniSet) {
+            sniList.count { it.lowercase() !in disabledSniSet }
+        }
+        val plannedRunsCount = remember(testerScope, testerSniMode, byeDpiArgs, byeDpiSni, customPresets, syncedPresets, sniList, disabledSniSet) {
+            buildTestPlan(testerScope, testerSniMode).size
+        }
+        val testSitesCount = remember(showStrategyTesterModal, syncedPresets) {
+            ByeDpiPrefs.loadTestSites(context).distinct().take(18).size
+        }
+        val currentUsesSni = ByeDpiSettings.usesFakeSni(byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS })
+        val resultsListState = rememberLazyListState()
+        val sniRankListState = rememberLazyListState()
+
         CompactModalDialog(
-            title = if (testerIsMassMode) "Массовый тест стратегий" else "Проверка стратегии ByeDPI",
+            title = "Тест стратегий ByeDPI",
             palette = palette,
+            fillHeightFraction = 0.93f,
             onDismiss = {
                 if (!testerRunning) showStrategyTesterModal = false
             },
@@ -4509,28 +4763,29 @@ private fun DashboardTab(
                     Button(
                         onClick = { stopStrategyTester() },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(30.dp)
                     ) {
-                        Text("Стоп", fontSize = 11.sp, color = Color.White)
+                        Text("■ Стоп", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                     }
                 } else {
-                    OutlinedButton(
-                        onClick = {
-                            if (testerIsMassMode) startMassStrategyTest() else startSingleStrategyTest()
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
+                    Button(
+                        onClick = { startConfiguredStrategyTest() },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.success, contentColor = Color.White),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(30.dp)
                     ) {
-                        Text("↻ Повторить", fontSize = 11.sp, color = palette.primary)
+                        Text("▶ Запустить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                     }
                 }
             },
             footer = {
-                if (!testerIsMassMode && !testerRunning) {
-                    TextButton(onClick = { startMassStrategyTest() }) {
-                        Text("🔍 Массовый тест всех", fontSize = 12.sp, color = palette.primary)
+                TextButton(
+                    onClick = {
+                        showSniModal = true
                     }
+                ) {
+                    Text("Список SNI", fontSize = 12.sp, color = palette.primary)
                 }
                 TextButton(
                     onClick = {
@@ -4542,13 +4797,107 @@ private fun DashboardTab(
                 }
             }
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // 1. Выбор охвата стратегий
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Стратегии:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                    listOf(
+                        ByeDpiTestScope.CURRENT to "Текущая",
+                        ByeDpiTestScope.ALL to "Все ($allStrategyCount)"
+                    ).forEach { (mode, label) ->
+                        val active = testerScope == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) palette.primary else palette.editorBg)
+                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable(enabled = !testerRunning) { testerScope = mode }
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) Color.White else palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // 2. Выбор режима SNI
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("SNI:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                    listOf(
+                        ByeDpiTestSniMode.CURRENT to "Текущий",
+                        ByeDpiTestSniMode.ENABLED to "Вкл ($enabledSniCount)",
+                        ByeDpiTestSniMode.ALL to "Все (${sniList.size})"
+                    ).forEach { (mode, label) ->
+                        val active = testerSniMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) palette.primarySoftBg else palette.editorBg)
+                                .border(
+                                    width = if (active) 1.5.dp else 1.dp,
+                                    color = if (active) palette.primary else palette.border,
+                                    shape = RoundedCornerShape(6.dp)
+                                )
+                                .clickable(enabled = !testerRunning) { testerSniMode = mode }
+                                .padding(horizontal = 4.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 10.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) palette.primary else palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // 3. Информация о плане проверки и прогресс
+                Text(
+                    text = "Проверок: $plannedRunsCount · Доменов: $testSitesCount · Параллельно: ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textMuted
+                )
+                if (testerScope == ByeDpiTestScope.CURRENT && testerSniMode != ByeDpiTestSniMode.CURRENT && !currentUsesSni) {
+                    Text(
+                        text = "Текущая стратегия не использует -n (Fake SNI), поэтому проверится 1 раз. Для перебора SNI выберите «Все» или добавьте -n.",
+                        fontSize = 10.sp,
+                        lineHeight = 13.sp,
+                        color = palette.warning
+                    )
+                }
                 Text(
                     text = testerCurrentLabel,
                     fontSize = 11.sp,
-                    color = palette.textSecondary
+                    fontWeight = FontWeight.Medium,
+                    color = palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
-                if (testerRunning || testerIsMassMode) {
+                if (testerRunning || testerProgressTotal > 0) {
                     LinearProgressIndicator(
                         progress = {
                             (testerProgressDone.toFloat() / testerProgressTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
@@ -4557,107 +4906,353 @@ private fun DashboardTab(
                     )
                 }
 
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 410.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    items(testerResults, key = { "${it.title}_${it.resolvedArgs}" }) { res ->
-                        val isExpanded = testerExpandedTitle == res.title || !testerIsMassMode
-                        val scoreColor = when {
-                            res.scorePercent >= 70 -> palette.success
-                            res.scorePercent >= 35 -> palette.warning
-                            else -> palette.danger
-                        }
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(palette.editorBg)
-                                .border(1.dp, scoreColor.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
-                                .clickable {
-                                    testerExpandedTitle = if (testerExpandedTitle == res.title) null else res.title
-                                }
-                                .padding(horizontal = 9.dp, vertical = 7.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                // 4. Переключатель вида результатов (Стратегии / Рейтинг SNI), если проверялось > 1 SNI
+                if (testerSniSummaries.size > 1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        listOf(
+                            0 to "Стратегии (${testerGroupedResults.size})",
+                            1 to "Рейтинг SNI (${testerSniSummaries.size})"
+                        ).forEach { (tabIdx, label) ->
+                            val selected = testerResultTab == tabIdx
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (selected) palette.primarySoftBg else palette.surfaceAlt.copy(alpha = 0.6f))
+                                    .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable { testerResultTab = tabIdx }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) palette.primary else palette.textSecondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 5. Основная область результатов на всю оставшуюся высоту с визуальным скроллбаром справа
+                if (testerResultTab == 1 && testerSniSummaries.size > 1) {
+                    LazyColumn(
+                        state = sniRankListState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalLazyScrollbar(
+                                state = sniRankListState,
+                                thumbColor = palette.primary.copy(alpha = 0.6f),
+                                trackColor = palette.divider.copy(alpha = 0.45f)
+                            ),
+                        contentPadding = PaddingValues(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        items(testerSniSummaries, key = { "sni_rank_${it.sni}" }) { item ->
+                            val isEnabled = item.sni.lowercase() !in disabledSniSet
+                            val scoreColor = when {
+                                item.avgScorePercent >= 70 -> palette.success
+                                item.avgScorePercent >= 35 -> palette.warning
+                                else -> palette.danger
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isEnabled) palette.editorBg else palette.surfaceAlt.copy(alpha = 0.45f))
+                                    .border(1.dp, scoreColor.copy(alpha = if (isEnabled) 0.6f else 0.3f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
-                                        text = res.title,
+                                        text = item.sni,
                                         fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.Bold,
-                                        color = palette.textPrimary,
+                                        textDecoration = if (!isEnabled) TextDecoration.LineThrough else TextDecoration.None,
+                                        color = if (isEnabled) palette.textPrimary else palette.textMuted,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${res.successCount}/${res.totalCount} (${res.scorePercent}%) · ${res.avgLatencyMs} мс",
-                                        fontSize = 11.sp,
+                                        text = "Средний: ${item.avgScorePercent}% · Лучший: ${item.bestScorePercent}% · ${item.avgLatencyMs} мс (${item.runsCount} тест.)",
+                                        fontSize = 10.sp,
                                         fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
                                         color = scoreColor
                                     )
                                 }
-                                Button(
-                                    onClick = {
-                                        if (testerRunning) stopStrategyTester()
-                                        recentPresets = ByeDpiPrefs.recordRecentPreset(context, res.title, res.resolvedArgs)
-                                        showStrategyTesterModal = false
-                                        applyByeDpiSettings(
-                                            enabled = true,
-                                            args = res.resolvedArgs,
-                                            sni = res.sni,
-                                            message = "Применена «${res.title}» (${res.scorePercent}%)"
+                                Text(
+                                    text = if (isEnabled) "Вкл" else "Выкл",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isEnabled) palette.success else palette.danger,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isEnabled) palette.successSoftBg else palette.dangerSoftBg)
+                                        .border(
+                                            width = 1.dp,
+                                            color = (if (isEnabled) palette.success else palette.danger).copy(alpha = 0.55f),
+                                            shape = RoundedCornerShape(6.dp)
                                         )
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.primary,
-                                        contentColor = Color.White
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(28.dp)
-                                ) {
-                                    Text("Применить", fontSize = 11.sp, color = Color.White)
-                                }
+                                        .clickable {
+                                            disabledSniSet = ByeDpiPrefs.toggleSniEnabled(context, item.sni)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
                             }
-                            Text(
-                                text = res.resolvedArgs,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = palette.textMuted,
-                                maxLines = if (isExpanded) 3 else 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (isExpanded && res.siteResults.isNotEmpty()) {
-                                HorizontalDivider(color = palette.divider)
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    res.siteResults.forEach { site ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state = resultsListState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalLazyScrollbar(
+                                state = resultsListState,
+                                thumbColor = palette.primary.copy(alpha = 0.6f),
+                                trackColor = palette.divider.copy(alpha = 0.45f)
+                            ),
+                        contentPadding = PaddingValues(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (testerGroupedResults.isEmpty() && !testerRunning) {
+                            item(key = "tester_empty_hint") {
+                                Text(
+                                    text = "Нажмите «▶ Запустить» выше, чтобы проверить стратегии по $testSitesCount реальным доменам в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} параллельных потоках. По каждой стратегии покажется лучший результат и лучший SNI.",
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = palette.textMuted,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            }
+                        }
+                        items(testerGroupedResults, key = { it.strategyKey }) { group ->
+                            val best = group.bestResult
+                            val isExpanded = testerExpandedKey == group.strategyKey || (testerScope == ByeDpiTestScope.CURRENT && testerGroupedResults.size == 1)
+                            val inspectedSni = testerSelectedSniByStrategy[group.strategyKey]
+                            val inspectedRun = group.sniResults.firstOrNull { it.sni.equals(inspectedSni, ignoreCase = true) } ?: best
+                            val scoreColor = when {
+                                best.scorePercent >= 70 -> palette.success
+                                best.scorePercent >= 35 -> palette.warning
+                                else -> palette.danger
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(palette.editorBg)
+                                    .border(1.dp, scoreColor.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        testerExpandedKey = if (testerExpandedKey == group.strategyKey) null else group.strategyKey
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                        Text(
+                                            text = group.title,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${best.successCount}/${best.totalCount} (${best.scorePercent}%) · ${best.avgLatencyMs} мс",
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = scoreColor
+                                        )
+                                        if (group.usesSni && best.sni.isNotBlank()) {
+                                            val multiNote = if (group.sniResults.size > 1) " (лучший из ${group.sniResults.size})" else ""
                                             Text(
-                                                text = (if (site.ok) "✓ " else "✗ ") + site.domain,
+                                                text = "SNI: ${best.sni}$multiNote",
                                                 fontSize = 10.sp,
                                                 fontFamily = FontFamily.Monospace,
-                                                color = if (site.ok) palette.success else palette.danger,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.primary
                                             )
+                                        } else {
                                             Text(
-                                                text = "${site.statusLabel} · ${site.latencyMs} мс",
+                                                text = "Без Fake SNI (-n не используется)",
                                                 fontSize = 10.sp,
-                                                fontFamily = FontFamily.Monospace,
                                                 color = palette.textMuted
                                             )
+                                        }
+                                    }
+                                    Button(
+                                        onClick = {
+                                            if (testerRunning) stopStrategyTester()
+                                            val applySni = if (group.usesSni && best.sni.isNotBlank()) best.sni else byeDpiSni
+                                            recentPresets = ByeDpiPrefs.recordRecentPreset(context, group.title, best.resolvedArgs)
+                                            showStrategyTesterModal = false
+                                            val sniTag = if (group.usesSni && best.sni.isNotBlank()) ", SNI: ${best.sni}" else ""
+                                            applyByeDpiSettings(
+                                                enabled = true,
+                                                args = best.resolvedArgs,
+                                                sni = applySni,
+                                                message = "Применена «${group.title}» (${best.scorePercent}%$sniTag)"
+                                            )
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.primary,
+                                            contentColor = Color.White
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) {
+                                        Text("Применить", fontSize = 11.sp, color = Color.White)
+                                    }
+                                }
+                                Text(
+                                    text = inspectedRun.resolvedArgs,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textMuted,
+                                    maxLines = if (isExpanded) 3 else 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (isExpanded) {
+                                    // Если стратегия проверена с несколькими SNI — показываем разбивку по каждому SNI с быстрым применением и отключением плохих SNI
+                                    if (group.sniResults.size > 1) {
+                                        HorizontalDivider(color = palette.divider)
+                                        Text(
+                                            text = "Результаты по SNI (${group.sniResults.size}) — нажмите на SNI для деталей сайтов:",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textSecondary
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            group.sniResults.forEach { sniRun ->
+                                                val sniScoreColor = when {
+                                                    sniRun.scorePercent >= 70 -> palette.success
+                                                    sniRun.scorePercent >= 35 -> palette.warning
+                                                    else -> palette.danger
+                                                }
+                                                val isPicked = sniRun.sni.equals(inspectedRun.sni, ignoreCase = true)
+                                                val sniEnabled = sniRun.sni.lowercase() !in disabledSniSet
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(if (isPicked) palette.primarySoftBg else palette.surface)
+                                                        .border(
+                                                            width = if (isPicked) 1.dp else 0.75.dp,
+                                                            color = if (isPicked) palette.primary else palette.divider,
+                                                            shape = RoundedCornerShape(6.dp)
+                                                        )
+                                                        .clickable {
+                                                            testerSelectedSniByStrategy = testerSelectedSniByStrategy + (group.strategyKey to sniRun.sni)
+                                                        }
+                                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    Text(
+                                                        text = sniRun.sni,
+                                                        fontSize = 10.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = if (isPicked) FontWeight.Bold else FontWeight.Medium,
+                                                        textDecoration = if (!sniEnabled) TextDecoration.LineThrough else TextDecoration.None,
+                                                        color = if (sniEnabled) palette.textPrimary else palette.textMuted,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Text(
+                                                        text = "${sniRun.scorePercent}% (${sniRun.successCount}/${sniRun.totalCount}) · ${sniRun.avgLatencyMs}мс",
+                                                        fontSize = 10.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = sniScoreColor
+                                                    )
+                                                    Text(
+                                                        text = if (sniEnabled) "Вкл" else "Выкл",
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = if (sniEnabled) palette.success else palette.danger,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .border(0.75.dp, (if (sniEnabled) palette.success else palette.danger).copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                                            .clickable {
+                                                                disabledSniSet = ByeDpiPrefs.toggleSniEnabled(context, sniRun.sni)
+                                                            }
+                                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                                    )
+                                                    Text(
+                                                        text = "✓",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color.White,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(palette.primary)
+                                                            .clickable {
+                                                                if (testerRunning) stopStrategyTester()
+                                                                recentPresets = ByeDpiPrefs.recordRecentPreset(context, group.title, sniRun.resolvedArgs)
+                                                                showStrategyTesterModal = false
+                                                                applyByeDpiSettings(
+                                                                    enabled = true,
+                                                                    args = sniRun.resolvedArgs,
+                                                                    sni = sniRun.sni,
+                                                                    message = "Применена «${group.title}» (${sniRun.scorePercent}%, SNI: ${sniRun.sni})"
+                                                                )
+                                                            }
+                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (inspectedRun.siteResults.isNotEmpty()) {
+                                        HorizontalDivider(color = palette.divider)
+                                        if (group.usesSni && inspectedRun.sni.isNotBlank()) {
+                                            Text(
+                                                text = "Сайты для SNI: ${inspectedRun.sni} (${inspectedRun.successCount}/${inspectedRun.totalCount})",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.textSecondary
+                                            )
+                                        }
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            inspectedRun.siteResults.forEach { site ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = (if (site.ok) "✓ " else "✗ ") + site.domain,
+                                                        fontSize = 10.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = if (site.ok) palette.success else palette.danger,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Text(
+                                                        text = "${site.statusLabel} · ${site.latencyMs} мс",
+                                                        fontSize = 10.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = palette.textMuted
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }

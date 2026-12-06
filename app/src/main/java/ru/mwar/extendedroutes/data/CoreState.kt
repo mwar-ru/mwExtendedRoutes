@@ -66,6 +66,7 @@ data class CoreUiState(
     val globalSelectedAppsOnly: Boolean = false,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val useDynamicColors: Boolean = true,
+    val accentColorHex: String = "",
     val autoCheckUpdates: Boolean = true,
     val maxLogs: Int = 300,
     val errorBanner: CoreErrorBannerEvent? = null,
@@ -85,6 +86,7 @@ object CoreState {
     private const val KEY_LAN_BYPASS_ENABLED = "lan_bypass_enabled"
     private const val KEY_THEME_MODE = "app_theme_mode"
     private const val KEY_USE_DYNAMIC_COLORS = "use_dynamic_colors"
+    private const val KEY_ACCENT_COLOR_HEX = "accent_color_hex"
     private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
@@ -113,6 +115,7 @@ object CoreState {
         val savedLanBypass = prefs.getBoolean(KEY_LAN_BYPASS_ENABLED, true)
         val savedThemeMode = AppThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.key))
         val savedDynamicColors = prefs.getBoolean(KEY_USE_DYNAMIC_COLORS, true)
+        val savedAccentHex = normalizeAccentHex(prefs.getString(KEY_ACCENT_COLOR_HEX, "").orEmpty())
         val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
         _state.update {
             it.copy(
@@ -127,6 +130,7 @@ object CoreState {
                 lanBypassEnabled = savedLanBypass,
                 themeMode = savedThemeMode,
                 useDynamicColors = savedDynamicColors,
+                accentColorHex = savedAccentHex,
                 autoCheckUpdates = savedAutoCheckUpdates
             )
         }
@@ -235,6 +239,28 @@ object CoreState {
             .putBoolean(KEY_USE_DYNAMIC_COLORS, enabled)
             .apply()
         _state.update { it.copy(useDynamicColors = enabled) }
+    }
+
+    fun normalizeAccentHex(raw: String): String {
+        val cleaned = raw.trim().removePrefix("#").uppercase(Locale.US)
+        if (cleaned.isEmpty()) return ""
+        val expanded = when {
+            cleaned.length == 3 && cleaned.all { it in "0123456789ABCDEF" } ->
+                buildString { cleaned.forEach { append(it); append(it) } }
+            cleaned.length == 6 && cleaned.all { it in "0123456789ABCDEF" } -> cleaned
+            cleaned.length == 8 && cleaned.all { it in "0123456789ABCDEF" } -> cleaned.substring(2)
+            else -> return ""
+        }
+        return "#$expanded"
+    }
+
+    fun setAccentColorHex(context: Context, rawHex: String) {
+        val normalized = normalizeAccentHex(rawHex)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ACCENT_COLOR_HEX, normalized)
+            .apply()
+        _state.update { it.copy(accentColorHex = normalized) }
     }
 
     fun setAutoCheckUpdates(context: Context, enabled: Boolean) {

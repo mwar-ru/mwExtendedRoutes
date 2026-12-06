@@ -26,7 +26,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -104,12 +106,14 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -606,7 +610,67 @@ internal data class MwPalette(
     val navUnselectedText: Color
 )
 
-private fun buildMwPalette(isDark: Boolean, dynamicScheme: ColorScheme? = null): MwPalette {
+internal data class AccentColorPreset(
+    val label: String,
+    val hex: String,
+    val color: Color
+)
+
+internal val ACCENT_COLOR_PRESETS: List<AccentColorPreset> = listOf(
+    AccentColorPreset("Синий", "#2563EB", Color(0xFF2563EB)),
+    AccentColorPreset("Голубой", "#0284C7", Color(0xFF0284C7)),
+    AccentColorPreset("Бирюзовый", "#0D9488", Color(0xFF0D9488)),
+    AccentColorPreset("Изумрудный", "#10B981", Color(0xFF10B981)),
+    AccentColorPreset("Фиолетовый", "#7C3AED", Color(0xFF7C3AED)),
+    AccentColorPreset("Розовый", "#DB2777", Color(0xFFDB2777)),
+    AccentColorPreset("Коралловый", "#EA580C", Color(0xFFEA580C)),
+    AccentColorPreset("Янтарный", "#D97706", Color(0xFFD97706)),
+    AccentColorPreset("Красный", "#DC2626", Color(0xFFDC2626))
+)
+
+internal fun parseAccentHexOrNull(raw: String): Color? {
+    val norm = CoreState.normalizeAccentHex(raw)
+    if (norm.isBlank()) return null
+    return runCatching { Color(android.graphics.Color.parseColor(norm)) }.getOrNull()
+}
+
+internal fun formatColorToHex(color: Color): String {
+    return String.format(Locale.US, "#%06X", 0xFFFFFF and color.toArgb())
+}
+
+private fun computeReadableOnColor(color: Color): Color {
+    val lum = 0.2126f * color.red + 0.7152f * color.green + 0.0722f * color.blue
+    return if (lum > 0.56f) Color(0xFF0F172A) else Color.White
+}
+
+private fun blendColors(from: Color, to: Color, fraction: Float): Color {
+    val f = fraction.coerceIn(0f, 1f)
+    return Color(
+        red = from.red + (to.red - from.red) * f,
+        green = from.green + (to.green - from.green) * f,
+        blue = from.blue + (to.blue - from.blue) * f,
+        alpha = 1f
+    )
+}
+
+private fun deriveAccentSoftText(accent: Color, isDark: Boolean): Color {
+    val hsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(accent.toArgb(), hsv)
+    if (isDark) {
+        hsv[1] = hsv[1].coerceAtMost(0.55f)
+        hsv[2] = hsv[2].coerceAtLeast(0.92f)
+    } else {
+        hsv[1] = hsv[1].coerceIn(0.45f, 0.95f)
+        hsv[2] = hsv[2].coerceAtMost(0.56f)
+    }
+    return Color(android.graphics.Color.HSVToColor(hsv))
+}
+
+private fun buildMwPalette(
+    isDark: Boolean,
+    dynamicScheme: ColorScheme? = null,
+    customAccentHex: String = ""
+): MwPalette {
     val base = if (isDark) {
         MwPalette(
             isDark = true,
@@ -662,23 +726,42 @@ private fun buildMwPalette(isDark: Boolean, dynamicScheme: ColorScheme? = null):
             navUnselectedText = Color(0xFF475569)
         )
     }
-    if (dynamicScheme == null) return base
-    return base.copy(
-        bg = dynamicScheme.background,
-        surface = dynamicScheme.surfaceContainerLow,
-        surfaceAlt = dynamicScheme.surfaceVariant,
-        editorBg = dynamicScheme.surfaceContainerLowest,
-        border = dynamicScheme.outlineVariant,
-        divider = dynamicScheme.outlineVariant.copy(alpha = 0.7f),
-        textPrimary = dynamicScheme.onBackground,
-        textSecondary = dynamicScheme.onSurfaceVariant,
-        primary = dynamicScheme.primary,
-        primaryContent = dynamicScheme.onPrimary,
-        primarySoftBg = dynamicScheme.primaryContainer,
-        primarySoftText = dynamicScheme.onPrimaryContainer,
-        navBg = dynamicScheme.surfaceContainer,
-        navSelectedBg = dynamicScheme.primary,
-        navSelectedText = dynamicScheme.onPrimary
+    val themed = if (dynamicScheme == null) {
+        base
+    } else {
+        base.copy(
+            bg = dynamicScheme.background,
+            surface = dynamicScheme.surfaceContainerLow,
+            surfaceAlt = dynamicScheme.surfaceVariant,
+            editorBg = dynamicScheme.surfaceContainerLowest,
+            border = dynamicScheme.outlineVariant,
+            divider = dynamicScheme.outlineVariant.copy(alpha = 0.7f),
+            textPrimary = dynamicScheme.onBackground,
+            textSecondary = dynamicScheme.onSurfaceVariant,
+            primary = dynamicScheme.primary,
+            primaryContent = dynamicScheme.onPrimary,
+            primarySoftBg = dynamicScheme.primaryContainer,
+            primarySoftText = dynamicScheme.onPrimaryContainer,
+            navBg = dynamicScheme.surfaceContainer,
+            navSelectedBg = dynamicScheme.primary,
+            navSelectedText = dynamicScheme.onPrimary
+        )
+    }
+    val customAccent = parseAccentHexOrNull(customAccentHex) ?: return themed
+    val onAccent = computeReadableOnColor(customAccent)
+    val softBg = if (isDark) {
+        blendColors(themed.surface, customAccent, 0.24f)
+    } else {
+        blendColors(Color.White, customAccent, 0.14f)
+    }
+    val softText = deriveAccentSoftText(customAccent, isDark)
+    return themed.copy(
+        primary = customAccent,
+        primaryContent = onAccent,
+        primarySoftBg = softBg,
+        primarySoftText = softText,
+        navSelectedBg = customAccent,
+        navSelectedText = onAccent
     )
 }
 
@@ -749,12 +832,28 @@ class MainActivity : ComponentActivity() {
             } else {
                 null
             }
-            val palette = remember(isDark, dynamicScheme) { buildMwPalette(isDark, dynamicScheme) }
-            val colorScheme = remember(isDark, dynamicScheme, palette) {
-                dynamicScheme ?: if (isDark) {
+            val palette = remember(isDark, dynamicScheme, coreState.accentColorHex) {
+                buildMwPalette(isDark, dynamicScheme, coreState.accentColorHex)
+            }
+            val colorScheme = remember(isDark, dynamicScheme, palette, coreState.accentColorHex) {
+                if (dynamicScheme != null) {
+                    if (coreState.accentColorHex.isNotBlank()) {
+                        dynamicScheme.copy(
+                            primary = palette.primary,
+                            onPrimary = palette.primaryContent,
+                            primaryContainer = palette.primarySoftBg,
+                            onPrimaryContainer = palette.primarySoftText,
+                            secondary = palette.primarySoftText
+                        )
+                    } else {
+                        dynamicScheme
+                    }
+                } else if (isDark) {
                     darkColorScheme(
                         primary = palette.primary,
-                        onPrimary = Color.White,
+                        onPrimary = palette.primaryContent,
+                        primaryContainer = palette.primarySoftBg,
+                        onPrimaryContainer = palette.primarySoftText,
                         secondary = palette.primarySoftText,
                         onSecondary = Color(0xFF0F172A),
                         background = palette.bg,
@@ -768,9 +867,11 @@ class MainActivity : ComponentActivity() {
                 } else {
                     lightColorScheme(
                         primary = palette.primary,
-                        onPrimary = Color.White,
+                        onPrimary = palette.primaryContent,
+                        primaryContainer = palette.primarySoftBg,
+                        onPrimaryContainer = palette.primarySoftText,
                         secondary = palette.primarySoftText,
-                        onSecondary = Color.White,
+                        onSecondary = palette.primaryContent,
                         background = palette.bg,
                         onBackground = palette.textPrimary,
                         surface = palette.surface,
@@ -5693,6 +5794,7 @@ internal fun DashboardThemeAndUpdateSection(
     onToggleReleaseNotesExpanded: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit,
     onSetUseDynamicColors: (Boolean) -> Unit,
+    onSetAccentColorHex: (String) -> Unit = {},
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onShowFullReleaseNotes: () -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -5700,6 +5802,8 @@ internal fun DashboardThemeAndUpdateSection(
     onRunUpdateCheck: () -> Unit,
     onDownloadOrInstall: () -> Unit
 ) {
+    var showAccentPickerDialog by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -5764,6 +5868,170 @@ internal fun DashboardThemeAndUpdateSection(
                 )
             }
         }
+
+        HorizontalDivider(color = palette.divider)
+
+        val currentAccentNorm = CoreState.normalizeAccentHex(state.accentColorHex)
+        val isPresetAccent = ACCENT_COLOR_PRESETS.any { it.hex.equals(currentAccentNorm, ignoreCase = true) }
+        val hasCustomNonPresetAccent = currentAccentNorm.isNotBlank() && !isPresetAccent
+        val customAccentColor = parseAccentHexOrNull(currentAccentNorm)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Акцентный цвет",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.textPrimary
+                )
+                Box(
+                    modifier = Modifier
+                        .background(palette.primarySoftBg, RoundedCornerShape(5.dp))
+                        .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(5.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (currentAccentNorm.isBlank()) "Авто" else currentAccentNorm,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primarySoftText
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.primarySoftBg)
+                    .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
+                    .clickable { showAccentPickerDialog = true }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "Палитра / HEX",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primarySoftText
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val isAutoSelected = currentAccentNorm.isBlank()
+            Box(
+                modifier = Modifier
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (isAutoSelected) palette.primary else palette.editorBg)
+                    .border(
+                        width = if (isAutoSelected) 2.dp else 1.dp,
+                        color = if (isAutoSelected) palette.textPrimary else palette.border,
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    .clickable { onSetAccentColorHex("") }
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Авто",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isAutoSelected) palette.primaryContent else palette.textSecondary
+                )
+            }
+
+            ACCENT_COLOR_PRESETS.forEach { preset ->
+                val isSelected = currentAccentNorm.equals(preset.hex, ignoreCase = true)
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(preset.color)
+                        .border(
+                            width = if (isSelected) 2.5.dp else 1.dp,
+                            color = if (isSelected) palette.textPrimary else palette.border.copy(alpha = 0.6f),
+                            shape = CircleShape
+                        )
+                        .clickable { onSetAccentColorHex(preset.hex) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isSelected) {
+                        Text(
+                            text = "✓",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = computeReadableOnColor(preset.color)
+                        )
+                    }
+                }
+            }
+
+            if (hasCustomNonPresetAccent && customAccentColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(customAccentColor)
+                        .border(2.5.dp, palette.textPrimary, CircleShape)
+                        .clickable { showAccentPickerDialog = true },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "✓",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = computeReadableOnColor(customAccentColor)
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(palette.editorBg)
+                    .border(1.dp, palette.primary, CircleShape)
+                    .clickable { showAccentPickerDialog = true },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "+",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.primary
+                )
+            }
+        }
+    }
+
+    if (showAccentPickerDialog) {
+        AccentColorPickerDialog(
+            initialHex = state.accentColorHex,
+            fallbackColor = palette.primary,
+            palette = palette,
+            onDismiss = { showAccentPickerDialog = false },
+            onResetAuto = {
+                onSetAccentColorHex("")
+                showAccentPickerDialog = false
+            },
+            onApply = { selectedHex ->
+                onSetAccentColorHex(selectedHex)
+                showAccentPickerDialog = false
+            }
+        )
     }
 
     val directUrl = updateInfo?.releasePageUrl?.takeIf { it.isNotBlank() } ?: UpdateManager.latestReleaseFallbackUrl
@@ -5950,7 +6218,7 @@ internal fun DashboardThemeAndUpdateSection(
                     enabled = !downloadingUpdate && !checkingUpdate,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (readyApk != null) palette.success else palette.primary,
-                        contentColor = Color.White
+                        contentColor = if (readyApk != null) Color.White else palette.primaryContent
                     ),
                     onClick = onDownloadOrInstall,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
@@ -5966,7 +6234,7 @@ internal fun DashboardThemeAndUpdateSection(
                         },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
+                        color = if (readyApk != null) Color.White else palette.primaryContent,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -5986,6 +6254,353 @@ internal fun DashboardThemeAndUpdateSection(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccentColorPickerDialog(
+    initialHex: String,
+    fallbackColor: Color,
+    palette: MwPalette,
+    onDismiss: () -> Unit,
+    onResetAuto: () -> Unit,
+    onApply: (String) -> Unit
+) {
+    val startColor = remember(initialHex, fallbackColor) {
+        parseAccentHexOrNull(initialHex) ?: fallbackColor
+    }
+    val initialHsv = remember(startColor) {
+        FloatArray(3).also { android.graphics.Color.colorToHSV(startColor.toArgb(), it) }
+    }
+    var hue by remember { mutableStateOf(initialHsv[0].coerceIn(0f, 360f)) }
+    var sat by remember { mutableStateOf(initialHsv[1].coerceIn(0f, 1f)) }
+    var value by remember { mutableStateOf(initialHsv[2].coerceIn(0f, 1f)) }
+    var hexInput by remember { mutableStateOf(formatColorToHex(startColor)) }
+    var hexInvalid by remember { mutableStateOf(false) }
+
+    val previewColor = remember(hue, sat, value) {
+        Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, value)))
+    }
+    val previewHex = remember(previewColor) { formatColorToHex(previewColor) }
+    val previewOnColor = remember(previewColor) { computeReadableOnColor(previewColor) }
+    val previewSoftBg = remember(previewColor, palette.isDark, palette.surface) {
+        if (palette.isDark) {
+            blendColors(palette.surface, previewColor, 0.24f)
+        } else {
+            blendColors(Color.White, previewColor, 0.14f)
+        }
+    }
+    val previewSoftText = remember(previewColor, palette.isDark) {
+        deriveAccentSoftText(previewColor, palette.isDark)
+    }
+
+    fun applyHsv(newH: Float, newS: Float, newV: Float) {
+        val h = newH.coerceIn(0f, 360f)
+        val s = newS.coerceIn(0f, 1f)
+        val v = newV.coerceIn(0f, 1f)
+        hue = h
+        sat = s
+        value = v
+        val c = Color(android.graphics.Color.HSVToColor(floatArrayOf(h, s, v)))
+        hexInput = formatColorToHex(c)
+        hexInvalid = false
+    }
+
+    val hueRainbow = remember {
+        listOf(
+            Color(0xFFFF0000),
+            Color(0xFFFFFF00),
+            Color(0xFF00FF00),
+            Color(0xFF00FFFF),
+            Color(0xFF0000FF),
+            Color(0xFFFF00FF),
+            Color(0xFFFF0000)
+        )
+    }
+
+    CompactModalDialog(
+        title = "Выбор акцентного цвета",
+        palette = palette,
+        onDismiss = onDismiss,
+        footer = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onResetAuto,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text("Авто (сброс)", fontSize = 12.sp, color = palette.textSecondary)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Отмена", fontSize = 12.sp, color = palette.textSecondary)
+                    }
+                    Button(
+                        enabled = !hexInvalid,
+                        onClick = { onApply(previewHex) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = previewColor,
+                            contentColor = previewOnColor
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Применить",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = previewOnColor
+                        )
+                    }
+                }
+            }
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // 2D палитра: Насыщенность (X) × Яркость (Y)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(175.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            applyHsv(hue, offset.x / w, 1f - (offset.y / h))
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, _ ->
+                            change.consume()
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            applyHsv(hue, change.position.x / w, 1f - (change.position.y / h))
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val pureHue = Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, 1f, 1f)))
+                    drawRect(brush = Brush.horizontalGradient(listOf(Color.White, pureHue)))
+                    drawRect(brush = Brush.verticalGradient(listOf(Color.Transparent, Color.Black)))
+
+                    val cx = (sat * size.width).coerceIn(0f, size.width)
+                    val cy = ((1f - value) * size.height).coerceIn(0f, size.height)
+                    val r = 9.dp.toPx()
+                    drawCircle(
+                        color = Color.Black.copy(alpha = 0.65f),
+                        radius = r + 1.5.dp.toPx(),
+                        center = Offset(cx, cy),
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    drawCircle(
+                        color = previewColor,
+                        radius = r - 1.dp.toPx(),
+                        center = Offset(cx, cy)
+                    )
+                    drawCircle(
+                        color = Color.White,
+                        radius = r,
+                        center = Offset(cx, cy),
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                }
+            }
+
+            // Полоса оттенка (Hue 0°..360°)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            applyHsv((offset.x / w).coerceIn(0f, 1f) * 360f, sat, value)
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, _ ->
+                            change.consume()
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            applyHsv((change.position.x / w).coerceIn(0f, 1f) * 360f, sat, value)
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawRect(brush = Brush.horizontalGradient(hueRainbow))
+                    val thumbX = ((hue / 360f) * size.width).coerceIn(10.dp.toPx(), (size.width - 10.dp.toPx()).coerceAtLeast(10.dp.toPx()))
+                    val center = Offset(thumbX, size.height / 2f)
+                    val thumbR = (size.height / 2f) - 2.dp.toPx()
+                    drawCircle(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        radius = thumbR + 1.dp.toPx(),
+                        center = center,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    drawCircle(
+                        color = Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, 1f, 1f))),
+                        radius = (thumbR - 2.dp.toPx()).coerceAtLeast(2f),
+                        center = center
+                    )
+                    drawCircle(
+                        color = Color.White,
+                        radius = thumbR,
+                        center = center,
+                        style = Stroke(width = 2.2.dp.toPx())
+                    )
+                }
+            }
+
+            // Живой предпросмотр: кнопка, бейдж и HSV-параметры
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.editorBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.divider, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(previewColor)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "Кнопка",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = previewOnColor
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(previewSoftBg)
+                        .border(1.dp, previewColor.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "Бейдж",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = previewSoftText
+                    )
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = "H:${hue.roundToInt()}° S:${(sat * 100).roundToInt()}% V:${(value * 100).roundToInt()}%",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textMuted
+                )
+            }
+
+            // Ручной ввод HEX-кода цвета
+            OutlinedTextField(
+                value = hexInput,
+                onValueChange = { raw ->
+                    val filtered = raw
+                        .uppercase(Locale.US)
+                        .filterIndexed { idx, ch ->
+                            (ch == '#' && idx == 0) || ch in "0123456789ABCDEF"
+                        }
+                        .take(9)
+                    hexInput = filtered
+                    val parsed = parseAccentHexOrNull(filtered)
+                    if (parsed != null) {
+                        val hsv = FloatArray(3)
+                        android.graphics.Color.colorToHSV(parsed.toArgb(), hsv)
+                        hue = hsv[0].coerceIn(0f, 360f)
+                        sat = hsv[1].coerceIn(0f, 1f)
+                        value = hsv[2].coerceIn(0f, 1f)
+                        hexInvalid = false
+                    } else {
+                        hexInvalid = true
+                    }
+                },
+                label = { Text("HEX-код цвета (#RRGGBB или #RGB)", fontSize = 11.sp) },
+                placeholder = { Text("#2563EB", fontSize = 12.sp, fontFamily = FontFamily.Monospace) },
+                singleLine = true,
+                isError = hexInvalid,
+                textStyle = TextStyle(
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                ),
+                leadingIcon = {
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(previewColor)
+                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                    )
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (hexInvalid) {
+                Text(
+                    text = "Введите 3 или 6 HEX-символов, например #10B981 или #0AF",
+                    fontSize = 10.sp,
+                    color = palette.danger
+                )
+            }
+
+            // Быстрые пресеты внутри палитры
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ACCENT_COLOR_PRESETS.forEach { preset ->
+                    val selected = previewHex.equals(preset.hex, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(preset.color)
+                            .border(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) palette.textPrimary else palette.border.copy(alpha = 0.6f),
+                                shape = CircleShape
+                            )
+                            .clickable {
+                                val hsv = FloatArray(3)
+                                android.graphics.Color.colorToHSV(preset.color.toArgb(), hsv)
+                                applyHsv(hsv[0], hsv[1], hsv[2])
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (selected) {
+                            Text(
+                                text = "✓",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = computeReadableOnColor(preset.color)
+                            )
+                        }
+                    }
                 }
             }
         }

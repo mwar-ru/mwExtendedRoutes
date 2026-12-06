@@ -12,6 +12,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
@@ -45,6 +46,18 @@ data class ByeDpiSiteCheckResult(
     val latencyMs: Long
 )
 
+data class ByeDpiSpeedTestResult(
+    val ok: Boolean,
+    val youtubeMbps: Double,
+    val youtubeBytes: Long,
+    val youtubeStalled: Boolean,
+    val cdnMbps: Double,
+    val cdnBytes: Long,
+    val cdnStalled: Boolean,
+    val effectiveMbps: Double,
+    val summaryLabel: String
+)
+
 data class ByeDpiStrategyTestResult(
     val title: String,
     val args: String,
@@ -55,7 +68,8 @@ data class ByeDpiStrategyTestResult(
     val scorePercent: Int,
     val avgLatencyMs: Long,
     val siteResults: List<ByeDpiSiteCheckResult>,
-    val usesSni: Boolean = true
+    val usesSni: Boolean = true,
+    val speedTest: ByeDpiSpeedTestResult? = null
 )
 
 data class ByeDpiTestPlanItem(
@@ -80,7 +94,8 @@ data class ByeDpiSniSummaryItem(
     val runsCount: Int,
     val avgScorePercent: Int,
     val bestScorePercent: Int,
-    val avgLatencyMs: Long
+    val avgLatencyMs: Long,
+    val avgSpeedMbps: Double = 0.0
 )
 
 data class ByeDpiGithubSyncResult(
@@ -321,6 +336,32 @@ object ByeDpiPrefs {
     private const val KEY_DISABLED_SNI = "disabled_sni_json"
     private const val KEY_SNI_TEST_STATS = "sni_test_stats_json"
     private const val KEY_TEST_SITES = "test_sites_json"
+    private const val KEY_SPEED_TEST_ENABLED = "tester_speed_test_enabled"
+    private const val KEY_SPEED_TEST_TOP_N = "tester_speed_test_top_n"
+
+    fun loadSpeedTestEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SPEED_TEST_ENABLED, true)
+    }
+
+    fun saveSpeedTestEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SPEED_TEST_ENABLED, enabled)
+            .apply()
+    }
+
+    fun loadSpeedTestTopN(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_SPEED_TEST_TOP_N, 5).coerceIn(1, 20)
+    }
+
+    fun saveSpeedTestTopN(context: Context, topN: Int) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_SPEED_TEST_TOP_N, topN.coerceIn(1, 20))
+            .apply()
+    }
 
     fun load(context: Context): ByeDpiSettings {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -502,7 +543,8 @@ object ByeDpiPrefs {
                     runsCount = obj.optInt("runsCount", 1).coerceAtLeast(1),
                     avgScorePercent = obj.optInt("avgScorePercent", 0).coerceIn(0, 100),
                     bestScorePercent = obj.optInt("bestScorePercent", 0).coerceIn(0, 100),
-                    avgLatencyMs = obj.optLong("avgLatencyMs", 0L).coerceAtLeast(0L)
+                    avgLatencyMs = obj.optLong("avgLatencyMs", 0L).coerceAtLeast(0L),
+                    avgSpeedMbps = obj.optDouble("avgSpeedMbps", 0.0).let { if (it.isNaN() || it < 0.0) 0.0 else it }
                 )
             }
             out
@@ -517,7 +559,9 @@ object ByeDpiPrefs {
         for (item in summaries) {
             val key = item.sni.trim().lowercase()
             if (key.isNotEmpty()) {
-                merged[key] = item.copy(sni = key)
+                val prev = merged[key]
+                val effectiveSpeed = if (item.avgSpeedMbps > 0.0) item.avgSpeedMbps else (prev?.avgSpeedMbps ?: 0.0)
+                merged[key] = item.copy(sni = key, avgSpeedMbps = effectiveSpeed)
             }
         }
         val arr = JSONArray()
@@ -528,6 +572,7 @@ object ByeDpiPrefs {
             obj.put("avgScorePercent", item.avgScorePercent)
             obj.put("bestScorePercent", item.bestScorePercent)
             obj.put("avgLatencyMs", item.avgLatencyMs)
+            obj.put("avgSpeedMbps", item.avgSpeedMbps)
             arr.put(obj)
         }
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -825,7 +870,7 @@ object ByeDpiPrefs {
                 requestMethod = "GET"
                 connectTimeout = 7000
                 readTimeout = 7000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.4.5")
+                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.4.6")
                 setRequestProperty("Accept", "text/plain,*/*")
             }
             val code = conn.responseCode
@@ -1113,6 +1158,357 @@ object ByeDpiTester {
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+    private data class StreamMeasure(
+        val ok: Boolean,
+        val bytesRead: Long,
+        val elapsedMs: Long,
+        val mbps: Double,
+        val stalled: Boolean
+    )
+
+    private const val SPEED_MAX_YT_BYTES = 2_621_440L
+    private const val SPEED_MAX_CDN_BYTES = 2_097_152L
+    private const val SPEED_STALL_THRESHOLD_BYTES = 49_152L
+    private const val SPEED_MAX_DURATION_MS = 4_500L
+
+    /**
+     * Финальный последовательный замер скорости в 1 поток для конкретной стратегии + SNI.
+     * Проверяет реальный крупный ресурс YouTube (актуальный бандл плеера base.js ~2-3 МБ)
+     * + контрольный 2 МБ CDN-поток для измерения чистой пропускной способности и отлова
+     * ТСПУ-троттлинга («залипание после 16-32 КБ»).
+     */
+    fun testStrategySpeed(
+        context: Context,
+        rawArgs: String,
+        sni: String,
+        cancelFlag: AtomicBoolean? = null,
+        port: Int = ByeDpiSettings.TEST_PORT
+    ): ByeDpiSpeedTestResult {
+        val lock = portLocks[(port - ByeDpiSettings.TEST_PORT).coerceIn(0, portLocks.lastIndex)]
+        synchronized(lock) {
+            val cleanSni = sni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+            val resolvedArgs = ByeDpiSettings.applySniToArgs(rawArgs, cleanSni, injectIfMissing = false)
+            val bin = File(context.applicationInfo.nativeLibraryDir, "libciadpi.so")
+            if (!bin.exists()) {
+                return ByeDpiSpeedTestResult(
+                    ok = false,
+                    youtubeMbps = 0.0,
+                    youtubeBytes = 0L,
+                    youtubeStalled = false,
+                    cdnMbps = 0.0,
+                    cdnBytes = 0L,
+                    cdnStalled = false,
+                    effectiveMbps = 0.0,
+                    summaryLabel = "libciadpi.so не найден"
+                )
+            }
+
+            val parsedExtraArgs = ByeDpiManager.sanitizeArgsStatic(
+                ByeDpiManager.splitShellArgsStatic(resolvedArgs),
+                cleanSni
+            )
+            val cmd = mutableListOf(
+                bin.absolutePath,
+                "--ip", ByeDpiSettings.LISTEN_HOST,
+                "--port", port.toString()
+            )
+            cmd.addAll(parsedExtraArgs)
+
+            var proc: Process? = null
+            return try {
+                proc = ProcessBuilder(cmd)
+                    .directory(context.filesDir)
+                    .redirectErrorStream(true)
+                    .start()
+
+                var listening = false
+                for (attempt in 0 until 8) {
+                    if (cancelFlag?.get() == true) break
+                    if (!proc.isAlive) break
+                    if (ByeDpiManager.probePortStatic(ByeDpiSettings.LISTEN_HOST, port)) {
+                        listening = true
+                        break
+                    }
+                    Thread.sleep(35)
+                }
+
+                if (!listening || !proc.isAlive || cancelFlag?.get() == true) {
+                    return ByeDpiSpeedTestResult(
+                        ok = false,
+                        youtubeMbps = 0.0,
+                        youtubeBytes = 0L,
+                        youtubeStalled = false,
+                        cdnMbps = 0.0,
+                        cdnBytes = 0L,
+                        cdnStalled = false,
+                        effectiveMbps = 0.0,
+                        summaryLabel = if (cancelFlag?.get() == true) "Отменено" else "Ошибка запуска"
+                    )
+                }
+
+                val yt = measureYouTubeSpeedThroughSocks(ByeDpiSettings.LISTEN_HOST, port, cancelFlag)
+                val cdn = if (cancelFlag?.get() == true) {
+                    StreamMeasure(false, 0L, 0L, 0.0, false)
+                } else {
+                    measureCdnSpeedThroughSocks(ByeDpiSettings.LISTEN_HOST, port, cancelFlag)
+                }
+
+                val ytFmt = String.format(Locale.US, "%.1f", yt.mbps)
+                val cdnFmt = String.format(Locale.US, "%.1f", cdn.mbps)
+
+                val effectiveMbps = when {
+                    yt.ok && !yt.stalled && yt.mbps > 0.0 -> yt.mbps
+                    yt.stalled && cdn.ok && !cdn.stalled && cdn.mbps > 0.0 -> (cdn.mbps * 0.25).coerceAtMost(2.5)
+                    !yt.ok && cdn.ok && !cdn.stalled && cdn.mbps > 0.0 -> cdn.mbps * 0.65
+                    else -> 0.0
+                }
+
+                val summaryLabel = when {
+                    yt.ok && !yt.stalled && yt.mbps > 0.0 && cdn.ok && !cdn.stalled && cdn.mbps > 0.0 ->
+                        "YT $ytFmt Мбит/с · CDN $cdnFmt"
+                    yt.ok && !yt.stalled && yt.mbps > 0.0 ->
+                        "YT $ytFmt Мбит/с"
+                    yt.stalled && cdn.ok && !cdn.stalled && cdn.mbps > 0.0 ->
+                        "YT троттлинг (<32КБ) · CDN $cdnFmt Мбит/с"
+                    yt.stalled ->
+                        "YT троттлинг (<32КБ)"
+                    cdn.ok && !cdn.stalled && cdn.mbps > 0.0 ->
+                        "CDN $cdnFmt Мбит/с (YT недост.)"
+                    cdn.stalled ->
+                        "Троттлинг (<32КБ)"
+                    else ->
+                        "Нет скорости"
+                }
+
+                ByeDpiSpeedTestResult(
+                    ok = (yt.ok && !yt.stalled) || (cdn.ok && !cdn.stalled),
+                    youtubeMbps = yt.mbps,
+                    youtubeBytes = yt.bytesRead,
+                    youtubeStalled = yt.stalled,
+                    cdnMbps = cdn.mbps,
+                    cdnBytes = cdn.bytesRead,
+                    cdnStalled = cdn.stalled,
+                    effectiveMbps = effectiveMbps,
+                    summaryLabel = summaryLabel
+                )
+            } catch (t: Throwable) {
+                ByeDpiSpeedTestResult(
+                    ok = false,
+                    youtubeMbps = 0.0,
+                    youtubeBytes = 0L,
+                    youtubeStalled = false,
+                    cdnMbps = 0.0,
+                    cdnBytes = 0L,
+                    cdnStalled = false,
+                    effectiveMbps = 0.0,
+                    summaryLabel = "Сбой замера"
+                )
+            } finally {
+                if (proc != null) {
+                    runCatching {
+                        proc.destroy()
+                        if (!proc.waitFor(150, TimeUnit.MILLISECONDS)) {
+                            proc.destroyForcibly()
+                            proc.waitFor(100, TimeUnit.MILLISECONDS)
+                        }
+                    }
+                    for (attempt in 0 until 4) {
+                        if (!ByeDpiManager.probePortStatic(ByeDpiSettings.LISTEN_HOST, port)) break
+                        runCatching { Thread.sleep(25) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun extractYouTubePlayerAssetPath(html: String): String? {
+        val normalized = html.replace("\\/", "/")
+        val baseJsRegex = Regex("(/s/player/[A-Za-z0-9_-]+/[^\"'\\s<>]*base\\.js)")
+        baseJsRegex.find(normalized)?.groupValues?.getOrNull(1)?.let { return it }
+        val anyPlayerJsRegex = Regex("(/s/player/[A-Za-z0-9_-]+/[^\"'\\s<>]+\\.js)")
+        anyPlayerJsRegex.find(normalized)?.groupValues?.getOrNull(1)?.let { return it }
+        val desktopJsRegex = Regex("(/s/desktop/[A-Za-z0-9_-]+/[^\"'\\s<>]+\\.js)")
+        return desktopJsRegex.find(normalized)?.groupValues?.getOrNull(1)
+    }
+
+    private fun measureYouTubeSpeedThroughSocks(
+        socksHost: String,
+        socksPort: Int,
+        cancelFlag: AtomicBoolean?
+    ): StreamMeasure {
+        if (cancelFlag?.get() == true) return StreamMeasure(false, 0L, 0L, 0.0, false)
+        var conn: HttpURLConnection? = null
+        var assetPath: String? = null
+        var pageConnected = false
+        var pageBytes = 0L
+        try {
+            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort))
+            conn = (URL("https://www.youtube.com/").openConnection(proxy) as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = 3000
+                readTimeout = 2800
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36")
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "close")
+            }
+            val code = conn.responseCode
+            if (code in 200..399) {
+                pageConnected = true
+                val sb = StringBuilder()
+                val buf = ByteArray(8192)
+                val maxHtml = 420_000L
+                val deadline = System.nanoTime() + 3_200_000_000L
+                conn.inputStream.use { input ->
+                    while (pageBytes < maxHtml && System.nanoTime() < deadline && cancelFlag?.get() != true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        pageBytes += n
+                        sb.append(String(buf, 0, n, Charsets.UTF_8))
+                        if (pageBytes >= 65_536L && sb.indexOf("base.js") >= 0) {
+                            assetPath = extractYouTubePlayerAssetPath(sb.toString())
+                            if (assetPath != null) break
+                        }
+                    }
+                }
+                if (assetPath == null) {
+                    assetPath = extractYouTubePlayerAssetPath(sb.toString())
+                }
+            }
+        } catch (_: Throwable) {
+            if (pageConnected && pageBytes in 1L..SPEED_STALL_THRESHOLD_BYTES) {
+                return StreamMeasure(false, pageBytes, 2800L, 0.0, true)
+            }
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+
+        if (cancelFlag?.get() == true) return StreamMeasure(false, 0L, 0L, 0.0, false)
+
+        val targetUrl = if (!assetPath.isNullOrBlank()) {
+            "https://www.youtube.com$assetPath"
+        } else {
+            "https://i.ytimg.com/vi/aqz-KE-bpKQ/maxresdefault.jpg"
+        }
+        return downloadStreamMeasure(
+            urlStr = targetUrl,
+            socksHost = socksHost,
+            socksPort = socksPort,
+            maxBytes = SPEED_MAX_YT_BYTES,
+            connectTimeoutMs = 3000,
+            readTimeoutMs = 2800,
+            maxDurationMs = SPEED_MAX_DURATION_MS,
+            cancelFlag = cancelFlag
+        )
+    }
+
+    private fun measureCdnSpeedThroughSocks(
+        socksHost: String,
+        socksPort: Int,
+        cancelFlag: AtomicBoolean?
+    ): StreamMeasure {
+        val primary = downloadStreamMeasure(
+            urlStr = "https://speed.cloudflare.com/__down?bytes=2097152",
+            socksHost = socksHost,
+            socksPort = socksPort,
+            maxBytes = SPEED_MAX_CDN_BYTES,
+            connectTimeoutMs = 3000,
+            readTimeoutMs = 2800,
+            maxDurationMs = SPEED_MAX_DURATION_MS,
+            cancelFlag = cancelFlag
+        )
+        if (primary.ok || primary.stalled || cancelFlag?.get() == true) {
+            return primary
+        }
+        return downloadStreamMeasure(
+            urlStr = "https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js",
+            socksHost = socksHost,
+            socksPort = socksPort,
+            maxBytes = SPEED_MAX_CDN_BYTES,
+            connectTimeoutMs = 3000,
+            readTimeoutMs = 2800,
+            maxDurationMs = SPEED_MAX_DURATION_MS,
+            cancelFlag = cancelFlag
+        )
+    }
+
+    private fun downloadStreamMeasure(
+        urlStr: String,
+        socksHost: String,
+        socksPort: Int,
+        maxBytes: Long,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        maxDurationMs: Long,
+        cancelFlag: AtomicBoolean?
+    ): StreamMeasure {
+        var currentUrl = urlStr
+        var redirects = 0
+        while (redirects <= 2) {
+            if (cancelFlag?.get() == true) return StreamMeasure(false, 0L, 0L, 0.0, false)
+            var conn: HttpURLConnection? = null
+            var bytesRead = 0L
+            var connectedOk = false
+            var reachedEof = false
+            val startTransferNs: Long
+            try {
+                val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort))
+                conn = (URL(currentUrl).openConnection(proxy) as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    connectTimeout = connectTimeoutMs
+                    readTimeout = readTimeoutMs
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    setRequestProperty("Connection", "close")
+                }
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                    runCatching { conn.disconnect() }
+                    if (loc.isEmpty()) return StreamMeasure(false, 0L, 0L, 0.0, false)
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) {
+                    return StreamMeasure(false, 0L, 0L, 0.0, false)
+                }
+                connectedOk = true
+                startTransferNs = System.nanoTime()
+                val deadlineNs = startTransferNs + maxDurationMs * 1_000_000L
+                val buf = ByteArray(8192)
+                conn.inputStream.use { input ->
+                    while (bytesRead < maxBytes && System.nanoTime() < deadlineNs && cancelFlag?.get() != true) {
+                        val n = input.read(buf)
+                        if (n <= 0) {
+                            reachedEof = true
+                            break
+                        }
+                        bytesRead += n
+                    }
+                }
+                val elapsedMs = ((System.nanoTime() - startTransferNs) / 1_000_000L).coerceAtLeast(1L)
+                val mbps = if (bytesRead > 0L) (bytesRead * 8.0) / (elapsedMs * 1000.0) else 0.0
+                val stalled = !reachedEof && bytesRead <= SPEED_STALL_THRESHOLD_BYTES
+                val ok = bytesRead >= 16_384L && !stalled
+                return StreamMeasure(
+                    ok = ok,
+                    bytesRead = bytesRead,
+                    elapsedMs = elapsedMs,
+                    mbps = if (ok) mbps else 0.0,
+                    stalled = stalled
+                )
+            } catch (_: Throwable) {
+                val stalled = connectedOk && bytesRead in 0L..SPEED_STALL_THRESHOLD_BYTES
+                return StreamMeasure(false, bytesRead, readTimeoutMs.toLong(), 0.0, stalled)
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+        return StreamMeasure(false, 0L, 0L, 0.0, false)
     }
 }
 

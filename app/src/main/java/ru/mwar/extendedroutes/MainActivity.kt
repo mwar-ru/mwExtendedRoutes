@@ -168,6 +168,7 @@ import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.ConfigVersion
 import ru.mwar.extendedroutes.data.CoreErrorBannerEvent
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.EditableRuleEntry
 import ru.mwar.extendedroutes.data.ParsedProxyLink
 import ru.mwar.extendedroutes.data.ProxyGroupRuleBackupPrefs
@@ -181,6 +182,7 @@ import ru.mwar.extendedroutes.service.ByeDpiPreset
 import ru.mwar.extendedroutes.service.ByeDpiSettings
 import ru.mwar.extendedroutes.service.ByeDpiSiteCheckResult
 import ru.mwar.extendedroutes.service.ByeDpiSniSummaryItem
+import ru.mwar.extendedroutes.service.ByeDpiSpeedTestResult
 import ru.mwar.extendedroutes.service.ByeDpiStrategyGroupResult
 import ru.mwar.extendedroutes.service.ByeDpiStrategyTestResult
 import ru.mwar.extendedroutes.service.ByeDpiTestPlanItem
@@ -196,6 +198,7 @@ import ru.mwar.extendedroutes.ui.findAllMatches
 import ru.mwar.extendedroutes.update.ReleaseUpdateInfo
 import ru.mwar.extendedroutes.update.UpdateManager
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -2810,11 +2813,15 @@ private fun DashboardTab(
 
     var syncingGithub by remember { mutableStateOf(false) }
 
-    // Состояние тестера стратегий ByeDPI (4 параллельных воркера :10819..:10822 + перебор SNI)
+    // Состояние тестера стратегий ByeDPI (4 параллельных воркера :10819..:10822 + перебор SNI + финальный тест скорости Топ-N)
     var showStrategyTesterModal by remember { mutableStateOf(false) }
     var testerRunning by remember { mutableStateOf(false) }
+    var testerSpeedPhase by remember { mutableStateOf(false) }
+    var testerSpeedTestingKey by remember { mutableStateOf<String?>(null) }
     var testerScope by remember { mutableStateOf(ByeDpiTestScope.ALL) }
     var testerSniMode by remember { mutableStateOf(ByeDpiTestSniMode.ENABLED) }
+    var testerSpeedTestEnabled by remember { mutableStateOf(ByeDpiPrefs.loadSpeedTestEnabled(context)) }
+    var testerSpeedTestTopN by remember { mutableIntStateOf(ByeDpiPrefs.loadSpeedTestTopN(context)) }
     var testerResultTab by remember { mutableIntStateOf(0) }
     var testerProgressDone by remember { mutableIntStateOf(0) }
     var testerProgressTotal by remember { mutableIntStateOf(0) }
@@ -2935,11 +2942,19 @@ private fun DashboardTab(
         }
     }
 
+    fun speedRankScore(st: ByeDpiSpeedTestResult?): Int = when {
+        st == null -> 0
+        st.ok && !st.youtubeStalled && st.effectiveMbps > 0.0 -> (st.effectiveMbps * 10.0).roundToInt().coerceAtLeast(1)
+        st.youtubeStalled || st.cdnStalled -> -100
+        else -> -50
+    }
+
     fun buildAggregatedResults(
         entries: List<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>
     ): Pair<List<ByeDpiStrategyGroupResult>, List<ByeDpiSniSummaryItem>> {
         val runComparator = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
             .thenByDescending { it.successCount }
+            .thenByDescending { speedRankScore(it.speedTest) }
             .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
 
         val grouped = entries
@@ -2960,6 +2975,7 @@ private fun DashboardTab(
             .sortedWith(
                 compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.scorePercent }
                     .thenByDescending { it.bestResult.successCount }
+                    .thenByDescending { speedRankScore(it.bestResult.speedTest) }
                     .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
             )
 
@@ -2970,17 +2986,20 @@ private fun DashboardTab(
                 val displaySni = list.first().second.sni
                 val scores = list.map { it.second.scorePercent }
                 val latencies = list.map { it.second.avgLatencyMs }.filter { it > 0L }
+                val speeds = list.mapNotNull { it.second.speedTest?.effectiveMbps?.takeIf { sp -> sp > 0.0 } }
                 ByeDpiSniSummaryItem(
                     sni = displaySni,
                     runsCount = list.size,
                     avgScorePercent = if (scores.isNotEmpty()) scores.sum() / scores.size else 0,
                     bestScorePercent = scores.maxOrNull() ?: 0,
-                    avgLatencyMs = if (latencies.isNotEmpty()) latencies.sum() / latencies.size else 0L
+                    avgLatencyMs = if (latencies.isNotEmpty()) latencies.sum() / latencies.size else 0L,
+                    avgSpeedMbps = if (speeds.isNotEmpty()) speeds.sum() / speeds.size else 0.0
                 )
             }
             .sortedWith(
                 compareByDescending<ByeDpiSniSummaryItem> { it.avgScorePercent }
                     .thenByDescending { it.bestScorePercent }
+                    .thenByDescending { (it.avgSpeedMbps * 10.0).roundToInt() }
                     .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
             )
 
@@ -2991,9 +3010,59 @@ private fun DashboardTab(
         testerCancelFlag.set(true)
         testerJob?.cancel()
         testerJob = null
+        testerSpeedPhase = false
+        testerSpeedTestingKey = null
         if (testerRunning) {
             testerRunning = false
             testerCurrentLabel = "Остановлено пользователем ($testerProgressDone/$testerProgressTotal)"
+        }
+    }
+
+    fun runSingleStrategySpeedTest(group: ByeDpiStrategyGroupResult, targetRun: ByeDpiStrategyTestResult) {
+        if (testerRunning || testerSpeedTestingKey != null) return
+        val key = group.strategyKey
+        val runSni = targetRun.sni.ifBlank { byeDpiSni }
+        val sniNote = if (group.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
+        testerCancelFlag.set(false)
+        testerSpeedTestingKey = key
+        testerCurrentLabel = "Замер скорости (YT + CDN): ${group.title}$sniNote..."
+
+        testerJob = scope.launch {
+            val speedRes = withContext(Dispatchers.IO) {
+                ByeDpiTester.testStrategySpeed(
+                    context = context,
+                    rawArgs = targetRun.resolvedArgs,
+                    sni = runSni,
+                    cancelFlag = testerCancelFlag
+                )
+            }
+            if (!testerCancelFlag.get()) {
+                val runComp = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
+                    .thenByDescending { it.successCount }
+                    .thenByDescending { speedRankScore(it.speedTest) }
+                    .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
+
+                val updatedGroups = testerGroupedResults.map { g ->
+                    if (g.strategyKey != key) {
+                        g
+                    } else {
+                        val updatedRuns = g.sniResults.map { r ->
+                            if (r.sni.equals(targetRun.sni, ignoreCase = true) && r.resolvedArgs == targetRun.resolvedArgs) {
+                                r.copy(speedTest = speedRes)
+                            } else r
+                        }.sortedWith(runComp)
+                        g.copy(bestResult = updatedRuns.first(), sniResults = updatedRuns)
+                    }
+                }.sortedWith(
+                    compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.scorePercent }
+                        .thenByDescending { it.bestResult.successCount }
+                        .thenByDescending { speedRankScore(it.bestResult.speedTest) }
+                        .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
+                )
+                testerGroupedResults = updatedGroups
+                testerCurrentLabel = "Скорость «${group.title}»$sniNote → ${speedRes.summaryLabel}"
+            }
+            testerSpeedTestingKey = null
         }
     }
 
@@ -3005,8 +3074,13 @@ private fun DashboardTab(
             return
         }
 
+        val speedEnabledAtStart = testerSpeedTestEnabled
+        val speedTopNAtStart = testerSpeedTestTopN.coerceIn(1, 20)
+
         testerCancelFlag.set(false)
         testerRunning = true
+        testerSpeedPhase = false
+        testerSpeedTestingKey = null
         testerProgressDone = 0
         testerProgressTotal = plan.size
         testerGroupedResults = emptyList()
@@ -3014,7 +3088,8 @@ private fun DashboardTab(
         testerResultTab = 0
         testerSelectedSniByStrategy = emptyMap()
         testerExpandedKey = if (testerScope == ByeDpiTestScope.CURRENT) plan.firstOrNull()?.strategyKey else null
-        testerCurrentLabel = "Запуск проверки: ${plan.size} тестов в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока..."
+        val stagePrefix = if (speedEnabledAtStart) "Этап 1/2 · " else ""
+        testerCurrentLabel = "${stagePrefix}Запуск проверки: ${plan.size} тестов в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока..."
         showStrategyTesterModal = true
 
         testerJob = scope.launch {
@@ -3046,30 +3121,96 @@ private fun DashboardTab(
                             if (snapshot.second.isNotEmpty()) {
                                 sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, snapshot.second)
                             }
-                            testerCurrentLabel = "[$done/$total] ${item.title}$sniLabel → ${res.scorePercent}% (${res.avgLatencyMs} мс)"
+                            testerCurrentLabel = "${stagePrefix}[$done/$total] ${item.title}$sniLabel → ${res.scorePercent}% (${res.avgLatencyMs} мс)"
                         }
                     }
                 }
             }
 
             if (!testerCancelFlag.get()) {
-                val finalSnapshot = synchronized(resultLock) {
+                val stage1Snapshot = synchronized(resultLock) {
                     buildAggregatedResults(collected.toList())
                 }
-                testerGroupedResults = finalSnapshot.first
-                testerSniSummaries = finalSnapshot.second
-                if (finalSnapshot.second.isNotEmpty()) {
-                    sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, finalSnapshot.second)
+                testerGroupedResults = stage1Snapshot.first
+                testerSniSummaries = stage1Snapshot.second
+                if (stage1Snapshot.second.isNotEmpty()) {
+                    sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, stage1Snapshot.second)
                 }
-                testerProgressDone = collected.size
-                testerRunning = false
-                val bestGroup = finalSnapshot.first.firstOrNull()
-                testerCurrentLabel = if (bestGroup != null) {
-                    val best = bestGroup.bestResult
-                    val bestSniNote = if (bestGroup.usesSni && best.sni.isNotBlank()) " · SNI: ${best.sni}" else ""
-                    "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$bestSniNote)"
-                } else {
-                    "Проверка завершена без результатов"
+
+                // Финальный последовательный этап (1 поток): тест скорости YouTube + CDN для Топ-N рабочих стратегий
+                if (speedEnabledAtStart && !testerCancelFlag.get()) {
+                    val topGroups = stage1Snapshot.first
+                        .filter { it.bestResult.scorePercent > 0 }
+                        .take(speedTopNAtStart)
+
+                    if (topGroups.isNotEmpty()) {
+                        testerSpeedPhase = true
+                        testerProgressDone = 0
+                        testerProgressTotal = topGroups.size
+
+                        for ((idx, grp) in topGroups.withIndex()) {
+                            if (testerCancelFlag.get()) break
+                            val bestRun = grp.bestResult
+                            val runSni = bestRun.sni.ifBlank { byeDpiSni }
+                            val sniTag = if (grp.usesSni && bestRun.sni.isNotBlank()) " · SNI: ${bestRun.sni}" else ""
+                            testerSpeedTestingKey = grp.strategyKey
+                            testerCurrentLabel = "Этап 2/2 · Скорость Топ-${topGroups.size} [${idx + 1}/${topGroups.size}]: ${grp.title}$sniTag..."
+
+                            val speedRes = withContext(Dispatchers.IO) {
+                                ByeDpiTester.testStrategySpeed(
+                                    context = context,
+                                    rawArgs = bestRun.resolvedArgs,
+                                    sni = runSni,
+                                    cancelFlag = testerCancelFlag
+                                )
+                            }
+                            if (testerCancelFlag.get()) break
+
+                            val updatedSnapshot = synchronized(resultLock) {
+                                val matchIdx = collected.indexOfFirst { (item, r) ->
+                                    item.strategyKey == grp.strategyKey &&
+                                        r.sni.equals(bestRun.sni, ignoreCase = true) &&
+                                        r.resolvedArgs == bestRun.resolvedArgs
+                                }
+                                if (matchIdx >= 0) {
+                                    val pair = collected[matchIdx]
+                                    collected[matchIdx] = pair.first to pair.second.copy(speedTest = speedRes)
+                                }
+                                buildAggregatedResults(collected.toList())
+                            }
+                            testerGroupedResults = updatedSnapshot.first
+                            testerSniSummaries = updatedSnapshot.second
+                            if (updatedSnapshot.second.isNotEmpty()) {
+                                sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, updatedSnapshot.second)
+                            }
+                            testerProgressDone = idx + 1
+                            testerCurrentLabel = "Этап 2/2 [${idx + 1}/${topGroups.size}] ${grp.title}$sniTag → ${speedRes.summaryLabel}"
+                        }
+                        testerSpeedTestingKey = null
+                        testerSpeedPhase = false
+                    }
+                }
+
+                if (!testerCancelFlag.get()) {
+                    val finalSnapshot = synchronized(resultLock) {
+                        buildAggregatedResults(collected.toList())
+                    }
+                    testerGroupedResults = finalSnapshot.first
+                    testerSniSummaries = finalSnapshot.second
+                    if (finalSnapshot.second.isNotEmpty()) {
+                        sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, finalSnapshot.second)
+                    }
+                    testerProgressDone = testerProgressTotal.coerceAtLeast(1)
+                    testerRunning = false
+                    val bestGroup = finalSnapshot.first.firstOrNull()
+                    testerCurrentLabel = if (bestGroup != null) {
+                        val best = bestGroup.bestResult
+                        val bestSniNote = if (bestGroup.usesSni && best.sni.isNotBlank()) " · SNI: ${best.sni}" else ""
+                        val bestSpeedNote = best.speedTest?.let { " · ${it.summaryLabel}" } ?: ""
+                        "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$bestSpeedNote$bestSniNote)"
+                    } else {
+                        "Проверка завершена без результатов"
+                    }
                 }
             }
         }
@@ -3994,8 +4135,12 @@ private fun DashboardTab(
             testSitesCount = testSitesCount,
             disabledSniSet = disabledSniSet,
             testerRunning = testerRunning,
+            testerSpeedPhase = testerSpeedPhase,
+            testerSpeedTestingKey = testerSpeedTestingKey,
             testerScope = testerScope,
             testerSniMode = testerSniMode,
+            testerSpeedTestEnabled = testerSpeedTestEnabled,
+            testerSpeedTestTopN = testerSpeedTestTopN,
             testerResultTab = testerResultTab,
             testerProgressDone = testerProgressDone,
             testerProgressTotal = testerProgressTotal,
@@ -4006,6 +4151,14 @@ private fun DashboardTab(
             testerSelectedSniByStrategy = testerSelectedSniByStrategy,
             onChangeScope = { testerScope = it },
             onChangeSniMode = { testerSniMode = it },
+            onToggleSpeedTestEnabled = { enabled ->
+                testerSpeedTestEnabled = enabled
+                ByeDpiPrefs.saveSpeedTestEnabled(context, enabled)
+            },
+            onChangeSpeedTestTopN = { topN ->
+                testerSpeedTestTopN = topN
+                ByeDpiPrefs.saveSpeedTestTopN(context, topN)
+            },
             onChangeResultTab = { testerResultTab = it },
             onToggleExpandedKey = { key ->
                 testerExpandedKey = if (testerExpandedKey == key) null else key
@@ -4016,15 +4169,18 @@ private fun DashboardTab(
             onToggleSniEnabled = { domain ->
                 disabledSniSet = ByeDpiPrefs.toggleSniEnabled(context, domain)
             },
+            onRunSingleSpeedTest = { grp, run ->
+                runSingleStrategySpeedTest(grp, run)
+            },
             onStartTest = { startConfiguredStrategyTest() },
             onStopTest = { stopStrategyTester() },
             onOpenSniList = { showSniModal = true },
             onDismiss = {
-                if (testerRunning) stopStrategyTester()
+                if (testerRunning || testerSpeedTestingKey != null) stopStrategyTester()
                 showStrategyTesterModal = false
             },
             onApplyStrategyRun = { groupTitle, resolvedArgs, targetSni, message ->
-                if (testerRunning) stopStrategyTester()
+                if (testerRunning || testerSpeedTestingKey != null) stopStrategyTester()
                 recentPresets = ByeDpiPrefs.recordRecentPreset(context, groupTitle, resolvedArgs)
                 showStrategyTesterModal = false
                 applyByeDpiSettings(
@@ -4484,9 +4640,9 @@ private fun DashboardVpnRoutingCard(
     state: CoreUiState,
     palette: MwPalette,
     activeGlobalGroup: String,
-    proxyGroupEntries: List<ProxyGroupToggleEntry>,
-    detailedProxyGroups: List<ProxyLinkParser.YamlProxyGroupEntry>,
-    yamlProxies: List<ProxyLinkParser.YamlProxyEntry>,
+    proxyGroupEntries: List<ProxyGroupEntry>,
+    detailedProxyGroups: List<ProxyGroupYamlEntry>,
+    yamlProxies: List<ProxyYamlEntry>,
     activeNonDirectAppCount: Int,
     globalListExpanded: Boolean,
     showGlobalChainPicker: Boolean,
@@ -4497,7 +4653,7 @@ private fun DashboardVpnRoutingCard(
     onToggleVpn: (Boolean) -> Unit,
     onRestartVpn: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
-    onSelectGlobalProxyGroup: (ProxyGroupToggleEntry) -> Unit,
+    onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onSetGlobalProxyChain: (List<String>) -> Unit,
     onToggleGlobalSelectedAppsOnly: (Boolean) -> Unit,
     onRequestToggleProxyGroup: (String, Boolean) -> Unit
@@ -5025,6 +5181,7 @@ private fun DashboardVpnRoutingCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DashboardThemeAndUpdateSection(
     state: CoreUiState,
@@ -5776,8 +5933,12 @@ private fun DashboardStrategyTesterModal(
     testSitesCount: Int,
     disabledSniSet: Set<String>,
     testerRunning: Boolean,
+    testerSpeedPhase: Boolean,
+    testerSpeedTestingKey: String?,
     testerScope: ByeDpiTestScope,
     testerSniMode: ByeDpiTestSniMode,
+    testerSpeedTestEnabled: Boolean,
+    testerSpeedTestTopN: Int,
     testerResultTab: Int,
     testerProgressDone: Int,
     testerProgressTotal: Int,
@@ -5788,10 +5949,13 @@ private fun DashboardStrategyTesterModal(
     testerSelectedSniByStrategy: Map<String, String>,
     onChangeScope: (ByeDpiTestScope) -> Unit,
     onChangeSniMode: (ByeDpiTestSniMode) -> Unit,
+    onToggleSpeedTestEnabled: (Boolean) -> Unit,
+    onChangeSpeedTestTopN: (Int) -> Unit,
     onChangeResultTab: (Int) -> Unit,
     onToggleExpandedKey: (String) -> Unit,
     onSelectSniForStrategy: (String, String) -> Unit,
     onToggleSniEnabled: (String) -> Unit,
+    onRunSingleSpeedTest: (ByeDpiStrategyGroupResult, ByeDpiStrategyTestResult) -> Unit,
     onStartTest: () -> Unit,
     onStopTest: () -> Unit,
     onOpenSniList: () -> Unit,
@@ -5801,16 +5965,17 @@ private fun DashboardStrategyTesterModal(
     val currentUsesSni = ByeDpiSettings.usesFakeSni(byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS })
     val resultsListState = rememberLazyListState()
     val sniRankListState = rememberLazyListState()
+    val isAnyBusy = testerRunning || testerSpeedTestingKey != null
 
     CompactModalDialog(
         title = "Тест стратегий ByeDPI",
         palette = palette,
         fillHeightFraction = 0.93f,
         onDismiss = {
-            if (!testerRunning) onDismiss()
+            if (!isAnyBusy) onDismiss()
         },
         headerAction = {
-            if (testerRunning) {
+            if (isAnyBusy) {
                 Button(
                     onClick = onStopTest,
                     colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
@@ -5860,7 +6025,7 @@ private fun DashboardStrategyTesterModal(
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (active) palette.primary else palette.editorBg)
                             .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                            .clickable(enabled = !testerRunning) { onChangeScope(mode) }
+                            .clickable(enabled = !isAnyBusy) { onChangeScope(mode) }
                             .padding(horizontal = 6.dp, vertical = 5.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -5898,7 +6063,7 @@ private fun DashboardStrategyTesterModal(
                                 color = if (active) palette.primary else palette.border,
                                 shape = RoundedCornerShape(6.dp)
                             )
-                            .clickable(enabled = !testerRunning) { onChangeSniMode(mode) }
+                            .clickable(enabled = !isAnyBusy) { onChangeSniMode(mode) }
                             .padding(horizontal = 4.dp, vertical = 5.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -5914,8 +6079,86 @@ private fun DashboardStrategyTesterModal(
                 }
             }
 
+            // Опциональный финальный этап: замер скорости (YouTube + CDN) в 1 поток для Топ-N стратегий
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (testerSpeedTestEnabled) palette.primarySoftBg.copy(alpha = 0.55f) else palette.editorBg)
+                    .border(
+                        width = 1.dp,
+                        color = if (testerSpeedTestEnabled) palette.primary.copy(alpha = 0.55f) else palette.border,
+                        shape = RoundedCornerShape(7.dp)
+                    )
+                    .clickable(enabled = !isAnyBusy) { onToggleSpeedTestEnabled(!testerSpeedTestEnabled) }
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Checkbox(
+                    checked = testerSpeedTestEnabled,
+                    onCheckedChange = { if (!isAnyBusy) onToggleSpeedTestEnabled(it) },
+                    enabled = !isAnyBusy,
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = palette.primary,
+                        uncheckedColor = palette.textMuted,
+                        checkmarkColor = Color.White
+                    ),
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Финальный тест скорости (YT + CDN)",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (testerSpeedTestEnabled) palette.textPrimary else palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (testerSpeedTestEnabled) {
+                            "В 1 поток для Топ-$testerSpeedTestTopN · ловит ТСПУ-троттлинг"
+                        } else {
+                            "Только проверка доступности и отклика (мс)"
+                        },
+                        fontSize = 9.sp,
+                        color = palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (testerSpeedTestEnabled) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        listOf(3, 5, 10).forEach { topCount ->
+                            val picked = testerSpeedTestTopN == topCount
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (picked) palette.primary else palette.surface)
+                                    .border(1.dp, if (picked) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .clickable(enabled = !isAnyBusy) { onChangeSpeedTestTopN(topCount) }
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Т$topCount",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (picked) Color.White else palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             Text(
-                text = "Проверок: $plannedRunsCount · Доменов: $testSitesCount · Параллельно: ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока",
+                text = buildString {
+                    append("Проверок: $plannedRunsCount · Доменов: $testSitesCount · Потоков: ${ByeDpiSettings.TEST_PARALLEL_WORKERS}")
+                    if (testerSpeedTestEnabled) {
+                        append(" · Скорость: Топ-$testerSpeedTestTopN")
+                    }
+                },
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 color = palette.textMuted
@@ -5932,17 +6175,25 @@ private fun DashboardStrategyTesterModal(
                 text = testerCurrentLabel,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
-                color = palette.textSecondary,
+                color = if (testerSpeedPhase || testerSpeedTestingKey != null) palette.success else palette.textSecondary,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            if (testerRunning || testerProgressTotal > 0) {
-                LinearProgressIndicator(
-                    progress = {
-                        (testerProgressDone.toFloat() / testerProgressTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
+            if (isAnyBusy || testerProgressTotal > 0) {
+                if (testerSpeedTestingKey != null && !testerRunning) {
+                    LinearProgressIndicator(
+                        color = palette.success,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = {
+                            (testerProgressDone.toFloat() / testerProgressTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                        },
+                        color = if (testerSpeedPhase) palette.success else palette.primary,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
             if (testerSniSummaries.size > 1) {
@@ -6019,8 +6270,11 @@ private fun DashboardStrategyTesterModal(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                val speedSuffix = if (item.avgSpeedMbps > 0.0) {
+                                    " · ${String.format(Locale.US, "%.1f", item.avgSpeedMbps)} Мбит/с"
+                                } else ""
                                 Text(
-                                    text = "Средний: ${item.avgScorePercent}% · Лучший: ${item.bestScorePercent}% · ${item.avgLatencyMs} мс (${item.runsCount} тест.)",
+                                    text = "Средний: ${item.avgScorePercent}% · Лучший: ${item.bestScorePercent}% · ${item.avgLatencyMs} мс$speedSuffix (${item.runsCount} т.)",
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
                                     color = scoreColor
@@ -6062,7 +6316,7 @@ private fun DashboardStrategyTesterModal(
                     if (testerGroupedResults.isEmpty() && !testerRunning) {
                         item(key = "tester_empty_hint") {
                             Text(
-                                text = "Нажмите «▶ Запустить» выше, чтобы проверить стратегии по $testSitesCount реальным доменам в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} параллельных потоках. По каждой стратегии покажется лучший результат и лучший SNI.",
+                                text = "Нажмите «▶ Запустить» выше, чтобы проверить стратегии по $testSitesCount реальным доменам в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} параллельных потоках. Если включён финальный тест скорости, Топ-$testerSpeedTestTopN лучших стратегий дополнительно проверятся в 1 поток на реальную скорость YouTube + CDN и отсутствие ТСПУ-троттлинга.",
                                 fontSize = 11.sp,
                                 lineHeight = 15.sp,
                                 color = palette.textMuted,
@@ -6075,9 +6329,18 @@ private fun DashboardStrategyTesterModal(
                         val isExpanded = testerExpandedKey == group.strategyKey || (testerScope == ByeDpiTestScope.CURRENT && testerGroupedResults.size == 1)
                         val inspectedSni = testerSelectedSniByStrategy[group.strategyKey]
                         val inspectedRun = group.sniResults.firstOrNull { it.sni.equals(inspectedSni, ignoreCase = true) } ?: best
+                        val isSpeedTestingThis = testerSpeedTestingKey == group.strategyKey
                         val scoreColor = when {
                             best.scorePercent >= 70 -> palette.success
                             best.scorePercent >= 35 -> palette.warning
+                            else -> palette.danger
+                        }
+                        val speedInfo = best.speedTest
+                        val speedColor = when {
+                            speedInfo == null -> palette.textMuted
+                            speedInfo.youtubeStalled || speedInfo.cdnStalled || !speedInfo.ok -> palette.danger
+                            speedInfo.effectiveMbps >= 8.0 -> palette.success
+                            speedInfo.effectiveMbps >= 2.0 -> palette.warning
                             else -> palette.danger
                         }
                         Column(
@@ -6085,7 +6348,11 @@ private fun DashboardStrategyTesterModal(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(palette.editorBg)
-                                .border(1.dp, scoreColor.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                                .border(
+                                    width = if (isSpeedTestingThis) 1.5.dp else 1.dp,
+                                    color = if (isSpeedTestingThis) palette.primary else scoreColor.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(8.dp)
+                                )
                                 .clickable { onToggleExpandedKey(group.strategyKey) }
                                 .padding(horizontal = 9.dp, vertical = 7.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -6093,9 +6360,9 @@ private fun DashboardStrategyTesterModal(
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
                                         text = group.title,
                                         fontSize = 12.sp,
@@ -6111,6 +6378,24 @@ private fun DashboardStrategyTesterModal(
                                         fontWeight = FontWeight.SemiBold,
                                         color = scoreColor
                                     )
+                                    if (isSpeedTestingThis) {
+                                        Text(
+                                            text = "⏳ Замер скорости YouTube + CDN...",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.primary
+                                        )
+                                    } else if (speedInfo != null) {
+                                        Text(
+                                            text = (if (speedInfo.youtubeStalled || !speedInfo.ok) "⚠ " else "⚡ ") + speedInfo.summaryLabel,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            color = speedColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     if (group.usesSni && best.sni.isNotBlank()) {
                                         val multiNote = if (group.sniResults.size > 1) " (лучший из ${group.sniResults.size})" else ""
                                         Text(
@@ -6128,25 +6413,47 @@ private fun DashboardStrategyTesterModal(
                                         )
                                     }
                                 }
-                                Button(
-                                    onClick = {
-                                        val applySni = if (group.usesSni && best.sni.isNotBlank()) best.sni else byeDpiSni
-                                        val sniTag = if (group.usesSni && best.sni.isNotBlank()) ", SNI: ${best.sni}" else ""
-                                        onApplyStrategyRun(
-                                            group.title,
-                                            best.resolvedArgs,
-                                            applySni,
-                                            "Применена «${group.title}» (${best.scorePercent}%$sniTag)"
-                                        )
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.primary,
-                                        contentColor = Color.White
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(28.dp)
+                                Column(
+                                    horizontalAlignment = Alignment.End,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text("Применить", fontSize = 11.sp, color = Color.White)
+                                    Button(
+                                        onClick = {
+                                            val applySni = if (group.usesSni && best.sni.isNotBlank()) best.sni else byeDpiSni
+                                            val sniTag = if (group.usesSni && best.sni.isNotBlank()) ", SNI: ${best.sni}" else ""
+                                            onApplyStrategyRun(
+                                                group.title,
+                                                best.resolvedArgs,
+                                                applySni,
+                                                "Применена «${group.title}» (${best.scorePercent}%$sniTag)"
+                                            )
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.primary,
+                                            contentColor = Color.White
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(26.dp)
+                                    ) {
+                                        Text("Применить", fontSize = 11.sp, color = Color.White)
+                                    }
+                                    if (!isAnyBusy && best.scorePercent > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(palette.surface)
+                                                .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                                .clickable { onRunSingleSpeedTest(group, inspectedRun) }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = if (inspectedRun.speedTest == null) "⚡ Скорость" else "↻ Скорость",
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.primary
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             Text(
@@ -6158,6 +6465,53 @@ private fun DashboardStrategyTesterModal(
                                 overflow = TextOverflow.Ellipsis
                             )
                             if (isExpanded) {
+                                val inspectedSpeed = inspectedRun.speedTest
+                                if (inspectedSpeed != null) {
+                                    HorizontalDivider(color = palette.divider)
+                                    val ytKb = inspectedSpeed.youtubeBytes / 1024L
+                                    val cdnKb = inspectedSpeed.cdnBytes / 1024L
+                                    val ytStr = if (inspectedSpeed.youtubeStalled) {
+                                        "троттлинг/обрыв (${ytKb} КБ)"
+                                    } else if (inspectedSpeed.youtubeMbps > 0.0) {
+                                        "${String.format(Locale.US, "%.1f", inspectedSpeed.youtubeMbps)} Мбит/с (${ytKb} КБ)"
+                                    } else {
+                                        "недоступно (${ytKb} КБ)"
+                                    }
+                                    val cdnStr = if (inspectedSpeed.cdnStalled) {
+                                        "троттлинг/обрыв (${cdnKb} КБ)"
+                                    } else if (inspectedSpeed.cdnMbps > 0.0) {
+                                        "${String.format(Locale.US, "%.1f", inspectedSpeed.cdnMbps)} Мбит/с (${cdnKb} КБ)"
+                                    } else {
+                                        "недоступно (${cdnKb} КБ)"
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(palette.surface, RoundedCornerShape(6.dp))
+                                            .border(0.75.dp, palette.divider, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 7.dp, vertical = 5.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "Замер скорости (1 поток):",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textSecondary
+                                        )
+                                        Text(
+                                            text = "YouTube (base.js): $ytStr",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (inspectedSpeed.youtubeMbps >= 5.0 && !inspectedSpeed.youtubeStalled) palette.success else if (inspectedSpeed.youtubeStalled) palette.danger else palette.textPrimary
+                                        )
+                                        Text(
+                                            text = "CDN (2 МБ): $cdnStr",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (inspectedSpeed.cdnMbps >= 5.0 && !inspectedSpeed.cdnStalled) palette.success else if (inspectedSpeed.cdnStalled) palette.danger else palette.textPrimary
+                                        )
+                                    }
+                                }
                                 if (group.sniResults.size > 1) {
                                     HorizontalDivider(color = palette.divider)
                                     Text(
@@ -6201,8 +6555,13 @@ private fun DashboardStrategyTesterModal(
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f)
                                                 )
+                                                val sniSpeedShort = sniRun.speedTest?.let { sp ->
+                                                    if (sp.youtubeStalled) " · ⚠трот."
+                                                    else if (sp.effectiveMbps > 0.0) " · ${String.format(Locale.US, "%.1f", sp.effectiveMbps)}Мб/с"
+                                                    else ""
+                                                } ?: ""
                                                 Text(
-                                                    text = "${sniRun.scorePercent}% (${sniRun.successCount}/${sniRun.totalCount}) · ${sniRun.avgLatencyMs}мс",
+                                                    text = "${sniRun.scorePercent}% (${sniRun.successCount}/${sniRun.totalCount}) · ${sniRun.avgLatencyMs}мс$sniSpeedShort",
                                                     fontSize = 10.sp,
                                                     fontFamily = FontFamily.Monospace,
                                                     fontWeight = FontWeight.SemiBold,

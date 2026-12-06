@@ -69,6 +69,8 @@ data class CoreUiState(
     val accentColorHex: String = "",
     val accentApplyToButtons: Boolean = true,
     val accentApplyToSurfaces: Boolean = true,
+    val accentButtonsStrength: Int = 85,
+    val accentSurfacesStrength: Int = 55,
     val autoCheckUpdates: Boolean = true,
     val maxLogs: Int = 300,
     val errorBanner: CoreErrorBannerEvent? = null,
@@ -91,9 +93,13 @@ object CoreState {
     private const val KEY_ACCENT_COLOR_HEX = "accent_color_hex"
     private const val KEY_ACCENT_APPLY_BUTTONS = "accent_apply_buttons"
     private const val KEY_ACCENT_APPLY_SURFACES = "accent_apply_surfaces"
+    private const val KEY_ACCENT_BUTTONS_STRENGTH = "accent_buttons_strength"
+    private const val KEY_ACCENT_SURFACES_STRENGTH = "accent_surfaces_strength"
     private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
+    const val DEFAULT_ACCENT_BUTTONS_STRENGTH = 85
+    const val DEFAULT_ACCENT_SURFACES_STRENGTH = 55
 
     private val _state = MutableStateFlow(CoreUiState())
     val state: StateFlow<CoreUiState> = _state.asStateFlow()
@@ -120,11 +126,21 @@ object CoreState {
         val savedThemeMode = AppThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.key))
         val savedDynamicColors = prefs.getBoolean(KEY_USE_DYNAMIC_COLORS, true)
         val savedAccentHex = normalizeAccentHex(prefs.getString(KEY_ACCENT_COLOR_HEX, "").orEmpty())
-        val savedAccentButtons = prefs.getBoolean(KEY_ACCENT_APPLY_BUTTONS, true)
-        val savedAccentSurfaces = if (prefs.contains(KEY_ACCENT_APPLY_SURFACES)) {
+        val savedAccentButtonsBool = prefs.getBoolean(KEY_ACCENT_APPLY_BUTTONS, true)
+        val savedAccentSurfacesBool = if (prefs.contains(KEY_ACCENT_APPLY_SURFACES)) {
             prefs.getBoolean(KEY_ACCENT_APPLY_SURFACES, true)
         } else {
             savedDynamicColors
+        }
+        val savedButtonsStrength = if (prefs.contains(KEY_ACCENT_BUTTONS_STRENGTH)) {
+            prefs.getInt(KEY_ACCENT_BUTTONS_STRENGTH, DEFAULT_ACCENT_BUTTONS_STRENGTH).coerceIn(0, 100)
+        } else {
+            if (savedAccentButtonsBool) DEFAULT_ACCENT_BUTTONS_STRENGTH else 0
+        }
+        val savedSurfacesStrength = if (prefs.contains(KEY_ACCENT_SURFACES_STRENGTH)) {
+            prefs.getInt(KEY_ACCENT_SURFACES_STRENGTH, DEFAULT_ACCENT_SURFACES_STRENGTH).coerceIn(0, 100)
+        } else {
+            if (savedAccentSurfacesBool) DEFAULT_ACCENT_SURFACES_STRENGTH else 0
         }
         val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
         _state.update {
@@ -141,8 +157,10 @@ object CoreState {
                 themeMode = savedThemeMode,
                 useDynamicColors = savedDynamicColors,
                 accentColorHex = savedAccentHex,
-                accentApplyToButtons = savedAccentButtons,
-                accentApplyToSurfaces = savedAccentSurfaces,
+                accentApplyToButtons = savedButtonsStrength > 0,
+                accentApplyToSurfaces = savedSurfacesStrength > 0,
+                accentButtonsStrength = savedButtonsStrength,
+                accentSurfacesStrength = savedSurfacesStrength,
                 autoCheckUpdates = savedAutoCheckUpdates
             )
         }
@@ -276,19 +294,41 @@ object CoreState {
     }
 
     fun setAccentApplyToButtons(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_ACCENT_APPLY_BUTTONS, enabled)
-            .apply()
-        _state.update { it.copy(accentApplyToButtons = enabled) }
+        setAccentButtonsStrength(context, if (enabled) DEFAULT_ACCENT_BUTTONS_STRENGTH else 0)
     }
 
     fun setAccentApplyToSurfaces(context: Context, enabled: Boolean) {
+        setAccentSurfacesStrength(context, if (enabled) DEFAULT_ACCENT_SURFACES_STRENGTH else 0)
+    }
+
+    fun setAccentButtonsStrength(context: Context, percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_ACCENT_APPLY_SURFACES, enabled)
+            .putInt(KEY_ACCENT_BUTTONS_STRENGTH, clamped)
+            .putBoolean(KEY_ACCENT_APPLY_BUTTONS, clamped > 0)
             .apply()
-        _state.update { it.copy(accentApplyToSurfaces = enabled) }
+        _state.update {
+            it.copy(
+                accentButtonsStrength = clamped,
+                accentApplyToButtons = clamped > 0
+            )
+        }
+    }
+
+    fun setAccentSurfacesStrength(context: Context, percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_ACCENT_SURFACES_STRENGTH, clamped)
+            .putBoolean(KEY_ACCENT_APPLY_SURFACES, clamped > 0)
+            .apply()
+        _state.update {
+            it.copy(
+                accentSurfacesStrength = clamped,
+                accentApplyToSurfaces = clamped > 0
+            )
+        }
     }
 
     fun setAutoCheckUpdates(context: Context, enabled: Boolean) {

@@ -1542,8 +1542,8 @@ internal fun SettingsTab(
                         onToggleReleaseNotesExpanded = onToggleReleaseNotesExpanded,
                         onSetThemeMode = { mode -> CoreState.setThemeMode(context, mode) },
                         onSetAccentColorHex = { hex -> CoreState.setAccentColorHex(context, hex) },
-                        onSetAccentApplyToButtons = { enabled -> CoreState.setAccentApplyToButtons(context, enabled) },
-                        onSetAccentApplyToSurfaces = { enabled -> CoreState.setAccentApplyToSurfaces(context, enabled) },
+                        onSetAccentButtonsStrength = { pct -> CoreState.setAccentButtonsStrength(context, pct) },
+                        onSetAccentSurfacesStrength = { pct -> CoreState.setAccentSurfacesStrength(context, pct) },
                         onSetAutoCheckUpdates = { enabled -> CoreState.setAutoCheckUpdates(context, enabled) },
                         onShowFullReleaseNotes = onShowFullReleaseNotes,
                         onOpenUrl = { directUrl ->

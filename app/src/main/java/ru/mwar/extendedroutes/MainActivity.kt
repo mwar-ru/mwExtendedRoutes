@@ -70,6 +70,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -674,91 +676,111 @@ private fun hsvColor(h: Float, s: Float, v: Float): Color {
     )
 }
 
-private fun applyTonalSurfacesFromAccent(base: MwPalette, accent: Color, isDark: Boolean): MwPalette {
+private fun applyTonalSurfacesFromAccent(
+    neutralBase: MwPalette,
+    accent: Color,
+    isDark: Boolean,
+    strengthFraction: Float
+): MwPalette {
+    val f = strengthFraction.coerceIn(0f, 1f)
+    if (f <= 0f) return neutralBase
     val hsv = FloatArray(3)
     android.graphics.Color.colorToHSV(accent.toArgb(), hsv)
     val h = hsv[0]
     val srcSat = hsv[1]
-    val satFactor = (srcSat / 0.65f).coerceIn(0f, 1f)
-    return if (isDark) {
-        base.copy(
-            bg = hsvColor(h, 0.24f * satFactor, 0.085f),
-            surface = hsvColor(h, 0.22f * satFactor, 0.135f),
-            surfaceAlt = hsvColor(h, 0.22f * satFactor, 0.185f),
-            editorBg = hsvColor(h, 0.23f * satFactor, 0.105f),
-            navBg = hsvColor(h, 0.22f * satFactor, 0.125f),
-            border = hsvColor(h, 0.30f * satFactor, 0.28f),
-            divider = hsvColor(h, 0.26f * satFactor, 0.21f),
-            textSecondary = hsvColor(h, 0.10f * satFactor, 0.85f),
-            textMuted = hsvColor(h, 0.15f * satFactor, 0.65f),
-            navUnselectedText = hsvColor(h, 0.15f * satFactor, 0.66f)
+    val satFactor = (srcSat / 0.55f).coerceIn(0f, 1f)
+    val fullTonal = if (isDark) {
+        neutralBase.copy(
+            bg = hsvColor(h, 0.58f * satFactor, 0.14f),
+            surface = hsvColor(h, 0.54f * satFactor, 0.22f),
+            surfaceAlt = hsvColor(h, 0.56f * satFactor, 0.29f),
+            editorBg = hsvColor(h, 0.55f * satFactor, 0.17f),
+            navBg = hsvColor(h, 0.54f * satFactor, 0.20f),
+            border = hsvColor(h, 0.72f * satFactor, 0.54f),
+            divider = hsvColor(h, 0.62f * satFactor, 0.38f),
+            textSecondary = hsvColor(h, 0.24f * satFactor, 0.90f),
+            textMuted = hsvColor(h, 0.32f * satFactor, 0.72f),
+            navUnselectedText = hsvColor(h, 0.30f * satFactor, 0.74f)
         )
     } else {
-        base.copy(
-            bg = hsvColor(h, 0.085f * satFactor, 0.96f),
-            surface = hsvColor(h, 0.035f * satFactor, 0.995f),
-            surfaceAlt = hsvColor(h, 0.12f * satFactor, 0.915f),
-            editorBg = hsvColor(h, 0.06f * satFactor, 0.978f),
-            navBg = hsvColor(h, 0.055f * satFactor, 0.985f),
-            border = hsvColor(h, 0.18f * satFactor, 0.82f),
-            divider = hsvColor(h, 0.12f * satFactor, 0.895f),
-            textSecondary = hsvColor(h, 0.16f * satFactor, 0.28f),
-            textMuted = hsvColor(h, 0.14f * satFactor, 0.46f),
-            navUnselectedText = hsvColor(h, 0.15f * satFactor, 0.40f)
+        neutralBase.copy(
+            bg = hsvColor(h, 0.30f * satFactor, 0.94f),
+            surface = hsvColor(h, 0.18f * satFactor, 0.985f),
+            surfaceAlt = hsvColor(h, 0.38f * satFactor, 0.89f),
+            editorBg = hsvColor(h, 0.22f * satFactor, 0.96f),
+            navBg = hsvColor(h, 0.20f * satFactor, 0.975f),
+            border = hsvColor(h, 0.56f * satFactor, 0.74f),
+            divider = hsvColor(h, 0.40f * satFactor, 0.84f),
+            textSecondary = hsvColor(h, 0.45f * satFactor, 0.28f),
+            textMuted = hsvColor(h, 0.38f * satFactor, 0.46f),
+            navUnselectedText = hsvColor(h, 0.40f * satFactor, 0.40f)
         )
     }
+    return neutralBase.copy(
+        bg = blendColors(neutralBase.bg, fullTonal.bg, f),
+        surface = blendColors(neutralBase.surface, fullTonal.surface, f),
+        surfaceAlt = blendColors(neutralBase.surfaceAlt, fullTonal.surfaceAlt, f),
+        editorBg = blendColors(neutralBase.editorBg, fullTonal.editorBg, f),
+        navBg = blendColors(neutralBase.navBg, fullTonal.navBg, f),
+        border = blendColors(neutralBase.border, fullTonal.border, f),
+        divider = blendColors(neutralBase.divider, fullTonal.divider, f),
+        textSecondary = blendColors(neutralBase.textSecondary, fullTonal.textSecondary, f),
+        textMuted = blendColors(neutralBase.textMuted, fullTonal.textMuted, f),
+        navUnselectedText = blendColors(neutralBase.navUnselectedText, fullTonal.navUnselectedText, f)
+    )
 }
 
 private fun buildMwPalette(
     isDark: Boolean,
     dynamicScheme: ColorScheme? = null,
     customAccentHex: String = "",
-    applyToButtons: Boolean = true,
-    applyToSurfaces: Boolean = true
+    buttonsStrength: Int = CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH,
+    surfacesStrength: Int = CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH
 ): MwPalette {
-    val base = if (isDark) {
+    // На 0% оба ползунка дают чистую нейтральную ахроматическую палитру (чёрный, серый, белый)
+    val neutralBase = if (isDark) {
         MwPalette(
             isDark = true,
-            bg = Color(0xFF0B101B),
-            surface = Color(0xFF111827),
-            surfaceAlt = Color(0xFF172033),
-            editorBg = Color(0xFF0D1320),
-            border = Color(0xFF263348),
-            divider = Color(0xFF1E293B),
-            textPrimary = Color(0xFFF8FAFC),
-            textSecondary = Color(0xFFCBD5E1),
-            textMuted = Color(0xFF94A3B8),
-            primary = Color(0xFF2563EB),
-            primaryContent = Color.White,
-            primarySoftBg = Color(0xFF172554),
-            primarySoftText = Color(0xFF93C5FD),
+            bg = Color(0xFF0A0A0A),
+            surface = Color(0xFF141414),
+            surfaceAlt = Color(0xFF1F1F1F),
+            editorBg = Color(0xFF0E0E0E),
+            border = Color(0xFF2E2E2E),
+            divider = Color(0xFF242424),
+            textPrimary = Color(0xFFF5F5F5),
+            textSecondary = Color(0xFFD4D4D4),
+            textMuted = Color(0xFF8E8E8E),
+            primary = Color(0xFF424242),
+            primaryContent = Color(0xFFF5F5F5),
+            primarySoftBg = Color(0xFF262626),
+            primarySoftText = Color(0xFFE0E0E0),
             danger = Color(0xFFDC2626),
             dangerSoftBg = Color(0xFF450A0A),
             success = Color(0xFF10B981),
             successSoftBg = Color(0xFF064E3B),
             warning = Color(0xFFF59E0B),
             warningSoftBg = Color(0xFF422006),
-            navBg = Color(0xFF0F1624),
-            navSelectedBg = Color(0xFF1D4ED8),
-            navSelectedText = Color.White,
-            navUnselectedText = Color(0xFF94A3B8)
+            navBg = Color(0xFF121212),
+            navSelectedBg = Color(0xFF424242),
+            navSelectedText = Color(0xFFF5F5F5),
+            navUnselectedText = Color(0xFF949494)
         )
     } else {
         MwPalette(
             isDark = false,
-            bg = Color(0xFFF1F5F9),
+            bg = Color(0xFFF2F2F2),
             surface = Color(0xFFFFFFFF),
-            surfaceAlt = Color(0xFFE2E8F0),
-            editorBg = Color(0xFFF8FAFC),
-            border = Color(0xFFCBD5E1),
-            divider = Color(0xFFE2E8F0),
-            textPrimary = Color(0xFF0F172A),
-            textSecondary = Color(0xFF334155),
-            textMuted = Color(0xFF64748B),
-            primary = Color(0xFF1D4ED8),
+            surfaceAlt = Color(0xFFE5E5E5),
+            editorBg = Color(0xFFF8F8F8),
+            border = Color(0xFFD4D4D4),
+            divider = Color(0xFFE5E5E5),
+            textPrimary = Color(0xFF121212),
+            textSecondary = Color(0xFF383838),
+            textMuted = Color(0xFF737373),
+            primary = Color(0xFF2E2E2E),
             primaryContent = Color.White,
-            primarySoftBg = Color(0xFFDBEAFE),
-            primarySoftText = Color(0xFF1E40AF),
+            primarySoftBg = Color(0xFFE6E6E6),
+            primarySoftText = Color(0xFF262626),
             danger = Color(0xFFDC2626),
             dangerSoftBg = Color(0xFFFEE2E2),
             success = Color(0xFF059669),
@@ -766,61 +788,89 @@ private fun buildMwPalette(
             warning = Color(0xFFD97706),
             warningSoftBg = Color(0xFFFEF3C7),
             navBg = Color(0xFFFFFFFF),
-            navSelectedBg = Color(0xFF1D4ED8),
+            navSelectedBg = Color(0xFF2E2E2E),
             navSelectedText = Color.White,
-            navUnselectedText = Color(0xFF475569)
+            navUnselectedText = Color(0xFF525252)
         )
     }
+
+    val bFrac = (buttonsStrength.coerceIn(0, 100) / 100f)
+    val sFrac = (surfacesStrength.coerceIn(0, 100) / 100f)
     val customAccent = parseAccentHexOrNull(customAccentHex)
-    if (customAccent == null) {
-        if (dynamicScheme == null) return base
-        var out = base
-        if (applyToSurfaces) {
-            out = out.copy(
-                bg = dynamicScheme.background,
-                surface = dynamicScheme.surfaceContainerLow,
-                surfaceAlt = dynamicScheme.surfaceVariant,
-                editorBg = dynamicScheme.surfaceContainerLowest,
-                border = dynamicScheme.outlineVariant,
-                divider = dynamicScheme.outlineVariant.copy(alpha = 0.7f),
-                textPrimary = dynamicScheme.onBackground,
-                textSecondary = dynamicScheme.onSurfaceVariant,
-                navBg = dynamicScheme.surfaceContainer
+    val defaultBlueAccent = if (isDark) Color(0xFF2563EB) else Color(0xFF1D4ED8)
+    val targetAccent = customAccent ?: dynamicScheme?.primary ?: defaultBlueAccent
+
+    var out = if (sFrac <= 0f) {
+        neutralBase
+    } else if (customAccent == null && dynamicScheme != null) {
+        val fullTonal = applyTonalSurfacesFromAccent(neutralBase, targetAccent, isDark, 1f)
+        val osMid = neutralBase.copy(
+            bg = dynamicScheme.background,
+            surface = dynamicScheme.surfaceContainerLow,
+            surfaceAlt = dynamicScheme.surfaceVariant,
+            editorBg = dynamicScheme.surfaceContainerLowest,
+            border = dynamicScheme.outlineVariant,
+            divider = dynamicScheme.outlineVariant.copy(alpha = 0.7f),
+            textPrimary = dynamicScheme.onBackground,
+            textSecondary = dynamicScheme.onSurfaceVariant,
+            navBg = dynamicScheme.surfaceContainer
+        )
+        if (sFrac <= 0.5f) {
+            val t = (sFrac / 0.5f).coerceIn(0f, 1f)
+            neutralBase.copy(
+                bg = blendColors(neutralBase.bg, osMid.bg, t),
+                surface = blendColors(neutralBase.surface, osMid.surface, t),
+                surfaceAlt = blendColors(neutralBase.surfaceAlt, osMid.surfaceAlt, t),
+                editorBg = blendColors(neutralBase.editorBg, osMid.editorBg, t),
+                navBg = blendColors(neutralBase.navBg, osMid.navBg, t),
+                border = blendColors(neutralBase.border, osMid.border, t),
+                divider = blendColors(neutralBase.divider, osMid.divider, t),
+                textPrimary = blendColors(neutralBase.textPrimary, osMid.textPrimary, t),
+                textSecondary = blendColors(neutralBase.textSecondary, osMid.textSecondary, t)
+            )
+        } else {
+            val t = ((sFrac - 0.5f) / 0.5f).coerceIn(0f, 1f)
+            osMid.copy(
+                bg = blendColors(osMid.bg, fullTonal.bg, t),
+                surface = blendColors(osMid.surface, fullTonal.surface, t),
+                surfaceAlt = blendColors(osMid.surfaceAlt, fullTonal.surfaceAlt, t),
+                editorBg = blendColors(osMid.editorBg, fullTonal.editorBg, t),
+                navBg = blendColors(osMid.navBg, fullTonal.navBg, t),
+                border = blendColors(osMid.border, fullTonal.border, t),
+                divider = blendColors(osMid.divider, fullTonal.divider, t),
+                textSecondary = blendColors(osMid.textSecondary, fullTonal.textSecondary, t),
+                textMuted = blendColors(neutralBase.textMuted, fullTonal.textMuted, sFrac),
+                navUnselectedText = blendColors(neutralBase.navUnselectedText, fullTonal.navUnselectedText, sFrac)
             )
         }
-        if (applyToButtons) {
-            out = out.copy(
-                primary = dynamicScheme.primary,
-                primaryContent = dynamicScheme.onPrimary,
-                primarySoftBg = dynamicScheme.primaryContainer,
-                primarySoftText = dynamicScheme.onPrimaryContainer,
-                navSelectedBg = dynamicScheme.primary,
-                navSelectedText = dynamicScheme.onPrimary
-            )
-        }
-        return out
+    } else {
+        applyTonalSurfacesFromAccent(neutralBase, targetAccent, isDark, sFrac)
     }
 
-    var out = if (applyToSurfaces) {
-        applyTonalSurfacesFromAccent(base, customAccent, isDark)
-    } else {
-        base
-    }
-    if (applyToButtons) {
-        val onAccent = computeReadableOnColor(customAccent)
-        val softBg = if (isDark) {
-            blendColors(out.surface, customAccent, 0.24f)
+    if (bFrac > 0f) {
+        val blendedPrimary = blendColors(neutralBase.primary, targetAccent, bFrac)
+        val onPrimary = computeReadableOnColor(blendedPrimary)
+        val fullSoftBg = if (customAccent == null && dynamicScheme != null) {
+            blendColors(dynamicScheme.primaryContainer, targetAccent, 0.25f)
+        } else if (isDark) {
+            blendColors(out.surface, targetAccent, 0.30f)
         } else {
-            blendColors(Color.White, customAccent, 0.14f)
+            blendColors(Color.White, targetAccent, 0.20f)
         }
-        val softText = deriveAccentSoftText(customAccent, isDark)
+        val fullSoftText = if (customAccent == null && dynamicScheme != null) {
+            dynamicScheme.onPrimaryContainer
+        } else {
+            deriveAccentSoftText(targetAccent, isDark)
+        }
+        val blendedSoftBg = blendColors(neutralBase.primarySoftBg, fullSoftBg, bFrac)
+        val blendedSoftText = blendColors(neutralBase.primarySoftText, fullSoftText, bFrac)
         out = out.copy(
-            primary = customAccent,
-            primaryContent = onAccent,
-            primarySoftBg = softBg,
-            primarySoftText = softText,
-            navSelectedBg = customAccent,
-            navSelectedText = onAccent
+            primary = blendedPrimary,
+            primaryContent = onPrimary,
+            primarySoftBg = blendedSoftBg,
+            primarySoftText = blendedSoftText,
+            navSelectedBg = blendedPrimary,
+            navSelectedText = onPrimary
         )
     }
     return out
@@ -897,27 +947,19 @@ class MainActivity : ComponentActivity() {
                 isDark,
                 dynamicScheme,
                 coreState.accentColorHex,
-                coreState.accentApplyToButtons,
-                coreState.accentApplyToSurfaces
+                coreState.accentButtonsStrength,
+                coreState.accentSurfacesStrength
             ) {
                 buildMwPalette(
                     isDark = isDark,
                     dynamicScheme = dynamicScheme,
                     customAccentHex = coreState.accentColorHex,
-                    applyToButtons = coreState.accentApplyToButtons,
-                    applyToSurfaces = coreState.accentApplyToSurfaces
+                    buttonsStrength = coreState.accentButtonsStrength,
+                    surfacesStrength = coreState.accentSurfacesStrength
                 )
             }
-            val colorScheme = remember(isDark, dynamicScheme, palette, coreState.accentApplyToSurfaces) {
-                if (dynamicScheme != null && coreState.accentApplyToSurfaces) {
-                    dynamicScheme.copy(
-                        primary = palette.primary,
-                        onPrimary = palette.primaryContent,
-                        primaryContainer = palette.primarySoftBg,
-                        onPrimaryContainer = palette.primarySoftText,
-                        secondary = palette.primarySoftText
-                    )
-                } else if (isDark) {
+            val colorScheme = remember(isDark, palette) {
+                if (isDark) {
                     darkColorScheme(
                         primary = palette.primary,
                         onPrimary = palette.primaryContent,
@@ -6362,8 +6404,8 @@ internal fun DashboardThemeAndUpdateSection(
     onToggleReleaseNotesExpanded: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit,
     onSetAccentColorHex: (String) -> Unit = {},
-    onSetAccentApplyToButtons: (Boolean) -> Unit = {},
-    onSetAccentApplyToSurfaces: (Boolean) -> Unit = {},
+    onSetAccentButtonsStrength: (Int) -> Unit = {},
+    onSetAccentSurfacesStrength: (Int) -> Unit = {},
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onShowFullReleaseNotes: () -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -6566,63 +6608,154 @@ internal fun DashboardThemeAndUpdateSection(
         }
 
         Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.editorBg, RoundedCornerShape(10.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { onSetAccentApplyToButtons(!state.accentApplyToButtons) }
-                    .padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+            // Ползунок 1: Влияние на кнопки и акценты
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        text = "Применять к кнопкам и акцентам",
+                        text = "Влияние на кнопки и акценты",
                         fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
                         color = palette.textPrimary
                     )
-                    Text(
-                        text = "Кнопки, бейджи, активные вкладки и переключатели",
-                        fontSize = 10.sp,
-                        color = palette.textMuted
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(0, 50, 100).forEach { presetPct ->
+                            val isPctSelected = state.accentButtonsStrength == presetPct
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (isPctSelected) palette.primary else palette.surface)
+                                    .border(1.dp, if (isPctSelected) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .clickable { onSetAccentButtonsStrength(presetPct) }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "${presetPct}%",
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isPctSelected) palette.primaryContent else palette.textMuted
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .background(palette.primarySoftBg, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "${state.accentButtonsStrength}%",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primarySoftText
+                            )
+                        }
+                    }
                 }
-                Switch(
-                    checked = state.accentApplyToButtons,
-                    onCheckedChange = { onSetAccentApplyToButtons(it) }
+                Text(
+                    text = "0% — нейтральные серые тона, 100% — насыщенный цвет кнопок и вкладок",
+                    fontSize = 10.sp,
+                    color = palette.textMuted
+                )
+                Slider(
+                    value = state.accentButtonsStrength.toFloat(),
+                    onValueChange = { onSetAccentButtonsStrength(it.roundToInt()) },
+                    valueRange = 0f..100f,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(28.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = palette.primary,
+                        activeTrackColor = palette.primary,
+                        inactiveTrackColor = palette.border
+                    )
                 )
             }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { onSetAccentApplyToSurfaces(!state.accentApplyToSurfaces) }
-                    .padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+
+            HorizontalDivider(color = palette.divider)
+
+            // Ползунок 2: Влияние на фоны и рамки
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        text = "Применять к фонам и рамкам",
+                        text = "Влияние на фоны и рамки",
                         fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
                         color = palette.textPrimary
                     )
-                    Text(
-                        text = if (currentAccentNorm.isBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            "Динамические поверхности и рамки ОС (Material You)"
-                        } else {
-                            "Тональная палитра карточек, фонов и рамок в стиле Material You"
-                        },
-                        fontSize = 10.sp,
-                        color = palette.textMuted
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(0, 50, 100).forEach { presetPct ->
+                            val isPctSelected = state.accentSurfacesStrength == presetPct
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (isPctSelected) palette.primary else palette.surface)
+                                    .border(1.dp, if (isPctSelected) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .clickable { onSetAccentSurfacesStrength(presetPct) }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "${presetPct}%",
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isPctSelected) palette.primaryContent else palette.textMuted
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .background(palette.primarySoftBg, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "${state.accentSurfacesStrength}%",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primarySoftText
+                            )
+                        }
+                    }
                 }
-                Switch(
-                    checked = state.accentApplyToSurfaces,
-                    onCheckedChange = { onSetAccentApplyToSurfaces(it) }
+                Text(
+                    text = "0% — чистый белый/серый/чёрный, 100% — глубокая окраска карточек, фонов и рамок",
+                    fontSize = 10.sp,
+                    color = palette.textMuted
+                )
+                Slider(
+                    value = state.accentSurfacesStrength.toFloat(),
+                    onValueChange = { onSetAccentSurfacesStrength(it.roundToInt()) },
+                    valueRange = 0f..100f,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(28.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = palette.primary,
+                        activeTrackColor = palette.primary,
+                        inactiveTrackColor = palette.border
+                    )
                 )
             }
         }

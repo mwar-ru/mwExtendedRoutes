@@ -60,4 +60,22 @@ object CoreBridge {
     external fun nativeStopCore()
     external fun nativeReloadYaml(configYaml: String): String
     external fun nativeGetCoreInfo(): String
+    external fun nativeGetConnectionsSnapshot(): String
+    external fun nativeCloseAllConnections()
+    external fun nativeCloseConnection(id: String): Boolean
+
+    fun getConnectionsSnapshotJson(): String {
+        if (!isNativeLoaded()) return "{}"
+        return runCatching { nativeGetConnectionsSnapshot() }.getOrDefault("{}")
+    }
+
+    fun closeAllConnections() {
+        if (!isNativeLoaded()) return
+        runCatching { nativeCloseAllConnections() }
+    }
+
+    fun closeConnection(id: String): Boolean {
+        if (!isNativeLoaded() || id.isBlank()) return false
+        return runCatching { nativeCloseConnection(id) }.getOrDefault(false)
+    }
 }

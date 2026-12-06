@@ -7,6 +7,9 @@ extern char* mwStartCore(int tunFd, char* homeDir, char* configYaml);
 extern void  mwStopCore(void);
 extern char* mwReloadYaml(char* configYaml);
 extern char* mwGetCoreInfo(void);
+extern char* mwGetConnectionsSnapshot(void);
+extern void  mwCloseAllConnections(void);
+extern bool  mwCloseConnection(char* id);
 
 static JavaVM* g_jvm = NULL;
 static jclass g_bridge_cls = NULL;
@@ -159,4 +162,29 @@ JNIEXPORT jstring JNICALL
 Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeGetCoreInfo(JNIEnv* env, jobject thiz) {
     (void)thiz;
     return cstr_to_jstring_and_free(env, mwGetCoreInfo());
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeGetConnectionsSnapshot(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, mwGetConnectionsSnapshot());
+}
+
+JNIEXPORT void JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeCloseAllConnections(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    mwCloseAllConnections();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeCloseConnection(
+    JNIEnv* env, jobject thiz, jstring connId
+) {
+    (void)thiz;
+    if (!connId) return JNI_FALSE;
+    const char* cId = (*env)->GetStringUTFChars(env, connId, NULL);
+    bool closed = mwCloseConnection((char*)cId);
+    (*env)->ReleaseStringUTFChars(env, connId, cId);
+    return closed ? JNI_TRUE : JNI_FALSE;
 }

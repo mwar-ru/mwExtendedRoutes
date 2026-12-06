@@ -12,8 +12,8 @@ android {
         applicationId = "ru.mwar.extendedroutes"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.4.7"
+        versionCode = 23
+        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.4.8"
 
         buildConfigField("String", "GITHUB_OWNER", "\"mwar-ru\"")
         buildConfigField("String", "GITHUB_REPO", "\"mwExtendedRoutes\"")

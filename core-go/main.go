@@ -73,4 +73,19 @@ func mwGetCoreInfo() *C.char {
 	return C.CString(mihomo_embed.VersionString())
 }
 
+//export mwGetConnectionsSnapshot
+func mwGetConnectionsSnapshot() *C.char {
+	return C.CString(mihomo_embed.GetConnectionsSnapshotJSON())
+}
+
+//export mwCloseAllConnections
+func mwCloseAllConnections() {
+	mihomo_embed.CloseAllConnections()
+}
+
+//export mwCloseConnection
+func mwCloseConnection(id *C.char) C.bool {
+	return C.bool(mihomo_embed.CloseConnectionByID(C.GoString(id)))
+}
+
 func main() {}

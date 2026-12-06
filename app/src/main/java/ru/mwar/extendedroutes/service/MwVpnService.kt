@@ -17,6 +17,7 @@ import android.system.OsConstants
 import ru.mwar.extendedroutes.MainActivity
 import ru.mwar.extendedroutes.R
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.jni.CoreBridge
@@ -284,6 +285,7 @@ class MwVpnService : VpnService() {
             CoreState.setConfigNeedsRestart(false)
         }
         CoreState.setRunning(false, finalStatus)
+        MihomoMonitor.onVpnStopped()
         if (!silent) {
             CoreState.appendLog("INFO", "VpnService", "Служба VPN остановлена, tun0 закрыт")
         }

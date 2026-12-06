@@ -170,6 +170,7 @@ import ru.mwar.extendedroutes.data.CoreErrorBannerEvent
 import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.EditableRuleEntry
+import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.ParsedProxyLink
 import ru.mwar.extendedroutes.data.ProxyGroupRuleBackupPrefs
 import ru.mwar.extendedroutes.data.ProxyGroupYamlEntry
@@ -571,7 +572,7 @@ private fun CompactToolButton(
     }
 }
 
-private data class MwPalette(
+internal data class MwPalette(
     val isDark: Boolean,
     val bg: Color,
     val surface: Color,
@@ -1105,6 +1106,8 @@ private object UiPersistPrefs {
     const val KEY_CONFIG_SEC0_EXPANDED = "config_sec0_expanded"
     const val KEY_CONFIG_SEC1_EXPANDED = "config_sec1_expanded"
     const val KEY_CONFIG_SEC2_EXPANDED = "config_sec2_expanded"
+    const val KEY_LOGS_SUB_TAB = "logs_sub_tab"
+    const val KEY_TOPOLOGY_GRAPH_EXPANDED = "topology_graph_expanded"
 
     private const val KEY_LAST_APP_VERSION_CODE = "last_app_version_code"
     private const val KEY_LAST_AUTO_EXPANDED_TAG = "last_auto_expanded_update_tag"
@@ -1117,6 +1120,13 @@ private object UiPersistPrefs {
 
     fun setBool(context: Context, key: String, value: Boolean) {
         prefs(context).edit().putBoolean(key, value).apply()
+    }
+
+    fun getInt(context: Context, key: String, default: Int): Int =
+        prefs(context).getInt(key, default)
+
+    fun setInt(context: Context, key: String, value: Int) {
+        prefs(context).edit().putInt(key, value).apply()
     }
 
     /**
@@ -1212,11 +1222,21 @@ private fun MwAppRoot(
         }
     }
 
-    // Состояния скролла всех 4 экранов хранятся на уровне корня, чтобы сохраняться при переключении вкладок
+    // Состояния скролла всех 4 экранов (и подвкладок Log) хранятся на уровне корня, чтобы сохраняться при переключении
     val dashboardScroll = rememberScrollState()
     val appsListState = rememberLazyListState()
     val editorScroll = rememberScrollState()
     val logsListState = rememberLazyListState()
+    val topologyListState = rememberLazyListState()
+    val usageScrollState = rememberScrollState()
+
+    var logsSubTab by remember {
+        mutableIntStateOf(UiPersistPrefs.getInt(context, UiPersistPrefs.KEY_LOGS_SUB_TAB, 0).coerceIn(0, 2))
+    }
+    var topologyGraphExpanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_TOPOLOGY_GRAPH_EXPANDED, true))
+    }
+    var monitorPaused by remember { mutableStateOf(false) }
 
     // Кэш вкладки «Приложения», чтобы при возврате на неё список не перерисовывался с нуля и не сбрасывал скролл
     var cachedApps by remember { mutableStateOf<List<DeviceAppItem>>(emptyList()) }
@@ -1989,7 +2009,24 @@ private fun MwAppRoot(
                 )
                 else -> LogsTab(
                     palette = palette,
+                    logsSubTab = logsSubTab,
+                    onLogsSubTabChange = { next ->
+                        logsSubTab = next
+                        UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_LOGS_SUB_TAB, next)
+                    },
                     listState = logsListState,
+                    topologyListState = topologyListState,
+                    usageScrollState = usageScrollState,
+                    topologyGraphExpanded = topologyGraphExpanded,
+                    onToggleTopologyGraphExpanded = {
+                        val next = !topologyGraphExpanded
+                        topologyGraphExpanded = next
+                        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_TOPOLOGY_GRAPH_EXPANDED, next)
+                    },
+                    monitorPaused = monitorPaused,
+                    onToggleMonitorPaused = { monitorPaused = !monitorPaused },
+                    onStartVpn = { onToggleVpn(false) },
+                    onCopyText = onCopyText,
                     onCopyLogs = { onCopyText("mwExtendedRoutes.log", it) }
                 )
                 }
@@ -11610,104 +11647,204 @@ private fun AccordionConfigBlock(
 @Composable
 private fun LogsTab(
     palette: MwPalette,
+    logsSubTab: Int,
+    onLogsSubTabChange: (Int) -> Unit,
     listState: LazyListState,
+    topologyListState: LazyListState,
+    usageScrollState: ScrollState,
+    topologyGraphExpanded: Boolean,
+    onToggleTopologyGraphExpanded: () -> Unit,
+    monitorPaused: Boolean,
+    onToggleMonitorPaused: () -> Unit,
+    onStartVpn: () -> Unit,
+    onCopyText: (String, String) -> Unit,
     onCopyLogs: (String) -> Unit
 ) {
     val state by CoreState.state.collectAsState()
+    val monitor by MihomoMonitor.state.collectAsState()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     var menuOpen by remember { mutableStateOf(false) }
     var showLimitDialog by remember { mutableStateOf(false) }
     var limitInput by remember { mutableStateOf(state.maxLogs.toString()) }
     var banner by remember { mutableStateOf("") }
 
+    // Живой опрос mihomo (1с) работает только когда открыты «Топология» или «Использование» и VPN запущен
+    LaunchedEffect(state.running, logsSubTab, monitorPaused) {
+        if (logsSubTab == 0) return@LaunchedEffect
+        if (!state.running) {
+            MihomoMonitor.onVpnStopped()
+            return@LaunchedEffect
+        }
+        withContext(Dispatchers.IO) { MihomoMonitor.pollOnce() }
+        while (!monitorPaused && state.running) {
+            delay(1_000L)
+            withContext(Dispatchers.IO) { MihomoMonitor.pollOnce() }
+        }
+    }
+
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        // 3-режимный переключатель вкладки Log: Журнал / Топология / Использование (как в MetaCubeXD)
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.surface, RoundedCornerShape(9.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Журнал (${state.logs.size}/${state.maxLogs})",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary
-                )
+            val tabItems = listOf(
+                0 to "Журнал (${state.logs.size})",
+                1 to if (state.running) "Топология (${monitor.activeConnections.size})" else "Топология",
+                2 to "Использование"
+            )
+            tabItems.forEach { (idx, label) ->
+                val selected = logsSubTab == idx
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (selected) palette.primary else Color.Transparent)
+                        .clickable { onLogsSubTabChange(idx) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) palette.primaryContent else palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        val raw = state.logs.joinToString("\n") { "${it.time} [${it.level}] [${it.tag}] ${it.message}" }
-                        onCopyLogs(raw)
-                        banner = "Логи скопированы (${state.logs.size} строк)"
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp)
-                ) { Text("Копировать", fontSize = 12.sp, color = palette.textPrimary) }
+        }
 
-                OutlinedButton(
-                    onClick = {
-                        CoreState.clearLogs()
-                        banner = "Журнал очищен"
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp)
-                ) { Text("Очистить", fontSize = 12.sp, color = palette.textPrimary) }
-
-                Box {
-                    OutlinedButton(
-                        onClick = { menuOpen = true },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) { Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) }
-
-                    DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false }
+        when (logsSubTab) {
+            0 -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Журнал (${state.logs.size}/${state.maxLogs})",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("Настроить длину лога (${state.maxLogs})", fontSize = 13.sp) },
+                        OutlinedButton(
                             onClick = {
-                                menuOpen = false
-                                limitInput = state.maxLogs.toString()
-                                showLimitDialog = true
+                                val raw = state.logs.joinToString("\n") { "${it.time} [${it.level}] [${it.tag}] ${it.message}" }
+                                onCopyLogs(raw)
+                                banner = "Логи скопированы (${state.logs.size} строк)"
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) { Text("Копировать", fontSize = 12.sp, color = palette.textPrimary) }
+
+                        OutlinedButton(
+                            onClick = {
+                                CoreState.clearLogs()
+                                banner = "Журнал очищен"
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) { Text("Очистить", fontSize = 12.sp, color = palette.textPrimary) }
+
+                        Box {
+                            OutlinedButton(
+                                onClick = { menuOpen = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) { Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) }
+
+                            DropdownMenu(
+                                expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Настроить длину лога (${state.maxLogs})", fontSize = 13.sp) },
+                                    onClick = {
+                                        menuOpen = false
+                                        limitInput = state.maxLogs.toString()
+                                        showLimitDialog = true
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (banner.isNotEmpty()) {
+                    Text(banner, fontSize = 11.sp, color = palette.success)
+                }
+
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    items(state.logs) { item ->
+                        Text(
+                            text = "${item.time} [${item.level}] [${item.tag}] ${item.message}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = when (item.level) {
+                                "ERROR" -> palette.danger
+                                "WARN" -> palette.warning
+                                else -> palette.textSecondary
                             }
                         )
                     }
                 }
             }
-        }
-
-        if (banner.isNotEmpty()) {
-            Text(banner, fontSize = 11.sp, color = palette.success)
-        }
-
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(palette.editorBg, RoundedCornerShape(8.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            items(state.logs) { item ->
-                Text(
-                    text = "${item.time} [${item.level}] [${item.tag}] ${item.message}",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    color = when (item.level) {
-                        "ERROR" -> palette.danger
-                        "WARN" -> palette.warning
-                        else -> palette.textSecondary
-                    }
+            1 -> {
+                NetworkTopologyView(
+                    palette = palette,
+                    coreState = state,
+                    monitor = monitor,
+                    listState = topologyListState,
+                    paused = monitorPaused,
+                    graphExpanded = topologyGraphExpanded,
+                    onTogglePaused = onToggleMonitorPaused,
+                    onToggleGraphExpanded = onToggleTopologyGraphExpanded,
+                    onStartVpn = onStartVpn,
+                    onCloseConnection = { id ->
+                        scope.launch(Dispatchers.IO) { MihomoMonitor.closeConnection(id) }
+                    },
+                    onCloseAllConnections = {
+                        scope.launch(Dispatchers.IO) { MihomoMonitor.closeAllConnections() }
+                    },
+                    onCopyText = onCopyText
+                )
+            }
+            else -> {
+                NetworkUsageView(
+                    palette = palette,
+                    coreState = state,
+                    monitor = monitor,
+                    scrollState = usageScrollState,
+                    paused = monitorPaused,
+                    onTogglePaused = onToggleMonitorPaused,
+                    onStartVpn = onStartVpn,
+                    onResetHistory = { MihomoMonitor.resetHistory() },
+                    onCopyText = onCopyText
                 )
             }
         }

@@ -1,7 +1,9 @@
 package mihomo_embed
 
 import (
+	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +13,7 @@ import (
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 type LogFunc func(level, message string)
@@ -90,6 +93,61 @@ func Stop() {
 	mu.Lock()
 	defer mu.Unlock()
 	stopLocked()
+}
+
+// GetConnectionsSnapshotJSON возвращает живой снимок соединений, скорости ↓/↑ и памяти ядра в формате JSON.
+func GetConnectionsSnapshotJSON() string {
+	up, down := statistic.DefaultManager.Now()
+	snap := statistic.DefaultManager.Snapshot()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	env := struct {
+		UpSpeed   int64               `json:"upSpeed"`
+		DownSpeed int64               `json:"downSpeed"`
+		Memory    uint64              `json:"memory"`
+		Snapshot  *statistic.Snapshot `json:"snapshot"`
+	}{
+		UpSpeed:   up,
+		DownSpeed: down,
+		Memory:    m.Alloc,
+		Snapshot:  snap,
+	}
+	b, err := json.Marshal(env)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func CloseAllConnections() {
+	snap := statistic.DefaultManager.Snapshot()
+	for _, c := range snap.Connections {
+		_ = c.Close()
+	}
+}
+
+func CloseConnectionByID(id string) bool {
+	if id == "" {
+		return false
+	}
+	snap := statistic.DefaultManager.Snapshot()
+	type idGetter interface{ ID() string }
+	for _, c := range snap.Connections {
+		if g, ok := any(c).(idGetter); ok && g.ID() == id {
+			_ = c.Close()
+			return true
+		}
+		if b, err := json.Marshal(c); err == nil {
+			var probe struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(b, &probe) == nil && probe.ID == id {
+				_ = c.Close()
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // injectAndroidTunBlock гарантирует корректный блок tun: с file-descriptor от Android VpnService.

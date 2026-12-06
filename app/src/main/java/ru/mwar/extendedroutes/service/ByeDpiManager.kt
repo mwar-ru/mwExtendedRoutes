@@ -353,13 +353,15 @@ object ByeDpiPrefs {
 
     fun loadSpeedTestTopN(context: Context): Int {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        return prefs.getInt(KEY_SPEED_TEST_TOP_N, 5).coerceIn(1, 20)
+        val raw = prefs.getInt(KEY_SPEED_TEST_TOP_N, 5)
+        return if (raw <= 0) 0 else raw.coerceIn(1, 100)
     }
 
     fun saveSpeedTestTopN(context: Context, topN: Int) {
+        val normalized = if (topN <= 0) 0 else topN.coerceIn(1, 100)
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putInt(KEY_SPEED_TEST_TOP_N, topN.coerceIn(1, 20))
+            .putInt(KEY_SPEED_TEST_TOP_N, normalized)
             .apply()
     }
 
@@ -870,7 +872,7 @@ object ByeDpiPrefs {
                 requestMethod = "GET"
                 connectTimeout = 7000
                 readTimeout = 7000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.5.1")
+                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.5.2")
                 setRequestProperty("Accept", "text/plain,*/*")
             }
             val code = conn.responseCode

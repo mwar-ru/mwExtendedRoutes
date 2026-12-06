@@ -67,6 +67,8 @@ data class CoreUiState(
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val useDynamicColors: Boolean = true,
     val accentColorHex: String = "",
+    val accentApplyToButtons: Boolean = true,
+    val accentApplyToSurfaces: Boolean = true,
     val autoCheckUpdates: Boolean = true,
     val maxLogs: Int = 300,
     val errorBanner: CoreErrorBannerEvent? = null,
@@ -87,6 +89,8 @@ object CoreState {
     private const val KEY_THEME_MODE = "app_theme_mode"
     private const val KEY_USE_DYNAMIC_COLORS = "use_dynamic_colors"
     private const val KEY_ACCENT_COLOR_HEX = "accent_color_hex"
+    private const val KEY_ACCENT_APPLY_BUTTONS = "accent_apply_buttons"
+    private const val KEY_ACCENT_APPLY_SURFACES = "accent_apply_surfaces"
     private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
@@ -116,6 +120,12 @@ object CoreState {
         val savedThemeMode = AppThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.key))
         val savedDynamicColors = prefs.getBoolean(KEY_USE_DYNAMIC_COLORS, true)
         val savedAccentHex = normalizeAccentHex(prefs.getString(KEY_ACCENT_COLOR_HEX, "").orEmpty())
+        val savedAccentButtons = prefs.getBoolean(KEY_ACCENT_APPLY_BUTTONS, true)
+        val savedAccentSurfaces = if (prefs.contains(KEY_ACCENT_APPLY_SURFACES)) {
+            prefs.getBoolean(KEY_ACCENT_APPLY_SURFACES, true)
+        } else {
+            savedDynamicColors
+        }
         val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
         _state.update {
             it.copy(
@@ -131,6 +141,8 @@ object CoreState {
                 themeMode = savedThemeMode,
                 useDynamicColors = savedDynamicColors,
                 accentColorHex = savedAccentHex,
+                accentApplyToButtons = savedAccentButtons,
+                accentApplyToSurfaces = savedAccentSurfaces,
                 autoCheckUpdates = savedAutoCheckUpdates
             )
         }
@@ -261,6 +273,22 @@ object CoreState {
             .putString(KEY_ACCENT_COLOR_HEX, normalized)
             .apply()
         _state.update { it.copy(accentColorHex = normalized) }
+    }
+
+    fun setAccentApplyToButtons(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ACCENT_APPLY_BUTTONS, enabled)
+            .apply()
+        _state.update { it.copy(accentApplyToButtons = enabled) }
+    }
+
+    fun setAccentApplyToSurfaces(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ACCENT_APPLY_SURFACES, enabled)
+            .apply()
+        _state.update { it.copy(accentApplyToSurfaces = enabled) }
     }
 
     fun setAutoCheckUpdates(context: Context, enabled: Boolean) {

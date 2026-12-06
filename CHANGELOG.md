@@ -2,6 +2,14 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v0.5.0] — Профили по устройствам и сетям, Синхронизация/Бэкап, Подписки, Пинг прокси, BootReceiver и Разгрузка UI
+### Добавлено и улучшено
+- **Разгрузка Главной и новый раздел «Настройки» (`SettingsViews.kt`, `MainActivity.kt`)**: 5-вкладочная нижняя навигация (*Главная / Apps / YAML / Log / Настройки*), 3 подвкладки внутри Настроек (*Профили / Подписки / Система*), сохранение подвкладки и скролла, компактная шапка быстрого выбора профиля на Главной.
+- **Профили, привязка к устройствам и общий JSON-файл синхронизации (`ProfileStore.kt`, `MwVpnService.kt`)**: кроссплатформенный формат JSON v1 с общим массивом профилей, картой `deviceBindings`, привязкой к сетям (`Wi-Fi / Мобильная / SSID`), синхронизацией через Android SAF, полным экспортом/импортом бэкапа и авто-переключением профиля при смене сети.
+- **Нативный замер пинга и живое переключение `proxy-groups` (`core-go/mihomo_embed/embed.go`, `CoreBridge.kt`, `SettingsViews.kt`, `MainActivity.kt`)**: добавлены JNI-методы `nativeGetProxiesJson`, `nativeSelectProxy`, `nativeTestProxyDelay` на базе `tunnel.Proxies()` с безопасной рефлексией, карточка живых `select`-групп и массовый/одиночный замер задержки с цветными бейджами `ms`.
+- **Подписки и Geo-базы (`SubscriptionManager.kt`)**: загрузка Clash YAML / Base64 URI подписок, парсинг `subscription-userinfo`, авто-обновление управляемых секций YAML и скачивание `geoip.metadb` / `geosite.dat` / `country.mmdb`.
+- **Автозапуск при загрузке Android (`BootReceiver.kt`, `AndroidManifest.xml`, `CoreState.kt`)**: добавлено разрешение `RECEIVE_BOOT_COMPLETED`, ресивер автоподнятия VPN и переключатель LAN Bypass в Настройках.
+
 ## [v0.4.8] — Режимы «Топология» и «Использование» во вкладке Log (живой мониторинг mihomo в стиле MetaCubeXD)
 ### Добавлено
 - **Нативный JNI-мост телеметрии `mihomo` (`core-go/mihomo_embed/embed.go`, `core-go/main.go`, `core-go/jni_bridge.c`, `CoreBridge.kt`)**: добавлены методы `nativeGetConnectionsSnapshot`, `nativeCloseAllConnections` и `nativeCloseConnection` напрямую к `statistic.DefaultManager` (скорость ↓/↑, память Go, активные соединения, закрытие соединений по ID или всех сразу).

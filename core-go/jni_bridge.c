@@ -10,6 +10,9 @@ extern char* mwGetCoreInfo(void);
 extern char* mwGetConnectionsSnapshot(void);
 extern void  mwCloseAllConnections(void);
 extern bool  mwCloseConnection(char* id);
+extern char* mwGetProxiesJson(void);
+extern char* mwSelectProxy(char* groupName, char* proxyName);
+extern int   mwTestProxyDelay(char* proxyName, char* testUrl, int timeoutMs);
 
 static JavaVM* g_jvm = NULL;
 static jclass g_bridge_cls = NULL;
@@ -187,4 +190,38 @@ Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeCloseConnection(
     bool closed = mwCloseConnection((char*)cId);
     (*env)->ReleaseStringUTFChars(env, connId, cId);
     return closed ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeGetProxiesJson(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, mwGetProxiesJson());
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeSelectProxy(
+    JNIEnv* env, jobject thiz, jstring groupName, jstring proxyName
+) {
+    (void)thiz;
+    if (!groupName || !proxyName) return (*env)->NewStringUTF(env, "empty args");
+    const char* cGroup = (*env)->GetStringUTFChars(env, groupName, NULL);
+    const char* cProxy = (*env)->GetStringUTFChars(env, proxyName, NULL);
+    char* err = mwSelectProxy((char*)cGroup, (char*)cProxy);
+    (*env)->ReleaseStringUTFChars(env, groupName, cGroup);
+    (*env)->ReleaseStringUTFChars(env, proxyName, cProxy);
+    return cstr_to_jstring_and_free(env, err);
+}
+
+JNIEXPORT jint JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeTestProxyDelay(
+    JNIEnv* env, jobject thiz, jstring proxyName, jstring testUrl, jint timeoutMs
+) {
+    (void)thiz;
+    if (!proxyName) return -1;
+    const char* cProxy = (*env)->GetStringUTFChars(env, proxyName, NULL);
+    const char* cUrl = testUrl ? (*env)->GetStringUTFChars(env, testUrl, NULL) : NULL;
+    int ms = mwTestProxyDelay((char*)cProxy, (char*)(cUrl ? cUrl : ""), (int)timeoutMs);
+    (*env)->ReleaseStringUTFChars(env, proxyName, cProxy);
+    if (testUrl && cUrl) (*env)->ReleaseStringUTFChars(env, testUrl, cUrl);
+    return (jint)ms;
 }

@@ -9,6 +9,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -18,6 +20,7 @@ import ru.mwar.extendedroutes.MainActivity
 import ru.mwar.extendedroutes.R
 import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.data.MihomoMonitor
+import ru.mwar.extendedroutes.data.ProfileStore
 import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.jni.CoreBridge
@@ -36,12 +39,52 @@ class MwVpnService : VpnService() {
     private lateinit var connectivityManager: ConnectivityManager
     private val byeDpiManager by lazy { ByeDpiManager(this) }
     private val pwdttManager by lazy { PwdttManager(this) }
+    @Volatile
+    private var lastTransportTag: String = ""
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
         CoreState.initPrefs(this)
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         ensureNotificationChannel()
+        registerNetworkObserver()
+    }
+
+    private fun registerNetworkObserver() {
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                val isCell = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                val nextTag = when {
+                    isWifi -> "Wi-Fi"
+                    isCell -> "Мобильная"
+                    else -> ""
+                }
+                if (nextTag.isEmpty()) return
+                CoreState.setActiveNetworkLabel(nextTag)
+                val prev = lastTransportTag
+                lastTransportTag = nextTag
+                if (prev.isNotEmpty() && prev != nextTag && CoreState.state.value.running) {
+                    executor.execute { maybeAutoSwitchProfileOnNetwork(isWifi, nextTag) }
+                }
+            }
+        }
+        networkCallback = cb
+        runCatching { connectivityManager.registerDefaultNetworkCallback(cb) }
+    }
+
+    private fun maybeAutoSwitchProfileOnNetwork(isWifi: Boolean, netLabel: String) {
+        val sync = ProfileStore.loadSyncConfig(this)
+        if (!sync.autoSwitchByNetwork) return
+        val col = ProfileStore.loadCollection(this) ?: return
+        val target = ProfileStore.resolveProfileForDeviceAndNetwork(col, sync.deviceName, isWifi) ?: return
+        if (target.id == sync.activeProfileId) return
+        val activated = ProfileStore.activateProfile(this, target.id, saveCurrentFirst = false) ?: return
+        CoreState.appendLog("INFO", "Profiles", "Сеть сменилась на $netLabel → авто-профиль «${activated.name}»")
+        restartByeDpiOnly()
+        reloadYaml()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -156,9 +199,12 @@ class MwVpnService : VpnService() {
                 builder.setMetered(false)
             }
 
-            // Исключаем локальные/LAN-подсети (192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 169.254.0.0/16, multicast/broadcast)
-            // на уровне маршрутов VpnService — SMB, NAS, роутер и mDNS работают напрямую по Wi-Fi в любом режиме (Rules/Global/Direct)
-            addRoutesExcludingLan(builder)
+            // Исключаем локальные/LAN-подсети (если включён LAN bypass в Настройках)
+            if (uiState.lanBypassEnabled) {
+                addRoutesExcludingLan(builder)
+            } else {
+                builder.addRoute("0.0.0.0", 0)
+            }
 
             // Исключаем собственное приложение из tun0 — дочерние процессы (libciadpi.so)
             // наследуют UID приложения и автоматически ходят напрямую в физическую сеть без петель.
@@ -172,7 +218,8 @@ class MwVpnService : VpnService() {
             val coreTunFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
 
             CoreState.setCoreInfo(CoreBridge.nativeGetCoreInfo())
-            CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, LAN bypass ON, режим: $modeLabel)")
+            val lanTag = if (uiState.lanBypassEnabled) "LAN bypass ON" else "LAN bypass OFF"
+            CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, $lanTag, режим: $modeLabel)")
 
             // При ошибке парсинга Go сам закрывает coreTunFd (syscall.Close),
             // а здесь мы закрываем tunInterface и полностью завершаем foreground-сервис,
@@ -567,6 +614,8 @@ class MwVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        networkCallback?.let { cb -> runCatching { connectivityManager.unregisterNetworkCallback(cb) } }
+        networkCallback = null
         executor.execute { stopEngine("Остановлен", silent = true) }
         executor.shutdown()
         super.onDestroy()

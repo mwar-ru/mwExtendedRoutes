@@ -63,6 +63,9 @@ object CoreBridge {
     external fun nativeGetConnectionsSnapshot(): String
     external fun nativeCloseAllConnections()
     external fun nativeCloseConnection(id: String): Boolean
+    external fun nativeGetProxiesJson(): String
+    external fun nativeSelectProxy(groupName: String, proxyName: String): String
+    external fun nativeTestProxyDelay(proxyName: String, testUrl: String, timeoutMs: Int): Int
 
     fun getConnectionsSnapshotJson(): String {
         if (!isNativeLoaded()) return "{}"
@@ -77,5 +80,24 @@ object CoreBridge {
     fun closeConnection(id: String): Boolean {
         if (!isNativeLoaded() || id.isBlank()) return false
         return runCatching { nativeCloseConnection(id) }.getOrDefault(false)
+    }
+
+    fun getProxiesJson(): String {
+        if (!isNativeLoaded()) return "{}"
+        return runCatching { nativeGetProxiesJson() }.getOrDefault("{}")
+    }
+
+    fun selectProxy(groupName: String, proxyName: String): String {
+        if (!isNativeLoaded() || groupName.isBlank() || proxyName.isBlank()) return "Ядро не загружено"
+        return runCatching { nativeSelectProxy(groupName, proxyName) }.getOrDefault("Ошибка JNI")
+    }
+
+    fun testProxyDelay(
+        proxyName: String,
+        testUrl: String = "https://www.gstatic.com/generate_204",
+        timeoutMs: Int = 5000
+    ): Int {
+        if (!isNativeLoaded() || proxyName.isBlank()) return -1
+        return runCatching { nativeTestProxyDelay(proxyName, testUrl, timeoutMs) }.getOrDefault(-1)
     }
 }

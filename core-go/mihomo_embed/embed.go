@@ -1,10 +1,12 @@
 package mihomo_embed
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
@@ -206,6 +209,202 @@ func CloseConnectionByID(id string) bool {
 		}
 	}
 	return false
+}
+
+func proxyReflectCandidates(p any) []reflect.Value {
+	rv := reflect.ValueOf(p)
+	if !rv.IsValid() {
+		return nil
+	}
+	out := []reflect.Value{rv}
+	elem := rv
+	if elem.Kind() == reflect.Interface && !elem.IsNil() {
+		elem = elem.Elem()
+		out = append(out, elem)
+	}
+	if elem.Kind() == reflect.Pointer && !elem.IsNil() && elem.Elem().Kind() == reflect.Struct {
+		if field := elem.Elem().FieldByName("ProxyAdapter"); field.IsValid() {
+			out = append(out, field)
+			if field.Kind() == reflect.Interface && !field.IsNil() {
+				out = append(out, field.Elem())
+			}
+		}
+	}
+	return out
+}
+
+func findProxyMethod(p any, name string) reflect.Value {
+	for _, v := range proxyReflectCandidates(p) {
+		if !v.IsValid() {
+			continue
+		}
+		if m := v.MethodByName(name); m.IsValid() {
+			return m
+		}
+	}
+	return reflect.Value{}
+}
+
+func reflectValueToInt(v reflect.Value) int {
+	if !v.IsValid() {
+		return 0
+	}
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return int(v.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return int(v.Uint())
+	default:
+		return 0
+	}
+}
+
+// GetProxiesJSON возвращает список proxy-groups (now/all/selectable) и последние известные задержки прокси.
+func GetProxiesJSON() string {
+	type groupItem struct {
+		Name       string   `json:"name"`
+		Type       string   `json:"type"`
+		Now        string   `json:"now"`
+		All        []string `json:"all"`
+		Selectable bool     `json:"selectable"`
+	}
+	proxies := tunnel.Proxies()
+	groups := make([]groupItem, 0, 8)
+	delays := make(map[string]int, len(proxies))
+
+	for name, p := range proxies {
+		if p == nil {
+			continue
+		}
+		if ld := findProxyMethod(p, "LastDelay"); ld.IsValid() && ld.Type().NumIn() == 0 {
+			res := ld.Call(nil)
+			if len(res) > 0 {
+				if d := reflectValueToInt(res[0]); d > 0 {
+					delays[name] = d
+				}
+			}
+		}
+		allFn := findProxyMethod(p, "All")
+		if !allFn.IsValid() || allFn.Type().NumIn() != 0 {
+			continue
+		}
+		allRes := allFn.Call(nil)
+		if len(allRes) == 0 {
+			continue
+		}
+		allSlice, ok := allRes[0].Interface().([]string)
+		if !ok || len(allSlice) == 0 {
+			continue
+		}
+		nowStr := ""
+		if nowFn := findProxyMethod(p, "Now"); nowFn.IsValid() && nowFn.Type().NumIn() == 0 {
+			if nr := nowFn.Call(nil); len(nr) > 0 && nr[0].Kind() == reflect.String {
+				nowStr = nr[0].String()
+			}
+		}
+		typeStr := ""
+		if tFn := findProxyMethod(p, "Type"); tFn.IsValid() && tFn.Type().NumIn() == 0 {
+			if tr := tFn.Call(nil); len(tr) > 0 {
+				typeStr = fmt.Sprint(tr[0].Interface())
+			}
+		}
+		selectable := strings.EqualFold(typeStr, "Selector") ||
+			findProxyMethod(p, "Set").IsValid() ||
+			findProxyMethod(p, "ForceSet").IsValid()
+		groups = append(groups, groupItem{
+			Name:       name,
+			Type:       typeStr,
+			Now:        nowStr,
+			All:        allSlice,
+			Selectable: selectable,
+		})
+	}
+
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].Name == "GLOBAL" {
+			return false
+		}
+		if groups[j].Name == "GLOBAL" {
+			return true
+		}
+		return groups[i].Name < groups[j].Name
+	})
+
+	payload := struct {
+		Groups []groupItem    `json:"groups"`
+		Delays map[string]int `json:"delays"`
+	}{
+		Groups: groups,
+		Delays: delays,
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// SelectProxyInGroup переключает активный узел внутри select-группы на лету без перезапуска VPN.
+func SelectProxyInGroup(groupName, proxyName string) string {
+	p, ok := tunnel.Proxies()[groupName]
+	if !ok || p == nil {
+		return "Группа не найдена: " + groupName
+	}
+	if setFn := findProxyMethod(p, "Set"); setFn.IsValid() && setFn.Type().NumIn() == 1 && setFn.Type().In(0).Kind() == reflect.String {
+		res := setFn.Call([]reflect.Value{reflect.ValueOf(proxyName)})
+		if len(res) > 0 && !res[len(res)-1].IsNil() {
+			if err, ok := res[len(res)-1].Interface().(error); ok && err != nil {
+				return err.Error()
+			}
+		}
+		return ""
+	}
+	if forceFn := findProxyMethod(p, "ForceSet"); forceFn.IsValid() && forceFn.Type().NumIn() == 1 && forceFn.Type().In(0).Kind() == reflect.String {
+		forceFn.Call([]reflect.Value{reflect.ValueOf(proxyName)})
+		return ""
+	}
+	return "Группа не поддерживает ручной выбор"
+}
+
+// TestProxyDelay замеряет реальную задержку указанного прокси через URLTest ядра mihomo.
+func TestProxyDelay(proxyName, testUrl string, timeoutMs int) int {
+	p, ok := tunnel.Proxies()[proxyName]
+	if !ok || p == nil {
+		return -1
+	}
+	if testUrl == "" {
+		testUrl = "https://www.gstatic.com/generate_204"
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	fn := findProxyMethod(p, "URLTest")
+	if !fn.IsValid() || fn.Type().NumIn() < 2 {
+		return -1
+	}
+	args := make([]reflect.Value, fn.Type().NumIn())
+	args[0] = reflect.ValueOf(ctx)
+	args[1] = reflect.ValueOf(testUrl)
+	for i := 2; i < len(args); i++ {
+		args[i] = reflect.Zero(fn.Type().In(i))
+	}
+	res := fn.Call(args)
+	if len(res) == 0 {
+		return -1
+	}
+	if len(res) >= 2 && !res[len(res)-1].IsNil() {
+		if err, ok := res[len(res)-1].Interface().(error); ok && err != nil {
+			return -1
+		}
+	}
+	delay := reflectValueToInt(res[0])
+	if delay <= 0 {
+		return -1
+	}
+	return delay
 }
 
 // injectAndroidTunBlock гарантирует корректный блок tun: с file-descriptor от Android VpnService.

@@ -57,6 +57,9 @@ data class CoreUiState(
     val pwdttStatus: String = "Не настроен",
     val configNeedsRestart: Boolean = false,
     val autoStartOnOpen: Boolean = false,
+    val autoStartOnBoot: Boolean = false,
+    val lanBypassEnabled: Boolean = true,
+    val activeNetworkLabel: String = "",
     val routingMode: RoutingMode = RoutingMode.RULE,
     val globalProxyGroup: String = "",
     val globalProxyChain: List<String> = emptyList(),
@@ -78,6 +81,8 @@ object CoreState {
     private const val KEY_GLOBAL_PROXY_CHAIN = "global_proxy_chain"
     private const val KEY_GLOBAL_SELECTED_APPS_ONLY = "global_selected_apps_only"
     private const val KEY_AUTO_START_ON_OPEN = "auto_start_on_open"
+    private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
+    private const val KEY_LAN_BYPASS_ENABLED = "lan_bypass_enabled"
     private const val KEY_THEME_MODE = "app_theme_mode"
     private const val KEY_USE_DYNAMIC_COLORS = "use_dynamic_colors"
     private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
@@ -104,6 +109,8 @@ object CoreState {
             .filter { it.isNotEmpty() }
         val savedGlobalSelectedApps = prefs.getBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, false)
         val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_ON_OPEN, false)
+        val savedAutoStartBoot = prefs.getBoolean(KEY_AUTO_START_ON_BOOT, false)
+        val savedLanBypass = prefs.getBoolean(KEY_LAN_BYPASS_ENABLED, true)
         val savedThemeMode = AppThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.key))
         val savedDynamicColors = prefs.getBoolean(KEY_USE_DYNAMIC_COLORS, true)
         val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
@@ -116,6 +123,8 @@ object CoreState {
                 globalProxyChain = savedGlobalChain,
                 globalSelectedAppsOnly = savedGlobalSelectedApps,
                 autoStartOnOpen = savedAutoStart,
+                autoStartOnBoot = savedAutoStartBoot,
+                lanBypassEnabled = savedLanBypass,
                 themeMode = savedThemeMode,
                 useDynamicColors = savedDynamicColors,
                 autoCheckUpdates = savedAutoCheckUpdates
@@ -156,6 +165,26 @@ object CoreState {
             .putBoolean(KEY_AUTO_START_ON_OPEN, enabled)
             .apply()
         _state.update { it.copy(autoStartOnOpen = enabled) }
+    }
+
+    fun setAutoStartOnBoot(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_START_ON_BOOT, enabled)
+            .apply()
+        _state.update { it.copy(autoStartOnBoot = enabled) }
+    }
+
+    fun setLanBypassEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_LAN_BYPASS_ENABLED, enabled)
+            .apply()
+        _state.update { it.copy(lanBypassEnabled = enabled) }
+    }
+
+    fun setActiveNetworkLabel(label: String) {
+        _state.update { it.copy(activeNetworkLabel = label) }
     }
 
     fun setRoutingMode(context: Context, mode: RoutingMode) {

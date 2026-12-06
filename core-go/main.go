@@ -88,4 +88,19 @@ func mwCloseConnection(id *C.char) C.bool {
 	return C.bool(mihomo_embed.CloseConnectionByID(C.GoString(id)))
 }
 
+//export mwGetProxiesJson
+func mwGetProxiesJson() *C.char {
+	return C.CString(mihomo_embed.GetProxiesJSON())
+}
+
+//export mwSelectProxy
+func mwSelectProxy(groupName *C.char, proxyName *C.char) *C.char {
+	return C.CString(mihomo_embed.SelectProxyInGroup(C.GoString(groupName), C.GoString(proxyName)))
+}
+
+//export mwTestProxyDelay
+func mwTestProxyDelay(proxyName *C.char, testUrl *C.char, timeoutMs C.int) C.int {
+	return C.int(mihomo_embed.TestProxyDelay(C.GoString(proxyName), C.GoString(testUrl), int(timeoutMs)))
+}
+
 func main() {}

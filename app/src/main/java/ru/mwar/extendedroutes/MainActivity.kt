@@ -159,6 +159,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -172,12 +175,16 @@ import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.EditableRuleEntry
 import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.ParsedProxyLink
+import ru.mwar.extendedroutes.data.ProfileCollection
+import ru.mwar.extendedroutes.data.ProfileStore
 import ru.mwar.extendedroutes.data.ProxyGroupRuleBackupPrefs
 import ru.mwar.extendedroutes.data.ProxyGroupYamlEntry
 import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.ProxyYamlEntry
 import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.data.RuleRedirectBackup
+import ru.mwar.extendedroutes.data.SyncConfig
+import ru.mwar.extendedroutes.jni.CoreBridge
 import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiPreset
 import ru.mwar.extendedroutes.service.ByeDpiSettings
@@ -789,6 +796,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onSaveParts = { parts, markRestartIfRunning, note, isNamed ->
                         val versions = ConfigHistoryManager.saveParts(filesDir, parts, note, isNamed)
+                        ProfileStore.snapshotCurrentIntoActiveProfile(this, parts)
                         val combinedLen = parts.combineToConfigYaml().length
                         if (markRestartIfRunning && CoreState.state.value.running) {
                             CoreState.setConfigNeedsRestart(true)
@@ -1108,6 +1116,8 @@ private object UiPersistPrefs {
     const val KEY_CONFIG_SEC2_EXPANDED = "config_sec2_expanded"
     const val KEY_LOGS_SUB_TAB = "logs_sub_tab"
     const val KEY_TOPOLOGY_GRAPH_EXPANDED = "topology_graph_expanded"
+    const val KEY_SETTINGS_SUB_TAB = "settings_sub_tab"
+    const val KEY_LIVE_GROUPS_EXPANDED = "live_groups_expanded"
 
     private const val KEY_LAST_APP_VERSION_CODE = "last_app_version_code"
     private const val KEY_LAST_AUTO_EXPANDED_TAG = "last_auto_expanded_update_tag"
@@ -1222,21 +1232,150 @@ private fun MwAppRoot(
         }
     }
 
-    // Состояния скролла всех 4 экранов (и подвкладок Log) хранятся на уровне корня, чтобы сохраняться при переключении
+    // Состояния скролла всех 5 экранов (и подвкладок Log) хранятся на уровне корня, чтобы сохраняться при переключении
     val dashboardScroll = rememberScrollState()
     val appsListState = rememberLazyListState()
     val editorScroll = rememberScrollState()
     val logsListState = rememberLazyListState()
     val topologyListState = rememberLazyListState()
     val usageScrollState = rememberScrollState()
+    val settingsScroll = rememberScrollState()
+    val rootScope = rememberCoroutineScope()
+
+    val initialProfilePair = remember { ProfileStore.ensureInitialized(context, initialParts) }
+    var profileCollection by remember { mutableStateOf(initialProfilePair.first) }
+    var syncConfig by remember { mutableStateOf(initialProfilePair.second) }
 
     var logsSubTab by remember {
         mutableIntStateOf(UiPersistPrefs.getInt(context, UiPersistPrefs.KEY_LOGS_SUB_TAB, 0).coerceIn(0, 2))
+    }
+    var settingsSubTab by remember {
+        mutableIntStateOf(UiPersistPrefs.getInt(context, UiPersistPrefs.KEY_SETTINGS_SUB_TAB, 0).coerceIn(0, 2))
+    }
+    var liveGroupsExpanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_LIVE_GROUPS_EXPANDED, true))
     }
     var topologyGraphExpanded by remember {
         mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_TOPOLOGY_GRAPH_EXPANDED, true))
     }
     var monitorPaused by remember { mutableStateOf(false) }
+
+    // Состояние автообновлений вынесено на корневой уровень (индикатор на Главной + в Настройках)
+    val initialCachedUpdate = remember { UpdateManager.loadCachedRelease(context) }
+    var releaseNotesExpanded by remember {
+        val base = UiPersistPrefs.resolveInitialReleaseNotesExpanded(context)
+        val expandedOnNewer = UiPersistPrefs.maybeAutoExpandForNewRelease(context, initialCachedUpdate)
+        mutableStateOf(base || expandedOnNewer)
+    }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var downloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableIntStateOf(0) }
+    var updateInfo by remember { mutableStateOf(initialCachedUpdate) }
+    var updateStatus by remember {
+        mutableStateOf(
+            when {
+                initialCachedUpdate != null && initialCachedUpdate.isNewer ->
+                    "Доступна новая версия ${initialCachedUpdate.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
+                initialCachedUpdate != null ->
+                    "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${initialCachedUpdate.latestTag})"
+                !CoreState.state.value.autoCheckUpdates ->
+                    "Автопроверка отключена · нажмите «Проверить»"
+                else -> "Проверка обновлений..."
+            }
+        )
+    }
+    var downloadedApk by remember { mutableStateOf<File?>(null) }
+    var showInstallPermDialog by remember { mutableStateOf(false) }
+    var showFullReleaseNotesModal by remember { mutableStateOf(false) }
+
+    val installPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apk = downloadedApk
+        if (apk != null && apk.exists() && UpdateManager.canInstallPackages(context)) {
+            UpdateManager.launchApkInstaller(context, apk)
+        } else {
+            updateStatus = "Разрешение на установку APK не выдано."
+        }
+    }
+
+    fun triggerInstallOrAskPermission(apkFile: File) {
+        if (UpdateManager.canInstallPackages(context)) {
+            UpdateManager.launchApkInstaller(context, apkFile)
+        } else {
+            showInstallPermDialog = true
+        }
+    }
+
+    fun runUpdateCheck(force: Boolean) {
+        checkingUpdate = true
+        updateStatus = "Проверка GitHub Releases..."
+        rootScope.launch {
+            val res = UpdateManager.checkLatestRelease(context, force = force)
+            checkingUpdate = false
+            res.onSuccess { info ->
+                updateInfo = info
+                if (UiPersistPrefs.maybeAutoExpandForNewRelease(context, info)) {
+                    releaseNotesExpanded = true
+                }
+                downloadedApk = null
+                val baseMsg = if (info.isNewer) {
+                    "Доступна новая версия ${info.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
+                } else {
+                    "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${info.latestTag})"
+                }
+                updateStatus = if (info.rateLimitNotice.isNotBlank()) {
+                    "$baseMsg · ${info.rateLimitNotice}"
+                } else {
+                    baseMsg
+                }
+            }.onFailure { err ->
+                if (force) {
+                    updateStatus = err.message ?: "Ошибка проверки обновления"
+                } else {
+                    val cached = UpdateManager.loadCachedRelease(context)
+                    if (cached != null) {
+                        updateInfo = cached
+                        if (UiPersistPrefs.maybeAutoExpandForNewRelease(context, cached)) {
+                            releaseNotesExpanded = true
+                        }
+                        updateStatus = if (cached.isNewer) {
+                            "Доступна новая версия ${cached.latestTag} (кэш)"
+                        } else {
+                            "Актуальная версия v${BuildConfig.VERSION_NAME} (кэш ${cached.latestTag})"
+                        }
+                    } else {
+                        updateStatus = "Нажмите «Проверить» для поиска обновлений"
+                    }
+                }
+            }
+        }
+    }
+
+    fun handleDownloadOrInstallUpdate() {
+        val readyApk = downloadedApk
+        if (readyApk != null && readyApk.exists()) {
+            triggerInstallOrAskPermission(readyApk)
+        } else {
+            val info = updateInfo ?: return
+            downloadingUpdate = true
+            downloadProgress = 0
+            updateStatus = "Загрузка ${info.assetName}..."
+            rootScope.launch {
+                val res = UpdateManager.downloadApk(context, info) { pct ->
+                    downloadProgress = pct
+                }
+                downloadingUpdate = false
+                res.onSuccess { apkFile ->
+                    downloadedApk = apkFile
+                    updateStatus = "Загружено (${apkFile.length() / 1024} КБ). Запуск установщика..."
+                    triggerInstallOrAskPermission(apkFile)
+                }.onFailure { err ->
+                    updateStatus = err.message ?: "Не удалось скачать APK"
+                }
+            }
+        }
+    }
 
     // Кэш вкладки «Приложения», чтобы при возврате на неё список не перерисовывался с нуля и не сбрасывал скролл
     var cachedApps by remember { mutableStateOf<List<DeviceAppItem>>(emptyList()) }
@@ -1245,6 +1384,17 @@ private fun MwAppRoot(
     var appsShowSystem by rememberSaveable { mutableStateOf(false) }
     var appsSortMode by rememberSaveable { mutableIntStateOf(2) }
     var hasAutoCheckedUpdate by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        if (!hasAutoCheckedUpdate) {
+            hasAutoCheckedUpdate = true
+            if (CoreState.state.value.autoCheckUpdates) {
+                runUpdateCheck(force = false)
+            } else if (updateInfo == null) {
+                updateStatus = "Автопроверка отключена · нажмите «Проверить»"
+            }
+        }
+    }
 
     var lastActiveSection by rememberSaveable { mutableIntStateOf(2) }
     var lastCursorOffset by rememberSaveable { mutableIntStateOf(0) }
@@ -1524,6 +1674,32 @@ private fun MwAppRoot(
                     }
                 )
             }
+            fun reloadFieldsFromDisk() {
+                val loadedParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+                baseField = TextFieldValue(loadedParts.base)
+                proxiesField = TextFieldValue(loadedParts.proxies)
+                rulesField = TextFieldValue(loadedParts.rules)
+                savedParts = loadedParts
+                configVersions = ConfigHistoryManager.listVersions(context.filesDir)
+                ProfileStore.loadCollection(context)?.let { profileCollection = it }
+                syncConfig = ProfileStore.loadSyncConfig(context)
+            }
+
+            fun activateProfileAndReload(profileId: String) {
+                val currentDraft = ConfigParts(baseField.text, proxiesField.text, rulesField.text)
+                val activated = ProfileStore.activateProfile(
+                    context = context,
+                    profileId = profileId,
+                    saveCurrentFirst = true,
+                    currentPartsOverride = currentDraft
+                ) ?: return
+                reloadFieldsFromDisk()
+                CoreState.appendLog("INFO", "Profiles", "Активирован профиль «${activated.name}»")
+                if (CoreState.state.value.running) {
+                    onRestartVpn()
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -1533,8 +1709,26 @@ private fun MwAppRoot(
                 0 -> DashboardTab(
                     palette = palette,
                     scroll = dashboardScroll,
-                    hasAutoCheckedUpdate = hasAutoCheckedUpdate,
-                    onMarkAutoCheckedUpdate = { hasAutoCheckedUpdate = true },
+                    profileCollection = profileCollection,
+                    syncConfig = syncConfig,
+                    updateInfo = updateInfo,
+                    liveGroupsExpanded = liveGroupsExpanded,
+                    onToggleLiveGroupsExpanded = {
+                        val next = !liveGroupsExpanded
+                        liveGroupsExpanded = next
+                        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_LIVE_GROUPS_EXPANDED, next)
+                    },
+                    onSelectProfile = { profileId -> activateProfileAndReload(profileId) },
+                    onOpenSettingsProfiles = {
+                        settingsSubTab = 0
+                        UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_SETTINGS_SUB_TAB, 0)
+                        tab = 4
+                    },
+                    onOpenSettingsUpdate = {
+                        settingsSubTab = 2
+                        UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_SETTINGS_SUB_TAB, 2)
+                        tab = 4
+                    },
                     proxiesYaml = proxiesField.text,
                     rulesYaml = rulesField.text,
                     proxyGroupEntries = proxyGroupEntries,
@@ -2007,7 +2201,7 @@ private fun MwAppRoot(
                         onDismissMigration()
                     }
                 )
-                else -> LogsTab(
+                3 -> LogsTab(
                     palette = palette,
                     logsSubTab = logsSubTab,
                     onLogsSubTabChange = { next ->
@@ -2029,11 +2223,110 @@ private fun MwAppRoot(
                     onCopyText = onCopyText,
                     onCopyLogs = { onCopyText("mwExtendedRoutes.log", it) }
                 )
+                else -> SettingsTab(
+                    palette = palette,
+                    settingsSubTab = settingsSubTab,
+                    onSettingsSubTabChange = { next ->
+                        settingsSubTab = next
+                        UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_SETTINGS_SUB_TAB, next)
+                    },
+                    scroll = settingsScroll,
+                    collection = profileCollection,
+                    syncConfig = syncConfig,
+                    proxiesYaml = proxiesField.text,
+                    rulesYaml = rulesField.text,
+                    updateInfo = updateInfo,
+                    updateStatus = updateStatus,
+                    checkingUpdate = checkingUpdate,
+                    downloadingUpdate = downloadingUpdate,
+                    downloadProgress = downloadProgress,
+                    downloadedApk = downloadedApk,
+                    releaseNotesExpanded = releaseNotesExpanded,
+                    onToggleReleaseNotesExpanded = {
+                        val next = !releaseNotesExpanded
+                        releaseNotesExpanded = next
+                        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_RELEASE_NOTES_EXPANDED, next)
+                    },
+                    onShowFullReleaseNotes = { showFullReleaseNotesModal = true },
+                    onRunUpdateCheck = { runUpdateCheck(force = true) },
+                    onDownloadOrInstall = { handleDownloadOrInstallUpdate() },
+                    onCopyText = onCopyText,
+                    onCollectionChanged = { nextCol, nextSync ->
+                        profileCollection = nextCol
+                        syncConfig = nextSync
+                    },
+                    onActivateProfile = { profileId -> activateProfileAndReload(profileId) },
+                    onApplySubscriptionYaml = { nextProxies, nextRules, logNote ->
+                        pushUndoSnapshot(currentSnapshot())
+                        proxiesField = TextFieldValue(nextProxies, TextRange(nextProxies.length))
+                        rulesField = TextFieldValue(nextRules, TextRange(nextRules.length))
+                        val updatedParts = ConfigParts(baseField.text, nextProxies, nextRules)
+                        savedParts = updatedParts
+                        configVersions = onSaveParts(updatedParts, true, logNote, false)
+                    },
+                    onAfterFullRestore = {
+                        reloadFieldsFromDisk()
+                        if (CoreState.state.value.running) {
+                            onRestartVpn()
+                        }
+                    }
+                )
                 }
             }
         }
 
-        // Сбалансированная нижняя панель навигации (~56dp), всегда прижата к низу ПОД клавиатурой
+        if (showFullReleaseNotesModal) {
+            val fullNotes = updateInfo?.releaseNotes?.trim().orEmpty()
+            val versionLabel = updateInfo?.latestTag?.takeIf { it.isNotBlank() } ?: ""
+            if (fullNotes.isNotEmpty()) {
+                CompactModalDialog(
+                    title = if (versionLabel.isNotEmpty()) "Что нового ($versionLabel)" else "Описание релиза",
+                    palette = palette,
+                    fillHeightFraction = 0.85f,
+                    onDismiss = { showFullReleaseNotesModal = false },
+                    footer = {
+                        TextButton(onClick = { showFullReleaseNotesModal = false }) { Text("Закрыть") }
+                    }
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MarkdownReleaseNotesText(
+                            markdown = fullNotes,
+                            palette = palette,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showInstallPermDialog) {
+            CompactModalDialog(
+                title = "Разрешение на установку APK",
+                palette = palette,
+                onDismiss = { showInstallPermDialog = false },
+                footer = {
+                    TextButton(onClick = { showInstallPermDialog = false }) { Text("Отмена") }
+                    TextButton(onClick = {
+                        showInstallPermDialog = false
+                        installPermLauncher.launch(UpdateManager.createInstallPermissionIntent(context))
+                    }) { Text("Открыть настройки") }
+                }
+            ) {
+                Text(
+                    "Чтобы устанавливать обновления прямо из приложения, разрешите «Установку неизвестных приложений» для mwExtendedRoutes.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+            }
+        }
+
+        // Сбалансированная 5-вкладочная нижняя панель навигации (~56dp), всегда прижата к низу ПОД клавиатурой
         Surface(
             color = palette.navBg,
             tonalElevation = 2.dp,
@@ -2047,8 +2340,8 @@ private fun MwAppRoot(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        .padding(horizontal = 5.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     CompactNavItem(
@@ -2078,7 +2371,7 @@ private fun MwAppRoot(
                         selected = tab == 2,
                         content = {
                             StylizedNavBadge(
-                                label = "Conf",
+                                label = "YAML",
                                 prefixGlyph = "{ }",
                                 selected = tab == 2,
                                 palette = palette,
@@ -2103,6 +2396,21 @@ private fun MwAppRoot(
                         palette = palette,
                         modifier = Modifier.weight(1f),
                         onClick = { tab = 3 }
+                    )
+                    CompactNavItem(
+                        selected = tab == 4,
+                        content = {
+                            StylizedNavBadge(
+                                label = "Настр.",
+                                prefixGlyph = "⚙",
+                                selected = tab == 4,
+                                palette = palette,
+                                showDirtyDot = updateInfo?.isNewer == true
+                            )
+                        },
+                        palette = palette,
+                        modifier = Modifier.weight(1f),
+                        onClick = { tab = 4 }
                     )
                 }
             }
@@ -2586,7 +2894,7 @@ private fun SniListRow(
 }
 
 @Composable
-private fun CompactModalDialog(
+internal fun CompactModalDialog(
     title: String,
     palette: MwPalette,
     onDismiss: () -> Unit,
@@ -2675,8 +2983,14 @@ private fun CompactModalDialog(
 private fun DashboardTab(
     palette: MwPalette,
     scroll: ScrollState,
-    hasAutoCheckedUpdate: Boolean,
-    onMarkAutoCheckedUpdate: () -> Unit,
+    profileCollection: ProfileCollection,
+    syncConfig: SyncConfig,
+    updateInfo: ReleaseUpdateInfo?,
+    liveGroupsExpanded: Boolean,
+    onToggleLiveGroupsExpanded: () -> Unit,
+    onSelectProfile: (String) -> Unit,
+    onOpenSettingsProfiles: () -> Unit,
+    onOpenSettingsUpdate: () -> Unit,
     proxiesYaml: String,
     rulesYaml: String,
     proxyGroupEntries: List<ProxyGroupEntry>,
@@ -2718,33 +3032,34 @@ private fun DashboardTab(
         mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, false))
     }
 
-    val initialCachedUpdate = remember { UpdateManager.loadCachedRelease(context) }
-    var releaseNotesExpanded by remember {
-        val base = UiPersistPrefs.resolveInitialReleaseNotesExpanded(context)
-        val expandedOnNewer = UiPersistPrefs.maybeAutoExpandForNewRelease(context, initialCachedUpdate)
-        mutableStateOf(base || expandedOnNewer)
+    // Живые select-группы и замер пинга (delay test) через JNI mihomo
+    var liveProxies by remember { mutableStateOf(LiveProxiesSnapshot(emptyList(), emptyMap())) }
+    var proxyDelays by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var pingingAll by remember { mutableStateOf(false) }
+    var pingingProxies by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    fun refreshLiveProxies() {
+        if (!CoreState.state.value.running) {
+            liveProxies = LiveProxiesSnapshot(emptyList(), emptyMap())
+            return
+        }
+        scope.launch {
+            val snap = withContext(Dispatchers.IO) { parseLiveProxiesJson(CoreBridge.getProxiesJson()) }
+            liveProxies = snap
+            if (snap.delays.isNotEmpty()) {
+                proxyDelays = proxyDelays + snap.delays
+            }
+        }
     }
 
-    var checkingUpdate by remember { mutableStateOf(false) }
-    var downloadingUpdate by remember { mutableStateOf(false) }
-    var downloadProgress by remember { mutableIntStateOf(0) }
-    var updateInfo by remember { mutableStateOf(initialCachedUpdate) }
-    var updateStatus by remember {
-        mutableStateOf(
-            when {
-                initialCachedUpdate != null && initialCachedUpdate.isNewer ->
-                    "Доступна новая версия ${initialCachedUpdate.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
-                initialCachedUpdate != null ->
-                    "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${initialCachedUpdate.latestTag})"
-                !CoreState.state.value.autoCheckUpdates ->
-                    "Автопроверка отключена · нажмите «Проверить»"
-                else -> "Проверка обновлений..."
-            }
-        )
+    LaunchedEffect(state.running, state.statusText) {
+        if (state.running) {
+            delay(350)
+            refreshLiveProxies()
+        } else {
+            liveProxies = LiveProxiesSnapshot(emptyList(), emptyMap())
+        }
     }
-    var downloadedApk by remember { mutableStateOf<File?>(null) }
-    var showInstallPermDialog by remember { mutableStateOf(false) }
-    var showFullReleaseNotesModal by remember { mutableStateOf(false) }
 
     // Единый блок «Прокси и подключения»: ByeDPI + PWDTT + любые прокси и proxy-groups из конфига
     var pwdttProfiles by remember { mutableStateOf(PwdttPrefs.loadProfiles(context)) }
@@ -3398,81 +3713,6 @@ private fun DashboardTab(
         }
     }
 
-    val installPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) {
-        val apk = downloadedApk
-        if (apk != null && apk.exists() && UpdateManager.canInstallPackages(context)) {
-            UpdateManager.launchApkInstaller(context, apk)
-        } else {
-            updateStatus = "Разрешение на установку APK не выдано."
-        }
-    }
-
-    fun triggerInstallOrAskPermission(apkFile: File) {
-        if (UpdateManager.canInstallPackages(context)) {
-            UpdateManager.launchApkInstaller(context, apkFile)
-        } else {
-            showInstallPermDialog = true
-        }
-    }
-
-    fun runUpdateCheck(force: Boolean) {
-        checkingUpdate = true
-        updateStatus = "Проверка GitHub Releases..."
-        scope.launch {
-            val res = UpdateManager.checkLatestRelease(context, force = force)
-            checkingUpdate = false
-            res.onSuccess { info ->
-                updateInfo = info
-                if (UiPersistPrefs.maybeAutoExpandForNewRelease(context, info)) {
-                    releaseNotesExpanded = true
-                }
-                downloadedApk = null
-                val baseMsg = if (info.isNewer) {
-                    "Доступна новая версия ${info.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
-                } else {
-                    "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${info.latestTag})"
-                }
-                updateStatus = if (info.rateLimitNotice.isNotBlank()) {
-                    "$baseMsg · ${info.rateLimitNotice}"
-                } else {
-                    baseMsg
-                }
-            }.onFailure { err ->
-                if (force) {
-                    updateStatus = err.message ?: "Ошибка проверки обновления"
-                } else {
-                    val cached = UpdateManager.loadCachedRelease(context)
-                    if (cached != null) {
-                        updateInfo = cached
-                        if (UiPersistPrefs.maybeAutoExpandForNewRelease(context, cached)) {
-                            releaseNotesExpanded = true
-                        }
-                        updateStatus = if (cached.isNewer) {
-                            "Доступна новая версия ${cached.latestTag} (кэш)"
-                        } else {
-                            "Актуальная версия v${BuildConfig.VERSION_NAME} (кэш ${cached.latestTag})"
-                        }
-                    } else {
-                        updateStatus = "Нажмите «Проверить» для поиска обновлений"
-                    }
-                }
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        if (!hasAutoCheckedUpdate) {
-            onMarkAutoCheckedUpdate()
-            if (CoreState.state.value.autoCheckUpdates) {
-                runUpdateCheck(force = false)
-            } else if (updateInfo == null) {
-                updateStatus = "Автопроверка отключена · нажмите «Проверить»"
-            }
-        }
-    }
-
     // Список стандартных прокси из YAML (исключая ByeDPI и прокси, управляемые через PWDTT-профили)
     val pwdttNamesLower = remember(pwdttProfiles) {
         pwdttProfiles.map { it.proxyName.lowercase() }.toSet()
@@ -3485,25 +3725,78 @@ private fun DashboardTab(
         }
     }
 
+    fun pingSingleProxy(proxyName: String) {
+        if (!CoreState.state.value.running) {
+            unifiedProxyHint = "Запустите VPN, чтобы замерить пинг через mihomo"
+            return
+        }
+        if (proxyName in pingingProxies) return
+        scope.launch {
+            pingingProxies = pingingProxies + proxyName
+            val ms = withContext(Dispatchers.IO) { CoreBridge.testProxyDelay(proxyName) }
+            proxyDelays = proxyDelays + (proxyName to ms)
+            pingingProxies = pingingProxies - proxyName
+        }
+    }
+
+    fun pingAllActiveProxies() {
+        if (!CoreState.state.value.running) {
+            unifiedProxyHint = "Запустите VPN, чтобы замерить пинг всех прокси"
+            return
+        }
+        if (pingingAll) return
+        val targets = buildList {
+            if (byeDpiEnabled) add("ByeDPI")
+            pwdttProfiles.filter { it.enabled }.forEach { add(it.proxyName) }
+            nonPwdttYamlProxies.filter { it.enabled }.forEach { add(it.name) }
+        }.distinct()
+        if (targets.isEmpty()) {
+            unifiedProxyHint = "Нет включённых прокси для замера"
+            return
+        }
+        scope.launch {
+            pingingAll = true
+            pingingProxies = pingingProxies + targets
+            unifiedProxyHint = "Замер пинга (${targets.size} узлов)..."
+            val results = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    targets.chunked(4).flatMap { batch ->
+                        batch.map { name ->
+                            async { name to CoreBridge.testProxyDelay(name) }
+                        }.awaitAll()
+                    }
+                }
+            }
+            val nextMap = proxyDelays.toMutableMap()
+            var okCnt = 0
+            results.forEach { (name, ms) ->
+                nextMap[name] = ms
+                if (ms > 0) okCnt++
+            }
+            proxyDelays = nextMap
+            pingingProxies = pingingProxies - targets.toSet()
+            pingingAll = false
+            unifiedProxyHint = "Пинг завершён: ответили $okCnt/${targets.size}"
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(scroll),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Column {
-            Text(
-                text = "mwExtendedRoutes",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = palette.textPrimary
-            )
-            Text(
-                text = "v${BuildConfig.VERSION_NAME} · mihomo + PWDTT + ByeDPI + PROCESS-NAME",
-                fontSize = 12.sp,
-                color = palette.textMuted
-            )
-        }
+        // Компактная плашка активного профиля, устройства, сети и индикатора обновления
+        ActiveProfileTopBar(
+            palette = palette,
+            collection = profileCollection,
+            syncConfig = syncConfig,
+            activeNetworkLabel = state.activeNetworkLabel,
+            updateInfo = updateInfo,
+            onSelectProfile = onSelectProfile,
+            onOpenSettingsProfiles = onOpenSettingsProfiles,
+            onOpenSettingsUpdate = onOpenSettingsUpdate
+        )
 
         // Карточка VPN-статуса, перезапуска и режима маршрутизации (Rules / Global / Direct)
         val activeGlobalGroup = state.globalProxyGroup.takeIf { chosen ->
@@ -3526,7 +3819,6 @@ private fun DashboardTab(
             },
             onShowGlobalChainPickerChange = { showGlobalChainPicker = it },
             onShowGlobalAppsTooltip = { showGlobalAppsTooltip = true },
-            onToggleAutoStartOnOpen = { checked -> CoreState.setAutoStartOnOpen(context, checked) },
             onToggleVpn = onToggleVpn,
             onRestartVpn = onRestartVpn,
             onSelectRoutingMode = onSelectRoutingMode,
@@ -3535,6 +3827,29 @@ private fun DashboardTab(
             onToggleGlobalSelectedAppsOnly = onToggleGlobalSelectedAppsOnly,
             onRequestToggleProxyGroup = { gName, checked -> requestToggleProxyGroup(gName, checked) }
         )
+
+        // Живое переключение узлов в select-группах на лету (только при активном VPN)
+        if (state.running && liveProxies.groups.isNotEmpty()) {
+            LiveProxyGroupsCard(
+                palette = palette,
+                groups = liveProxies.groups,
+                delays = proxyDelays,
+                expanded = liveGroupsExpanded,
+                onToggleExpanded = onToggleLiveGroupsExpanded,
+                onSelectNode = { grpName, nodeName ->
+                    scope.launch {
+                        val err = withContext(Dispatchers.IO) { CoreBridge.selectProxy(grpName, nodeName) }
+                        if (err.isBlank()) {
+                            CoreState.appendLog("INFO", "Proxy", "Группа $grpName → $nodeName (без перезапуска)")
+                            refreshLiveProxies()
+                        } else {
+                            unifiedProxyHint = "Ошибка выбора $grpName: $err"
+                        }
+                    }
+                },
+                onRefreshGroups = { refreshLiveProxies() }
+            )
+        }
 
         // ЕДИНЫЙ ПОЛНОСТЬЮ СВОРАЧИВАЕМЫЙ БЛОК: «Прокси и подключения» (ByeDPI + PWDTT + все ручные/импортированные прокси + группы)
         val totalProxyItems = 1 + pwdttProfiles.size + nonPwdttYamlProxies.size
@@ -3601,6 +3916,21 @@ private fun DashboardTab(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
+                                .background(if (pingingAll) palette.primarySoftBg else palette.editorBg)
+                                .border(1.dp, if (pingingAll) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable(enabled = !pingingAll) { pingAllActiveProxies() }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (pingingAll) "…" else "⚡ Пинг",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (state.running) palette.primary else palette.textMuted
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
                                 .background(if (proxiesBlockExpanded) palette.primarySoftBg else palette.editorBg)
                                 .border(1.dp, if (proxiesBlockExpanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
                                 .clickable {
@@ -3611,7 +3941,7 @@ private fun DashboardTab(
                                 .padding(horizontal = 7.dp, vertical = 4.dp)
                         ) {
                             Text(
-                                text = if (proxiesBlockExpanded) "Скрыть ▴" else "+ Добавить",
+                                text = if (proxiesBlockExpanded) "Скрыть ▴" else "+ Доб.",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (proxiesBlockExpanded) palette.primary else palette.textPrimary
@@ -4000,6 +4330,37 @@ private fun DashboardTab(
                                         .background(if (profile.enabled) palette.primarySoftBg else palette.surface, RoundedCornerShape(4.dp))
                                         .padding(horizontal = 5.dp, vertical = 1.dp)
                                 )
+                                if (profile.enabled) {
+                                    val ms = proxyDelays[profile.proxyName]
+                                    val isTesting = profile.proxyName in pingingProxies
+                                    val badgeText = when {
+                                        isTesting -> "…"
+                                        ms == null -> "⚡"
+                                        ms < 0 -> "✕"
+                                        else -> "${ms}ms"
+                                    }
+                                    val badgeColor = when {
+                                        isTesting -> palette.primary
+                                        ms == null -> palette.textMuted
+                                        ms < 0 -> palette.danger
+                                        ms < 180 -> palette.success
+                                        ms < 450 -> palette.warning
+                                        else -> palette.danger
+                                    }
+                                    Text(
+                                        text = badgeText,
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = badgeColor,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(palette.surface)
+                                            .border(0.75.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                            .clickable { pingSingleProxy(profile.proxyName) }
+                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    )
+                                }
                             }
                             Text(
                                 text = (if (profile.enabled) "Вкл" else "Выкл (#)") +
@@ -4108,6 +4469,37 @@ private fun DashboardTab(
                                         )
                                         .padding(horizontal = 5.dp, vertical = 1.dp)
                                 )
+                                if (entry.enabled) {
+                                    val ms = proxyDelays[entry.name]
+                                    val isTesting = entry.name in pingingProxies
+                                    val badgeText = when {
+                                        isTesting -> "…"
+                                        ms == null -> "⚡"
+                                        ms < 0 -> "✕"
+                                        else -> "${ms}ms"
+                                    }
+                                    val badgeColor = when {
+                                        isTesting -> palette.primary
+                                        ms == null -> palette.textMuted
+                                        ms < 0 -> palette.danger
+                                        ms < 180 -> palette.success
+                                        ms < 450 -> palette.warning
+                                        else -> palette.danger
+                                    }
+                                    Text(
+                                        text = badgeText,
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = badgeColor,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(palette.surface)
+                                            .border(0.75.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                            .clickable { pingSingleProxy(entry.name) }
+                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    )
+                                }
                             }
                             Text(
                                 text = buildString {
@@ -4184,60 +4576,7 @@ private fun DashboardTab(
             }
             }
         }
-
-        DashboardThemeAndUpdateSection(
-            state = state,
-            palette = palette,
-            updateInfo = updateInfo,
-            updateStatus = updateStatus,
-            checkingUpdate = checkingUpdate,
-            downloadingUpdate = downloadingUpdate,
-            downloadProgress = downloadProgress,
-            downloadedApk = downloadedApk,
-            releaseNotesExpanded = releaseNotesExpanded,
-            onToggleReleaseNotesExpanded = {
-                val next = !releaseNotesExpanded
-                releaseNotesExpanded = next
-                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_RELEASE_NOTES_EXPANDED, next)
-            },
-            onSetThemeMode = { mode -> CoreState.setThemeMode(context, mode) },
-            onSetUseDynamicColors = { enabled -> CoreState.setUseDynamicColors(context, enabled) },
-            onSetAutoCheckUpdates = { enabled -> CoreState.setAutoCheckUpdates(context, enabled) },
-            onShowFullReleaseNotes = { showFullReleaseNotesModal = true },
-            onOpenUrl = { directUrl ->
-                runCatching { UpdateManager.openUrlInBrowser(context, directUrl) }
-                    .onFailure { updateStatus = "Не удалось открыть браузер: ${it.message}" }
-            },
-            onCopyUrl = { directUrl ->
-                onCopyText("Ссылка Releases", directUrl)
-                updateStatus = "Ссылка скопирована в буфер обмена"
-            },
-            onRunUpdateCheck = { runUpdateCheck(force = true) },
-            onDownloadOrInstall = {
-                val readyApk = downloadedApk
-                if (readyApk != null && readyApk.exists()) {
-                    triggerInstallOrAskPermission(readyApk)
-                } else {
-                    val info = updateInfo ?: return@DashboardThemeAndUpdateSection
-                    downloadingUpdate = true
-                    downloadProgress = 0
-                    updateStatus = "Загрузка ${info.assetName}..."
-                    scope.launch {
-                        val res = UpdateManager.downloadApk(context, info) { pct ->
-                            downloadProgress = pct
-                        }
-                        downloadingUpdate = false
-                        res.onSuccess { apkFile ->
-                            downloadedApk = apkFile
-                            updateStatus = "Загружено (${apkFile.length() / 1024} КБ). Запуск установщика..."
-                            triggerInstallOrAskPermission(apkFile)
-                        }.onFailure { err ->
-                            updateStatus = err.message ?: "Не удалось скачать APK"
-                        }
-                    }
-                }
-            }
-        )
+        Spacer(modifier = Modifier.height(6.dp))
     }
 
     if (showByeDpiPresets) {
@@ -4793,57 +5132,6 @@ private fun DashboardTab(
             }
         }
     }
-
-    if (showFullReleaseNotesModal) {
-        val fullNotes = updateInfo?.releaseNotes?.trim().orEmpty()
-        val versionLabel = updateInfo?.latestTag?.takeIf { it.isNotBlank() } ?: ""
-        if (fullNotes.isNotEmpty()) {
-            CompactModalDialog(
-                title = if (versionLabel.isNotEmpty()) "Что нового ($versionLabel)" else "Описание релиза",
-                palette = palette,
-                fillHeightFraction = 0.85f,
-                onDismiss = { showFullReleaseNotesModal = false },
-                footer = {
-                    TextButton(onClick = { showFullReleaseNotesModal = false }) { Text("Закрыть") }
-                }
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(vertical = 2.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    MarkdownReleaseNotesText(
-                        markdown = fullNotes,
-                        palette = palette,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-        }
-    }
-
-    if (showInstallPermDialog) {
-        CompactModalDialog(
-            title = "Разрешение на установку APK",
-            palette = palette,
-            onDismiss = { showInstallPermDialog = false },
-            footer = {
-                TextButton(onClick = { showInstallPermDialog = false }) { Text("Отмена") }
-                TextButton(onClick = {
-                    showInstallPermDialog = false
-                    installPermLauncher.launch(UpdateManager.createInstallPermissionIntent(context))
-                }) { Text("Открыть настройки") }
-            }
-        ) {
-            Text(
-                "Чтобы устанавливать обновления прямо из приложения, разрешите «Установку неизвестных приложений» для mwExtendedRoutes.",
-                fontSize = 12.sp,
-                color = palette.textSecondary
-            )
-        }
-    }
 }
 
 @Composable
@@ -4860,7 +5148,6 @@ private fun DashboardVpnRoutingCard(
     onGlobalListExpandedChange: (Boolean) -> Unit,
     onShowGlobalChainPickerChange: (Boolean) -> Unit,
     onShowGlobalAppsTooltip: () -> Unit,
-    onToggleAutoStartOnOpen: (Boolean) -> Unit,
     onToggleVpn: (Boolean) -> Unit,
     onRestartVpn: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
@@ -4874,23 +5161,48 @@ private fun DashboardVpnRoutingCard(
             .fillMaxWidth()
             .background(palette.surface, RoundedCornerShape(12.dp))
             .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-            .padding(14.dp),
+            .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (state.running) palette.success else palette.textMuted)
+                    )
+                    Text(
+                        text = if (state.running) "VPN активен" else "VPN остановлен",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (state.running) palette.success else palette.textPrimary
+                    )
+                }
+                Text(
+                    text = state.statusText,
+                    fontSize = 11.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Text(
-                text = if (state.running) "VPN АКТИВЕН" else "VPN ОСТАНОВЛЕН",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (state.running) palette.success else palette.textMuted
-            )
-            Text(state.statusText, fontSize = 14.sp, color = palette.textPrimary)
-            Text("Ядро: ${state.coreInfo}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
-            Text(
-                "protect(fd): ${state.protectedSockets} · UID-кэш: ${state.cachedPackages}",
-                fontSize = 12.sp,
+                text = "v${BuildConfig.VERSION_NAME}",
+                fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
-                color = palette.textMuted
+                color = palette.textMuted,
+                modifier = Modifier
+                    .background(palette.editorBg, RoundedCornerShape(5.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
             )
         }
 
@@ -4904,8 +5216,8 @@ private fun DashboardVpnRoutingCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "⚠ В конфиг внесены изменения, которые ещё не применяются — нажмите «Перезапустить».",
-                    fontSize = 12.sp,
+                    text = "⚠ В конфиг внесены изменения — нажмите «Перезапустить».",
+                    fontSize = 11.sp,
                     color = palette.textPrimary
                 )
             }
@@ -4925,11 +5237,11 @@ private fun DashboardVpnRoutingCard(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 modifier = Modifier
                     .weight(1f)
-                    .height(42.dp)
+                    .height(40.dp)
             ) {
                 Text(
                     text = if (state.running) "Остановить" else "Запустить",
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
                     maxLines = 1
@@ -4953,42 +5265,16 @@ private fun DashboardVpnRoutingCard(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 modifier = Modifier
                     .weight(1f)
-                    .height(42.dp)
+                    .height(40.dp)
             ) {
                 Text(
                     text = "Перезапустить",
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (state.running) palette.textPrimary else palette.textMuted,
                     maxLines = 1
                 )
             }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .clickable { onToggleAutoStartOnOpen(!state.autoStartOnOpen) }
-                .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Checkbox(
-                checked = state.autoStartOnOpen,
-                onCheckedChange = { checked -> onToggleAutoStartOnOpen(checked) },
-                colors = CheckboxDefaults.colors(
-                    checkedColor = palette.primary,
-                    uncheckedColor = palette.textMuted,
-                    checkmarkColor = Color.White
-                ),
-                modifier = Modifier.size(20.dp)
-            )
-            Text(
-                text = "Автоматически запускать при открытии",
-                fontSize = 12.sp,
-                color = palette.textPrimary
-            )
         }
 
         HorizontalDivider(color = palette.divider)
@@ -5394,7 +5680,7 @@ private fun DashboardVpnRoutingCard(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DashboardThemeAndUpdateSection(
+internal fun DashboardThemeAndUpdateSection(
     state: CoreUiState,
     palette: MwPalette,
     updateInfo: ReleaseUpdateInfo?,
@@ -7981,7 +8267,7 @@ private fun parseInlineMarkdown(text: String, palette: MwPalette): AnnotatedStri
 }
 
 @Composable
-private fun MarkdownReleaseNotesText(
+internal fun MarkdownReleaseNotesText(
     markdown: String,
     palette: MwPalette,
     modifier: Modifier = Modifier

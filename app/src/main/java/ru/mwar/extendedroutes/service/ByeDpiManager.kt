@@ -319,6 +319,7 @@ object ByeDpiPrefs {
     private const val KEY_SNI_LIST = "sni_list_json"
     private const val KEY_FAVORITE_SNI = "favorite_sni_json"
     private const val KEY_DISABLED_SNI = "disabled_sni_json"
+    private const val KEY_SNI_TEST_STATS = "sni_test_stats_json"
     private const val KEY_TEST_SITES = "test_sites_json"
 
     fun load(context: Context): ByeDpiSettings {
@@ -469,7 +470,7 @@ object ByeDpiPrefs {
             val out = LinkedHashSet<String>()
             for (i in 0 until arr.length()) {
                 val item = arr.optString(i).trim().lowercase()
-                if (item.isNotEmpty() && !isPinnedSni(item)) out.add(item)
+                if (item.isNotEmpty()) out.add(item)
             }
             out
         }.getOrDefault(emptySet())
@@ -477,13 +478,63 @@ object ByeDpiPrefs {
 
     fun toggleFavoriteSni(context: Context, sni: String): Set<String> {
         val clean = sni.trim().lowercase()
-        if (clean.isEmpty() || isPinnedSni(clean)) return loadFavoriteSniSet(context)
+        if (clean.isEmpty()) return loadFavoriteSniSet(context)
         val current = LinkedHashSet<String>(loadFavoriteSniSet(context))
         if (!current.remove(clean)) {
             current.add(clean)
         }
         persistStringList(context, KEY_FAVORITE_SNI, current.toList())
         return current
+    }
+
+    fun loadSniTestStats(context: Context): Map<String, ByeDpiSniSummaryItem> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_SNI_TEST_STATS, null) ?: return emptyMap()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = LinkedHashMap<String, ByeDpiSniSummaryItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val sni = obj.optString("sni").trim().lowercase()
+                if (sni.isEmpty()) continue
+                out[sni] = ByeDpiSniSummaryItem(
+                    sni = sni,
+                    runsCount = obj.optInt("runsCount", 1).coerceAtLeast(1),
+                    avgScorePercent = obj.optInt("avgScorePercent", 0).coerceIn(0, 100),
+                    bestScorePercent = obj.optInt("bestScorePercent", 0).coerceIn(0, 100),
+                    avgLatencyMs = obj.optLong("avgLatencyMs", 0L).coerceAtLeast(0L)
+                )
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveSniTestStats(
+        context: Context,
+        summaries: List<ByeDpiSniSummaryItem>
+    ): Map<String, ByeDpiSniSummaryItem> {
+        val merged = LinkedHashMap<String, ByeDpiSniSummaryItem>(loadSniTestStats(context))
+        for (item in summaries) {
+            val key = item.sni.trim().lowercase()
+            if (key.isNotEmpty()) {
+                merged[key] = item.copy(sni = key)
+            }
+        }
+        val arr = JSONArray()
+        for (item in merged.values) {
+            val obj = JSONObject()
+            obj.put("sni", item.sni)
+            obj.put("runsCount", item.runsCount)
+            obj.put("avgScorePercent", item.avgScorePercent)
+            obj.put("bestScorePercent", item.bestScorePercent)
+            obj.put("avgLatencyMs", item.avgLatencyMs)
+            arr.put(obj)
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SNI_TEST_STATS, arr.toString())
+            .apply()
+        return merged
     }
 
     fun loadRecentPresets(context: Context): List<ByeDpiPreset> {

@@ -537,6 +537,7 @@ object ProfileStore {
             extras.put("byeDpiCustomPresets", customPresetsArr)
             extras.put("byeDpiSniList", JSONArray(ByeDpiPrefs.loadSniList(context)))
             extras.put("byeDpiDisabledSni", JSONArray(ByeDpiPrefs.loadDisabledSniSet(context).toList()))
+            extras.put("byeDpiFavoriteSni", JSONArray(ByeDpiPrefs.loadFavoriteSniSet(context).toList()))
             extras.put("subscriptions", SubscriptionManager.serializeSubscriptionsArray(SubscriptionManager.loadSubscriptions(context)))
 
             val uiState = CoreState.state.value
@@ -548,6 +549,10 @@ object ProfileStore {
                     put("autoStartOnBoot", uiState.autoStartOnBoot)
                     put("autoCheckUpdates", uiState.autoCheckUpdates)
                     put("autoSwitchByNetwork", sync.autoSwitchByNetwork)
+                    put("themeMode", uiState.themeMode.key)
+                    put("accentColorHex", uiState.accentColorHex)
+                    put("accentButtonsStrength", uiState.accentButtonsStrength)
+                    put("accentSurfacesStrength", uiState.accentSurfacesStrength)
                 }
             )
             root.put("backupExtras", extras)
@@ -649,6 +654,15 @@ object ProfileStore {
                     if (s.isNotEmpty()) ByeDpiPrefs.addCustomSni(context, s)
                 }
             }
+            extras.optJSONArray("byeDpiFavoriteSni")?.let { arr ->
+                val currentFavs = ByeDpiPrefs.loadFavoriteSniSet(context)
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i).trim()
+                    if (s.isNotEmpty() && s !in currentFavs) {
+                        ByeDpiPrefs.toggleFavoriteSni(context, s)
+                    }
+                }
+            }
             extras.optJSONArray("subscriptions")?.let { arr ->
                 val subs = SubscriptionManager.parseSubscriptionsArray(arr)
                 if (subs.isNotEmpty()) {
@@ -661,6 +675,14 @@ object ProfileStore {
                 if (sys.has("autoStartOnBoot")) CoreState.setAutoStartOnBoot(context, sys.optBoolean("autoStartOnBoot", false))
                 if (sys.has("autoCheckUpdates")) CoreState.setAutoCheckUpdates(context, sys.optBoolean("autoCheckUpdates", true))
                 if (sys.has("autoSwitchByNetwork")) setAutoSwitchByNetwork(context, sys.optBoolean("autoSwitchByNetwork", false))
+                if (sys.has("themeMode")) CoreState.setThemeMode(context, AppThemeMode.fromKey(sys.optString("themeMode")))
+                if (sys.has("accentColorHex")) CoreState.setAccentColorHex(context, sys.optString("accentColorHex", ""))
+                if (sys.has("accentButtonsStrength")) {
+                    CoreState.setAccentButtonsStrength(context, sys.optInt("accentButtonsStrength", CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH))
+                }
+                if (sys.has("accentSurfacesStrength")) {
+                    CoreState.setAccentSurfacesStrength(context, sys.optInt("accentSurfacesStrength", CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH))
+                }
             }
         }
 

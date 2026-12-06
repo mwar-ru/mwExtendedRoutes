@@ -6629,10 +6629,10 @@ internal fun DashboardThemeAndUpdateSection(
                         color = palette.textPrimary
                     )
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        listOf(0, 50, 100).forEach { presetPct ->
+                        listOf(0, 25, 50, 75, 100).forEach { presetPct ->
                             val isPctSelected = state.accentButtonsStrength == presetPct
                             Box(
                                 modifier = Modifier
@@ -6640,7 +6640,7 @@ internal fun DashboardThemeAndUpdateSection(
                                     .background(if (isPctSelected) palette.primary else palette.surface)
                                     .border(1.dp, if (isPctSelected) palette.primary else palette.border, RoundedCornerShape(5.dp))
                                     .clickable { onSetAccentButtonsStrength(presetPct) }
-                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
                             ) {
                                 Text(
                                     text = "${presetPct}%",
@@ -6702,10 +6702,10 @@ internal fun DashboardThemeAndUpdateSection(
                         color = palette.textPrimary
                     )
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        listOf(0, 50, 100).forEach { presetPct ->
+                        listOf(0, 25, 50, 75, 100).forEach { presetPct ->
                             val isPctSelected = state.accentSurfacesStrength == presetPct
                             Box(
                                 modifier = Modifier
@@ -6713,7 +6713,7 @@ internal fun DashboardThemeAndUpdateSection(
                                     .background(if (isPctSelected) palette.primary else palette.surface)
                                     .border(1.dp, if (isPctSelected) palette.primary else palette.border, RoundedCornerShape(5.dp))
                                     .clickable { onSetAccentSurfacesStrength(presetPct) }
-                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
                             ) {
                                 Text(
                                     text = "${presetPct}%",
@@ -6757,6 +6757,34 @@ internal fun DashboardThemeAndUpdateSection(
                         inactiveTrackColor = palette.border
                     )
                 )
+            }
+
+            if (state.accentButtonsStrength != CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH ||
+                state.accentSurfacesStrength != CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            .clickable {
+                                onSetAccentButtonsStrength(CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH)
+                                onSetAccentSurfacesStrength(CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "Сбросить баланс по умолчанию (${CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH}% / ${CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH}%)",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
             }
         }
     }

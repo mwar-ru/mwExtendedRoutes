@@ -215,7 +215,7 @@ object ProfileStore {
             globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
             byeDpiEnabled = bye.enabled,
             byeDpiArgs = bye.args,
-            byeDpiSni = bye.fakeSni,
+            byeDpiSni = bye.selectedSni,
             updatedAtMs = System.currentTimeMillis()
         )
         val col = ProfileCollection(
@@ -269,7 +269,7 @@ object ProfileStore {
                     globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
                     byeDpiEnabled = bye.enabled,
                     byeDpiArgs = bye.args,
-                    byeDpiSni = bye.fakeSni,
+                    byeDpiSni = bye.selectedSni,
                     updatedAtMs = now
                 )
             } else p
@@ -317,7 +317,7 @@ object ProfileStore {
             globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
             byeDpiEnabled = bye.enabled,
             byeDpiArgs = bye.args,
-            byeDpiSni = bye.fakeSni,
+            byeDpiSni = bye.selectedSni,
             updatedAtMs = now
         )
         val nextBindings = if (bindCurrentDevice) {
@@ -428,7 +428,7 @@ object ProfileStore {
             ByeDpiSettings(
                 enabled = target.byeDpiEnabled,
                 args = target.byeDpiArgs,
-                fakeSni = target.byeDpiSni
+                selectedSni = target.byeDpiSni
             )
         )
         if (!col.deviceBindings.containsKey(sync.deviceName)) {

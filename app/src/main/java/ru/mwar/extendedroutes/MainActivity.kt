@@ -1884,6 +1884,10 @@ private fun MwAppRoot(
                     profileCollection = profileCollection,
                     syncConfig = syncConfig,
                     updateInfo = updateInfo,
+                    downloadingUpdate = downloadingUpdate,
+                    downloadProgress = downloadProgress,
+                    downloadedApk = downloadedApk,
+                    onDownloadOrInstallUpdate = { handleDownloadOrInstallUpdate() },
                     liveGroupsExpanded = liveGroupsExpanded,
                     onToggleLiveGroupsExpanded = {
                         val next = !liveGroupsExpanded
@@ -3158,6 +3162,10 @@ private fun DashboardTab(
     profileCollection: ProfileCollection,
     syncConfig: SyncConfig,
     updateInfo: ReleaseUpdateInfo?,
+    downloadingUpdate: Boolean,
+    downloadProgress: Int,
+    downloadedApk: File?,
+    onDownloadOrInstallUpdate: () -> Unit,
     liveGroupsExpanded: Boolean,
     onToggleLiveGroupsExpanded: () -> Unit,
     onSelectProfile: (String) -> Unit,
@@ -3995,6 +4003,73 @@ private fun DashboardTab(
             onOpenSettingsUpdate = onOpenSettingsUpdate
         )
 
+        // Быстрая кнопка обновления на Главной (появляется только при наличии новой версии; полный блок остаётся в Настройках)
+        val hasNewVersion = updateInfo?.isNewer == true || downloadedApk != null
+        if (hasNewVersion) {
+            val tagLabel = updateInfo?.latestTag?.takeIf { it.isNotBlank() } ?: "новой версии"
+            val readyApk = downloadedApk
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        enabled = !downloadingUpdate,
+                        onClick = onDownloadOrInstallUpdate,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.success,
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                downloadingUpdate -> "Загрузка $tagLabel... $downloadProgress%"
+                                readyApk != null -> "↑ Установить обновление $tagLabel"
+                                else -> "↑ Обновить до $tagLabel"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenSettingsUpdate,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(38.dp)
+                    ) {
+                        Text(
+                            text = "О релизе",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (downloadingUpdate) {
+                    LinearProgressIndicator(
+                        progress = { downloadProgress / 100f },
+                        color = palette.success,
+                        trackColor = palette.divider,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                    )
+                }
+            }
+        }
+
         // Карточка VPN-статуса, перезапуска и режима маршрутизации (Rules / Global / Direct)
         val activeGlobalGroup = state.globalProxyGroup.takeIf { chosen ->
             chosen.isNotBlank() && proxyGroupEntries.any { it.enabled && it.name == chosen }
@@ -4706,7 +4781,7 @@ private fun DashboardTab(
                         // 4) Сворачиваемый подблок привязки к группам и индивидуальных правил ByeDPI
                         val linkedGroupsCount = remember(detailedProxyGroups) {
                             detailedProxyGroups.count { grp ->
-                                grp.proxies.any { it.equals("ByeDPI", ignoreCase = true) }
+                                grp.members.any { it.equals("ByeDPI", ignoreCase = true) }
                             }
                         }
                         Column(

@@ -205,24 +205,6 @@ internal fun ActiveProfileTopBar(
             )
         }
 
-        if (updateInfo != null && updateInfo.isNewer) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(palette.successSoftBg)
-                    .border(1.dp, palette.success, RoundedCornerShape(6.dp))
-                    .clickable(onClick = onOpenSettingsUpdate)
-                    .padding(horizontal = 7.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = "↑ ${updateInfo.latestTag}",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.success
-                )
-            }
-        }
-
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))

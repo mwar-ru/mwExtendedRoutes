@@ -870,7 +870,7 @@ object ByeDpiPrefs {
                 requestMethod = "GET"
                 connectTimeout = 7000
                 readTimeout = 7000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.4.6")
+                setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.4.7")
                 setRequestProperty("Accept", "text/plain,*/*")
             }
             val code = conn.responseCode

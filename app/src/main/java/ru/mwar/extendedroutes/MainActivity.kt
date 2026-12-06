@@ -1094,6 +1094,72 @@ private fun CompactNavItem(
     }
 }
 
+private object UiPersistPrefs {
+    private const val PREFS_NAME = "mw_ui_prefs"
+
+    const val KEY_GLOBAL_LIST_EXPANDED = "global_list_expanded"
+    const val KEY_PROXIES_SECTION_COLLAPSED = "proxies_section_collapsed"
+    const val KEY_PROXIES_BLOCK_EXPANDED = "proxies_block_expanded"
+    const val KEY_BYEDPI_BLOCK_EXPANDED = "byedpi_block_expanded"
+    const val KEY_RELEASE_NOTES_EXPANDED = "release_notes_expanded"
+    const val KEY_CONFIG_SEC0_EXPANDED = "config_sec0_expanded"
+    const val KEY_CONFIG_SEC1_EXPANDED = "config_sec1_expanded"
+    const val KEY_CONFIG_SEC2_EXPANDED = "config_sec2_expanded"
+
+    private const val KEY_LAST_APP_VERSION_CODE = "last_app_version_code"
+    private const val KEY_LAST_AUTO_EXPANDED_TAG = "last_auto_expanded_update_tag"
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getBool(context: Context, key: String, default: Boolean): Boolean =
+        prefs(context).getBoolean(key, default)
+
+    fun setBool(context: Context, key: String, value: Boolean) {
+        prefs(context).edit().putBoolean(key, value).apply()
+    }
+
+    /**
+     * Блок «Описание релиза» по умолчанию свёрнут, а его состояние сохраняется навсегда.
+     * Автоматически разворачивается только после обновления версии приложения.
+     */
+    fun resolveInitialReleaseNotesExpanded(context: Context): Boolean {
+        val sp = prefs(context)
+        val lastVer = sp.getInt(KEY_LAST_APP_VERSION_CODE, -1)
+        val curVer = BuildConfig.VERSION_CODE
+        if (lastVer == -1) {
+            sp.edit().putInt(KEY_LAST_APP_VERSION_CODE, curVer).apply()
+            return sp.getBoolean(KEY_RELEASE_NOTES_EXPANDED, false)
+        }
+        if (curVer > lastVer) {
+            sp.edit()
+                .putInt(KEY_LAST_APP_VERSION_CODE, curVer)
+                .putBoolean(KEY_RELEASE_NOTES_EXPANDED, true)
+                .apply()
+            return true
+        }
+        return sp.getBoolean(KEY_RELEASE_NOTES_EXPANDED, false)
+    }
+
+    /**
+     * Если при проверке обновлений обнаружен новый тег релиза (isNewer == true),
+     * который ранее ещё не разворачивался автоматически — разворачиваем блок один раз.
+     */
+    fun maybeAutoExpandForNewRelease(context: Context, info: ReleaseUpdateInfo?): Boolean {
+        if (info == null || !info.isNewer || info.latestTag.isBlank()) return false
+        val sp = prefs(context)
+        val lastTag = sp.getString(KEY_LAST_AUTO_EXPANDED_TAG, "").orEmpty()
+        if (info.latestTag != lastTag) {
+            sp.edit()
+                .putString(KEY_LAST_AUTO_EXPANDED_TAG, info.latestTag)
+                .putBoolean(KEY_RELEASE_NOTES_EXPANDED, true)
+                .apply()
+            return true
+        }
+        return false
+    }
+}
+
 @Composable
 private fun MwAppRoot(
     palette: MwPalette,
@@ -1109,6 +1175,7 @@ private fun MwAppRoot(
     onDismissMigration: () -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
+    val context = LocalContext.current
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var migrationWarning by remember { mutableStateOf(initialMigrationWarning) }
 
@@ -1117,12 +1184,47 @@ private fun MwAppRoot(
     var proxiesField by remember { mutableStateOf(TextFieldValue(initialParts.proxies)) }
     var rulesField by remember { mutableStateOf(TextFieldValue(initialParts.rules)) }
 
-    // По умолчанию развёрнут только блок «3. Группы и правила»
-    var section0Expanded by rememberSaveable { mutableStateOf(false) }
-    var section1Expanded by rememberSaveable { mutableStateOf(false) }
-    var section2Expanded by rememberSaveable { mutableStateOf(true) }
+    // Состояния сворачивания блоков конфига сохраняются навсегда (по умолчанию развёрнут только блок 3)
+    var section0Expanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_CONFIG_SEC0_EXPANDED, false))
+    }
+    var section1Expanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_CONFIG_SEC1_EXPANDED, false))
+    }
+    var section2Expanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_CONFIG_SEC2_EXPANDED, true))
+    }
 
+    fun setSectionExpanded(idx: Int, expanded: Boolean) {
+        when (idx) {
+            0 -> {
+                section0Expanded = expanded
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_CONFIG_SEC0_EXPANDED, expanded)
+            }
+            1 -> {
+                section1Expanded = expanded
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_CONFIG_SEC1_EXPANDED, expanded)
+            }
+            else -> {
+                section2Expanded = expanded
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_CONFIG_SEC2_EXPANDED, expanded)
+            }
+        }
+    }
+
+    // Состояния скролла всех 4 экранов хранятся на уровне корня, чтобы сохраняться при переключении вкладок
+    val dashboardScroll = rememberScrollState()
+    val appsListState = rememberLazyListState()
     val editorScroll = rememberScrollState()
+    val logsListState = rememberLazyListState()
+
+    // Кэш вкладки «Приложения», чтобы при возврате на неё список не перерисовывался с нуля и не сбрасывал скролл
+    var cachedApps by remember { mutableStateOf<List<DeviceAppItem>>(emptyList()) }
+    var appsLoading by remember { mutableStateOf(true) }
+    var appsSearch by rememberSaveable { mutableStateOf("") }
+    var appsShowSystem by rememberSaveable { mutableStateOf(false) }
+    var appsSortMode by rememberSaveable { mutableIntStateOf(2) }
+    var hasAutoCheckedUpdate by remember { mutableStateOf(false) }
 
     var lastActiveSection by rememberSaveable { mutableIntStateOf(2) }
     var lastCursorOffset by rememberSaveable { mutableIntStateOf(0) }
@@ -1199,11 +1301,7 @@ private fun MwAppRoot(
 
     fun performToggleComment() {
         val sec = lastActiveSection.coerceIn(0, 2)
-        when (sec) {
-            0 -> section0Expanded = true
-            1 -> section1Expanded = true
-            else -> section2Expanded = true
-        }
+        setSectionExpanded(sec, true)
         val cur = when (sec) {
             0 -> baseField
             1 -> proxiesField
@@ -1289,8 +1387,15 @@ private fun MwAppRoot(
         if (active.isEmpty()) listOf("PROXY") else active
     }
 
-    val context = LocalContext.current
     var editorFontSizeSp by remember { mutableIntStateOf(CoreState.getEditorFontSize(context)) }
+
+    LaunchedEffect(tab) {
+        if (tab == 1 && appsLoading && cachedApps.isEmpty()) {
+            val loaded = withContext(Dispatchers.IO) { loadInstalledApps(context) }
+            cachedApps = loaded
+            appsLoading = false
+        }
+    }
 
     fun mutateProxyGroupEnabled(entry: ProxyGroupEntry, enable: Boolean, markRestart: Boolean = true): ConfigParts {
         val updatedBase = if (entry.sectionIndex == 0) toggleProxyGroupInYaml(baseField.text, entry.name, enable) else baseField.text
@@ -1407,6 +1512,9 @@ private fun MwAppRoot(
                 when (tab) {
                 0 -> DashboardTab(
                     palette = palette,
+                    scroll = dashboardScroll,
+                    hasAutoCheckedUpdate = hasAutoCheckedUpdate,
+                    onMarkAutoCheckedUpdate = { hasAutoCheckedUpdate = true },
                     proxiesYaml = proxiesField.text,
                     rulesYaml = rulesField.text,
                     proxyGroupEntries = proxyGroupEntries,
@@ -1704,6 +1812,15 @@ private fun MwAppRoot(
                 )
                 1 -> AppsTab(
                     palette = palette,
+                    listState = appsListState,
+                    apps = cachedApps,
+                    loading = appsLoading,
+                    search = appsSearch,
+                    showSystem = appsShowSystem,
+                    sortMode = appsSortMode,
+                    onSearchChange = { appsSearch = it },
+                    onShowSystemChange = { appsShowSystem = it },
+                    onSortModeChange = { appsSortMode = it },
                     rulesYaml = rulesField.text,
                     proxyGroups = availableProxyGroups,
                     onStartVpn = { onToggleVpn(false) },
@@ -1740,17 +1857,13 @@ private fun MwAppRoot(
                     section2Expanded = section2Expanded,
                     onToggleSection = { idx ->
                         when (idx) {
-                            0 -> section0Expanded = !section0Expanded
-                            1 -> section1Expanded = !section1Expanded
-                            else -> section2Expanded = !section2Expanded
+                            0 -> setSectionExpanded(0, !section0Expanded)
+                            1 -> setSectionExpanded(1, !section1Expanded)
+                            else -> setSectionExpanded(2, !section2Expanded)
                         }
                     },
                     onEnsureSectionExpanded = { idx ->
-                        when (idx) {
-                            0 -> section0Expanded = true
-                            1 -> section1Expanded = true
-                            else -> section2Expanded = true
-                        }
+                        setSectionExpanded(idx, true)
                     },
                     editorScroll = editorScroll,
                     lastActiveSection = lastActiveSection,
@@ -1876,6 +1989,7 @@ private fun MwAppRoot(
                 )
                 else -> LogsTab(
                     palette = palette,
+                    listState = logsListState,
                     onCopyLogs = { onCopyText("mwExtendedRoutes.log", it) }
                 )
                 }
@@ -2523,6 +2637,9 @@ private fun CompactModalDialog(
 @Composable
 private fun DashboardTab(
     palette: MwPalette,
+    scroll: ScrollState,
+    hasAutoCheckedUpdate: Boolean,
+    onMarkAutoCheckedUpdate: () -> Unit,
     proxiesYaml: String,
     rulesYaml: String,
     proxyGroupEntries: List<ProxyGroupEntry>,
@@ -2545,21 +2662,49 @@ private fun DashboardTab(
     val state by CoreState.state.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val scroll = rememberScrollState()
-    var globalListExpanded by rememberSaveable { mutableStateOf(true) }
+
+    // Все состояния сворачиваемых блоков загружаются и сохраняются навсегда в SharedPreferences
+    var globalListExpanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_GLOBAL_LIST_EXPANDED, true))
+    }
     var showGlobalAppsTooltip by remember { mutableStateOf(false) }
     var showGlobalChainPicker by remember { mutableStateOf(false) }
 
     // Блок «Прокси и подключения» можно свернуть целиком, а форму «+ Добавить» и ByeDPI раскрывать отдельно
-    var proxiesSectionCollapsed by rememberSaveable { mutableStateOf(false) }
-    var proxiesBlockExpanded by rememberSaveable { mutableStateOf(false) }
-    var byeDpiBlockExpanded by rememberSaveable { mutableStateOf(false) }
+    var proxiesSectionCollapsed by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_SECTION_COLLAPSED, false))
+    }
+    var proxiesBlockExpanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_BLOCK_EXPANDED, false))
+    }
+    var byeDpiBlockExpanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, false))
+    }
+
+    val initialCachedUpdate = remember { UpdateManager.loadCachedRelease(context) }
+    var releaseNotesExpanded by remember {
+        val base = UiPersistPrefs.resolveInitialReleaseNotesExpanded(context)
+        val expandedOnNewer = UiPersistPrefs.maybeAutoExpandForNewRelease(context, initialCachedUpdate)
+        mutableStateOf(base || expandedOnNewer)
+    }
 
     var checkingUpdate by remember { mutableStateOf(false) }
     var downloadingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableIntStateOf(0) }
-    var updateInfo by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
-    var updateStatus by remember { mutableStateOf("Проверка обновлений...") }
+    var updateInfo by remember { mutableStateOf(initialCachedUpdate) }
+    var updateStatus by remember {
+        mutableStateOf(
+            when {
+                initialCachedUpdate != null && initialCachedUpdate.isNewer ->
+                    "Доступна новая версия ${initialCachedUpdate.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
+                initialCachedUpdate != null ->
+                    "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${initialCachedUpdate.latestTag})"
+                !CoreState.state.value.autoCheckUpdates ->
+                    "Автопроверка отключена · нажмите «Проверить»"
+                else -> "Проверка обновлений..."
+            }
+        )
+    }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
     var showInstallPermDialog by remember { mutableStateOf(false) }
     var showFullReleaseNotesModal by remember { mutableStateOf(false) }
@@ -3243,6 +3388,9 @@ private fun DashboardTab(
             checkingUpdate = false
             res.onSuccess { info ->
                 updateInfo = info
+                if (UiPersistPrefs.maybeAutoExpandForNewRelease(context, info)) {
+                    releaseNotesExpanded = true
+                }
                 downloadedApk = null
                 val baseMsg = if (info.isNewer) {
                     "Доступна новая версия ${info.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
@@ -3261,6 +3409,9 @@ private fun DashboardTab(
                     val cached = UpdateManager.loadCachedRelease(context)
                     if (cached != null) {
                         updateInfo = cached
+                        if (UiPersistPrefs.maybeAutoExpandForNewRelease(context, cached)) {
+                            releaseNotesExpanded = true
+                        }
                         updateStatus = if (cached.isNewer) {
                             "Доступна новая версия ${cached.latestTag} (кэш)"
                         } else {
@@ -3275,19 +3426,13 @@ private fun DashboardTab(
     }
 
     LaunchedEffect(Unit) {
-        val cached = UpdateManager.loadCachedRelease(context)
-        if (cached != null) {
-            updateInfo = cached
-            updateStatus = if (cached.isNewer) {
-                "Доступна новая версия ${cached.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
-            } else {
-                "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${cached.latestTag})"
+        if (!hasAutoCheckedUpdate) {
+            onMarkAutoCheckedUpdate()
+            if (CoreState.state.value.autoCheckUpdates) {
+                runUpdateCheck(force = false)
+            } else if (updateInfo == null) {
+                updateStatus = "Автопроверка отключена · нажмите «Проверить»"
             }
-        }
-        if (CoreState.state.value.autoCheckUpdates) {
-            runUpdateCheck(force = false)
-        } else if (cached == null) {
-            updateStatus = "Автопроверка отключена · нажмите «Проверить»"
         }
     }
 
@@ -3338,7 +3483,10 @@ private fun DashboardTab(
             activeNonDirectAppCount = activeNonDirectAppCount,
             globalListExpanded = globalListExpanded,
             showGlobalChainPicker = showGlobalChainPicker,
-            onGlobalListExpandedChange = { globalListExpanded = it },
+            onGlobalListExpandedChange = { next ->
+                globalListExpanded = next
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_GLOBAL_LIST_EXPANDED, next)
+            },
             onShowGlobalChainPickerChange = { showGlobalChainPicker = it },
             onShowGlobalAppsTooltip = { showGlobalAppsTooltip = true },
             onToggleAutoStartOnOpen = { checked -> CoreState.setAutoStartOnOpen(context, checked) },
@@ -3370,7 +3518,11 @@ private fun DashboardTab(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { proxiesSectionCollapsed = !proxiesSectionCollapsed }
+                    .clickable {
+                        val next = !proxiesSectionCollapsed
+                        proxiesSectionCollapsed = next
+                        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_SECTION_COLLAPSED, next)
+                    }
                     .padding(vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -3414,7 +3566,11 @@ private fun DashboardTab(
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(if (proxiesBlockExpanded) palette.primarySoftBg else palette.editorBg)
                                 .border(1.dp, if (proxiesBlockExpanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                .clickable { proxiesBlockExpanded = !proxiesBlockExpanded }
+                                .clickable {
+                                    val next = !proxiesBlockExpanded
+                                    proxiesBlockExpanded = next
+                                    UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_BLOCK_EXPANDED, next)
+                                }
                                 .padding(horizontal = 7.dp, vertical = 4.dp)
                         ) {
                             Text(
@@ -3430,7 +3586,11 @@ private fun DashboardTab(
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (proxiesSectionCollapsed) palette.primarySoftBg else palette.editorBg)
                             .border(1.dp, if (proxiesSectionCollapsed) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                            .clickable { proxiesSectionCollapsed = !proxiesSectionCollapsed }
+                            .clickable {
+                                val next = !proxiesSectionCollapsed
+                                proxiesSectionCollapsed = next
+                                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_SECTION_COLLAPSED, next)
+                            }
                             .padding(horizontal = 7.dp, vertical = 4.dp)
                     ) {
                         Text(
@@ -3551,7 +3711,11 @@ private fun DashboardTab(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { byeDpiBlockExpanded = !byeDpiBlockExpanded },
+                            .clickable {
+                                val next = !byeDpiBlockExpanded
+                                byeDpiBlockExpanded = next
+                                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, next)
+                            },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -3616,7 +3780,11 @@ private fun DashboardTab(
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(if (byeDpiBlockExpanded) palette.primarySoftBg else palette.surface)
                                 .border(1.dp, if (byeDpiBlockExpanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                .clickable { byeDpiBlockExpanded = !byeDpiBlockExpanded },
+                                .clickable {
+                                    val next = !byeDpiBlockExpanded
+                                    byeDpiBlockExpanded = next
+                                    UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, next)
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Text("⚙", fontSize = 13.sp, color = palette.primary)
@@ -3989,6 +4157,12 @@ private fun DashboardTab(
             downloadingUpdate = downloadingUpdate,
             downloadProgress = downloadProgress,
             downloadedApk = downloadedApk,
+            releaseNotesExpanded = releaseNotesExpanded,
+            onToggleReleaseNotesExpanded = {
+                val next = !releaseNotesExpanded
+                releaseNotesExpanded = next
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_RELEASE_NOTES_EXPANDED, next)
+            },
             onSetThemeMode = { mode -> CoreState.setThemeMode(context, mode) },
             onSetUseDynamicColors = { enabled -> CoreState.setUseDynamicColors(context, enabled) },
             onSetAutoCheckUpdates = { enabled -> CoreState.setAutoCheckUpdates(context, enabled) },
@@ -5192,6 +5366,8 @@ private fun DashboardThemeAndUpdateSection(
     downloadingUpdate: Boolean,
     downloadProgress: Int,
     downloadedApk: File?,
+    releaseNotesExpanded: Boolean,
+    onToggleReleaseNotesExpanded: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit,
     onSetUseDynamicColors: (Boolean) -> Unit,
     onSetAutoCheckUpdates: (Boolean) -> Unit,
@@ -5322,44 +5498,80 @@ private fun DashboardThemeAndUpdateSection(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(5.dp))
+                        .clickable { onToggleReleaseNotesExpanded() }
+                        .padding(vertical = 1.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "Описание релиза ${updateInfo?.latestTag?.takeIf { it.isNotBlank() } ?: ""}".trim(),
                         fontSize = 11.sp,
+                        lineHeight = 13.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary
+                        color = palette.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(palette.primarySoftBg)
-                            .border(1.dp, palette.primary, RoundedCornerShape(5.dp))
-                            .clickable { onShowFullReleaseNotes() }
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Читать полностью ⤢",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.primary
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(if (releaseNotesExpanded) palette.surface else palette.primarySoftBg)
+                                .border(
+                                    1.dp,
+                                    if (releaseNotesExpanded) palette.border else palette.primary,
+                                    RoundedCornerShape(5.dp)
+                                )
+                                .clickable { onToggleReleaseNotesExpanded() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (releaseNotesExpanded) "Свернуть ▴" else "Развернуть ▾",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (releaseNotesExpanded) palette.textSecondary else palette.primary,
+                                maxLines = 1
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(palette.primarySoftBg)
+                                .border(1.dp, palette.primary, RoundedCornerShape(5.dp))
+                                .clickable { onShowFullReleaseNotes() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "Читать полностью ⤢",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
-                HorizontalDivider(color = palette.divider)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 240.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    MarkdownReleaseNotesText(
-                        markdown = notesPreview,
-                        palette = palette,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                if (releaseNotesExpanded) {
+                    HorizontalDivider(color = palette.divider)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 240.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        MarkdownReleaseNotesText(
+                            markdown = notesPreview,
+                            palette = palette,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         }
@@ -8622,6 +8834,15 @@ private fun AppsHeaderVpnActionButton(
 @Composable
 private fun AppsTab(
     palette: MwPalette,
+    listState: LazyListState,
+    apps: List<DeviceAppItem>,
+    loading: Boolean,
+    search: String,
+    showSystem: Boolean,
+    sortMode: Int,
+    onSearchChange: (String) -> Unit,
+    onShowSystemChange: (Boolean) -> Unit,
+    onSortModeChange: (Int) -> Unit,
     rulesYaml: String,
     proxyGroups: List<String>,
     onStartVpn: () -> Unit,
@@ -8629,30 +8850,15 @@ private fun AppsTab(
     onCopyText: (String, String) -> Unit,
     onMutateRulesAndSave: (String, String) -> Unit
 ) {
-    val context = LocalContext.current
-    var apps by remember { mutableStateOf<List<DeviceAppItem>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var search by rememberSaveable { mutableStateOf("") }
-    var showSystem by rememberSaveable { mutableStateOf(false) }
-    // 0: А→Я, 1: Я→А, 2: ★ Конфиг + А→Я, 3: ★ Конфиг + Я→А
-    var sortMode by rememberSaveable { mutableIntStateOf(2) }
     var bannerText by remember { mutableStateOf("") }
     var proxyPickerApp by remember { mutableStateOf<DeviceAppItem?>(null) }
     var pendingQuickAdd by remember { mutableStateOf<PendingQuickAdd?>(null) }
-
-    val listState = rememberLazyListState()
 
     // Как только пользователь начинает прокручивать список — мгновенно прячем кнопку быстрого добавления
     LaunchedEffect(listState.isScrollInProgress) {
         if (listState.isScrollInProgress && pendingQuickAdd != null) {
             pendingQuickAdd = null
         }
-    }
-
-    LaunchedEffect(Unit) {
-        val loaded = withContext(Dispatchers.IO) { loadInstalledApps(context) }
-        apps = loaded
-        loading = false
     }
 
     val appRuleStatuses = remember(rulesYaml) { extractAppRuleStatuses(rulesYaml) }
@@ -8729,7 +8935,7 @@ private fun AppsTab(
                 OutlinedButton(
                     onClick = {
                         pendingQuickAdd = null
-                        sortMode = (sortMode + 1) % 4
+                        onSortModeChange((sortMode + 1) % 4)
                     },
                     contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
                     modifier = Modifier.height(32.dp)
@@ -8739,7 +8945,7 @@ private fun AppsTab(
                 OutlinedButton(
                     onClick = {
                         pendingQuickAdd = null
-                        showSystem = !showSystem
+                        onShowSystemChange(!showSystem)
                     },
                     contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
                     modifier = Modifier.height(32.dp)
@@ -8771,7 +8977,7 @@ private fun AppsTab(
                 value = search,
                 onValueChange = {
                     pendingQuickAdd = null
-                    search = it
+                    onSearchChange(it)
                 },
                 singleLine = true,
                 textStyle = TextStyle(fontSize = 13.sp, color = palette.textPrimary),
@@ -11404,6 +11610,7 @@ private fun AccordionConfigBlock(
 @Composable
 private fun LogsTab(
     palette: MwPalette,
+    listState: LazyListState,
     onCopyLogs: (String) -> Unit
 ) {
     val state by CoreState.state.collectAsState()
@@ -11483,6 +11690,7 @@ private fun LogsTab(
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.editorBg, RoundedCornerShape(8.dp))

@@ -3,6 +3,7 @@ package mihomo_embed
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -119,10 +120,58 @@ func GetConnectionsSnapshotJSON() string {
 	return string(b)
 }
 
+func closeReflectValue(v reflect.Value) bool {
+	if !v.IsValid() {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice:
+		if v.IsNil() {
+			return false
+		}
+	}
+	if v.CanInterface() {
+		if cl, ok := v.Interface().(interface{ Close() error }); ok {
+			_ = cl.Close()
+			return true
+		}
+		if cl, ok := v.Interface().(interface{ Close() }); ok {
+			cl.Close()
+			return true
+		}
+	}
+	if m := v.MethodByName("Close"); m.IsValid() && m.Type().NumIn() == 0 {
+		m.Call(nil)
+		return true
+	}
+	return false
+}
+
 func CloseAllConnections() {
+	if mgr := reflect.ValueOf(statistic.DefaultManager); mgr.IsValid() {
+		if closeAll := mgr.MethodByName("CloseAll"); closeAll.IsValid() && closeAll.Type().NumIn() == 0 {
+			closeAll.Call(nil)
+			return
+		}
+	}
 	snap := statistic.DefaultManager.Snapshot()
+	type idGetter interface{ ID() string }
 	for _, c := range snap.Connections {
-		_ = c.Close()
+		if closeReflectValue(reflect.ValueOf(c)) {
+			continue
+		}
+		if g, ok := any(c).(idGetter); ok {
+			CloseConnectionByID(g.ID())
+			continue
+		}
+		if b, err := json.Marshal(c); err == nil {
+			var probe struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(b, &probe) == nil && probe.ID != "" {
+				CloseConnectionByID(probe.ID)
+			}
+		}
 	}
 }
 
@@ -130,20 +179,29 @@ func CloseConnectionByID(id string) bool {
 	if id == "" {
 		return false
 	}
+	// В mihomo v1.19+ Snapshot().Connections возвращает []*statistic.TrackerInfo без Close(),
+	// поэтому получаем живой Tracker через statistic.DefaultManager.Get(id).
+	if mgr := reflect.ValueOf(statistic.DefaultManager); mgr.IsValid() {
+		if getFn := mgr.MethodByName("Get"); getFn.IsValid() && getFn.Type().NumIn() == 1 && getFn.Type().In(0).Kind() == reflect.String {
+			res := getFn.Call([]reflect.Value{reflect.ValueOf(id)})
+			if len(res) > 0 && closeReflectValue(res[0]) {
+				return true
+			}
+		}
+	}
+	// Фоллбэк для версий mihomo, где элементы Snapshot().Connections сами реализуют Close().
 	snap := statistic.DefaultManager.Snapshot()
 	type idGetter interface{ ID() string }
 	for _, c := range snap.Connections {
 		if g, ok := any(c).(idGetter); ok && g.ID() == id {
-			_ = c.Close()
-			return true
+			return closeReflectValue(reflect.ValueOf(c))
 		}
 		if b, err := json.Marshal(c); err == nil {
 			var probe struct {
 				ID string `json:"id"`
 			}
 			if json.Unmarshal(b, &probe) == nil && probe.ID == id {
-				_ = c.Close()
-				return true
+				return closeReflectValue(reflect.ValueOf(c))
 			}
 		}
 	}

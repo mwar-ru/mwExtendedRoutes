@@ -2,14 +2,19 @@ import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import java.awt.BasicStroke
 import java.awt.Color
 import java.awt.GradientPaint
+import java.awt.Graphics2D
 import java.awt.RenderingHints
 import java.awt.geom.GeneralPath
 import java.awt.geom.RoundRectangle2D
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.imageio.ImageIO
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 
 plugins {
     id("org.jetbrains.kotlin.jvm")
@@ -34,7 +39,7 @@ fun ensureCompositeDesktopIcons() {
     System.setProperty("java.awt.headless", "true")
     generatedIconDir.mkdirs()
 
-    fun applyQualityHints(g: java.awt.Graphics2D) {
+    fun applyQualityHints(g: Graphics2D) {
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
         g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
         g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
@@ -56,7 +61,7 @@ fun ensureCompositeDesktopIcons() {
 
     // Ядро Mitchell-Netravali (B=1/3, C=1/3): устраняет и алиасинг, и перешарп/звон краёв Java Bicubic
     fun mitchellWeight(xIn: Double): Double {
-        val x = kotlin.math.abs(xIn)
+        val x = abs(xIn)
         val b = 1.0 / 3.0
         val c = 1.0 / 3.0
         return when {
@@ -102,8 +107,8 @@ fun ensureCompositeDesktopIcons() {
 
         for (dx in 0 until targetSize) {
             val center = (dx + 0.5) * scaleX - 0.5
-            val left = kotlin.math.floor(center - radiusX).toInt().coerceAtLeast(0)
-            val right = kotlin.math.ceil(center + radiusX).toInt().coerceAtMost(sw - 1)
+            val left = floor(center - radiusX).toInt().coerceAtLeast(0)
+            val right = ceil(center + radiusX).toInt().coerceAtMost(sw - 1)
             val weights = DoubleArray(right - left + 1)
             var wSum = 0.0
             for (sx in left..right) {
@@ -140,8 +145,8 @@ fun ensureCompositeDesktopIcons() {
 
         for (dy in 0 until targetSize) {
             val center = (dy + 0.5) * scaleY - 0.5
-            val top = kotlin.math.floor(center - radiusY).toInt().coerceAtLeast(0)
-            val bottom = kotlin.math.ceil(center + radiusY).toInt().coerceAtMost(sh - 1)
+            val top = floor(center - radiusY).toInt().coerceAtLeast(0)
+            val bottom = ceil(center + radiusY).toInt().coerceAtMost(sh - 1)
             val weights = DoubleArray(bottom - top + 1)
             var wSum = 0.0
             for (sy in top..bottom) {
@@ -300,7 +305,7 @@ fun ensureCompositeDesktopIcons() {
     val frames = icoSizes.map { sz ->
         val img = resampleMitchellLinear(colorComposite, sz)
         // Сохраняем отдельные мипмапы в resources для window.iconImages и трея без runtime-сжатия
-        ImageIO.write(img, "PNG", java.io.File(generatedIconDir, "icon-$sz.png"))
+        ImageIO.write(img, "PNG", File(generatedIconDir, "icon-$sz.png"))
         val bytes = if (sz >= 256) {
             val baos = ByteArrayOutputStream()
             ImageIO.write(img, "PNG", baos)

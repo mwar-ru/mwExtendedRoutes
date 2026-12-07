@@ -15,6 +15,11 @@ import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
 data class DesktopReleaseInfo(
@@ -260,47 +265,259 @@ object DesktopUpdateManager {
     }
 }
 
-data class DesktopByeDpiPreset(val title: String, val args: String)
+enum class DesktopByeDpiTestScope(val label: String) {
+    CURRENT("Текущая"),
+    FAVORITES("Избранные"),
+    ALL("Все пресеты")
+}
+
+enum class DesktopByeDpiSniMode(val label: String) {
+    CURRENT("Текущий SNI"),
+    FAVORITES("Избранные SNI"),
+    ALL("Все SNI")
+}
+
+data class DesktopByeDpiSiteCheck(
+    val domain: String,
+    val ok: Boolean,
+    val latencyMs: Int
+)
 
 data class DesktopByeDpiTestResult(
     val preset: DesktopByeDpiPreset,
+    val sni: String,
+    val resolvedArgs: String,
+    val usesSni: Boolean,
     val passed: Int,
     val total: Int,
+    val avgLatencyMs: Int = 9999,
+    val siteChecks: List<DesktopByeDpiSiteCheck> = emptyList(),
     val speedMbps: Double? = null
-)
+) {
+    val scorePercent: Int get() = if (total <= 0) 0 else ((passed * 100.0) / total).toInt().coerceIn(0, 100)
+}
 
 class DesktopByeDpiManager {
     companion object {
-        val DEFAULT_SNIS = listOf(
-            "www.google.com",
-            "rr1---sn-ug5onuxaxjvh-n8vs.googlevideo.com",
-            "eh.vk.com",
-            "st.ozone.ru",
-            "yandex.ru",
-            "ya.ru",
-            "sberbank.ru",
+        const val DEFAULT_FAKE_SNI = "gosuslugi.ru"
+        const val TEST_PARALLEL_WORKERS = 4
+        private const val TEST_PORT_BASE = 11810
+
+        val PINNED_RECOMMENDED_SNIS = listOf(
             "gosuslugi.ru",
-            "rutube.ru",
+            "ya.ru",
             "vk.com",
+            "st.ozone.ru",
+            "google.com"
+        )
+
+        val DEFAULT_SNIS = PINNED_RECOMMENDED_SNIS + listOf(
+            "yandex.ru",
+            "sberbank.ru",
             "mail.ru",
+            "rutube.ru",
             "ok.ru",
-            "wildberries.ru",
+            "rzd.ru",
+            "wb.ru",
             "avito.ru",
-            "kinopoisk.ru",
             "dzen.ru",
+            "2gis.ru",
+            "hh.ru",
+            "lenta.ru",
+            "eh.vk.com",
+            "www.google.com",
+            "gstatic.com",
+            "googleapis.com",
             "cloudflare.com",
             "one.one.one.one"
         )
 
-        val BUILTIN_PRESETS = listOf(
-            DesktopByeDpiPreset("Split + TLSRec (универсальный)", "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}"),
-            DesktopByeDpiPreset("Disorder + Fake TTL", "-d1 -s1+s -f-1 --ttl 8 -n {sni} --auto=torst"),
-            DesktopByeDpiPreset("OOB + TLSRec", "-o1 -o25+s -T3 -At -n {sni} --tlsrec 1+s"),
-            DesktopByeDpiPreset("Fake + Disorder + Mod-HTTP", "-d1 -f-1 --ttl 8 -r1+s -n {sni} -Mh,d,s --tlsrec 3+s"),
-            DesktopByeDpiPreset("Split 2 + Auto Torst", "-s2 -d3+s -a1 -n {sni} --auto=torst"),
-            DesktopByeDpiPreset("OOB + Split + Fake SNI", "-o1 -s1+s -f-1 --ttl 8 -n {sni} --tlsrec 2+s"),
-            DesktopByeDpiPreset("Quic + Disorder TLSRec", "-d1 -r1+s -f-1 --ttl 8 -n {sni} --tlsrec 1+s --udp-fake 2")
+        private val BASE_PRESETS = listOf(
+            DesktopByeDpiPreset(
+                title = "Сбалансированный (YouTube + соцсети)",
+                args = "--split 1 --disorder 3 --oob 1 --tlsrec 3+h",
+                description = "Split + Disorder + OOB + TLS Record (универсальный)"
+            ),
+            DesktopByeDpiPreset(
+                title = "Быстрый TLS Record + Disorder",
+                args = "--disorder 1 --tlsrec 1+s",
+                description = "Минимальная задержка для домашнего интернета"
+            ),
+            DesktopByeDpiPreset(
+                title = "Усиленный OOB + Split",
+                args = "--split 2 --disorder 3 --oob 1 --tlsrec 1+s",
+                description = "Усиленное разбиение SNI"
+            ),
+            DesktopByeDpiPreset(
+                title = "Строгий DPI (Fake TTL + Disorder)",
+                args = "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}",
+                description = "Подмена TTL=8 + Fake SNI + TLSRec для жёсткой фильтрации"
+            ),
+            DesktopByeDpiPreset(
+                title = "Авто-подбор (torst fallback)",
+                args = "--auto=torst --disorder 1 --tlsrec 1+s --oob 1",
+                description = "Применяет обход только при RST или таймауте"
+            ),
+            DesktopByeDpiPreset(
+                title = "ByeByeDPI #9 ★ (Каскад Split + Disorder + OOB)",
+                args = "-d1 -q2 -a1 -At,r,s,c -s5 -o1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1",
+                description = "Рекомендуемая стратегия #L9 из romanvht/ByeByeDPI"
+            )
         )
+
+        // Полный набор стратегий из romanvht/ByeByeDPI (proxytest_strategies.list — паритет с Android)
+        private val BYEBYEDPI_STRATEGIES: List<Pair<Int, String>> = listOf(
+            1 to "-s3:5:2+sm -f-200 -Qr -a1 -At,r,s,c -d1 -s4+sm -s8+sm -d10:3:4+sm -a1 -At,r,s,c -o2 -f-30 -At,r,s,c -Mh -r6+s -s2:7:2+sm -s16:6:3+sm -f-250 -a1 -At,r,s,c -s3+sm -s6+sm -s7+sm -q30+sm -a1",
+            2 to "-d1 -d3:5:3+s -r1+s -a1",
+            3 to "-q2 -s4 -s3+s -r3+s -s5+s -s6+s -s7+s -s9+s -Mh,d,r -a1 -At,r,s,c -s2+s -r2+s -d4+s -d5+s -s6+s -s7+s -d8+s -a1",
+            4 to "-o1 -a1 -At,r,s,c -s1 -s5+s -s10+s -s15+s -s20+s -r1+s -a1 -At,r,s,c -s1 -s5+s -s10+s -s15+s -s20+s -a1",
+            5 to "-n {sni} -Qr -s1+sm -f-204 -a1 -At,r,s,c -d1 -s3+s -s5+s -a1 -At,r,s,c -o2 -f-43 -a1 -At,r,s,c -r6 -Mh -s1+s -s3+sm -a1",
+            6 to "-n {sni} -Qr -f-205 -a1 -At,r,s,c -s1:3:2+sm -a1 -At,r,s,c -s5:8:2+sm -a1 -At,r,s,c -d3 -q7 -r6 -Mh -f-43 -a1",
+            7 to "-d1+s -s50+s -a1 -At,r,s,c -f20 -r2+s -a1 -At,r,s,c -d2 -s1+s -s5+s -s10+s -s15+s -s25+s -s35+s -s50+s -s60+s -a1",
+            8 to "-o1 -a1 -At,r,s,c -f-1 -a1 -At,r,s,c -d1+sm -a1 -At,r,s,c -n {sni} -Qr -f1 -d1+sm -s2+sm -S -a1",
+            10 to "-f1+nm -t6 -a1 -At,r,s,c -s1+sm -a1 -At,r,s,c -s5+sm -a1 -At,r,s,c -d3 -q7 -r6 -Mh -a1",
+            11 to "-d1 -s1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1",
+            12 to "-d1 -s1+s -d2+s -s3+s -d6+s -s12+s -d14+s -s20+s -d24+s -s30+s -a1",
+            13 to "-o1 -a1 -At,r,s,c -f-1 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -r1+s -f-1 -t6 -a1",
+            14 to "-d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1",
+            15 to "-d1 -d3+s -s5+s -d6+s -s7+s -d8+s -s10+s -a1 -t12 -At,r,s,c -r6",
+            16 to "-q1 -f2 -q3+h -n {sni} -Qr -r1+s -t15 -a1",
+            17 to "-n {sni} -o2 -d2:5:2+h -o50+s -f-4 -r2+s -a1",
+            18 to "-f-1 -Qr -a1 -At,r,s,c -r1+s -d8+s -a1",
+            19 to "-r-1+s -s3:7:2+sm -d16:3:1+sm -o20+sm -f300+s -f-1 -Qr -a1",
+            20 to "-o2 -O4 -a1 -At,r,s,c -s5 -o1+s -r20+s -a1",
+            21 to "-o1 -r-5+se -a1 -At,r,s,c -d1 -n {sni} -Qr -f-1 -a1",
+            22 to "-f-1 -a1",
+            23 to "-n {sni} -Qr -d2 -o3 -f6 -d11 -f9+hm -t7 -a1",
+            24 to "-r5+s -s25+s -a1 -At,r,s,c -s50 -r5+s -s50+s -a1",
+            25 to "-d1 -d3+s -s6+s -d9+s -s20+s -d25+s -s30+s -a1",
+            26 to "-d9+s -q20+s -s25+s -t5 -a1 -At,r,s,c -r1+s -a1",
+            27 to "-q1+s -o5+s -s14+s -s29+s -s30+s -f-1 -S -a1",
+            28 to "-d1 -s1+s -o2+s -r1+s -e1 -m1 -f-1 -t2 -a1",
+            29 to "-d1 -o2 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -f-1 -r1+s -a1",
+            30 to "-d1 -s4 -d8 -s1+s -d5+s -s10+s -d20+s -a1",
+            31 to "-f-1 -n {sni} -Qr -r6 -t4 -a1",
+            32 to "-d5+sm -t4 -a1",
+            33 to "-o1 -a1 -At,r,s,c -q1 -a1 -At,r,s,c -f-1 -r1+s -a1",
+            34 to "-q1 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -f-1 -r1+s -a1",
+            35 to "-s4+s -r9+s -a1",
+            36 to "-o1 -r1+s -s1+s -d3+s -a1",
+            37 to "-q1+s -o5+s -s29+s -f-1 -S -a1",
+            38 to "-n {sni} -Qr -m2 -f-1 -a1",
+            39 to "-d1 -s1+s -r1+s -f-1 -t8 -a1",
+            40 to "-o1 -a1 -At,r,s,c -f1+nm -t6 -a1",
+            41 to "-n {sni} -Qr -f-1 -r1+s -a1",
+            42 to "-n {sni} -Qr -d1 -f-1 -a1",
+            43 to "-s1 -d3+s -a1 -At,r,s,c -r1+s -a1",
+            44 to "-f-1 -t8 -n {sni} -a1",
+            46 to "-f64+se -n {sni} -t5 -a1",
+            47 to "-o1 -a1 -At,r,s,c -d1 -a1",
+            48 to "-d1+s -r6 -a1",
+            49 to "-r8 -o2 -s7 -q4+s -a1",
+            50 to "-o1 -f-1 -r-5+se -a1",
+            51 to "-o2 -d6+s -q5+hm -a1",
+            52 to "-s5+s -s35+s -m3 -a1",
+            53 to "-f-1+sm -t7 -m2 -a1",
+            54 to "-o1 -r-5+se -a1",
+            55 to "-o1+s -d3+s -a1",
+            56 to "-o1 -s4 -s6 -a1",
+            57 to "-q1 -r25+s -a1",
+            58 to "-d1 -s3+s -a1",
+            59 to "-o3 -d7 -a1",
+            60 to "-d7 -a1"
+        )
+
+        val BUILTIN_PRESETS: List<DesktopByeDpiPreset> = BASE_PRESETS + BYEBYEDPI_STRATEGIES.map { (lineNum, rawStrategy) ->
+            val hasSni = rawStrategy.contains("{sni}")
+            DesktopByeDpiPreset(
+                title = "ByeByeDPI #$lineNum",
+                args = rawStrategy,
+                description = if (hasSni) "Стратегия #$lineNum из ByeByeDPI (поддержка Fake SNI)" else "Стратегия #$lineNum из romanvht/ByeByeDPI"
+            )
+        }
+
+        fun usesFakeSni(rawArgs: String): Boolean {
+            val trimmed = rawArgs.trim()
+            if (trimmed.contains("{sni}")) return true
+            return Regex("(^|\\s)(?:-n|--fake-sni)\\s+([^\\s]+)").containsMatchIn(trimmed)
+        }
+
+        fun normalizeStrategyTemplate(args: String): String {
+            val dashNRegex = Regex("(^|\\s)(?:-n|--fake-sni)\\s+([^\\s]+)")
+            return dashNRegex.replace(args.trim().replace(Regex("\\s+"), " ")) { m ->
+                "${m.groupValues[1]}-n {sni}"
+            }
+        }
+
+        fun applySniToArgs(rawArgs: String, sni: String, injectIfMissing: Boolean = false): String {
+            val cleanSni = sni.trim().ifEmpty { DEFAULT_FAKE_SNI }
+            val trimmed = rawArgs.trim()
+            if (trimmed.contains("{sni}")) {
+                return trimmed.replace("{sni}", cleanSni)
+            }
+            val dashNRegex = Regex("(^|\\s)(-n|--fake-sni)\\s+([^\\s]+)")
+            if (dashNRegex.containsMatchIn(trimmed)) {
+                return dashNRegex.replace(trimmed) { m ->
+                    "${m.groupValues[1]}${m.groupValues[2]} $cleanSni"
+                }
+            }
+            return if (injectIfMissing) {
+                if (trimmed.isEmpty()) "-n $cleanSni -Qr -f-1 --ttl 8 -a1" else "$trimmed -n $cleanSni"
+            } else {
+                trimmed
+            }
+        }
+
+        private fun ensureTtlGuard(rawArgs: String): String {
+            return if (Regex("(^|\\s)-f").containsMatchIn(rawArgs) && !Regex("(^|\\s)(--ttl|-t)(\\s|=)").containsMatchIn(rawArgs)) {
+                "$rawArgs --ttl 8"
+            } else {
+                rawArgs
+            }
+        }
+
+        fun syncPresetsFromGithub(): Result<List<DesktopByeDpiPreset>> = runCatching {
+            val urls = listOf(
+                "https://raw.githubusercontent.com/romanvht/ByeByeDPI/master/app/src/main/assets/proxytest_strategies.list",
+                "https://raw.githubusercontent.com/romanvht/ByeByeDPI/main/app/src/main/assets/proxytest_strategies.list"
+            )
+            var text: String? = null
+            var lastErr = "нет ответа"
+            for (u in urls) {
+                runCatching {
+                    val conn = (URL(u).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 7000
+                        readTimeout = 9000
+                        setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop")
+                    }
+                    if (conn.responseCode in 200..299) {
+                        text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                    } else {
+                        lastErr = "HTTP ${conn.responseCode}"
+                    }
+                    conn.disconnect()
+                }.onFailure { lastErr = it.message ?: "ошибка сети" }
+                if (!text.isNullOrBlank()) break
+            }
+            val raw = text ?: error("Не удалось загрузить proxytest_strategies.list: $lastErr")
+            val builtinTemplates = BUILTIN_PRESETS.map { normalizeStrategyTemplate(it.args) }.toSet()
+            val out = mutableListOf<DesktopByeDpiPreset>()
+            raw.lineSequence().forEachIndexed { idx, line ->
+                val clean = line.trim()
+                if (clean.isEmpty() || clean.startsWith("#")) return@forEachIndexed
+                val normalized = normalizeStrategyTemplate(clean)
+                if (normalized !in builtinTemplates) {
+                    out.add(
+                        DesktopByeDpiPreset(
+                            title = "GitHub #${idx + 1}",
+                            args = normalized,
+                            description = "Синхронизировано из romanvht/ByeByeDPI"
+                        )
+                    )
+                }
+            }
+            out
+        }
     }
 
     private var proc: Process? = null
@@ -326,7 +543,6 @@ class DesktopByeDpiManager {
                 }
                 pidFile.delete()
             }
-            // Дополнительно останавливаем любые сторонние/зависшие процессы ciadpi
             ProcessHandle.allProcesses().forEach { ph ->
                 if (ph.pid() == ownPid || !ph.isAlive) return@forEach
                 val base = ph.info().command().orElse("")
@@ -356,17 +572,7 @@ class DesktopByeDpiManager {
             return false
         }
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
-        var rawArgs = if (settings.byeDpiArgs.contains("{sni}") || settings.byeDpiArgs.contains("-n ")) {
-            settings.byeDpiArgs.replace("{sni}", settings.byeDpiSni)
-        } else if (settings.byeDpiSni.isNotBlank()) {
-            "${settings.byeDpiArgs} -n ${settings.byeDpiSni}"
-        } else {
-            settings.byeDpiArgs
-        }
-        // Защита от старого дефолта с -f-1 без --ttl/-t: без TTL фейковый пакет доходит до сервера и рвёт TLS
-        if (Regex("(^|\\s)-f").containsMatchIn(rawArgs) && !Regex("(^|\\s)(--ttl|-t)(\\s|=)").containsMatchIn(rawArgs)) {
-            rawArgs = "$rawArgs --ttl 8"
-        }
+        val rawArgs = ensureTtlGuard(applySniToArgs(settings.byeDpiArgs, settings.byeDpiSni, injectIfMissing = false))
         val tokens = rawArgs.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         return try {
             val cmd = listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", settings.byeDpiPort.toString()) + tokens
@@ -407,118 +613,265 @@ class DesktopByeDpiManager {
         statusText = "Остановлен"
     }
 
-    fun testSnis(currentArgs: String, snis: List<String>, onProgress: (String) -> Unit): Map<String, Int> {
+    private fun probeSitesDetailed(sites: List<String>, proxy: Proxy, timeoutMs: Int, cancelFlag: AtomicBoolean? = null): List<DesktopByeDpiSiteCheck> {
+        val pool = Executors.newFixedThreadPool(minOf(8, sites.size.coerceAtLeast(1)))
+        return try {
+            val futures = sites.map { rawSite ->
+                val url = ZapretManager.normalizeTestUrl(rawSite)
+                val label = ZapretManager.displaySiteName(rawSite)
+                pool.submit<DesktopByeDpiSiteCheck> {
+                    if (cancelFlag?.get() == true) return@submit DesktopByeDpiSiteCheck(label, false, 9999)
+                    val t0 = System.currentTimeMillis()
+                    runCatching {
+                        val c = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
+                            requestMethod = "HEAD"
+                            connectTimeout = timeoutMs
+                            readTimeout = timeoutMs
+                            instanceFollowRedirects = false
+                            setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        }
+                        val ok = c.responseCode in 200..499
+                        c.disconnect()
+                        val ms = (System.currentTimeMillis() - t0).toInt().coerceAtLeast(1)
+                        DesktopByeDpiSiteCheck(label, ok, if (ok) ms else 9999)
+                    }.getOrDefault(DesktopByeDpiSiteCheck(label, false, 9999))
+                }
+            }
+            futures.map { f ->
+                runCatching { f.get((timeoutMs + 1600).toLong(), TimeUnit.MILLISECONDS) }
+                    .getOrDefault(DesktopByeDpiSiteCheck("timeout", false, 9999))
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private fun measureSpeedViaProxy(proxy: Proxy, cancelFlag: AtomicBoolean? = null): Double {
+        return runCatching {
+            if (cancelFlag?.get() == true) return 0.0
+            val t0 = System.nanoTime()
+            val c = (URL("https://speed.cloudflare.com/__down?bytes=2500000").openConnection(proxy) as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 5500
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            }
+            var bytes = 0L
+            val buf = ByteArray(16384)
+            c.inputStream.use { inp ->
+                while (cancelFlag?.get() != true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    bytes += n
+                    if (System.nanoTime() - t0 > 3_500_000_000L) break
+                }
+            }
+            c.disconnect()
+            val sec = ((System.nanoTime() - t0) / 1e9).coerceAtLeast(0.05)
+            ((bytes * 8.0) / 1e6) / sec
+        }.getOrDefault(0.0)
+    }
+
+    fun testSingleStrategySpeed(
+        rawArgs: String,
+        sni: String,
+        cancelFlag: AtomicBoolean = AtomicBoolean(false)
+    ): Double {
+        val bin = DesktopDirs.resolveBin("ciadpi")
+        if (!bin.exists()) return 0.0
+        if (!DesktopPlatform.isWindows) bin.setExecutable(true)
+        val testPort = TEST_PORT_BASE + 9
+        val resolved = ensureTtlGuard(applySniToArgs(rawArgs, sni, injectIfMissing = false))
+        val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val p = runCatching {
+            ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
+                .redirectErrorStream(true).start()
+        }.getOrNull() ?: return 0.0
+        return try {
+            Thread { runCatching { p.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
+            Thread.sleep(200)
+            if (!p.isAlive || cancelFlag.get()) return 0.0
+            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", testPort))
+            measureSpeedViaProxy(proxy, cancelFlag)
+        } finally {
+            runCatching { p.destroyForcibly() }
+        }
+    }
+
+    fun testSnis(
+        currentArgs: String,
+        snis: List<String>,
+        sites: List<String> = ZapretManager.DEFAULT_TEST_SITES,
+        cancelFlag: AtomicBoolean = AtomicBoolean(false),
+        onProgress: (String) -> Unit
+    ): Map<String, Int> {
         val bin = DesktopDirs.resolveBin("ciadpi")
         if (!bin.exists()) return emptyMap()
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
-        val sites = ZapretManager.DEFAULT_TEST_SITES
-        val testPort = 11808
+        val activeSites = sites.ifEmpty { ZapretManager.DEFAULT_TEST_SITES }
         val scores = linkedMapOf<String, Int>()
-        snis.forEachIndexed { idx, sni ->
-            onProgress("Тест Fake SNI ${idx + 1}/${snis.size}: $sni...")
-            var resolved = if (currentArgs.contains("{sni}")) currentArgs.replace("{sni}", sni) else "$currentArgs -n $sni"
-            if (Regex("(^|\\s)-f").containsMatchIn(resolved) && !Regex("(^|\\s)(--ttl|-t)(\\s|=)").containsMatchIn(resolved)) {
-                resolved = "$resolved --ttl 8"
-            }
-            val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-            val p = runCatching {
-                ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
-                    .redirectErrorStream(true).start()
-            }.getOrNull()
-            if (p != null) {
-                Thread.sleep(180)
-                val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", testPort))
-                val passed = sites.count { url ->
-                    runCatching {
-                        val c = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
-                            requestMethod = "HEAD"
-                            connectTimeout = 2800
-                            readTimeout = 2800
-                        }
-                        val ok = c.responseCode in 200..499
-                        c.disconnect()
-                        ok
-                    }.getOrDefault(false)
+        val lock = Any()
+        val queue = ConcurrentLinkedQueue<String>(snis)
+        val done = AtomicInteger(0)
+        val workers = minOf(TEST_PARALLEL_WORKERS, snis.size.coerceAtLeast(1))
+        val threads = (0 until workers).map { wi ->
+            val port = TEST_PORT_BASE + wi
+            Thread({
+                while (!cancelFlag.get()) {
+                    val sni = queue.poll() ?: break
+                    val resolved = ensureTtlGuard(applySniToArgs(currentArgs, sni, injectIfMissing = true))
+                    val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                    val p = runCatching {
+                        ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", port.toString()) + tokens)
+                            .redirectErrorStream(true).start()
+                    }.getOrNull()
+                    if (p != null) {
+                        Thread { runCatching { p.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
+                        Thread.sleep(180)
+                        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+                        val checks = probeSitesDetailed(activeSites, proxy, 3000, cancelFlag)
+                        runCatching { p.destroyForcibly() }
+                        val passed = checks.count { it.ok }
+                        synchronized(lock) { scores[sni] = passed }
+                        val c = done.incrementAndGet()
+                        onProgress("Тест Fake SNI $c/${snis.size}: $sni → $passed/${activeSites.size}")
+                    }
                 }
-                p.destroyForcibly()
-                scores[sni] = passed
-            }
+            }, "desktop-sni-test-$wi").apply { isDaemon = true; start() }
         }
+        threads.forEach { runCatching { it.join() } }
         return scores
     }
 
-    fun testPresets(sni: String, speedTopCount: Int, onProgress: (String) -> Unit): List<DesktopByeDpiTestResult> {
+    /**
+     * Полноценный параллельный тестер ByeDPI (паритет с Android):
+     * 4 потока ciadpi, выбор охвата стратегий и SNI, отмена на ходу, живые результаты и этап замера скорости Топ-N.
+     */
+    fun runParallelTester(
+        presets: List<DesktopByeDpiPreset>,
+        snis: List<String>,
+        fallbackSni: String,
+        sites: List<String>,
+        speedTopCount: Int, // -1 = выкл, 0 = все, 3/5/10 = топ-N
+        cancelFlag: AtomicBoolean,
+        onUpdate: (done: Int, total: Int, status: String, results: List<DesktopByeDpiTestResult>, sniScores: Map<String, Int>) -> Unit
+    ): List<DesktopByeDpiTestResult> {
         val bin = DesktopDirs.resolveBin("ciadpi")
-        if (!bin.exists()) return emptyList()
+        if (!bin.exists()) {
+            onUpdate(0, 0, "ciadpi не найден", emptyList(), emptyMap())
+            return emptyList()
+        }
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
-        val sites = ZapretManager.DEFAULT_TEST_SITES
-        val testPort = 11809
-        val results = mutableListOf<DesktopByeDpiTestResult>()
+        val activeSites = sites.ifEmpty { ZapretManager.DEFAULT_TEST_SITES }
+        val effectiveSnis = snis.distinct().ifEmpty { listOf(fallbackSni.ifBlank { DEFAULT_FAKE_SNI }) }
 
-        BUILTIN_PRESETS.forEachIndexed { idx, preset ->
-            onProgress("ByeDPI ${idx + 1}/${BUILTIN_PRESETS.size}: ${preset.title}...")
-            val tokens = preset.args.replace("{sni}", sni).trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-            val p = runCatching {
-                ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
-                    .redirectErrorStream(true).start()
-            }.getOrNull()
-            if (p != null) {
-                Thread.sleep(200)
-                val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", testPort))
-                val passed = sites.count { url ->
-                    runCatching {
-                        val c = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
-                            requestMethod = "HEAD"
-                            connectTimeout = 3000
-                            readTimeout = 3000
-                        }
-                        val ok = c.responseCode in 200..499
-                        c.disconnect()
-                        ok
-                    }.getOrDefault(false)
+        data class PlanItem(val preset: DesktopByeDpiPreset, val sni: String, val usesSni: Boolean)
+        val plan = buildList {
+            for (p in presets) {
+                val uSni = usesFakeSni(p.args)
+                if (uSni) {
+                    for (s in effectiveSnis) add(PlanItem(p, s, true))
+                } else {
+                    add(PlanItem(p, fallbackSni.ifBlank { DEFAULT_FAKE_SNI }, false))
                 }
-                p.destroyForcibly()
-                results.add(DesktopByeDpiTestResult(preset, passed, sites.size))
             }
         }
-        val ranked = results.sortedByDescending { it.passed }
-        val toSpeed = ranked.filter { it.passed > 0 }.let { if (speedTopCount <= 0) it else it.take(speedTopCount) }
-        val speeds = mutableMapOf<String, Double>()
-        toSpeed.forEachIndexed { idx, item ->
-            onProgress("Скорость ByeDPI ${idx + 1}/${toSpeed.size}: ${item.preset.title}...")
-            val tokens = item.preset.args.replace("{sni}", sni).trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-            val p = runCatching {
-                ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
-                    .redirectErrorStream(true).start()
-            }.getOrNull()
-            if (p != null) {
-                Thread.sleep(200)
-                val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", testPort))
-                val mbps = runCatching {
-                    val t0 = System.nanoTime()
-                    val c = (URL("https://speed.cloudflare.com/__down?bytes=2000000").openConnection(proxy) as HttpURLConnection).apply {
-                        connectTimeout = 4000; readTimeout = 5000
+        if (plan.isEmpty()) return emptyList()
+
+        val resultComp = compareByDescending<DesktopByeDpiTestResult> { it.passed }
+            .thenByDescending { it.speedMbps ?: -1.0 }
+            .thenBy { it.avgLatencyMs }
+
+        val collected = mutableListOf<DesktopByeDpiTestResult>()
+        val sniPassAcc = linkedMapOf<String, MutableList<Int>>()
+        val lock = Any()
+        val queue = ConcurrentLinkedQueue<PlanItem>(plan)
+        val done = AtomicInteger(0)
+        val total = plan.size
+        val workers = minOf(TEST_PARALLEL_WORKERS, total.coerceAtLeast(1))
+
+        onUpdate(0, total, "Этап 1/2 · Проверка $total тестов в $workers потока (${activeSites.size} сайтов)...", emptyList(), emptyMap())
+
+        val threads = (0 until workers).map { wi ->
+            val port = TEST_PORT_BASE + wi
+            Thread({
+                while (!cancelFlag.get()) {
+                    val item = queue.poll() ?: break
+                    val resolved = ensureTtlGuard(applySniToArgs(item.preset.args, item.sni, injectIfMissing = false))
+                    val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                    val p = runCatching {
+                        ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", port.toString()) + tokens)
+                            .redirectErrorStream(true).start()
+                    }.getOrNull()
+                    val res = if (p != null) {
+                        Thread { runCatching { p.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
+                        Thread.sleep(180)
+                        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+                        val checks = if (p.isAlive && !cancelFlag.get()) probeSitesDetailed(activeSites, proxy, 3000, cancelFlag) else emptyList()
+                        runCatching { p.destroyForcibly() }
+                        val passed = checks.count { it.ok }
+                        val avgMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+                        DesktopByeDpiTestResult(
+                            preset = item.preset,
+                            sni = if (item.usesSni) item.sni else "",
+                            resolvedArgs = resolved,
+                            usesSni = item.usesSni,
+                            passed = passed,
+                            total = activeSites.size,
+                            avgLatencyMs = avgMs,
+                            siteChecks = checks
+                        )
+                    } else {
+                        DesktopByeDpiTestResult(item.preset, if (item.usesSni) item.sni else "", resolved, item.usesSni, 0, activeSites.size)
                     }
-                    var bytes = 0L
-                    val buf = ByteArray(16384)
-                    c.inputStream.use { inp ->
-                        while (true) {
-                            val n = inp.read(buf)
-                            if (n <= 0) break
-                            bytes += n
-                            if (System.nanoTime() - t0 > 3_500_000_000L) break
+                    if (cancelFlag.get()) break
+                    val d = done.incrementAndGet()
+                    val (sortedSnap, sniMapSnap) = synchronized(lock) {
+                        collected.add(res)
+                        if (item.usesSni && item.sni.isNotBlank()) {
+                            sniPassAcc.getOrPut(item.sni) { mutableListOf() }.add(res.passed)
                         }
+                        val sniBest = sniPassAcc.mapValues { (_, list) -> list.maxOrNull() ?: 0 }
+                        collected.sortedWith(resultComp) to sniBest
                     }
-                    c.disconnect()
-                    val sec = ((System.nanoTime() - t0) / 1e9).coerceAtLeast(0.05)
-                    ((bytes * 8.0) / 1e6) / sec
-                }.getOrDefault(0.0)
-                p.destroyForcibly()
-                speeds[item.preset.title] = mbps
-            }
+                    val sniTag = if (item.usesSni) " · ${item.sni}" else ""
+                    onUpdate(d, total, "Этап 1/2 [$d/$total] ${item.preset.title}$sniTag → ${res.passed}/${res.total} (${res.avgLatencyMs}ms)", sortedSnap, sniMapSnap)
+                }
+            }, "desktop-byedpi-worker-$wi").apply { isDaemon = true; start() }
         }
-        return ranked.map { it.copy(speedMbps = speeds[it.preset.title]) }
-            .sortedWith(compareByDescending<DesktopByeDpiTestResult> { it.passed }.thenByDescending { it.speedMbps ?: -1.0 })
+        threads.forEach { runCatching { it.join() } }
+
+        val ranked = synchronized(lock) { collected.sortedWith(resultComp) }
+        val finalSniMap = synchronized(lock) { sniPassAcc.mapValues { (_, list) -> list.maxOrNull() ?: 0 } }
+        if (cancelFlag.get() || speedTopCount < 0) return ranked
+
+        val working = ranked.filter { it.passed > 0 }
+        val speedTargets = if (speedTopCount == 0) working else working.take(speedTopCount)
+        if (speedTargets.isEmpty()) return ranked
+
+        val speedMap = mutableMapOf<String, Double>()
+        for ((idx, target) in speedTargets.withIndex()) {
+            if (cancelFlag.get()) break
+            val key = target.preset.title + "|" + target.sni + "|" + target.resolvedArgs
+            val sniTag = if (target.usesSni && target.sni.isNotBlank()) " · ${target.sni}" else ""
+            onUpdate(idx, speedTargets.size, "Этап 2/2 · Скорость [${idx + 1}/${speedTargets.size}]: ${target.preset.title}$sniTag...", ranked.map { r ->
+                val k = r.preset.title + "|" + r.sni + "|" + r.resolvedArgs
+                speedMap[k]?.let { r.copy(speedMbps = it) } ?: r
+            }.sortedWith(resultComp), finalSniMap)
+
+            val mbps = testSingleStrategySpeed(target.resolvedArgs, target.sni.ifBlank { fallbackSni }, cancelFlag)
+            if (cancelFlag.get()) break
+            speedMap[key] = mbps
+            val updated = ranked.map { r ->
+                val k = r.preset.title + "|" + r.sni + "|" + r.resolvedArgs
+                speedMap[k]?.let { r.copy(speedMbps = it) } ?: r
+            }.sortedWith(resultComp)
+            onUpdate(idx + 1, speedTargets.size, "Этап 2/2 [${idx + 1}/${speedTargets.size}] ${target.preset.title}$sniTag → ${String.format(Locale.US, "%.1f Mbps", mbps)}", updated, finalSniMap)
+        }
+
+        return ranked.map { r ->
+            val k = r.preset.title + "|" + r.sni + "|" + r.resolvedArgs
+            speedMap[k]?.let { r.copy(speedMbps = it) } ?: r
+        }.sortedWith(resultComp)
     }
 }
 

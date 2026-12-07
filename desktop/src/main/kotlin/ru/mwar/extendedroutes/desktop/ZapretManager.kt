@@ -46,11 +46,35 @@ class ZapretManager {
 
         val DEFAULT_TEST_SITES = listOf(
             "https://www.youtube.com/generate_204",
-            "https://discord.com/api/v10/gateway",
             "https://i.ytimg.com/generate_204",
+            "https://redirector.googlevideo.com/generate_204",
+            "https://discord.com/api/v10/gateway",
+            "https://cdn.discordapp.com/",
+            "https://www.instagram.com/",
+            "https://www.tiktok.com/",
+            "https://x.com/",
+            "https://www.facebook.com/",
+            "https://www.threads.net/",
             "https://telegram.org/",
-            "https://x.com/"
+            "https://www.twitch.tv/",
+            "https://soundcloud.com/",
+            "https://rutracker.org/",
+            "https://ntc.party/",
+            "https://cloudflare-ech.com/"
         )
+
+        const val TEST_SITES_SUMMARY = "YouTube, Discord, Instagram, TikTok, X, Facebook, Threads, Telegram, Twitch, SoundCloud, RuTracker, NTC, ECH"
+
+        fun normalizeTestUrl(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+                return trimmed
+            }
+            return "https://$trimmed/"
+        }
+
+        fun displaySiteName(raw: String): String =
+            raw.trim().removePrefix("https://").removePrefix("http://").substringBefore("/").removePrefix("www.")
 
         private const val SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=2500000"
     }
@@ -680,8 +704,11 @@ class ZapretManager {
      */
     suspend fun testAllStrategies(
         dir: File,
-        speedTopCount: Int, // 3, 5, 10, или 0 (= все)
+        speedTopCount: Int, // 3, 5, 10, 0 (= все), или -1 (= выкл)
+        testSites: List<String> = DEFAULT_TEST_SITES,
+        cancelFlag: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
         onProgress: (String) -> Unit,
+        onPartialResults: (List<ZapretTestResult>) -> Unit = {},
         onLog: (String, String) -> Unit
     ): List<ZapretTestResult> = withContext(Dispatchers.IO) {
         val strategies = listStrategies(dir)
@@ -689,43 +716,61 @@ class ZapretManager {
             onProgress("Стратегии не найдены в ${dir.absolutePath}")
             return@withContext emptyList()
         }
+        val activeSites = testSites.map { normalizeTestUrl(it) }.distinct().ifEmpty { DEFAULT_TEST_SITES }
 
         val initialResults = mutableListOf<ZapretTestResult>()
-        strategies.forEachIndexed { idx, strat ->
-            onProgress("Тест ${idx + 1}/${strategies.size}: ${strat.displayName}...")
+        for ((idx, strat) in strategies.withIndex()) {
+            if (cancelFlag.get()) break
+            onProgress("Этап 1/2 · Тест ${idx + 1}/${strategies.size}: ${strat.displayName} (${activeSites.size} сайтов)...")
             val started = startStrategy(dir, strat, onLog)
             if (!started) {
-                initialResults.add(ZapretTestResult(strat, 0, DEFAULT_TEST_SITES.size, 9999))
-                return@forEachIndexed
+                initialResults.add(ZapretTestResult(strat, 0, activeSites.size, 9999))
+                onPartialResults(initialResults.sortedWith(compareByDescending<ZapretTestResult> { it.passedSites }.thenBy { it.avgLatencyMs }))
+                continue
             }
             Thread.sleep(350)
             val siteChecks = coroutineScope {
-                DEFAULT_TEST_SITES.map { url ->
+                activeSites.map { url ->
                     async(Dispatchers.IO) { probeSite(url) }
                 }.awaitAll()
             }
             val passed = siteChecks.count { it.first }
             val avgMs = siteChecks.filter { it.first }.map { it.second }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
-            initialResults.add(ZapretTestResult(strat, passed, DEFAULT_TEST_SITES.size, avgMs))
+            initialResults.add(ZapretTestResult(strat, passed, activeSites.size, avgMs))
             stop(silent = true)
+            onPartialResults(initialResults.sortedWith(compareByDescending<ZapretTestResult> { it.passedSites }.thenBy { it.avgLatencyMs }))
         }
 
         val ranked = initialResults.sortedWith(
             compareByDescending<ZapretTestResult> { it.passedSites }.thenBy { it.avgLatencyMs }
         )
 
+        if (cancelFlag.get() || speedTopCount < 0) {
+            return@withContext ranked
+        }
+
         val candidatesForSpeed = ranked.filter { it.passedSites > 0 }.let { working ->
-            if (speedTopCount <= 0) working else working.take(speedTopCount)
+            if (speedTopCount == 0) working else working.take(speedTopCount)
         }
 
         val speedByFile = mutableMapOf<String, Double>()
-        candidatesForSpeed.forEachIndexed { idx, item ->
-            onProgress("Тест скорости ${idx + 1}/${candidatesForSpeed.size}: ${item.strategy.displayName}...")
+        for ((idx, item) in candidatesForSpeed.withIndex()) {
+            if (cancelFlag.get()) break
+            onProgress("Этап 2/2 · Скорость ${idx + 1}/${candidatesForSpeed.size}: ${item.strategy.displayName}...")
             if (startStrategy(dir, item.strategy, onLog)) {
                 Thread.sleep(350)
                 val mbps = measureDownloadMbps()
                 speedByFile[item.strategy.fileName] = mbps
                 stop(silent = true)
+                val partialMerged = ranked.map { r ->
+                    val sp = speedByFile[r.strategy.fileName]
+                    if (sp != null) r.copy(speedMbps = sp, speedTested = true) else r
+                }.sortedWith(
+                    compareByDescending<ZapretTestResult> { it.passedSites }
+                        .thenByDescending { it.speedMbps ?: -1.0 }
+                        .thenBy { it.avgLatencyMs }
+                )
+                onPartialResults(partialMerged)
             }
         }
 

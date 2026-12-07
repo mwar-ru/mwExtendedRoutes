@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.2"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.3"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -150,6 +150,13 @@ enum class DesktopThemeMode(val key: String, val label: String) {
     }
 }
 
+data class DesktopByeDpiPreset(
+    val title: String,
+    val args: String,
+    val description: String = "",
+    val isCustom: Boolean = false
+)
+
 data class DesktopSettings(
     val routingMode: DesktopRoutingMode = DesktopRoutingMode.RULE,
     val dnsEnhancedMode: DesktopDnsEnhancedMode = DesktopDnsEnhancedMode.FAKE_IP,
@@ -169,9 +176,14 @@ data class DesktopSettings(
     val byeDpiEnabled: Boolean = true,
     val byeDpiPort: Int = 10809,
     val byeDpiArgs: String = "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}",
-    val byeDpiSni: String = "www.google.com",
-    val byeDpiFavoriteSnis: List<String> = listOf("www.google.com", "eh.vk.com", "yandex.ru", "st.ozone.ru"),
+    val byeDpiSni: String = "gosuslugi.ru",
+    val byeDpiFavoriteSnis: List<String> = listOf("gosuslugi.ru", "ya.ru", "vk.com", "st.ozone.ru", "google.com"),
     val byeDpiCustomSnis: List<String> = emptyList(),
+    val byeDpiCustomPresets: List<DesktopByeDpiPreset> = emptyList(),
+    val byeDpiSyncedPresets: List<DesktopByeDpiPreset> = emptyList(),
+    val byeDpiRecentPresets: List<DesktopByeDpiPreset> = emptyList(),
+    val byeDpiFavoritePresetKeys: List<String> = emptyList(),
+    val dpiTestSites: List<String> = emptyList(),
     val zapretEnabled: Boolean = false,
     val zapretDirPath: String = "",
     val zapretStrategy: String = "general.bat",
@@ -193,9 +205,44 @@ data class DesktopSettings(
 ) {
     fun resolvedZapretDir(): File =
         if (zapretDirPath.isNotBlank()) File(zapretDirPath) else DesktopDirs.defaultZapretDir
+
+    fun resolvedTestSites(): List<String> =
+        if (dpiTestSites.isNotEmpty()) dpiTestSites else ZapretManager.DEFAULT_TEST_SITES
 }
 
 object DesktopSettingsStore {
+    private fun parsePresetsArray(arr: JSONArray?, forceCustom: Boolean = false): List<DesktopByeDpiPreset> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<DesktopByeDpiPreset>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val title = o.optString("title", "").trim()
+            val args = o.optString("args", "").trim()
+            if (title.isNotEmpty() && args.isNotEmpty()) {
+                out.add(
+                    DesktopByeDpiPreset(
+                        title = title,
+                        args = args,
+                        description = o.optString("description", ""),
+                        isCustom = forceCustom || o.optBoolean("isCustom", false)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun serializePresetsArray(list: List<DesktopByeDpiPreset>): JSONArray = JSONArray().apply {
+        list.forEach { p ->
+            put(JSONObject().apply {
+                put("title", p.title)
+                put("args", p.args)
+                put("description", p.description)
+                put("isCustom", p.isCustom)
+            })
+        }
+    }
+
     fun load(): DesktopSettings {
         val f = DesktopDirs.settingsFile
         if (!f.exists()) return DesktopSettings()
@@ -213,6 +260,10 @@ object DesktopSettingsStore {
             } else DesktopSettings().byeDpiFavoriteSnis
             val custSnisArr = j.optJSONArray("byeDpiCustomSnis") ?: JSONArray()
             val custSnis = (0 until custSnisArr.length()).mapNotNull { custSnisArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            val favPresetArr = j.optJSONArray("byeDpiFavoritePresetKeys") ?: JSONArray()
+            val favPresetKeys = (0 until favPresetArr.length()).mapNotNull { favPresetArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            val testSitesArr = j.optJSONArray("dpiTestSites") ?: JSONArray()
+            val testSites = (0 until testSitesArr.length()).mapNotNull { testSitesArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             DesktopSettings(
                 routingMode = DesktopRoutingMode.fromKey(j.optString("routingMode")),
                 dnsEnhancedMode = DesktopDnsEnhancedMode.fromKey(j.optString("dnsEnhancedMode", "fake-ip")),
@@ -232,9 +283,14 @@ object DesktopSettingsStore {
                 byeDpiEnabled = j.optBoolean("byeDpiEnabled", true),
                 byeDpiPort = j.optInt("byeDpiPort", 10809).coerceIn(1024, 65535),
                 byeDpiArgs = j.optString("byeDpiArgs", "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}"),
-                byeDpiSni = j.optString("byeDpiSni", "www.google.com"),
+                byeDpiSni = j.optString("byeDpiSni", "gosuslugi.ru"),
                 byeDpiFavoriteSnis = favSnis,
                 byeDpiCustomSnis = custSnis,
+                byeDpiCustomPresets = parsePresetsArray(j.optJSONArray("byeDpiCustomPresets"), forceCustom = true),
+                byeDpiSyncedPresets = parsePresetsArray(j.optJSONArray("byeDpiSyncedPresets")),
+                byeDpiRecentPresets = parsePresetsArray(j.optJSONArray("byeDpiRecentPresets")),
+                byeDpiFavoritePresetKeys = favPresetKeys,
+                dpiTestSites = testSites,
                 zapretEnabled = j.optBoolean("zapretEnabled", false),
                 zapretDirPath = j.optString("zapretDirPath", ""),
                 zapretStrategy = j.optString("zapretStrategy", "general.bat"),
@@ -280,6 +336,11 @@ object DesktopSettingsStore {
             put("byeDpiSni", s.byeDpiSni)
             put("byeDpiFavoriteSnis", JSONArray(s.byeDpiFavoriteSnis))
             put("byeDpiCustomSnis", JSONArray(s.byeDpiCustomSnis))
+            put("byeDpiCustomPresets", serializePresetsArray(s.byeDpiCustomPresets))
+            put("byeDpiSyncedPresets", serializePresetsArray(s.byeDpiSyncedPresets))
+            put("byeDpiRecentPresets", serializePresetsArray(s.byeDpiRecentPresets))
+            put("byeDpiFavoritePresetKeys", JSONArray(s.byeDpiFavoritePresetKeys))
+            put("dpiTestSites", JSONArray(s.dpiTestSites))
             put("zapretEnabled", s.zapretEnabled)
             put("zapretDirPath", s.zapretDirPath)
             put("zapretStrategy", s.zapretStrategy)

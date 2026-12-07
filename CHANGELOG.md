@@ -2,6 +2,13 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v0.6.3] — Мобильная вёрстка на ПК, чёткие шрифты и иконка Windows, полный паритет пресетов и тестеров ByeDPI/Zapret
+### Добавлено и исправлено
+- **Иконка Windows без перешарпа при масштабировании (`desktop/build.gradle.kts`, `Main.kt`)**: внедрён двухпроходный фильтр Mitchell-Netravali (`B=1/3, C=1/3`) в линейном premultiplied sRGB пространстве; в `icon.ico` упакованы все 10 Windows DPI-размеров (`256..16 px`) в формате 32-bit BGRA DIB BMP; в `Main.kt` подключены `window.iconImages` (`16..256 px`) и DPI-подобранный значок трея с `FilterQuality.High`.
+- **Чёткие системные шрифты на ПК (`DesktopTheme.kt`, `DesktopApp.kt`, `desktop/build.gradle.kts`)**: добавлена `DesktopTypography` с загрузкой нативных TTF-шрифтов ОС (Windows **Segoe UI** + **Cascadia Mono / Consolas**, Linux **Inter / Ubuntu / Noto / DejaVu**), улучшен контраст вторичного текста и добавлены JVM-флаги DPI/антиалиасинга.
+- **Полный паритет ByeDPI и Zapret на ПК (`DesktopModels.kt`, `DesktopEngines.kt`, `ZapretManager.kt`, `DesktopApp.kt`)**: перенесены все 65 пресетов ByeDPI (`romanvht/ByeByeDPI`), синхронизация с GitHub, пользовательские/недавние/избранные пресеты, 4-поточный параллельный тестер с выбором охвата стратегий, SNI и скорости (`Выкл / Т3 / Т5 / Т10 / Все` + точечный `⚡`), раскрываемые проверки по сайтам, кнопка «⏹ Стоп» и общий редактор списка сайтов для Zapret и ByeDPI (16–18 актуальных сервисов: Instagram, TikTok, Facebook, Threads, Twitch, Telegram, YouTube/Discord CDN, X, SoundCloud, RuTracker, NTC, ECH).
+- **Адаптивная мобильная вертикальная вёрстка на ПК (`DesktopApp.kt`, `Main.kt`)**: при узком окне (`< 760 dp`, мин. `360×540`) интерфейс переключается в мобильный режим с компактной шапкой, нижней панелью из 5 вкладок и переносимыми `FlowRow`-элементами на всех 5 вкладках.
+
 ## [v0.6.2] — Исправление Zapret (автопоиск, пробелы в пути, UAC на ходу), ByeDPI (анти-петля TUN и TTL), коллизий портов/TUN и пинг TG-WS-Proxy ~70 мс
 ### Исправлено и улучшено
 - **Zapret v2.0.0 на ПК (`ZapretManager.kt`, `build-desktop-windows.ps1`, `build-desktop-linux.sh`, `DesktopApp.kt`)**: убрана лишняя вложенная папка в архиве и добавлен автопоиск `resolveEffectiveDir`; пути `%BIN%` / `%LISTS%` переведены на относительные (поддержка пробелов в пути); автосоздание `ipset-exclude-user.txt` и пользовательских списков; снята блокировка по комментарию в YAML; добавлен запрос прав администратора (UAC) на ходу при включении Zapret и кнопка перезапуска от администратора для теста всех стратегий.

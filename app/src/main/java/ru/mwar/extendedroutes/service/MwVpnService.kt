@@ -524,8 +524,54 @@ class MwVpnService : VpnService() {
         return out.joinToString("\n") + "\nrules:\n$rendered\n"
     }
 
+    private fun extractActiveNonDirectProcessRuleLines(yamlText: String): List<String> {
+        val result = ArrayList<String>()
+        val seenPkgs = HashSet<String>()
+        var inRules = false
+        for (line in yamlText.replace("\r\n", "\n").lines()) {
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                inRules = trimmed.startsWith("rules:")
+                continue
+            }
+            if (!inRules || trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val parsed = ProxyLinkParser.parseRuleLineAny(line, 0) ?: continue
+            if (parsed.enabled && parsed.ruleType == "PROCESS-NAME" && parsed.value.isNotBlank()) {
+                val t = parsed.target.trim()
+                if (!t.equals("DIRECT", ignoreCase = true) && !t.equals("REJECT", ignoreCase = true)) {
+                    if (seenPkgs.add(parsed.value)) {
+                        result.add("PROCESS-NAME,${parsed.value},$t")
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun extractActiveDirectProcessApps(yamlText: String): List<String> {
+        val result = LinkedHashSet<String>()
+        var inRules = false
+        for (line in yamlText.replace("\r\n", "\n").lines()) {
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                inRules = trimmed.startsWith("rules:")
+                continue
+            }
+            if (!inRules || trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val parsed = ProxyLinkParser.parseRuleLineAny(line, 0) ?: continue
+            if (parsed.enabled && parsed.ruleType == "PROCESS-NAME" && parsed.value.isNotBlank()) {
+                if (parsed.target.trim().equals("DIRECT", ignoreCase = true)) {
+                    result.add(parsed.value)
+                }
+            }
+        }
+        return result.toList()
+    }
+
     /**
-     * Собирает рабочий YAML в памяти под выбранный режим (Rules / Global / Direct),
+     * Собирает рабочий YAML в памяти под выбранный режим (Rules / Только приложения / Global / Direct),
      * не изменяя пользовательский config.yaml на диске.
      */
     private fun buildRuntimeYaml(
@@ -539,6 +585,48 @@ class MwVpnService : VpnService() {
         val (candidateYaml, label) = when (mode) {
             RoutingMode.RULE -> replaceOrPrependTopLevelMode(preparedYaml, "rule") to "Rules"
             RoutingMode.DIRECT -> return replaceOrPrependTopLevelMode(preparedYaml, "direct") to "Direct"
+            RoutingMode.APPS_ONLY -> {
+                val baseRuleYaml = replaceOrPrependTopLevelMode(preparedYaml, "rule")
+                val ui = CoreState.state.value
+                if (!ui.appsOnlyBlacklist) {
+                    val appRuleLines = extractActiveNonDirectProcessRuleLines(preparedYaml)
+                    val syntheticRules = ArrayList<String>(appRuleLines.size + 1)
+                    syntheticRules.addAll(appRuleLines)
+                    syntheticRules.add("MATCH,DIRECT")
+                    val appsOnlyYaml = replaceTopLevelRulesSection(baseRuleYaml, syntheticRules)
+                    appsOnlyYaml to "Приложения (белый список: ${appRuleLines.size})"
+                } else {
+                    val activeGroups = extractActiveProxyGroupNames(preparedYaml)
+                    val activeProxyNames = ProxyLinkParser.extractProxiesFromYaml(preparedYaml)
+                        .filter { it.enabled }
+                        .map { it.name }
+                        .toSet()
+                    val validHops = ui.appsOnlyProxyTarget.split(",")
+                        .map { it.trim() }
+                        .filter { hop ->
+                            hop.isNotEmpty() && (hop in activeGroups || hop in activeProxyNames || hop.equals("DIRECT", ignoreCase = true))
+                        }
+                    val targetExpr = when {
+                        validHops.isNotEmpty() -> validHops.joinToString(",")
+                        globalGroup.isNotBlank() && globalGroup in activeGroups -> globalGroup
+                        activeGroups.isNotEmpty() -> activeGroups.first()
+                        activeProxyNames.isNotEmpty() -> activeProxyNames.first()
+                        else -> "DIRECT"
+                    }
+                    val excludedPkgs = LinkedHashSet<String>()
+                    excludedPkgs.add(packageName)
+                    excludedPkgs.addAll(ui.appsOnlyBlacklistPackages)
+                    excludedPkgs.addAll(extractActiveDirectProcessApps(preparedYaml))
+                    val syntheticRules = ArrayList<String>(excludedPkgs.size + 1)
+                    excludedPkgs.forEach { pkg ->
+                        if (pkg.isNotBlank()) syntheticRules.add("PROCESS-NAME,$pkg,DIRECT")
+                    }
+                    syntheticRules.add("MATCH,$targetExpr")
+                    val appsOnlyYaml = replaceTopLevelRulesSection(baseRuleYaml, syntheticRules)
+                    val prettyTarget = validHops.takeIf { it.isNotEmpty() }?.joinToString(" → ") ?: targetExpr
+                    appsOnlyYaml to "Приложения (чёрный список → $prettyTarget)"
+                }
+            }
             RoutingMode.GLOBAL -> {
                 val activeGroups = extractActiveProxyGroupNames(preparedYaml)
                 val activeProxyNames = ProxyLinkParser.extractProxiesFromYaml(preparedYaml)
@@ -694,6 +782,7 @@ class MwVpnService : VpnService() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vpn_tile)
+            .setLargeIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
             .setContentTitle("mwExtendedRoutes")
             .setContentText(text)
             .setContentIntent(openIntent)

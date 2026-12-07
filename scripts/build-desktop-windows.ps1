@@ -17,28 +17,83 @@ $env:GOARCH = "amd64"
 go build -tags "with_gvisor" -trimpath -ldflags "-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=$MihomoVer" -o (Join-Path $BinDir "mwcore-desktop.exe") ./cmd/mwcore-desktop
 Pop-Location
 
-Write-Host "[2/5] Building ciadpi.exe (hufrea/byedpi) via MinGW gcc..."
 $TmpDir = Join-Path $env:TEMP ("mw_build_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
-    git clone --depth 1 https://github.com/hufrea/byedpi.git (Join-Path $TmpDir "byedpi")
-    Push-Location (Join-Path $TmpDir "byedpi")
-    $Gcc = Get-Command gcc -ErrorAction SilentlyContinue
-    if ($Gcc) {
-        $SrcFiles = Get-ChildItem -Filter "*.c" | Where-Object { $_.Name -notmatch "test" } | ForEach-Object { $_.Name }
-        & gcc -I. -std=c99 -O2 -D_WIN32_WINNT=0x0601 @SrcFiles -o (Join-Path $BinDir "ciadpi.exe") -lws2_32
-    } else {
-        Write-Warning "gcc not found — downloading prebuilt ciadpi release fallback if available"
+    Write-Host "[2/5] Building or fetching ciadpi.exe (hufrea/byedpi) for windows/amd64..."
+    $CiadpiOut = Join-Path $BinDir "ciadpi.exe"
+    try {
+        git clone --depth 1 https://github.com/hufrea/byedpi.git (Join-Path $TmpDir "byedpi")
+        Push-Location (Join-Path $TmpDir "byedpi")
+        $Gcc = Get-Command gcc -ErrorAction SilentlyContinue
+        if ($Gcc) {
+            $SrcFiles = Get-ChildItem -Filter "*.c" | Where-Object { $_.Name -notmatch "test" } | ForEach-Object { $_.Name }
+            & gcc -I. -std=c99 -O2 -D_WIN32_WINNT=0x0601 @SrcFiles -o $CiadpiOut -lws2_32 -lmswsock
+        }
+        Pop-Location
+    } catch {
+        if ((Get-Location).Path -ne $RootDir) { Set-Location $RootDir }
+        Write-Warning "Local gcc build of ciadpi.exe failed, trying GitHub release fallback..."
     }
-    Pop-Location
+    if (-not (Test-Path $CiadpiOut)) {
+        try {
+            $Rel = Invoke-RestMethod -Uri "https://api.github.com/repos/hufrea/byedpi/releases/latest" -UseBasicParsing
+            $Asset = $Rel.assets | Where-Object { $_.name -match "x86_64.*w64.*\.zip$" } | Select-Object -First 1
+            if ($Asset) {
+                $ByeZip = Join-Path $TmpDir "byedpi-win64.zip"
+                Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $ByeZip -UseBasicParsing
+                Expand-Archive -Path $ByeZip -DestinationPath (Join-Path $TmpDir "byedpi-bin") -Force
+                $FoundExe = Get-ChildItem -Path (Join-Path $TmpDir "byedpi-bin") -Filter "ciadpi.exe" -Recurse | Select-Object -First 1
+                if ($FoundExe) {
+                    Copy-Item -Force $FoundExe.FullName $CiadpiOut
+                }
+            }
+        } catch {
+            Write-Warning "Failed to fetch prebuilt ciadpi.exe: $($_)"
+        }
+    }
 
-    Write-Host "[3/5] Building pwdtt.exe for windows/amd64..."
-    Push-Location (Join-Path $RootDir "pwdtt-android")
+    Write-Host "[3/5] Building pwdtt.exe (luminescq/PWDTT + wireguard-go netstack) for windows/amd64..."
+    $PwdttDir = Join-Path $TmpDir "pwdtt"
+    $PwdttCliDir = Join-Path $TmpDir "pwdtt-cli"
+    git clone --depth 1 https://github.com/luminescq/PWDTT.git $PwdttDir
+    New-Item -ItemType Directory -Force -Path $PwdttCliDir | Out-Null
+    Copy-Item -Force (Join-Path $RootDir "pwdtt-android\main.go") (Join-Path $PwdttCliDir "main.go")
+
+    $WgVer = "latest"
+    $RootGoMod = Join-Path $PwdttDir "go.mod"
+    if (Test-Path $RootGoMod) {
+        $WgLine = Select-String -Path $RootGoMod -Pattern "golang\.zx2c4\.com/wireguard\s+(\S+)" | Select-Object -First 1
+        if ($WgLine -and $WgLine.Matches.Count -gt 0) {
+            $WgVer = $WgLine.Matches[0].Groups[1].Value
+        }
+    }
+    $GoVer = "1.24"
+    $CoreGoMod = Join-Path $PwdttDir "core\go.mod"
+    if (Test-Path $CoreGoMod) {
+        $GoLine = Select-String -Path $CoreGoMod -Pattern "^go\s+(\S+)" | Select-Object -First 1
+        if ($GoLine -and $GoLine.Matches.Count -gt 0) {
+            $GoVer = $GoLine.Matches[0].Groups[1].Value
+        }
+    }
+    $CliGoModContent = @"
+module pwdtt-android
+
+go $GoVer
+
+require wg-turn-client v0.0.0-00010101000000-000000000000
+
+replace wg-turn-client => ../pwdtt/core
+"@
+    Set-Content -Path (Join-Path $PwdttCliDir "go.mod") -Value $CliGoModContent -Encoding UTF8
+
+    Push-Location $PwdttCliDir
+    go get "golang.zx2c4.com/wireguard@$WgVer"
     go mod tidy
     $env:CGO_ENABLED = "0"
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
-    go build -trimpath -ldflags "-s -w -buildid=" -o (Join-Path $BinDir "pwdtt.exe") .
+    go build -trimpath -ldflags "-checklinkname=0 -s -w -buildid=" -o (Join-Path $BinDir "pwdtt.exe") .
     Pop-Location
 
     Write-Host "[4/5] Downloading wintun.dll (amd64) for Windows TUN mode..."
@@ -48,7 +103,7 @@ try {
         Expand-Archive -Path $WintunZip -DestinationPath (Join-Path $TmpDir "wintun") -Force
         Copy-Item -Force (Join-Path $TmpDir "wintun\wintun\bin\amd64\wintun.dll") (Join-Path $BinDir "wintun.dll")
     } catch {
-        Write-Warning "Failed to bundle wintun.dll: $_"
+        Write-Warning "Failed to bundle wintun.dll: $($_)"
     }
 
     Write-Host "[5/5] Bundling recommended Flowseal/zapret-discord-youtube v2.0.0..."
@@ -58,10 +113,11 @@ try {
         Invoke-WebRequest -Uri "https://github.com/Flowseal/zapret-discord-youtube/releases/download/$ZapretVer/zapret-discord-youtube-$ZapretVer.zip" -OutFile $ZapretZip -UseBasicParsing
         Expand-Archive -Path $ZapretZip -DestinationPath $ZapretDir -Force
     } catch {
-        Write-Warning "Failed to pre-bundle zapret v$ZapretVer: $_ (user can install from app)"
+        Write-Warning "Failed to pre-bundle zapret v${ZapretVer}: $($_) (user can install from app)"
     }
     Set-Content -Path (Join-Path $ZapretDir "zapret.version") -Value $ZapretVer -NoNewline
 } finally {
+    Set-Location $RootDir
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir
 }
 

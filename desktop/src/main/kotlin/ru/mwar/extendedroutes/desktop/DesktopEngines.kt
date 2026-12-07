@@ -412,10 +412,29 @@ object DesktopYamlHelper {
         return lines.joinToString("\n")
     }
 
+    fun extractAllProcessRules(yamlText: String): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        var inRules = false
+        for (line in yamlText.replace("\r\n", "\n").lines()) {
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules || !t.startsWith("-")) continue
+            val parts = t.removePrefix("-").trim().split(",").map { it.trim() }
+            if (parts.size >= 3 && parts[0].equals("PROCESS-NAME", true)) {
+                out.add(parts[1] to parts.drop(2).joinToString(","))
+            }
+        }
+        return out
+    }
+
     fun buildRuntimeYaml(rawYaml: String, settings: DesktopSettings): String {
         var yaml = rawYaml.replace("\r\n", "\n")
         // 1. Обновляем mode и mixed-port
-        yaml = replaceTopLevelScalar(yaml, "mode", settings.routingMode.key)
+        val topMode = if (settings.routingMode == DesktopRoutingMode.APPS_ONLY) "rule" else settings.routingMode.key
+        yaml = replaceTopLevelScalar(yaml, "mode", topMode)
         yaml = replaceTopLevelScalar(yaml, "mixed-port", settings.mixedPort.toString())
 
         // 2. Управляем блоком tun: в зависимости от режима трафика (Системный прокси vs TUN)
@@ -440,6 +459,26 @@ object DesktopYamlHelper {
             yaml = replaceTopLevelScalar(yaml, "mode", "rule")
             val target = settings.globalProxyChain.joinToString(",")
             yaml = replaceRules(yaml, listOf("MATCH,$target"))
+        }
+
+        // 5. Режим «Только приложения» (Белый список / Чёрный список)
+        if (settings.routingMode == DesktopRoutingMode.APPS_ONLY) {
+            yaml = replaceTopLevelScalar(yaml, "mode", "rule")
+            val procRules = extractAllProcessRules(yaml)
+            if (!settings.appsOnlyBlacklist) {
+                val whitelistLines = procRules
+                    .filter { (_, target) -> !target.equals("DIRECT", true) && !target.equals("REJECT", true) }
+                    .map { (proc, target) -> "PROCESS-NAME,$proc,$target" }
+                yaml = replaceRules(yaml, whitelistLines + listOf("MATCH,DIRECT"))
+            } else {
+                val target = settings.appsOnlyProxyTarget.ifBlank {
+                    extractAllTargetsForPicker(yaml).firstOrNull() ?: "DIRECT"
+                }
+                val excluded = (settings.appsOnlyBlacklistProcesses +
+                    procRules.filter { (_, t) -> t.equals("DIRECT", true) }.map { it.first }).distinct()
+                val blRules = excluded.map { proc -> "PROCESS-NAME,$proc,DIRECT" } + listOf("MATCH,$target")
+                yaml = replaceRules(yaml, blRules)
+            }
         }
 
         return expandMultiHopRules(yaml)

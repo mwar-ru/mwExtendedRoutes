@@ -4,11 +4,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.File
+import javax.imageio.ImageIO
 
 private object MwTrayIconPainter : Painter() {
     override val intrinsicSize = Size(32f, 32f)
@@ -18,8 +22,23 @@ private object MwTrayIconPainter : Painter() {
     }
 }
 
+private fun loadCompositeAppIconPainter(): Painter {
+    return runCatching {
+        val stream = DesktopAppController::class.java.classLoader.getResourceAsStream("icon.png")
+            ?: File(DesktopDirs.appDir, "Icon.png").takeIf { it.exists() }?.inputStream()
+        if (stream != null) {
+            stream.use { s ->
+                val img = ImageIO.read(s)
+                if (img != null) return BitmapPainter(img.toComposeImageBitmap())
+            }
+        }
+        MwTrayIconPainter
+    }.getOrDefault(MwTrayIconPainter)
+}
+
 fun main() = application {
     val controller = remember { DesktopAppController() }
+    val appIconPainter = remember { loadCompositeAppIconPainter() }
     var windowVisible by remember { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
 
@@ -34,7 +53,7 @@ fun main() = application {
 
     if (isTraySupported) {
         Tray(
-            icon = MwTrayIconPainter,
+            icon = appIconPainter,
             tooltip = "mwExtendedRoutes — ${controller.statusText}",
             onAction = { windowVisible = true },
             menu = {
@@ -64,6 +83,7 @@ fun main() = application {
                     exitApplication()
                 }
             },
+            icon = appIconPainter,
             title = "mwExtendedRoutes v${DesktopPlatform.appVersion}",
             state = rememberWindowState(width = 1040.dp, height = 720.dp)
         ) {

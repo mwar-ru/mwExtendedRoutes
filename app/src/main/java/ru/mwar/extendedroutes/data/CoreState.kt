@@ -25,6 +25,7 @@ data class CoreErrorBannerEvent(
 
 enum class RoutingMode(val key: String, val label: String) {
     RULE("rule", "Rules"),
+    APPS_ONLY("apps_only", "Приложения"),
     GLOBAL("global", "Global"),
     DIRECT("direct", "Direct");
 
@@ -66,6 +67,9 @@ data class CoreUiState(
     val globalProxyGroup: String = "",
     val globalProxyChain: List<String> = emptyList(),
     val globalSelectedAppsOnly: Boolean = false,
+    val appsOnlyBlacklist: Boolean = false,
+    val appsOnlyProxyTarget: String = "",
+    val appsOnlyBlacklistPackages: List<String> = emptyList(),
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val useDynamicColors: Boolean = true,
     val accentColorHex: String = "",
@@ -87,6 +91,9 @@ object CoreState {
     private const val KEY_GLOBAL_PROXY_GROUP = "global_proxy_group"
     private const val KEY_GLOBAL_PROXY_CHAIN = "global_proxy_chain"
     private const val KEY_GLOBAL_SELECTED_APPS_ONLY = "global_selected_apps_only"
+    private const val KEY_APPS_ONLY_BLACKLIST = "apps_only_blacklist"
+    private const val KEY_APPS_ONLY_PROXY_TARGET = "apps_only_proxy_target"
+    private const val KEY_APPS_ONLY_BLACKLIST_PACKAGES = "apps_only_blacklist_packages"
     private const val KEY_AUTO_START_ON_OPEN = "auto_start_on_open"
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
     private const val KEY_LAN_BYPASS_ENABLED = "lan_bypass_enabled"
@@ -122,6 +129,13 @@ object CoreState {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         val savedGlobalSelectedApps = prefs.getBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, false)
+        val savedAppsOnlyBlacklist = prefs.getBoolean(KEY_APPS_ONLY_BLACKLIST, false)
+        val savedAppsOnlyProxyTarget = prefs.getString(KEY_APPS_ONLY_PROXY_TARGET, "").orEmpty().trim()
+        val savedAppsOnlyBlacklistPkgs = prefs.getString(KEY_APPS_ONLY_BLACKLIST_PACKAGES, "").orEmpty()
+            .split("|")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
         val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_ON_OPEN, false)
         val savedAutoStartBoot = prefs.getBoolean(KEY_AUTO_START_ON_BOOT, false)
         val savedLanBypass = prefs.getBoolean(KEY_LAN_BYPASS_ENABLED, true)
@@ -153,6 +167,9 @@ object CoreState {
                 globalProxyGroup = savedGlobalGroup,
                 globalProxyChain = savedGlobalChain,
                 globalSelectedAppsOnly = savedGlobalSelectedApps,
+                appsOnlyBlacklist = savedAppsOnlyBlacklist,
+                appsOnlyProxyTarget = savedAppsOnlyProxyTarget,
+                appsOnlyBlacklistPackages = savedAppsOnlyBlacklistPkgs,
                 autoStartOnOpen = savedAutoStart,
                 autoStartOnBoot = savedAutoStartBoot,
                 lanBypassEnabled = savedLanBypass,
@@ -255,6 +272,32 @@ object CoreState {
             .putBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, enabled)
             .apply()
         _state.update { it.copy(globalSelectedAppsOnly = enabled) }
+    }
+
+    fun setAppsOnlyBlacklist(context: Context, blacklist: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_APPS_ONLY_BLACKLIST, blacklist)
+            .apply()
+        _state.update { it.copy(appsOnlyBlacklist = blacklist) }
+    }
+
+    fun setAppsOnlyProxyTarget(context: Context, target: String) {
+        val clean = target.trim()
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_APPS_ONLY_PROXY_TARGET, clean)
+            .apply()
+        _state.update { it.copy(appsOnlyProxyTarget = clean) }
+    }
+
+    fun setAppsOnlyBlacklistPackages(context: Context, packages: List<String>) {
+        val clean = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_APPS_ONLY_BLACKLIST_PACKAGES, clean.joinToString("|"))
+            .apply()
+        _state.update { it.copy(appsOnlyBlacklistPackages = clean) }
     }
 
     fun setThemeMode(context: Context, mode: AppThemeMode) {

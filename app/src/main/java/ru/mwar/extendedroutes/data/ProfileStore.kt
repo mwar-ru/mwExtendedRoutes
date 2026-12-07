@@ -555,6 +555,9 @@ object ProfileStore {
                     put("accentColorHex", uiState.accentColorHex)
                     put("accentButtonsStrength", uiState.accentButtonsStrength)
                     put("accentSurfacesStrength", uiState.accentSurfacesStrength)
+                    put("appsOnlyBlacklist", uiState.appsOnlyBlacklist)
+                    put("appsOnlyProxyTarget", uiState.appsOnlyProxyTarget)
+                    put("appsOnlyBlacklistPackages", JSONArray(uiState.appsOnlyBlacklistPackages))
                 }
             )
             val tgWs = TgWsPrefs.load(context)
@@ -694,6 +697,19 @@ object ProfileStore {
                 }
                 if (sys.has("accentSurfacesStrength")) {
                     CoreState.setAccentSurfacesStrength(context, sys.optInt("accentSurfacesStrength", CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH))
+                }
+                if (sys.has("appsOnlyBlacklist")) {
+                    CoreState.setAppsOnlyBlacklist(context, sys.optBoolean("appsOnlyBlacklist", false))
+                }
+                if (sys.has("appsOnlyProxyTarget")) {
+                    CoreState.setAppsOnlyProxyTarget(context, sys.optString("appsOnlyProxyTarget", ""))
+                }
+                sys.optJSONArray("appsOnlyBlacklistPackages")?.let { arr ->
+                    val pkgs = mutableListOf<String>()
+                    for (i in 0 until arr.length()) {
+                        arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { pkgs.add(it) }
+                    }
+                    CoreState.setAppsOnlyBlacklistPackages(context, pkgs)
                 }
             }
             extras.optJSONObject("tgWsSettings")?.let { tg ->

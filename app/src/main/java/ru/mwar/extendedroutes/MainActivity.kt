@@ -2030,8 +2030,8 @@ private fun MwAppRoot(
 
     var editorFontSizeSp by remember { mutableIntStateOf(CoreState.getEditorFontSize(context)) }
 
-    LaunchedEffect(tab) {
-        if (tab == 1 && appsLoading && cachedApps.isEmpty()) {
+    LaunchedEffect(tab, coreState.routingMode) {
+        if ((tab == 1 || coreState.routingMode == RoutingMode.APPS_ONLY) && appsLoading && cachedApps.isEmpty()) {
             val loaded = withContext(Dispatchers.IO) { loadInstalledApps(context) }
             cachedApps = loaded
             appsLoading = false
@@ -2207,6 +2207,16 @@ private fun MwAppRoot(
                     proxiesYaml = proxiesField.text,
                     rulesYaml = rulesField.text,
                     proxyGroupEntries = proxyGroupEntries,
+                    deviceApps = cachedApps,
+                    onRequestLoadDeviceApps = {
+                        if (cachedApps.isEmpty()) {
+                            scope.launch {
+                                val loaded = withContext(Dispatchers.IO) { loadInstalledApps(context) }
+                                cachedApps = loaded
+                                appsLoading = false
+                            }
+                        }
+                    },
                     onToggleVpn = onToggleVpn,
                     onRestartVpn = onRestartVpn,
                     onSelectRoutingMode = { mode ->
@@ -2216,6 +2226,12 @@ private fun MwAppRoot(
                             if (!stillActive) {
                                 val firstActive = proxyGroupEntries.firstOrNull { it.enabled }?.name.orEmpty()
                                 CoreState.setGlobalProxyGroup(context, firstActive)
+                            }
+                        }
+                        if (mode == RoutingMode.APPS_ONLY && CoreState.state.value.appsOnlyProxyTarget.isBlank()) {
+                            val firstActive = proxyGroupEntries.firstOrNull { it.enabled }?.name.orEmpty()
+                            if (firstActive.isNotBlank()) {
+                                CoreState.setAppsOnlyProxyTarget(context, firstActive)
                             }
                         }
                         CoreState.setRoutingMode(context, mode)
@@ -3175,6 +3191,26 @@ private fun upsertAppRuleInYaml(rulesYaml: String, packageName: String, target: 
     return lines.joinToString("\n") to false
 }
 
+private fun removeAppRuleFromYaml(rulesYaml: String, packageName: String): String {
+    val lines = rulesYaml.split("\n")
+    val out = ArrayList<String>(lines.size)
+    var changed = false
+    for (line in lines) {
+        val activeMatch = ACTIVE_APP_RULE_REGEX.find(line)
+        if (activeMatch != null && activeMatch.groupValues[1].trim() == packageName) {
+            changed = true
+            continue
+        }
+        val commentedMatch = COMMENTED_APP_RULE_REGEX.find(line)
+        if (commentedMatch != null && commentedMatch.groupValues[1].trim() == packageName) {
+            changed = true
+            continue
+        }
+        out.add(line)
+    }
+    return if (changed) out.joinToString("\n") else rulesYaml
+}
+
 private fun normalizeByeDpiArgs(raw: String): String =
     raw.trim().replace(Regex("\\s+"), " ")
 
@@ -3466,6 +3502,8 @@ private fun DashboardTab(
     proxiesYaml: String,
     rulesYaml: String,
     proxyGroupEntries: List<ProxyGroupEntry>,
+    deviceApps: List<DeviceAppItem>,
+    onRequestLoadDeviceApps: () -> Unit,
     onToggleVpn: (Boolean) -> Unit,
     onRestartVpn: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
@@ -4346,6 +4384,9 @@ private fun DashboardTab(
             proxyGroupEntries = proxyGroupEntries,
             detailedProxyGroups = detailedProxyGroups,
             yamlProxies = yamlProxies,
+            rulesYaml = rulesYaml,
+            deviceApps = deviceApps,
+            onRequestLoadDeviceApps = onRequestLoadDeviceApps,
             activeNonDirectAppCount = activeNonDirectAppCount,
             globalListExpanded = globalListExpanded,
             showGlobalChainPicker = showGlobalChainPicker,
@@ -4361,7 +4402,8 @@ private fun DashboardTab(
             onSelectGlobalProxyGroup = onSelectGlobalProxyGroup,
             onSetGlobalProxyChain = onSetGlobalProxyChain,
             onToggleGlobalSelectedAppsOnly = onToggleGlobalSelectedAppsOnly,
-            onRequestToggleProxyGroup = { gName, checked -> requestToggleProxyGroup(gName, checked) }
+            onRequestToggleProxyGroup = { gName, checked -> requestToggleProxyGroup(gName, checked) },
+            onMutateRulesYaml = onMutateRulesYaml
         )
 
         // Живое переключение узлов в select-группах на лету (только при активном VPN)
@@ -4655,7 +4697,7 @@ private fun DashboardTab(
                 // 1б. Встроенный TG-WS-Proxy (Telegram MTProto over WSS, база v1.12.0)
                 DashboardTgWsRow(
                     settings = tgWsSettings,
-                    coreState = coreState,
+                    coreState = state,
                     palette = palette,
                     expanded = tgWsExpanded,
                     delayMs = proxyDelays[TgWsSettings.PROXY_NAME],
@@ -6418,6 +6460,9 @@ private fun DashboardVpnRoutingCard(
     proxyGroupEntries: List<ProxyGroupEntry>,
     detailedProxyGroups: List<ProxyGroupYamlEntry>,
     yamlProxies: List<ProxyYamlEntry>,
+    rulesYaml: String,
+    deviceApps: List<DeviceAppItem>,
+    onRequestLoadDeviceApps: () -> Unit,
     activeNonDirectAppCount: Int,
     globalListExpanded: Boolean,
     showGlobalChainPicker: Boolean,
@@ -6430,7 +6475,8 @@ private fun DashboardVpnRoutingCard(
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onSetGlobalProxyChain: (List<String>) -> Unit,
     onToggleGlobalSelectedAppsOnly: (Boolean) -> Unit,
-    onRequestToggleProxyGroup: (String, Boolean) -> Unit
+    onRequestToggleProxyGroup: (String, Boolean) -> Unit,
+    onMutateRulesYaml: (String, String) -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -6939,6 +6985,482 @@ private fun DashboardVpnRoutingCard(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = palette.primary
+                        )
+                    }
+                }
+            }
+
+            if (state.routingMode == RoutingMode.APPS_ONLY) {
+                val context = LocalContext.current
+                var showAddAppModal by remember { mutableStateOf(false) }
+                var editingAppPkg by remember { mutableStateOf<String?>(null) }
+                var showBlacklistTargetPicker by remember { mutableStateOf(false) }
+
+                val appLabelMap = remember(deviceApps) {
+                    deviceApps.associate { it.packageName to it.label }
+                }
+                val appRuleStatuses = remember(rulesYaml) { extractAppRuleStatuses(rulesYaml) }
+                val whitelistEntries = remember(appRuleStatuses) {
+                    appRuleStatuses.entries.filter { (_, st) ->
+                        !st.target.equals("DIRECT", ignoreCase = true) && !st.target.equals("REJECT", ignoreCase = true)
+                    }
+                }
+                val chainHopCandidates = remember(detailedProxyGroups, yamlProxies) {
+                    buildList {
+                        detailedProxyGroups.filter { it.enabled }.forEach { add(it.name) }
+                        yamlProxies.filter { it.enabled }.forEach { add(it.name) }
+                        add("ByeDPI")
+                        add(TgWsSettings.PROXY_NAME)
+                    }.distinct()
+                }
+                val activeBlacklistTarget = state.appsOnlyProxyTarget.takeIf { it.isNotBlank() }
+                    ?: activeGlobalGroup.ifBlank { chainHopCandidates.firstOrNull().orEmpty() }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .padding(9.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    // Переключатель «Белый список» / «Чёрный список»
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.surface, RoundedCornerShape(7.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(
+                            false to "Белый список",
+                            true to "Чёрный список"
+                        ).forEach { (isBlacklist, title) ->
+                            val selected = state.appsOnlyBlacklist == isBlacklist
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (selected) palette.primary else Color.Transparent)
+                                    .clickable {
+                                        if (state.appsOnlyBlacklist != isBlacklist) {
+                                            CoreState.setAppsOnlyBlacklist(context, isBlacklist)
+                                            if (state.running) onRestartVpn()
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = title,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) Color.White else palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    if (!state.appsOnlyBlacklist) {
+                        Text(
+                            text = "Только выбранные приложения маршрутизируются через свои прокси / цепочки, всё остальное (сайты и приложения) → DIRECT.",
+                            fontSize = 10.sp,
+                            color = palette.textSecondary
+                        )
+
+                        if (whitelistEntries.isEmpty()) {
+                            Text(
+                                text = "Список приложений пуст — весь трафик идёт напрямую (DIRECT).",
+                                fontSize = 11.sp,
+                                color = palette.textMuted
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                whitelistEntries.forEach { (pkg, ruleSt) ->
+                                    val label = appLabelMap[pkg] ?: pkg
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(palette.surface, RoundedCornerShape(6.dp))
+                                            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 7.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Checkbox(
+                                            checked = ruleSt.enabled,
+                                            onCheckedChange = { checked ->
+                                                val updated = toggleAppRuleInYaml(rulesYaml, pkg, checked)
+                                                if (updated != rulesYaml) {
+                                                    onMutateRulesYaml(updated, if (checked) "Вкл. прил. $pkg" else "Выкл. прил. $pkg")
+                                                    if (state.running) onRestartVpn()
+                                                }
+                                            },
+                                            colors = CheckboxDefaults.colors(
+                                                checkedColor = palette.primary,
+                                                uncheckedColor = palette.textMuted,
+                                                checkmarkColor = Color.White
+                                            ),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (ruleSt.enabled) palette.textPrimary else palette.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (label != pkg) {
+                                                Text(
+                                                    text = pkg,
+                                                    fontSize = 9.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = palette.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(palette.primarySoftBg)
+                                                .border(1.dp, palette.primary.copy(alpha = 0.75f), RoundedCornerShape(5.dp))
+                                                .clickable { editingAppPkg = pkg }
+                                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                                        ) {
+                                            Text(
+                                                text = formatProxyChainDisplay(ruleSt.target),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.primary,
+                                                maxLines = 1
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(palette.editorBg)
+                                                .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                                .clickable {
+                                                    val updated = removeAppRuleFromYaml(rulesYaml, pkg)
+                                                    if (updated != rulesYaml) {
+                                                        onMutateRulesYaml(updated, "Удалено правило $pkg")
+                                                        if (state.running) onRestartVpn()
+                                                    }
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("✕", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                onRequestLoadDeviceApps()
+                                showAddAppModal = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(32.dp)
+                        ) {
+                            Text(
+                                text = "+ Добавить приложение и выбрать прокси / цепочку",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Все невыбранные приложения идут через 1 общий прокси (или цепочку), а выбранные ниже приложения-исключения → DIRECT.",
+                            fontSize = 10.sp,
+                            color = palette.textSecondary
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(6.dp))
+                                .border(1.dp, palette.primary.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 9.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Прокси / цепочка для невыбранных приложений",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = formatProxyChainDisplay(activeBlacklistTarget.ifBlank { "DIRECT" }),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.primarySoftBg)
+                                    .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
+                                    .clickable { showBlacklistTargetPicker = true }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Выбрать ▾",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primary
+                                )
+                            }
+                        }
+
+                        val excludedPkgs = remember(state.appsOnlyBlacklistPackages, appRuleStatuses) {
+                            val fromYamlDirect = appRuleStatuses.entries
+                                .filter { (_, st) -> st.enabled && st.target.equals("DIRECT", ignoreCase = true) }
+                                .map { it.key }
+                            (state.appsOnlyBlacklistPackages + fromYamlDirect).distinct()
+                        }
+
+                        if (excludedPkgs.isEmpty()) {
+                            Text(
+                                text = "Исключений нет — все приложения идут через выбранный прокси.",
+                                fontSize = 11.sp,
+                                color = palette.textMuted
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                excludedPkgs.forEach { pkg ->
+                                    val label = appLabelMap[pkg] ?: pkg
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(palette.surface, RoundedCornerShape(6.dp))
+                                            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (label != pkg) {
+                                                Text(
+                                                    text = pkg,
+                                                    fontSize = 9.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = palette.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "DIRECT",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = palette.textMuted
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(palette.editorBg)
+                                                .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                                .clickable {
+                                                    val nextList = state.appsOnlyBlacklistPackages.filterNot { it == pkg }
+                                                    CoreState.setAppsOnlyBlacklistPackages(context, nextList)
+                                                    val updatedYaml = removeAppRuleFromYaml(rulesYaml, pkg)
+                                                    if (updatedYaml != rulesYaml) {
+                                                        onMutateRulesYaml(updatedYaml, "Убрано исключение $pkg")
+                                                    }
+                                                    if (state.running) onRestartVpn()
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("✕", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                onRequestLoadDeviceApps()
+                                showAddAppModal = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(32.dp)
+                        ) {
+                            Text(
+                                text = "+ Добавить приложение в чёрный список (DIRECT)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary
+                            )
+                        }
+                    }
+
+                    if (showBlacklistTargetPicker) {
+                        ProxyChainPickerDialog(
+                            title = "Прокси / цепочка (Чёрный список)",
+                            subtitle = "Все невыбранные приложения пойдут через этот маршрут",
+                            candidates = chainHopCandidates,
+                            initialTarget = activeBlacklistTarget,
+                            palette = palette,
+                            onDismiss = { showBlacklistTargetPicker = false },
+                            onConfirm = { target ->
+                                showBlacklistTargetPicker = false
+                                CoreState.setAppsOnlyProxyTarget(context, target)
+                                if (state.running) onRestartVpn()
+                            }
+                        )
+                    }
+
+                    val targetPkgForProxy = editingAppPkg
+                    if (targetPkgForProxy != null) {
+                        val currentTarget = appRuleStatuses[targetPkgForProxy]?.target ?: activeBlacklistTarget
+                        val appLabel = appLabelMap[targetPkgForProxy] ?: targetPkgForProxy
+                        ProxyChainPickerDialog(
+                            title = appLabel,
+                            subtitle = targetPkgForProxy,
+                            candidates = (chainHopCandidates + listOf("DIRECT")).distinct(),
+                            initialTarget = currentTarget,
+                            palette = palette,
+                            onDismiss = { editingAppPkg = null },
+                            onConfirm = { selectedTarget ->
+                                editingAppPkg = null
+                                val (updatedYaml, _) = upsertAppRuleInYaml(rulesYaml, targetPkgForProxy, selectedTarget)
+                                onMutateRulesYaml(updatedYaml, "$targetPkgForProxy → ${formatProxyChainDisplay(selectedTarget)}")
+                                if (state.running) onRestartVpn()
+                            }
+                        )
+                    }
+
+                    if (showAddAppModal) {
+                        var appSearch by remember { mutableStateOf("") }
+                        var includeSystemApps by remember { mutableStateOf(false) }
+                        val filteredApps = remember(deviceApps, appSearch, includeSystemApps) {
+                            val q = appSearch.trim().lowercase()
+                            deviceApps.filter { item ->
+                                (includeSystemApps || !item.isSystem) &&
+                                    (q.isEmpty() || item.label.lowercase().contains(q) || item.packageName.lowercase().contains(q))
+                            }
+                        }
+                        AlertDialog(
+                            onDismissRequest = { showAddAppModal = false },
+                            containerColor = palette.surface,
+                            title = {
+                                Text(
+                                    text = if (!state.appsOnlyBlacklist) "Выберите приложение для прокси" else "Добавить приложение в исключения (DIRECT)",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedTextField(
+                                        value = appSearch,
+                                        onValueChange = { appSearch = it },
+                                        placeholder = { Text("Поиск приложения или пакета...", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { includeSystemApps = !includeSystemApps },
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Checkbox(
+                                            checked = includeSystemApps,
+                                            onCheckedChange = { includeSystemApps = it },
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text("Показывать системные приложения", fontSize = 11.sp, color = palette.textSecondary)
+                                    }
+                                    if (deviceApps.isEmpty()) {
+                                        Text("Загрузка списка приложений...", fontSize = 11.sp, color = palette.textMuted)
+                                    } else {
+                                        LazyColumn(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 320.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            items(filteredApps, key = { it.packageName }) { app ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(palette.editorBg)
+                                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                                        .clickable {
+                                                            showAddAppModal = false
+                                                            if (!state.appsOnlyBlacklist) {
+                                                                editingAppPkg = app.packageName
+                                                            } else {
+                                                                val next = (state.appsOnlyBlacklistPackages + app.packageName).distinct()
+                                                                CoreState.setAppsOnlyBlacklistPackages(context, next)
+                                                                if (state.running) onRestartVpn()
+                                                            }
+                                                        }
+                                                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = app.label,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = palette.textPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = app.packageName,
+                                                            fontSize = 10.sp,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            color = palette.textMuted,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { showAddAppModal = false }) {
+                                    Text("Закрыть")
+                                }
+                            }
                         )
                     }
                 }

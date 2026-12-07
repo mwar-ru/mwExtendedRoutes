@@ -79,6 +79,7 @@ object DesktopDirs {
 
 enum class DesktopRoutingMode(val key: String, val label: String) {
     RULE("rule", "Rules"),
+    APPS_ONLY("apps_only", "Приложения"),
     GLOBAL("global", "Global"),
     DIRECT("direct", "Direct");
 
@@ -111,6 +112,9 @@ data class DesktopSettings(
     val trafficMode: DesktopTrafficMode = DesktopTrafficMode.SYSTEM_PROXY,
     val mixedPort: Int = 7897,
     val globalProxyChain: List<String> = emptyList(),
+    val appsOnlyBlacklist: Boolean = false,
+    val appsOnlyProxyTarget: String = "",
+    val appsOnlyBlacklistProcesses: List<String> = emptyList(),
     val themeMode: DesktopThemeMode = DesktopThemeMode.DARK,
     val accentColorHex: String = "#2563EB",
     val accentButtonsStrength: Int = 85,
@@ -143,11 +147,16 @@ object DesktopSettingsStore {
             val j = JSONObject(f.readText(Charsets.UTF_8))
             val chainArr = j.optJSONArray("globalProxyChain") ?: JSONArray()
             val chain = (0 until chainArr.length()).mapNotNull { chainArr.optString(it).takeIf(String::isNotBlank) }
+            val blArr = j.optJSONArray("appsOnlyBlacklistProcesses") ?: JSONArray()
+            val blProcs = (0 until blArr.length()).mapNotNull { blArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             DesktopSettings(
                 routingMode = DesktopRoutingMode.fromKey(j.optString("routingMode")),
                 trafficMode = DesktopTrafficMode.fromKey(j.optString("trafficMode")),
                 mixedPort = j.optInt("mixedPort", 7897).coerceIn(1024, 65535),
                 globalProxyChain = chain,
+                appsOnlyBlacklist = j.optBoolean("appsOnlyBlacklist", false),
+                appsOnlyProxyTarget = j.optString("appsOnlyProxyTarget", "").trim(),
+                appsOnlyBlacklistProcesses = blProcs,
                 themeMode = DesktopThemeMode.fromKey(j.optString("themeMode", "dark")),
                 accentColorHex = j.optString("accentColorHex", "#2563EB"),
                 accentButtonsStrength = j.optInt("accentButtonsStrength", 85).coerceIn(0, 100),
@@ -177,6 +186,9 @@ object DesktopSettingsStore {
             put("trafficMode", s.trafficMode.key)
             put("mixedPort", s.mixedPort)
             put("globalProxyChain", JSONArray(s.globalProxyChain))
+            put("appsOnlyBlacklist", s.appsOnlyBlacklist)
+            put("appsOnlyProxyTarget", s.appsOnlyProxyTarget)
+            put("appsOnlyBlacklistProcesses", JSONArray(s.appsOnlyBlacklistProcesses))
             put("themeMode", s.themeMode.key)
             put("accentColorHex", s.accentColorHex)
             put("accentButtonsStrength", s.accentButtonsStrength)
@@ -222,6 +234,9 @@ object DesktopSettingsStore {
                     put("accentColorHex", settings.accentColorHex)
                     put("accentButtonsStrength", settings.accentButtonsStrength)
                     put("accentSurfacesStrength", settings.accentSurfacesStrength)
+                    put("appsOnlyBlacklist", settings.appsOnlyBlacklist)
+                    put("appsOnlyProxyTarget", settings.appsOnlyProxyTarget)
+                    put("appsOnlyBlacklistPackages", JSONArray(settings.appsOnlyBlacklistProcesses))
                 })
                 put("tgWsSettings", JSONObject().apply {
                     put("enabled", settings.tgWsEnabled)
@@ -247,6 +262,9 @@ object DesktopSettingsStore {
         val sys = extras?.optJSONObject("systemSettings")
         val tg = extras?.optJSONObject("tgWsSettings")
         val zap = extras?.optJSONObject("zapretSettings")
+        val blProcs = sys?.optJSONArray("appsOnlyBlacklistPackages")?.let { arr ->
+            (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+        } ?: current.appsOnlyBlacklistProcesses
 
         val next = current.copy(
             routingMode = DesktopRoutingMode.fromKey(firstProfile?.optString("routingMode", current.routingMode.key)),
@@ -258,6 +276,9 @@ object DesktopSettingsStore {
             accentColorHex = sys?.optString("accentColorHex", current.accentColorHex) ?: current.accentColorHex,
             accentButtonsStrength = sys?.optInt("accentButtonsStrength", current.accentButtonsStrength)?.coerceIn(0, 100) ?: current.accentButtonsStrength,
             accentSurfacesStrength = sys?.optInt("accentSurfacesStrength", current.accentSurfacesStrength)?.coerceIn(0, 100) ?: current.accentSurfacesStrength,
+            appsOnlyBlacklist = sys?.optBoolean("appsOnlyBlacklist", current.appsOnlyBlacklist) ?: current.appsOnlyBlacklist,
+            appsOnlyProxyTarget = sys?.optString("appsOnlyProxyTarget", current.appsOnlyProxyTarget) ?: current.appsOnlyProxyTarget,
+            appsOnlyBlacklistProcesses = blProcs,
             tgWsEnabled = tg?.optBoolean("enabled", current.tgWsEnabled) ?: current.tgWsEnabled,
             tgWsPort = tg?.optInt("port", current.tgWsPort)?.coerceIn(1024, 65535) ?: current.tgWsPort,
             tgWsDcIps = tg?.optString("dcIps", current.tgWsDcIps)?.ifBlank { current.tgWsDcIps } ?: current.tgWsDcIps,

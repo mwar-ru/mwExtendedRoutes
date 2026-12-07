@@ -30,11 +30,30 @@ git clone --depth 1 https://github.com/hufrea/byedpi.git "$BUILD_DIR/byedpi"
   chmod +x "$OUT_DIR/bin/ciadpi"
 )
 
-echo "[3/4] Сборка pwdtt для linux/amd64..."
+echo "[3/4] Сборка pwdtt (luminescq/PWDTT + wireguard-go netstack) для linux/amd64..."
+git clone --depth 1 https://github.com/luminescq/PWDTT.git "$BUILD_DIR/pwdtt"
+WG_VER="$(grep -E 'golang\.zx2c4\.com/wireguard ' "$BUILD_DIR/pwdtt/go.mod" | awk '{print $2}' | head -n 1 || true)"
+if [[ -z "$WG_VER" ]]; then
+  WG_VER="latest"
+fi
+GO_VER="$(grep -E '^go ' "$BUILD_DIR/pwdtt/core/go.mod" | awk '{print $2}' | head -n 1 || echo '1.24')"
+mkdir -p "$BUILD_DIR/pwdtt-cli"
+cp -f "$ROOT_DIR/pwdtt-android/main.go" "$BUILD_DIR/pwdtt-cli/main.go"
+cat > "$BUILD_DIR/pwdtt-cli/go.mod" <<EOF
+module pwdtt-android
+
+go $GO_VER
+
+require wg-turn-client v0.0.0-00010101000000-000000000000
+
+replace wg-turn-client => ../pwdtt/core
+EOF
 (
-  cd "$ROOT_DIR/pwdtt-android"
-  go mod tidy || true
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" \
+  cd "$BUILD_DIR/pwdtt-cli"
+  go get "golang.zx2c4.com/wireguard@$WG_VER"
+  go mod tidy
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+    -ldflags="-checklinkname=0 -s -w -buildid=" \
     -o "$OUT_DIR/bin/pwdtt" .
   chmod +x "$OUT_DIR/bin/pwdtt"
 )

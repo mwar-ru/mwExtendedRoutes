@@ -435,6 +435,280 @@ private fun DesktopDashboardTab(
                     }
                 }
             }
+
+            if (s.routingMode == DesktopRoutingMode.APPS_ONLY) {
+                var showAddProcessDialog by remember { mutableStateOf(false) }
+                var editingProcessForChain by remember { mutableStateOf<String?>(null) }
+                var showBlacklistChainDialog by remember { mutableStateOf(false) }
+
+                val allCandidates = remember(controller.configYaml) {
+                    DesktopYamlHelper.extractAllTargetsForPicker(controller.configYaml)
+                }
+                val allProcessRules = remember(controller.configYaml) {
+                    DesktopYamlHelper.extractAllProcessRules(controller.configYaml)
+                }
+                val whitelistRules = remember(allProcessRules) {
+                    allProcessRules.filter { (_, target) ->
+                        !target.equals("DIRECT", true) && !target.equals("REJECT", true)
+                    }
+                }
+                val activeBlacklistTarget = s.appsOnlyProxyTarget.ifBlank {
+                    allCandidates.firstOrNull { !it.equals("DIRECT", true) && !it.equals("REJECT", true) } ?: "DIRECT"
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.surface, RoundedCornerShape(6.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(
+                            false to "Белый список (Выбранные → свои прокси, остальное → DIRECT)",
+                            true to "Чёрный список (Невыбранные → 1 прокси / цепочка, выбранные → DIRECT)"
+                        ).forEach { (isBl, title) ->
+                            val active = s.appsOnlyBlacklist == isBl
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (active) palette.primary else Color.Transparent)
+                                    .clickable {
+                                        if (s.appsOnlyBlacklist != isBl) {
+                                            controller.updateSettings(s.copy(appsOnlyBlacklist = isBl))
+                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = title,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (active) palette.primaryContent else palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    if (!s.appsOnlyBlacklist) {
+                        if (whitelistRules.isEmpty()) {
+                            Text("Список приложений пуст — весь трафик идёт напрямую (DIRECT).", fontSize = 11.sp, color = palette.textMuted)
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                whitelistRules.forEach { (proc, target) ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(palette.surface, RoundedCornerShape(6.dp))
+                                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(proc, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(palette.primarySoftBg)
+                                                .border(1.dp, palette.primary, RoundedCornerShape(5.dp))
+                                                .clickable { editingProcessForChain = proc }
+                                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        ) {
+                                            Text(target.split(",").joinToString(" → "), fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.primary)
+                                        }
+                                        TextButton(onClick = {
+                                            val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, proc, "")
+                                            controller.saveConfigYaml(updated)
+                                        }) {
+                                            Text("✕", fontSize = 11.sp, color = palette.danger)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedButton(onClick = { showAddProcessDialog = true }) {
+                            Text("+ Добавить приложение / процесс и выбрать прокси", fontSize = 11.sp, color = palette.primary)
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(6.dp))
+                                .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Единый прокси / цепочка для всех невыбранных приложений:", fontSize = 11.sp, color = palette.textSecondary)
+                                Text(activeBlacklistTarget.split(",").joinToString(" → "), fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = palette.primary)
+                            }
+                            OutlinedButton(onClick = { showBlacklistChainDialog = true }) {
+                                Text("Выбрать прокси / цепочку", fontSize = 11.sp, color = palette.primary)
+                            }
+                        }
+
+                        val excludedProcs = remember(s.appsOnlyBlacklistProcesses, allProcessRules) {
+                            (s.appsOnlyBlacklistProcesses + allProcessRules.filter { it.second.equals("DIRECT", true) }.map { it.first }).distinct()
+                        }
+                        if (excludedProcs.isEmpty()) {
+                            Text("Исключений нет — все приложения идут через выбранный маршрут.", fontSize = 11.sp, color = palette.textMuted)
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                excludedProcs.forEach { proc ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(palette.surface, RoundedCornerShape(6.dp))
+                                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(proc, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                                        Text("DIRECT", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
+                                        TextButton(onClick = {
+                                            controller.updateSettings(s.copy(appsOnlyBlacklistProcesses = s.appsOnlyBlacklistProcesses.filterNot { it.equals(proc, true) }))
+                                            val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, proc, "")
+                                            if (updated != controller.configYaml) controller.saveConfigYaml(updated)
+                                            else if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                        }) {
+                                            Text("✕", fontSize = 11.sp, color = palette.danger)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedButton(onClick = { showAddProcessDialog = true }) {
+                            Text("+ Добавить приложение / процесс в чёрный список (DIRECT)", fontSize = 11.sp, color = palette.primary)
+                        }
+                    }
+
+                    if (showBlacklistChainDialog) {
+                        DesktopProxyChainDialog(
+                            title = "Прокси / цепочка (Чёрный список)",
+                            candidates = allCandidates,
+                            initialHops = activeBlacklistTarget.split(",").map { it.trim() }.filter { it.isNotEmpty() },
+                            palette = palette,
+                            onDismiss = { showBlacklistChainDialog = false },
+                            onConfirm = { hops ->
+                                showBlacklistChainDialog = false
+                                controller.updateSettings(s.copy(appsOnlyProxyTarget = hops.joinToString(",")))
+                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                            }
+                        )
+                    }
+
+                    val targetProc = editingProcessForChain
+                    if (targetProc != null) {
+                        val currentHops = allProcessRules.firstOrNull { it.first.equals(targetProc, true) }?.second
+                            ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+                        DesktopProxyChainDialog(
+                            title = "Маршрут для $targetProc",
+                            candidates = allCandidates,
+                            initialHops = currentHops,
+                            palette = palette,
+                            onDismiss = { editingProcessForChain = null },
+                            onConfirm = { hops ->
+                                editingProcessForChain = null
+                                val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, targetProc, hops.joinToString(","))
+                                controller.saveConfigYaml(updated)
+                            }
+                        )
+                    }
+
+                    if (showAddProcessDialog) {
+                        var customProc by remember { mutableStateOf("") }
+                        var runningProcs by remember { mutableStateOf<List<DesktopProcessItem>>(emptyList()) }
+                        LaunchedEffect(Unit) {
+                            runningProcs = withContext(Dispatchers.IO) { DesktopProcessScanner.scanRunningProcesses() }
+                        }
+                        AlertDialog(
+                            onDismissRequest = { showAddProcessDialog = false },
+                            containerColor = palette.surface,
+                            title = {
+                                Text(
+                                    text = if (!s.appsOnlyBlacklist) "Добавить приложение и выбрать прокси" else "Добавить приложение в исключения (DIRECT)",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        OutlinedTextField(
+                                            value = customProc,
+                                            onValueChange = { customProc = it },
+                                            label = { Text("Имя процесса (например chrome.exe или telegram-desktop)", fontSize = 10.sp) },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Button(
+                                            enabled = customProc.isNotBlank(),
+                                            onClick = {
+                                                val p = customProc.trim()
+                                                showAddProcessDialog = false
+                                                if (!s.appsOnlyBlacklist) {
+                                                    editingProcessForChain = p
+                                                } else {
+                                                    controller.updateSettings(s.copy(appsOnlyBlacklistProcesses = (s.appsOnlyBlacklistProcesses + p).distinct()))
+                                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                                }
+                                            }
+                                        ) { Text("ОК", fontSize = 11.sp) }
+                                    }
+                                    val filtered = remember(runningProcs, customProc) {
+                                        val q = customProc.trim().lowercase()
+                                        if (q.isEmpty()) runningProcs else runningProcs.filter { it.name.lowercase().contains(q) }
+                                    }
+                                    LazyColumn(modifier = Modifier.heightIn(max = 280.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        items(filtered) { item ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(palette.editorBg)
+                                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                                    .clickable {
+                                                        showAddProcessDialog = false
+                                                        if (!s.appsOnlyBlacklist) {
+                                                            editingProcessForChain = item.name
+                                                        } else {
+                                                            controller.updateSettings(s.copy(appsOnlyBlacklistProcesses = (s.appsOnlyBlacklistProcesses + item.name).distinct()))
+                                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                                        }
+                                                    }
+                                                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(item.name, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                                                Text("${item.instances} инст.", fontSize = 10.sp, color = palette.textMuted)
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { showAddProcessDialog = false }) { Text("Закрыть") }
+                            }
+                        )
+                    }
+                }
+            }
         }
 
         // Карточка «Встроенные подключения»: ByeDPI + Zapret (Desktop) + TG-WS-Proxy

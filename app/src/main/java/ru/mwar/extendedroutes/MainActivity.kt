@@ -377,17 +377,263 @@ private fun detectRuleArgumentContext(text: String, cursor: Int): RuleArgContext
         return makeContext(0, 1)
     }
 
-    // 3-й аргумент (все прокси-группы) или 2-й для MATCH,<Group>
+    // 3-й и последующие аргументы (прокси / цепочка прокси) или 2-й+ для MATCH,<Group>
     val firstArg = text.substring(rawStarts[0], rawEnds[0]).trim()
-    if (firstArg.equals("MATCH", ignoreCase = true)) {
-        if (rawStarts.size >= 2 && cursor in rawStarts[1]..rawEnds[1]) {
-            return makeContext(1, 3)
+    val targetStartSeg = if (firstArg.equals("MATCH", ignoreCase = true)) 1 else 2
+    if (rawStarts.size > targetStartSeg) {
+        val trailingMods = setOf("no-resolve", "src")
+        var targetEndSeg = rawStarts.lastIndex
+        while (targetEndSeg > targetStartSeg &&
+            text.substring(rawStarts[targetEndSeg], rawEnds[targetEndSeg]).trim().lowercase() in trailingMods
+        ) {
+            targetEndSeg--
         }
-    } else if (rawStarts.size >= 3 && cursor in rawStarts[2]..rawEnds[2]) {
-        return makeContext(2, 3)
+        val spanStartRaw = rawStarts[targetStartSeg]
+        val spanEndRaw = rawEnds[targetEndSeg]
+        if (cursor in spanStartRaw..spanEndRaw) {
+            var tStart = spanStartRaw
+            var tEnd = spanEndRaw
+            while (tStart < tEnd && (text[tStart] == ' ' || text[tStart] == '\t')) tStart++
+            while (tEnd > tStart && (text[tEnd - 1] == ' ' || text[tEnd - 1] == '\t')) tEnd--
+            return RuleArgContext(
+                lineStart = lineStart,
+                argIndex = 3,
+                tokenStart = tStart,
+                tokenEnd = tEnd,
+                currentToken = text.substring(tStart, tEnd)
+            )
+        }
     }
 
     return null
+}
+
+private fun parseProxyChainHops(rawTarget: String): List<String> {
+    if (rawTarget.isBlank()) return emptyList()
+    val out = mutableListOf<String>()
+    for (part in rawTarget.split(',')) {
+        val clean = part.trim()
+        if (clean.isNotEmpty() && out.none { it.equals(clean, ignoreCase = true) }) {
+            out.add(clean)
+        }
+    }
+    return out
+}
+
+private fun formatProxyChainDisplay(rawTarget: String): String {
+    val hops = parseProxyChainHops(rawTarget)
+    return if (hops.isEmpty()) rawTarget.trim() else hops.joinToString(" → ")
+}
+
+@Composable
+private fun ProxyChainPickerDialog(
+    title: String,
+    subtitle: String = "",
+    candidates: List<String>,
+    initialTarget: String,
+    allowEmptyConfirm: Boolean = false,
+    palette: MwPalette,
+    onDismiss: () -> Unit,
+    onConfirm: (selectedTarget: String) -> Unit
+) {
+    var selectedHops by remember(initialTarget) { mutableStateOf(parseProxyChainHops(initialTarget)) }
+    val allOptions = remember(candidates, initialTarget) {
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<String>()
+        (candidates + parseProxyChainHops(initialTarget)).forEach { item ->
+            val clean = item.trim()
+            if (clean.isNotEmpty() && seen.add(clean.lowercase())) {
+                result.add(clean)
+            }
+        }
+        result
+    }
+    val hasLocalLaterHop = remember(selectedHops) {
+        selectedHops.drop(1).any { h ->
+            val low = h.lowercase()
+            low.contains("byedpi") || low.contains("pwdtt")
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Превью текущей выбранной цепочки с порядковыми номерами
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(
+                            1.dp,
+                            if (selectedHops.isNotEmpty()) palette.primary.copy(alpha = 0.6f) else palette.border,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 9.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = when (selectedHops.size) {
+                                0 -> "Нажмите на прокси по порядку (1, 2, 3…)"
+                                1 -> "Выбран 1 узел:"
+                                else -> "Цепочка (${selectedHops.size}):"
+                            },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (selectedHops.isNotEmpty()) palette.primary else palette.textMuted
+                        )
+                        if (selectedHops.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.danger.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                                    .clickable { selectedHops = emptyList() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text("Сброс", fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
+                            }
+                        }
+                    }
+                    if (selectedHops.isNotEmpty()) {
+                        Text(
+                            text = selectedHops.mapIndexed { idx, hop -> "${idx + 1}. $hop" }.joinToString(" → "),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                    } else {
+                        Text(
+                            text = "Повторный тап по выбранному прокси убирает его и пересчитывает номера.",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                    if (hasLocalLaterHop) {
+                        Text(
+                            text = "Локальные ByeDPI / PWDTT работают только 1-м звеном цепочки.",
+                            fontSize = 10.sp,
+                            color = palette.warning
+                        )
+                    }
+                }
+
+                // Список прокси и групп с нумерацией выбранных
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 310.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    allOptions.forEach { option ->
+                        val orderIdx = selectedHops.indexOfFirst { it.equals(option, ignoreCase = true) }
+                        val isSelected = orderIdx >= 0
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSelected) palette.primarySoftBg else palette.surface)
+                                .border(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) palette.primary else palette.border,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    selectedHops = if (isSelected) {
+                                        selectedHops.filterIndexed { i, _ -> i != orderIdx }
+                                    } else {
+                                        selectedHops + option
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) palette.primary else palette.editorBg)
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) palette.primary else palette.border,
+                                        CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (isSelected) {
+                                    Text(
+                                        text = "${orderIdx + 1}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.primaryContent
+                                    )
+                                }
+                            }
+                            Text(
+                                text = option,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) palette.primarySoftText else palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isSelected) {
+                                Text(
+                                    text = "✕",
+                                    fontSize = 11.sp,
+                                    color = palette.textMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        },
+        confirmButton = {
+            Button(
+                enabled = allowEmptyConfirm || selectedHops.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.primary,
+                    contentColor = palette.primaryContent
+                ),
+                onClick = { onConfirm(selectedHops.joinToString(",")) }
+            ) {
+                Text("ОК", fontWeight = FontWeight.SemiBold, color = palette.primaryContent)
+            }
+        }
+    )
 }
 
 private fun computeDiffHighlight(oldText: String, newText: String): TextRange? {
@@ -1766,9 +2012,16 @@ private fun MwAppRoot(
         extractProxyGroupEntriesFromParts(baseField.text, proxiesField.text, rulesField.text)
     }
 
-    val availableProxyGroups = remember(proxyGroupEntries) {
-        val active = proxyGroupEntries.filter { it.enabled }.map { it.name }
-        if (active.isEmpty()) listOf("PROXY") else active
+    val activeProxyNames = remember(proxiesField.text) {
+        ProxyLinkParser.extractProxiesFromYaml(proxiesField.text)
+            .filter { it.enabled }
+            .map { it.name }
+    }
+
+    val availableProxyGroups = remember(proxyGroupEntries, activeProxyNames) {
+        val activeGroups = proxyGroupEntries.filter { it.enabled }.map { it.name }
+        val combined = (activeGroups + activeProxyNames).distinct()
+        if (combined.isEmpty()) listOf("PROXY") else combined
     }
 
     var editorFontSizeSp by remember { mutableIntStateOf(CoreState.getEditorFontSize(context)) }
@@ -2279,8 +2532,8 @@ private fun MwAppRoot(
                     baseField = baseField,
                     proxiesField = proxiesField,
                     rulesField = rulesField,
-                    allProxyGroupNames = remember(proxyGroupEntries) {
-                        (proxyGroupEntries.map { it.name } + listOf("DIRECT", "REJECT")).distinct()
+                    allProxyGroupNames = remember(proxyGroupEntries, activeProxyNames) {
+                        (proxyGroupEntries.map { it.name } + activeProxyNames + listOf("DIRECT", "REJECT")).distinct()
                     },
                     onStartVpn = { onToggleVpn(false) },
                     onRestartVpn = onRestartVpn,
@@ -2810,22 +3063,13 @@ private val COMMENTED_APP_RULE_REGEX = Regex("^\\s*#\\s*-\\s*PROCESS-NAME\\s*,\\
 
 private fun extractAppRuleStatuses(rulesYaml: String): Map<String, AppRuleStatus> {
     val map = linkedMapOf<String, AppRuleStatus>()
-    for (line in rulesYaml.lineSequence()) {
-        val activeMatch = ACTIVE_APP_RULE_REGEX.find(line)
-        if (activeMatch != null) {
-            val pkg = activeMatch.groupValues[1].trim()
-            val target = activeMatch.groupValues[2].trim()
-            if (pkg.isNotEmpty()) {
-                map[pkg] = AppRuleStatus(enabled = true, target = target)
-            }
-            continue
-        }
-        val commentedMatch = COMMENTED_APP_RULE_REGEX.find(line)
-        if (commentedMatch != null) {
-            val pkg = commentedMatch.groupValues[1].trim()
-            val target = commentedMatch.groupValues[2].trim()
-            if (pkg.isNotEmpty() && !map.containsKey(pkg)) {
-                map[pkg] = AppRuleStatus(enabled = false, target = target)
+    rulesYaml.lineSequence().forEachIndexed { idx, line ->
+        val parsed = ProxyLinkParser.parseRuleLineAny(line, idx)
+        if (parsed != null && parsed.ruleType == "PROCESS-NAME" && parsed.value.isNotEmpty()) {
+            if (parsed.enabled) {
+                map[parsed.value] = AppRuleStatus(enabled = true, target = parsed.target)
+            } else if (!map.containsKey(parsed.value)) {
+                map[parsed.value] = AppRuleStatus(enabled = false, target = parsed.target)
             }
         }
     }
@@ -2861,18 +3105,20 @@ private fun toggleAppRuleInYaml(rulesYaml: String, packageName: String, enable: 
 }
 
 private fun replaceTargetInAppRuleLine(line: String, packageName: String, newTarget: String): String {
-    val indent = line.takeWhile { it == ' ' || it == '\t' }
-    val trimmed = line.trimStart()
-    val uncommented = if (trimmed.startsWith("#")) trimmed.removePrefix("#").trimStart() else trimmed
-    val commentIdx = uncommented.indexOf(" #")
-    val suffix = if (commentIdx >= 0) uncommented.substring(commentIdx) else ""
-    val rulePart = (if (commentIdx >= 0) uncommented.substring(0, commentIdx) else uncommented).trimEnd()
-    val parts = rulePart.split(",")
-    return if (parts.size >= 3) {
-        val rebuilt = listOf(parts[0].trimEnd(), packageName, newTarget) + parts.drop(3)
-        indent + rebuilt.joinToString(",") + suffix
+    val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+    val parsed = ProxyLinkParser.parseRuleLineAny(line, 0)
+    return if (parsed != null) {
+        val body = ProxyLinkParser.formatRuleLine(
+            enabled = true,
+            ruleType = parsed.ruleType,
+            value = packageName,
+            target = newTarget,
+            modifiers = parsed.modifiers,
+            inlineComment = parsed.inlineComment
+        ).trimStart()
+        indent + body
     } else {
-        "$indent- PROCESS-NAME,$packageName,$newTarget$suffix"
+        "$indent- PROCESS-NAME,$packageName,$newTarget"
     }
 }
 
@@ -6216,44 +6462,37 @@ private fun DashboardVpnRoutingCard(
                                     )
                                 }
                             }
-                            Box {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.primarySoftBg)
-                                        .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
-                                        .clickable(enabled = chainHopCandidates.isNotEmpty()) {
-                                            onShowGlobalChainPickerChange(true)
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "+ Звено",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.primary
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = showGlobalChainPicker,
-                                    onDismissRequest = { onShowGlobalChainPickerChange(false) }
-                                ) {
-                                    chainHopCandidates.forEach { cand ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    text = cand,
-                                                    fontSize = 12.sp,
-                                                    fontFamily = FontFamily.Monospace
-                                                )
-                                            },
-                                            onClick = {
-                                                onShowGlobalChainPickerChange(false)
-                                                onSetGlobalProxyChain(activeGlobalChain + cand)
-                                            }
-                                        )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.primarySoftBg)
+                                    .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
+                                    .clickable(enabled = chainHopCandidates.isNotEmpty()) {
+                                        onShowGlobalChainPickerChange(true)
                                     }
-                                }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = if (activeGlobalChain.isEmpty()) "Настроить" else "Изменить",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primary
+                                )
+                            }
+                            if (showGlobalChainPicker) {
+                                ProxyChainPickerDialog(
+                                    title = "Цепочка прокси (Global)",
+                                    subtitle = "Выберите ≥ 2 звеньев по порядку",
+                                    candidates = chainHopCandidates,
+                                    initialTarget = activeGlobalChain.joinToString(","),
+                                    allowEmptyConfirm = true,
+                                    palette = palette,
+                                    onDismiss = { onShowGlobalChainPickerChange(false) },
+                                    onConfirm = { target ->
+                                        onShowGlobalChainPickerChange(false)
+                                        onSetGlobalProxyChain(parseProxyChainHops(target))
+                                    }
+                                )
                             }
                         }
                     }
@@ -9822,6 +10061,13 @@ private fun ConnectionRulesPanel(
     val targetCandidates = remember(detailedProxyGroups, proxyName) {
         buildList {
             detailedProxyGroups.forEach { add(it.name) }
+            detailedProxyGroups.forEach { grp ->
+                grp.members.forEach { m ->
+                    if (m.isNotBlank() && !m.equals("DIRECT", ignoreCase = true) && !m.equals("REJECT", ignoreCase = true)) {
+                        add(m)
+                    }
+                }
+            }
             if (proxyName.isNotBlank()) add(proxyName)
             add("DIRECT")
             add("REJECT")
@@ -9835,14 +10081,17 @@ private fun ConnectionRulesPanel(
     var insertRuleValue by remember(proxyName) { mutableStateOf("") }
     var insertRuleTarget by remember(proxyName, defaultTargetGroup) { mutableStateOf(defaultTargetGroup) }
     var showInsertTypeMenu by remember { mutableStateOf(false) }
-    var showInsertTargetMenu by remember { mutableStateOf(false) }
 
     var showNewRuleForm by remember(proxyName) { mutableStateOf(false) }
     var newRuleType by remember(proxyName) { mutableStateOf("DOMAIN-SUFFIX") }
     var newRuleValue by remember(proxyName) { mutableStateOf("") }
     var newRuleTarget by remember(proxyName, defaultTargetGroup) { mutableStateOf(defaultTargetGroup) }
     var showNewTypeMenu by remember { mutableStateOf(false) }
-    var showNewTargetMenu by remember { mutableStateOf(false) }
+
+    // Единый диалог выбора прокси / цепочки для нового, вставляемого или существующего правила
+    var chainPickerForNew by remember(proxyName) { mutableStateOf(false) }
+    var chainPickerForInsert by remember(proxyName) { mutableStateOf(false) }
+    var chainPickerRule by remember(proxyName) { mutableStateOf<EditableRuleEntry?>(null) }
 
     val filteredRules = remember(matchingRules, filterQuery) {
         val q = filterQuery.trim().lowercase()
@@ -9875,7 +10124,7 @@ private fun ConnectionRulesPanel(
                     color = palette.textPrimary
                 )
                 Text(
-                    text = "Тап по правилу — вставить новое прямо на следующую строку",
+                    text = "Тап по прокси — выбрать узел или цепочку · Тап по правилу — вставить ниже",
                     fontSize = 9.sp,
                     color = palette.textMuted
                 )
@@ -9938,36 +10187,23 @@ private fun ConnectionRulesPanel(
                             }
                         }
                     }
-                    Box(modifier = Modifier.weight(1f)) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(palette.primarySoftBg)
-                                .border(1.dp, palette.primary, RoundedCornerShape(5.dp))
-                                .clickable { showNewTargetMenu = true }
-                                .padding(horizontal = 7.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = "$newRuleTarget ▾",
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = palette.primary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        DropdownMenu(expanded = showNewTargetMenu, onDismissRequest = { showNewTargetMenu = false }) {
-                            targetCandidates.forEach { tgt ->
-                                DropdownMenuItem(
-                                    text = { Text(tgt, fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
-                                    onClick = {
-                                        newRuleTarget = tgt
-                                        showNewTargetMenu = false
-                                    }
-                                )
-                            }
-                        }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(palette.primarySoftBg)
+                            .border(1.dp, palette.primary, RoundedCornerShape(5.dp))
+                            .clickable { chainPickerForNew = true }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "${formatProxyChainDisplay(newRuleTarget)} ▾",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 if (newRuleType != "MATCH") {
@@ -10036,7 +10272,6 @@ private fun ConnectionRulesPanel(
             filteredRules.forEach { rule ->
                 key(rule.lineIndex) {
                     var typeMenuOpen by remember { mutableStateOf(false) }
-                    var targetMenuOpen by remember { mutableStateOf(false) }
                     var draftValue by remember(rule.lineIndex, rule.value) { mutableStateOf(rule.value) }
                     val isDirty = rule.ruleType != "MATCH" && draftValue.trim() != rule.value
                     val isInsertSelected = selectedLineForInsert == rule.lineIndex
@@ -10154,48 +10389,24 @@ private fun ConnectionRulesPanel(
                                 }
                             }
 
-                            // Выбор целевой группы / прокси
-                            Box(modifier = Modifier.weight(1f)) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(palette.primarySoftBg)
-                                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                                        .clickable { targetMenuOpen = true }
-                                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = "${rule.target} ▾",
-                                        fontSize = 9.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = palette.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                DropdownMenu(expanded = targetMenuOpen, onDismissRequest = { targetMenuOpen = false }) {
-                                    targetCandidates.forEach { tgt ->
-                                        DropdownMenuItem(
-                                            text = { Text(tgt, fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
-                                            onClick = {
-                                                targetMenuOpen = false
-                                                if (tgt != rule.target) {
-                                                    val updated = ProxyLinkParser.updateRuleLineAt(
-                                                        rulesYaml = rulesYaml,
-                                                        lineIndex = rule.lineIndex,
-                                                        enabled = rule.enabled,
-                                                        ruleType = rule.ruleType,
-                                                        value = rule.value,
-                                                        target = tgt,
-                                                        modifiers = rule.modifiers,
-                                                        inlineComment = rule.inlineComment
-                                                    )
-                                                    onMutateRulesYaml(updated, "Цель правила → $tgt")
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
+                            // Выбор целевой группы / прокси или цепочки (с нумерацией 1, 2, 3...)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(palette.primarySoftBg)
+                                    .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                                    .clickable { chainPickerRule = rule }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "${formatProxyChainDisplay(rule.target)} ▾",
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
 
                             // Вставить правило сразу на следующую строку (+↓)
@@ -10353,36 +10564,23 @@ private fun ConnectionRulesPanel(
                                             }
                                         }
                                     }
-                                    Box(modifier = Modifier.weight(1f)) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(palette.surface)
-                                                .border(1.dp, palette.primary, RoundedCornerShape(4.dp))
-                                                .clickable { showInsertTargetMenu = true }
-                                                .padding(horizontal = 6.dp, vertical = 3.dp)
-                                        ) {
-                                            Text(
-                                                text = "$insertRuleTarget ▾",
-                                                fontSize = 10.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = palette.primary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        DropdownMenu(expanded = showInsertTargetMenu, onDismissRequest = { showInsertTargetMenu = false }) {
-                                            targetCandidates.forEach { tgt ->
-                                                DropdownMenuItem(
-                                                    text = { Text(tgt, fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
-                                                    onClick = {
-                                                        insertRuleTarget = tgt
-                                                        showInsertTargetMenu = false
-                                                    }
-                                                )
-                                            }
-                                        }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(palette.surface)
+                                            .border(1.dp, palette.primary, RoundedCornerShape(4.dp))
+                                            .clickable { chainPickerForInsert = true }
+                                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                                    ) {
+                                        Text(
+                                            text = "${formatProxyChainDisplay(insertRuleTarget)} ▾",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = palette.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
                                 if (insertRuleType != "MATCH") {
@@ -10429,6 +10627,64 @@ private fun ConnectionRulesPanel(
                 }
             }
         }
+    }
+
+    if (chainPickerForNew) {
+        ProxyChainPickerDialog(
+            title = "Прокси / Цепочка для нового правила",
+            subtitle = if (newRuleType == "MATCH") "MATCH" else "$newRuleType, ${newRuleValue.ifBlank { "..." }}",
+            candidates = targetCandidates,
+            initialTarget = newRuleTarget,
+            palette = palette,
+            onDismiss = { chainPickerForNew = false },
+            onConfirm = { target ->
+                newRuleTarget = target
+                chainPickerForNew = false
+            }
+        )
+    }
+
+    if (chainPickerForInsert) {
+        ProxyChainPickerDialog(
+            title = "Прокси / Цепочка для правила",
+            subtitle = if (insertRuleType == "MATCH") "MATCH" else "$insertRuleType, ${insertRuleValue.ifBlank { "..." }}",
+            candidates = targetCandidates,
+            initialTarget = insertRuleTarget,
+            palette = palette,
+            onDismiss = { chainPickerForInsert = false },
+            onConfirm = { target ->
+                insertRuleTarget = target
+                chainPickerForInsert = false
+            }
+        )
+    }
+
+    val editingTargetRule = chainPickerRule
+    if (editingTargetRule != null) {
+        ProxyChainPickerDialog(
+            title = "Прокси / Цепочка для правила",
+            subtitle = if (editingTargetRule.ruleType == "MATCH") "MATCH" else "${editingTargetRule.ruleType}, ${editingTargetRule.value}",
+            candidates = targetCandidates,
+            initialTarget = editingTargetRule.target,
+            palette = palette,
+            onDismiss = { chainPickerRule = null },
+            onConfirm = { target ->
+                chainPickerRule = null
+                if (target != editingTargetRule.target) {
+                    val updated = ProxyLinkParser.updateRuleLineAt(
+                        rulesYaml = rulesYaml,
+                        lineIndex = editingTargetRule.lineIndex,
+                        enabled = editingTargetRule.enabled,
+                        ruleType = editingTargetRule.ruleType,
+                        value = editingTargetRule.value,
+                        target = target,
+                        modifiers = editingTargetRule.modifiers,
+                        inlineComment = editingTargetRule.inlineComment
+                    )
+                    onMutateRulesYaml(updated, "Цель правила → ${formatProxyChainDisplay(target)}")
+                }
+            }
+        )
     }
 }
 
@@ -10844,12 +11100,21 @@ private fun AppsTab(
 
                             Column(horizontalAlignment = Alignment.End) {
                                 if (ruleStatus != null) {
+                                    val formattedTarget = formatProxyChainDisplay(ruleStatus.target)
                                     Text(
-                                        text = if (ruleStatus.enabled) ruleStatus.target else "# ${ruleStatus.target}",
+                                        text = if (ruleStatus.enabled) formattedTarget else "# $formattedTarget",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (ruleStatus.enabled) palette.success else palette.textMuted,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                pendingQuickAdd = null
+                                                proxyPickerApp = app
+                                            }
+                                            .padding(horizontal = 2.dp)
                                     )
                                 }
                                 Text("UID ${app.uid}", fontSize = 10.sp, color = palette.textMuted)
@@ -10881,23 +11146,15 @@ private fun AppsTab(
                             Button(
                                 onClick = {
                                     pendingQuickAdd = null
-                                    if (proxyGroups.size <= 1) {
-                                        val group = proxyGroups.firstOrNull() ?: "PROXY"
-                                        val rule = "  - PROCESS-NAME,${app.packageName},$group"
-                                        onCopyText("Rule $group", rule)
-                                        bannerText = "Скопировано: PROCESS-NAME,${app.packageName},$group"
-                                        pendingQuickAdd = PendingQuickAdd(app.packageName, group, rule)
-                                    } else {
-                                        proxyPickerApp = app
-                                    }
+                                    proxyPickerApp = app
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = palette.primary,
-                                    contentColor = Color.White
+                                    contentColor = palette.primaryContent
                                 ),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp)
-                            ) { Text("Proxy ▾", fontSize = 11.sp, color = Color.White) }
+                            ) { Text("Proxy / Цепочка ▾", fontSize = 11.sp, color = palette.primaryContent) }
                         }
                     }
                 }
@@ -10907,46 +11164,32 @@ private fun AppsTab(
 
     val pickedApp = proxyPickerApp
     if (pickedApp != null) {
-        AlertDialog(
-            onDismissRequest = { proxyPickerApp = null },
-            title = { Text("Выберите proxy-group", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = pickedApp.packageName,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.textMuted
-                    )
-                    proxyGroups.forEach { groupName ->
-                        Button(
-                            onClick = {
-                                val rule = "  - PROCESS-NAME,${pickedApp.packageName},$groupName"
-                                onCopyText("Rule $groupName", rule)
-                                bannerText = "Скопировано: PROCESS-NAME,${pickedApp.packageName},$groupName"
-                                pendingQuickAdd = PendingQuickAdd(pickedApp.packageName, groupName, rule)
-                                proxyPickerApp = null
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.primary,
-                                contentColor = Color.White
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(groupName, fontSize = 13.sp, color = Color.White)
-                        }
-                    }
+        val currentRuleTarget = appRuleStatuses[pickedApp.packageName]?.target.orEmpty()
+        val appPickerCandidates = remember(proxyGroups) {
+            (proxyGroups + listOf("DIRECT", "REJECT")).distinct()
+        }
+        ProxyChainPickerDialog(
+            title = pickedApp.label,
+            subtitle = pickedApp.packageName,
+            candidates = appPickerCandidates,
+            initialTarget = currentRuleTarget,
+            palette = palette,
+            onDismiss = { proxyPickerApp = null },
+            onConfirm = { selectedTarget ->
+                val (updatedYaml, updatedExisting) = upsertAppRuleInYaml(
+                    rulesYaml = rulesYaml,
+                    packageName = pickedApp.packageName,
+                    target = selectedTarget
+                )
+                val prettyTarget = formatProxyChainDisplay(selectedTarget)
+                if (updatedExisting) {
+                    onMutateRulesAndSave(updatedYaml, "Обновл. ${pickedApp.packageName} → $prettyTarget")
+                    bannerText = "Обновлено правило: ${pickedApp.label} → $prettyTarget"
+                } else {
+                    onMutateRulesAndSave(updatedYaml, "+ ${pickedApp.packageName} → $prettyTarget")
+                    bannerText = "Добавлено правило: ${pickedApp.label} → $prettyTarget"
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { proxyPickerApp = null }) { Text("Закрыть") }
+                proxyPickerApp = null
             }
         )
     }
@@ -11197,6 +11440,10 @@ private fun ConfigTab(
     var renamingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var deletingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
+    var showConfigChainDialog by remember { mutableStateOf(false) }
+    var configChainRuleLineIdx by remember { mutableStateOf<Int?>(null) }
+    var configChainInitialTarget by remember { mutableStateOf("") }
+    var configChainSubtitle by remember { mutableStateOf("") }
 
     // Режим просмотра стандартного шаблона конфига (в том же редакторе, без сохранения изменений)
     var isViewingDefault by rememberSaveable { mutableStateOf(false) }
@@ -12635,6 +12882,26 @@ private fun ConfigTab(
                         palette = palette,
                         visualTransformation = vt2,
                         focusRequester = focusRequesters[2],
+                        headerActionLabel = if (!isViewingDefault) "⛓ Цепочка" else null,
+                        onHeaderAction = if (!isViewingDefault) {
+                            {
+                                val text = rulesField.text
+                                val cursor = rulesField.selection.start.coerceIn(0, text.length)
+                                val lines = text.split('\n')
+                                val curLineIdx = text.substring(0, cursor).count { it == '\n' }.coerceIn(0, lines.lastIndex.coerceAtLeast(0))
+                                val parsed = lines.getOrNull(curLineIdx)?.let { ProxyLinkParser.parseRuleLineAny(it, curLineIdx) }
+                                if (parsed != null) {
+                                    configChainRuleLineIdx = curLineIdx
+                                    configChainInitialTarget = parsed.target
+                                    configChainSubtitle = if (parsed.ruleType == "MATCH") "Стр. ${curLineIdx + 1}: MATCH" else "Стр. ${curLineIdx + 1}: ${parsed.ruleType}, ${parsed.value}"
+                                } else {
+                                    configChainRuleLineIdx = null
+                                    configChainInitialTarget = ""
+                                    configChainSubtitle = "Вставка цепочки в позицию курсора (стр. ${curLineIdx + 1})"
+                                }
+                                showConfigChainDialog = true
+                            }
+                        } else null,
                         onToggle = { toggleEffectiveSection(2) },
                         onValueChange = { next ->
                             if (isViewingDefault) {
@@ -12784,103 +13051,74 @@ private fun ConfigTab(
                         dismissOnClickOutside = false
                     )
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = palette.surface,
-                        border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.55f)),
-                        shadowElevation = 6.dp
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .width(184.dp)
-                                .heightIn(max = 216.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.surfaceAlt)
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                    ConfigRuleSuggestionsPopupContent(
+                        activeRuleArg = activeRuleArg,
+                        suggestions = activeRuleSuggestions,
+                        anchorKey = currentRuleAnchorKey.orEmpty(),
+                        palette = palette,
+                        onDismiss = { dismissedRuleAnchorKey = currentRuleAnchorKey },
+                        onApplyReplacement = { replacement ->
+                            val src = rulesField.text
+                            if (activeRuleArg.tokenStart in 0..src.length &&
+                                activeRuleArg.tokenEnd in activeRuleArg.tokenStart..src.length
                             ) {
-                                Text(
-                                    text = if (activeRuleArg.argIndex == 1) "Тип правила" else "Proxy-группа",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textMuted,
-                                    maxLines = 1
+                                val nextText = src.substring(0, activeRuleArg.tokenStart) +
+                                    replacement +
+                                    src.substring(activeRuleArg.tokenEnd)
+                                val nextCursor = activeRuleArg.tokenStart + replacement.length
+                                dismissedRuleAnchorKey = "$nextCursor:${activeRuleArg.lineStart}:${activeRuleArg.argIndex}:$replacement"
+                                onFieldChange(
+                                    2,
+                                    TextFieldValue(nextText, TextRange(nextCursor)),
+                                    true
                                 )
-                                Text(
-                                    text = "✕",
-                                    fontSize = 11.sp,
-                                    color = palette.textMuted,
-                                    modifier = Modifier
-                                        .clickable { dismissedRuleAnchorKey = currentRuleAnchorKey }
-                                        .padding(horizontal = 3.dp)
-                                )
-                            }
-                            HorizontalDivider(thickness = 1.dp, color = palette.divider)
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .verticalScroll(rememberScrollState())
-                            ) {
-                                activeRuleSuggestions.forEachIndexed { idx, option ->
-                                    val isCurrent = activeRuleArg.currentToken.equals(option, ignoreCase = activeRuleArg.argIndex == 1)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(if (isCurrent) palette.primarySoftBg else Color.Transparent)
-                                            .clickable {
-                                                val src = rulesField.text
-                                                if (activeRuleArg.tokenStart in 0..src.length &&
-                                                    activeRuleArg.tokenEnd in activeRuleArg.tokenStart..src.length
-                                                ) {
-                                                    val nextText = src.substring(0, activeRuleArg.tokenStart) +
-                                                        option +
-                                                        src.substring(activeRuleArg.tokenEnd)
-                                                    val nextCursor = activeRuleArg.tokenStart + option.length
-                                                    dismissedRuleAnchorKey = "$nextCursor:${activeRuleArg.lineStart}:${activeRuleArg.argIndex}:$option"
-                                                    onFieldChange(
-                                                        2,
-                                                        TextFieldValue(nextText, TextRange(nextCursor)),
-                                                        true
-                                                    )
-                                                }
-                                            }
-                                            .padding(horizontal = 9.dp, vertical = 7.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = option,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 12.sp,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (isCurrent) palette.primary else palette.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (isCurrent) {
-                                            Text(
-                                                text = "✓",
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = palette.primary
-                                            )
-                                        }
-                                    }
-                                    if (idx < activeRuleSuggestions.lastIndex) {
-                                        HorizontalDivider(thickness = 0.5.dp, color = palette.divider.copy(alpha = 0.6f))
-                                    }
-                                }
                             }
                         }
-                    }
+                    )
                 }
             }
         }
+    }
+
+    if (showConfigChainDialog) {
+        ProxyChainPickerDialog(
+            title = "Прокси / Цепочка (YAML)",
+            subtitle = configChainSubtitle,
+            candidates = allProxyGroupNames,
+            initialTarget = configChainInitialTarget,
+            palette = palette,
+            onDismiss = { showConfigChainDialog = false },
+            onConfirm = { selectedTarget ->
+                showConfigChainDialog = false
+                val targetLineIdx = configChainRuleLineIdx
+                val src = rulesField.text
+                if (targetLineIdx != null) {
+                    val lines = src.split('\n')
+                    val parsed = lines.getOrNull(targetLineIdx)?.let { ProxyLinkParser.parseRuleLineAny(it, targetLineIdx) }
+                    if (parsed != null) {
+                        val updated = ProxyLinkParser.updateRuleLineAt(
+                            rulesYaml = src,
+                            lineIndex = targetLineIdx,
+                            enabled = parsed.enabled,
+                            ruleType = parsed.ruleType,
+                            value = parsed.value,
+                            target = selectedTarget,
+                            modifiers = parsed.modifiers,
+                            inlineComment = parsed.inlineComment
+                        )
+                        val newCursor = updated.split('\n').take(targetLineIdx + 1).joinToString("\n").length
+                        onFieldChange(2, TextFieldValue(updated, TextRange(newCursor)), true)
+                        showStatusBanner("Правило обновлено: ${formatProxyChainDisplay(selectedTarget)}")
+                    }
+                } else {
+                    val safeCursor = rulesField.selection.start.coerceIn(0, src.length)
+                    val nextText = src.substring(0, safeCursor) + selectedTarget + src.substring(safeCursor)
+                    val nextCursor = safeCursor + selectedTarget.length
+                    onFieldChange(2, TextFieldValue(nextText, TextRange(nextCursor)), true)
+                    showStatusBanner("Вставлено: ${formatProxyChainDisplay(selectedTarget)}")
+                }
+            }
+        )
     }
 
     // Обновлённый диалог «История версий» (Именованные: без лимита, Авто: до 20 новых)
@@ -13175,6 +13413,197 @@ private fun ConfigTab(
 }
 
 @Composable
+private fun ConfigRuleSuggestionsPopupContent(
+    activeRuleArg: RuleArgContext,
+    suggestions: List<String>,
+    anchorKey: String,
+    palette: MwPalette,
+    onDismiss: () -> Unit,
+    onApplyReplacement: (String) -> Unit
+) {
+    val isChainMode = activeRuleArg.argIndex == 3
+    var selectedHops by remember(anchorKey) {
+        mutableStateOf(if (isChainMode) parseProxyChainHops(activeRuleArg.currentToken) else emptyList())
+    }
+    val allOptions = remember(suggestions, activeRuleArg.currentToken, isChainMode) {
+        if (!isChainMode) suggestions
+        else (suggestions + parseProxyChainHops(activeRuleArg.currentToken)).filter { it.isNotBlank() }.distinct()
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = palette.surface,
+        border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.6f)),
+        shadowElevation = 6.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .width(if (isChainMode) 226.dp else 184.dp)
+                .heightIn(max = if (isChainMode) 280.dp else 216.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surfaceAlt)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isChainMode) "Прокси / Цепочка" else "Тип правила",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                    maxLines = 1
+                )
+                Text(
+                    text = "✕",
+                    fontSize = 11.sp,
+                    color = palette.textMuted,
+                    modifier = Modifier
+                        .clickable { onDismiss() }
+                        .padding(horizontal = 3.dp)
+                )
+            }
+            if (isChainMode && selectedHops.isNotEmpty()) {
+                Text(
+                    text = selectedHops.mapIndexed { idx, h -> "${idx + 1}.$h" }.joinToString(" → "),
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.primarySoftBg.copy(alpha = 0.6f))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+            HorizontalDivider(thickness = 1.dp, color = palette.divider)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                allOptions.forEachIndexed { idx, option ->
+                    val orderIdx = if (isChainMode) selectedHops.indexOfFirst { it.equals(option, ignoreCase = true) } else -1
+                    val isCurrent = if (isChainMode) {
+                        orderIdx >= 0
+                    } else {
+                        activeRuleArg.currentToken.equals(option, ignoreCase = true)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (isCurrent) palette.primarySoftBg else Color.Transparent)
+                            .clickable {
+                                if (!isChainMode) {
+                                    onApplyReplacement(option)
+                                } else {
+                                    selectedHops = if (orderIdx >= 0) {
+                                        selectedHops.filterIndexed { i, _ -> i != orderIdx }
+                                    } else {
+                                        selectedHops + option
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isChainMode) {
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isCurrent) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (isCurrent) palette.primary else palette.border, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (isCurrent) {
+                                    Text(
+                                        text = "${orderIdx + 1}",
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.primaryContent
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = option,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isCurrent) palette.primarySoftText else palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!isChainMode && isCurrent) {
+                            Text(
+                                text = "✓",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primary
+                            )
+                        }
+                    }
+                    if (idx < allOptions.lastIndex) {
+                        HorizontalDivider(thickness = 0.5.dp, color = palette.divider.copy(alpha = 0.6f))
+                    }
+                }
+            }
+            if (isChainMode) {
+                HorizontalDivider(thickness = 1.dp, color = palette.divider)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surfaceAlt)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                            .clickable(enabled = selectedHops.isNotEmpty()) { selectedHops = emptyList() }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "Сброс",
+                            fontSize = 10.sp,
+                            color = if (selectedHops.isNotEmpty()) palette.danger else palette.textMuted
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (selectedHops.isNotEmpty()) palette.primary else palette.border)
+                            .clickable(enabled = selectedHops.isNotEmpty()) {
+                                onApplyReplacement(selectedHops.joinToString(","))
+                            }
+                            .padding(horizontal = 12.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "ОК",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (selectedHops.isNotEmpty()) palette.primaryContent else palette.textMuted
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AccordionConfigBlock(
     title: String,
     field: TextFieldValue,
@@ -13185,6 +13614,8 @@ private fun AccordionConfigBlock(
     palette: MwPalette,
     visualTransformation: YamlSyntaxVisualTransformation,
     focusRequester: FocusRequester,
+    headerActionLabel: String? = null,
+    onHeaderAction: (() -> Unit)? = null,
     onToggle: () -> Unit,
     onValueChange: (TextFieldValue) -> Unit,
     onFocusChanged: (Boolean) -> Unit,
@@ -13250,7 +13681,7 @@ private fun AccordionConfigBlock(
                 .background(palette.surface)
                 .clickable(onClick = onToggle)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -13262,6 +13693,23 @@ private fun AccordionConfigBlock(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            if (headerActionLabel != null && onHeaderAction != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(palette.primarySoftBg)
+                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
+                        .clickable(onClick = onHeaderAction)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = headerActionLabel,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primarySoftText
+                    )
+                }
+            }
             Text(
                 text = "$lineCount стр.",
                 fontSize = 10.sp,

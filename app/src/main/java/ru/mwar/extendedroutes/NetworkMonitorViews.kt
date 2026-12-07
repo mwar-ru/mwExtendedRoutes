@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,6 +49,8 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -244,7 +247,7 @@ internal fun NetworkTopologyView(
                             color = palette.textPrimary
                         )
                         Text(
-                            text = "Источников: ${monitor.topologySources.size} · Маршрутов: ${monitor.topologyExits.size}" +
+                            text = "Прокси: ${monitor.topologyExits.size} · Активных соед.: ${monitor.activeConnections.size}" +
                                 if (paused) " · ПАУЗА" else " · Live 1с",
                             fontSize = 10.sp,
                             color = if (paused) palette.warning else palette.textMuted
@@ -309,14 +312,16 @@ internal fun NetworkTopologyView(
                         }
                     } else {
                         LiveTopologyCanvasCard(
-                            sources = monitor.topologySources,
-                            exits = monitor.topologyExits.take(6),
-                            links = monitor.topologyLinks,
-                            modeLabel = coreState.routingMode.label,
+                            activeConnections = monitor.activeConnections,
+                            exits = monitor.topologyExits,
                             selectedChain = selectedChainFilter,
+                            currentSearch = search,
                             palette = palette,
                             onSelectChain = { chain ->
                                 selectedChainFilter = if (selectedChainFilter == chain) null else chain
+                            },
+                            onSelectTargetFilter = { query ->
+                                search = if (search.equals(query, ignoreCase = true)) "" else query
                             }
                         )
                     }
@@ -733,194 +738,354 @@ internal fun NetworkTopologyView(
     }
 }
 
+private data class TopologyRightItem(
+    val key: String,
+    val title: String,
+    val subtitle: String,
+    val filterQuery: String,
+    val activeCount: Int,
+    val speedBps: Long,
+    val totalBytes: Long
+)
+
+private data class TopologyDirectLink(
+    val leftIdx: Int,
+    val rightIdx: Int,
+    val activeCount: Int,
+    val speedBps: Long
+)
+
 @Composable
 private fun LiveTopologyCanvasCard(
-    sources: List<TopologySourceNode>,
+    activeConnections: List<MihomoConnection>,
     exits: List<TopologyExitNode>,
-    links: List<TopologyFlowLink>,
-    modeLabel: String,
     selectedChain: String?,
+    currentSearch: String,
     palette: MwPalette,
-    onSelectChain: (String) -> Unit
+    onSelectChain: (String) -> Unit,
+    onSelectTargetFilter: (String) -> Unit
 ) {
-    val rowsCount = maxOf(sources.size, exits.size, 2)
-    val graphHeightDp = (rowsCount * 36).coerceIn(112, 232).dp
+    // 0: Адреса (хост + приложение), 1: Приложения (пакет + домены)
+    var rightMode by remember { mutableIntStateOf(0) }
+    var showAllTargets by remember { mutableStateOf(false) }
 
-    Box(
+    val (rightItems, totalRightCount, directLinks) = remember(activeConnections, exits, rightMode, showAllTargets, selectedChain) {
+        val exitIdxByChain = exits.mapIndexed { idx, node -> node.chainPath to idx }.toMap()
+        val connsForGraph = if (selectedChain != null) {
+            activeConnections.filter { it.chainPath == selectedChain }
+        } else {
+            activeConnections
+        }
+        val grouped = if (rightMode == 0) {
+            connsForGraph.groupBy { it.displayHost }.map { (host, list) ->
+                val procs = list.map { it.process }.filter { it.isNotBlank() }.distinct()
+                val procText = when {
+                    procs.isEmpty() -> "Система"
+                    procs.size == 1 -> shortProcessLabel(procs.first())
+                    else -> "${shortProcessLabel(procs.first())} +${procs.size - 1}"
+                }
+                val speed = list.sumOf { it.totalSpeed }
+                TopologyRightItem(
+                    key = "h:$host",
+                    title = host,
+                    subtitle = "$procText · ${list.size}" + if (speed > 0L) " · ${MihomoMonitor.formatSpeed(speed)}" else "",
+                    filterQuery = host,
+                    activeCount = list.size,
+                    speedBps = speed,
+                    totalBytes = list.sumOf { it.totalBytes }
+                ) to list
+            }
+        } else {
+            connsForGraph.groupBy { it.process.ifBlank { "Система / DNS" } }.map { (proc, list) ->
+                val hosts = list.groupBy { it.displayHost }
+                    .entries
+                    .sortedByDescending { e -> e.value.sumOf { it.totalSpeed * 4 + it.totalBytes } }
+                    .map { it.key }
+                val hostsPreview = when {
+                    hosts.isEmpty() -> "—"
+                    hosts.size == 1 -> hosts.first()
+                    else -> "${hosts.first()} +${hosts.size - 1}"
+                }
+                val speed = list.sumOf { it.totalSpeed }
+                TopologyRightItem(
+                    key = "p:$proc",
+                    title = shortProcessLabel(proc),
+                    subtitle = "$hostsPreview · ${list.size}" + if (speed > 0L) " · ${MihomoMonitor.formatSpeed(speed)}" else "",
+                    filterQuery = if (proc == "Система / DNS") "" else proc,
+                    activeCount = list.size,
+                    speedBps = speed,
+                    totalBytes = list.sumOf { it.totalBytes }
+                ) to list
+            }
+        }.sortedWith(
+            compareByDescending<Pair<TopologyRightItem, List<MihomoConnection>>> { it.first.speedBps }
+                .thenByDescending { it.first.activeCount }
+                .thenByDescending { it.first.totalBytes }
+        )
+
+        val maxVisible = if (showAllTargets) grouped.size.coerceAtLeast(1) else 10
+        val visiblePairs = grouped.take(maxVisible)
+        val items = visiblePairs.map { it.first }
+
+        val linksList = mutableListOf<TopologyDirectLink>()
+        visiblePairs.forEachIndexed { rIdx, (_, connList) ->
+            connList.groupBy { it.chainPath }.forEach { (chainPath, sub) ->
+                val lIdx = exitIdxByChain[chainPath]
+                if (lIdx != null) {
+                    linksList.add(
+                        TopologyDirectLink(
+                            leftIdx = lIdx,
+                            rightIdx = rIdx,
+                            activeCount = sub.size,
+                            speedBps = sub.sumOf { it.totalSpeed }
+                        )
+                    )
+                }
+            }
+        }
+        Triple(items, grouped.size, linksList)
+    }
+
+    val maxLinkWeight = remember(directLinks) {
+        directLinks.maxOfOrNull { it.speedBps.coerceAtLeast(1L) + it.activeCount * 4096L }?.coerceAtLeast(1L) ?: 1L
+    }
+
+    var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val leftCoords = remember(exits.size) { mutableStateMapOf<Int, LayoutCoordinates>() }
+    val rightCoords = remember(rightItems.size, rightMode) { mutableStateMapOf<Int, LayoutCoordinates>() }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(graphHeightDp)
             .background(palette.editorBg, RoundedCornerShape(8.dp))
             .border(1.dp, palette.divider, RoundedCornerShape(8.dp))
-            .padding(horizontal = 6.dp, vertical = 6.dp)
+            .padding(horizontal = 7.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        val maxLinkWeight = remember(links) {
-            links.maxOfOrNull { it.speedBps.coerceAtLeast(1L) + it.activeCount * 4096L }?.coerceAtLeast(1L) ?: 1L
-        }
-
-        // Кривые Безье потоков: Приложения (слева) → Ядро mihomo (центр) → Выходные цепочки (справа)
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            val leftX = w * 0.34f
-            val centerX = w * 0.50f
-            val centerY = h * 0.50f
-            val rightX = w * 0.66f
-
-            fun slotY(index: Int, count: Int): Float {
-                if (count <= 1) return h * 0.5f
-                val pad = 16f
-                val span = (h - pad * 2f).coerceAtLeast(1f)
-                return pad + span * (index.toFloat() / (count - 1).toFloat())
-            }
-
-            // Линии от источников к центру mihomo
-            sources.forEachIndexed { sIdx, src ->
-                val y1 = slotY(sIdx, sources.size)
-                val weight = ((src.downSpeed + src.upSpeed).coerceAtLeast(1L) + src.activeCount * 4096L).toFloat() / maxLinkWeight.toFloat()
-                val strokePx = (1.6f + weight.coerceIn(0f, 1f) * 3.2f) * density
-                val path = Path().apply {
-                    moveTo(leftX, y1)
-                    cubicTo(
-                        leftX + (centerX - leftX) * 0.55f, y1,
-                        centerX - (centerX - leftX) * 0.45f, centerY,
-                        centerX, centerY
-                    )
-                }
-                drawPath(
-                    path = path,
-                    color = palette.primary.copy(alpha = 0.42f),
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                )
-            }
-
-            // Линии от центра mihomo к выходным узлам/цепочкам
-            exits.forEachIndexed { eIdx, exit ->
-                val y2 = slotY(eIdx, exits.size)
-                val accent = nodeAccentColor(exit.finalNode, palette)
-                val weight = ((exit.downSpeed + exit.upSpeed).coerceAtLeast(1L) + exit.activeCount * 4096L).toFloat() / maxLinkWeight.toFloat()
-                val isSel = selectedChain == null || selectedChain == exit.chainPath
-                val strokePx = (1.8f + weight.coerceIn(0f, 1f) * 3.6f) * density
-                val path = Path().apply {
-                    moveTo(centerX, centerY)
-                    cubicTo(
-                        centerX + (rightX - centerX) * 0.45f, centerY,
-                        rightX - (rightX - centerX) * 0.55f, y2,
-                        rightX, y2
-                    )
-                }
-                drawPath(
-                    path = path,
-                    color = accent.copy(alpha = if (isSel) 0.72f else 0.18f),
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                )
-            }
-        }
-
-        // Три колонки поверх Canvas: Источники | Ядро mihomo | Выходы
+        // Шапка схемы: Прокси (слева) → Активные адреса / приложения (справа) + переключатель вида
         Row(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(0.35f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.SpaceEvenly
+            Text(
+                text = "Прокси (${exits.size}) →",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textSecondary
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                sources.forEach { src ->
-                    Column(
+                listOf(0 to "Адреса", 1 to "Приложения").forEach { (mode, label) ->
+                    val active = rightMode == mode
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(palette.surface.copy(alpha = 0.94f))
-                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 5.dp, vertical = 3.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (active) palette.primary else palette.surface)
+                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                            .clickable { rightMode = mode }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
                         Text(
-                            text = shortProcessLabel(src.label),
+                            text = label,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${src.activeCount} · ${MihomoMonitor.formatSpeed(src.downSpeed + src.upSpeed)}",
-                            fontSize = 8.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = palette.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            color = if (active) palette.primaryContent else palette.textMuted
                         )
                     }
                 }
             }
+        }
 
-            Box(
-                modifier = Modifier
-                    .weight(0.30f)
-                    .fillMaxHeight(),
-                contentAlignment = Alignment.Center
+        // Авто-расширяемый контейнер схемы (без фиксированной высоты — ничего не обрезается)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { boxCoords = it }
+        ) {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val w = size.width
+                val h = size.height
+                val fallbackLeftX = w * 0.40f
+                val fallbackRightX = w * 0.56f
+                val parent = boxCoords?.takeIf { it.isAttached }
+
+                fun fallbackY(index: Int, count: Int): Float {
+                    if (count <= 1) return h * 0.5f
+                    val pad = 18f
+                    val span = (h - pad * 2f).coerceAtLeast(1f)
+                    return pad + span * (index.toFloat() / (count - 1).toFloat())
+                }
+
+                directLinks.forEach { link ->
+                    val exit = exits.getOrNull(link.leftIdx) ?: return@forEach
+                    val accent = nodeAccentColor(exit.finalNode, palette)
+                    val isHighlighted = selectedChain == null || selectedChain == exit.chainPath
+                    val lChild = leftCoords[link.leftIdx]?.takeIf { it.isAttached }
+                    val rChild = rightCoords[link.rightIdx]?.takeIf { it.isAttached }
+                    val start = if (parent != null && lChild != null) {
+                        parent.localPositionOf(lChild, Offset(lChild.size.width.toFloat(), lChild.size.height / 2f))
+                    } else {
+                        Offset(fallbackLeftX, fallbackY(link.leftIdx, exits.size))
+                    }
+                    val end = if (parent != null && rChild != null) {
+                        parent.localPositionOf(rChild, Offset(0f, rChild.size.height / 2f))
+                    } else {
+                        Offset(fallbackRightX, fallbackY(link.rightIdx, rightItems.size))
+                    }
+                    val weight = (link.speedBps.coerceAtLeast(1L) + link.activeCount * 4096L).toFloat() / maxLinkWeight.toFloat()
+                    val strokePx = (1.5f + weight.coerceIn(0f, 1f) * 3.0f) * density
+                    val dx = (end.x - start.x).coerceAtLeast(12f)
+                    val path = Path().apply {
+                        moveTo(start.x, start.y)
+                        cubicTo(
+                            start.x + dx * 0.48f, start.y,
+                            end.x - dx * 0.48f, end.y,
+                            end.x, end.y
+                        )
+                    }
+                    drawPath(
+                        path = path,
+                        color = accent.copy(alpha = if (isHighlighted) 0.72f else 0.16f),
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                // Левая колонка: Прокси / цепочки
                 Column(
+                    modifier = Modifier.weight(0.40f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    exits.forEachIndexed { idx, exit ->
+                        val accent = nodeAccentColor(exit.finalNode, palette)
+                        val isSelected = selectedChain == exit.chainPath
+                        val hasChainArrow = exit.chainPath.contains("→")
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    leftCoords[idx] = coords
+                                }
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isSelected) accent.copy(alpha = 0.22f) else palette.surface.copy(alpha = 0.95f))
+                                .border(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected || selectedChain == null) accent else palette.border.copy(alpha = 0.6f),
+                                    shape = RoundedCornerShape(6.dp)
+                                )
+                                .clickable { onSelectChain(exit.chainPath) }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (hasChainArrow) exit.chainPath else exit.finalNode,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${exit.activeCount} соед. · ${MihomoMonitor.formatSpeed(exit.downSpeed + exit.upSpeed)}",
+                                fontSize = 8.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.weight(0.14f))
+
+                // Правая колонка: Конкретные активные адреса или приложения
+                Column(
+                    modifier = Modifier.weight(0.46f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (rightItems.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(6.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Нет активных", fontSize = 9.sp, color = palette.textMuted)
+                        }
+                    } else {
+                        rightItems.forEachIndexed { idx, item ->
+                            val isFiltered = item.filterQuery.isNotBlank() &&
+                                currentSearch.equals(item.filterQuery, ignoreCase = true)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onGloballyPositioned { coords ->
+                                        rightCoords[idx] = coords
+                                    }
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isFiltered) palette.primarySoftBg else palette.surface.copy(alpha = 0.95f))
+                                    .border(
+                                        width = if (isFiltered) 1.5.dp else 1.dp,
+                                        color = if (isFiltered) palette.primary else palette.border,
+                                        shape = RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable(enabled = item.filterQuery.isNotBlank()) {
+                                        onSelectTargetFilter(item.filterQuery)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = item.title,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = if (rightMode == 0) FontFamily.Monospace else FontFamily.Default,
+                                    color = if (isFiltered) palette.primary else palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = item.subtitle,
+                                    fontSize = 8.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (totalRightCount > 10) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(palette.primarySoftBg)
-                        .border(1.5.dp, palette.primary, RoundedCornerShape(9.dp))
-                        .padding(horizontal = 7.dp, vertical = 5.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(palette.surface)
+                        .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                        .clickable { showAllTargets = !showAllTargets }
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
                 ) {
                     Text(
-                        text = "mihomo",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = if (showAllTargets) "Свернуть до топ-10 ▴" else "Показать все ($totalRightCount) ▾",
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
                         color = palette.primary
                     )
-                    Text(
-                        text = modeLabel,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.textPrimary
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .weight(0.35f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.SpaceEvenly
-            ) {
-                exits.forEach { exit ->
-                    val accent = nodeAccentColor(exit.finalNode, palette)
-                    val isSelected = selectedChain == exit.chainPath
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isSelected) accent.copy(alpha = 0.2f) else palette.surface.copy(alpha = 0.94f))
-                            .border(if (isSelected) 1.5.dp else 1.dp, accent, RoundedCornerShape(6.dp))
-                            .clickable { onSelectChain(exit.chainPath) }
-                            .padding(horizontal = 5.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = exit.finalNode,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${exit.activeCount} · ${MihomoMonitor.formatSpeed(exit.downSpeed + exit.upSpeed)}",
-                            fontSize = 8.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                 }
             }
         }

@@ -10,6 +10,8 @@ import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiSettings
 import ru.mwar.extendedroutes.service.PwdttPrefs
 import ru.mwar.extendedroutes.service.PwdttProfile
+import ru.mwar.extendedroutes.service.TgWsPrefs
+import ru.mwar.extendedroutes.service.TgWsSettings
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -555,6 +557,16 @@ object ProfileStore {
                     put("accentSurfacesStrength", uiState.accentSurfacesStrength)
                 }
             )
+            val tgWs = TgWsPrefs.load(context)
+            extras.put(
+                "tgWsSettings",
+                JSONObject().apply {
+                    put("enabled", tgWs.enabled)
+                    put("port", tgWs.port)
+                    put("dcIps", tgWs.dcIps)
+                    put("verbose", tgWs.verbose)
+                }
+            )
             root.put("backupExtras", extras)
         }
         return root.toString(2)
@@ -683,6 +695,17 @@ object ProfileStore {
                 if (sys.has("accentSurfacesStrength")) {
                     CoreState.setAccentSurfacesStrength(context, sys.optInt("accentSurfacesStrength", CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH))
                 }
+            }
+            extras.optJSONObject("tgWsSettings")?.let { tg ->
+                TgWsPrefs.save(
+                    context,
+                    TgWsSettings(
+                        enabled = tg.optBoolean("enabled", false),
+                        port = tg.optInt("port", TgWsSettings.DEFAULT_PORT).coerceIn(1024, 65535),
+                        dcIps = tg.optString("dcIps", TgWsSettings.DEFAULT_DC_IPS).ifBlank { TgWsSettings.DEFAULT_DC_IPS },
+                        verbose = tg.optBoolean("verbose", false)
+                    )
+                )
             }
         }
 

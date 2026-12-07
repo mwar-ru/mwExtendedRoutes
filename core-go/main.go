@@ -1,3 +1,5 @@
+//go:build android
+
 package main
 
 /*
@@ -13,6 +15,7 @@ import "C"
 import (
 	"mwextendedroutes/mihomo_embed"
 	"mwextendedroutes/protect_dialer"
+	"mwextendedroutes/tgws_embed"
 	"mwextendedroutes/uid_finder"
 	"unsafe"
 )
@@ -37,13 +40,15 @@ func init() {
 		return C.GoString(cRes)
 	})
 
-	mihomo_embed.SetLogger(func(level, message string) {
+	jniLog := func(level, message string) {
 		cLvl := C.CString(level)
 		cMsg := C.CString(message)
 		C.mw_jni_log(cLvl, cMsg)
 		C.free(unsafe.Pointer(cLvl))
 		C.free(unsafe.Pointer(cMsg))
-	})
+	}
+	mihomo_embed.SetLogger(jniLog)
+	tgws_embed.SetLogger(jniLog)
 }
 
 //export mwStartCore
@@ -101,6 +106,24 @@ func mwSelectProxy(groupName *C.char, proxyName *C.char) *C.char {
 //export mwTestProxyDelay
 func mwTestProxyDelay(proxyName *C.char, testUrl *C.char, timeoutMs C.int) C.int {
 	return C.int(mihomo_embed.TestProxyDelay(C.GoString(proxyName), C.GoString(testUrl), int(timeoutMs)))
+}
+
+//export mwStartTgWs
+func mwStartTgWs(listenAddr *C.char, dcIpsCsv *C.char, verbose C.bool) *C.char {
+	if err := tgws_embed.Start(C.GoString(listenAddr), C.GoString(dcIpsCsv), bool(verbose)); err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
+}
+
+//export mwStopTgWs
+func mwStopTgWs() {
+	tgws_embed.Stop()
+}
+
+//export mwGetTgWsInfo
+func mwGetTgWsInfo() *C.char {
+	return C.CString(tgws_embed.VersionString())
 }
 
 func main() {}

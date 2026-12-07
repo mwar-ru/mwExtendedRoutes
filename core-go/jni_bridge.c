@@ -1,3 +1,4 @@
+#ifdef __ANDROID__
 #include <jni.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,9 @@ extern bool  mwCloseConnection(char* id);
 extern char* mwGetProxiesJson(void);
 extern char* mwSelectProxy(char* groupName, char* proxyName);
 extern int   mwTestProxyDelay(char* proxyName, char* testUrl, int timeoutMs);
+extern char* mwStartTgWs(char* listenAddr, char* dcIpsCsv, bool verbose);
+extern void  mwStopTgWs(void);
+extern char* mwGetTgWsInfo(void);
 
 static JavaVM* g_jvm = NULL;
 static jclass g_bridge_cls = NULL;
@@ -225,3 +229,34 @@ Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeTestProxyDelay(
     if (testUrl && cUrl) (*env)->ReleaseStringUTFChars(env, testUrl, cUrl);
     return (jint)ms;
 }
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeStartTgWs(
+    JNIEnv* env, jobject thiz, jstring listenAddr, jstring dcIpsCsv, jboolean verbose
+) {
+    (void)thiz;
+    const char* cAddr = listenAddr ? (*env)->GetStringUTFChars(env, listenAddr, NULL) : NULL;
+    const char* cDc = dcIpsCsv ? (*env)->GetStringUTFChars(env, dcIpsCsv, NULL) : NULL;
+    char* err = mwStartTgWs(
+        (char*)(cAddr ? cAddr : "127.0.0.1:10810"),
+        (char*)(cDc ? cDc : ""),
+        verbose == JNI_TRUE
+    );
+    if (listenAddr && cAddr) (*env)->ReleaseStringUTFChars(env, listenAddr, cAddr);
+    if (dcIpsCsv && cDc) (*env)->ReleaseStringUTFChars(env, dcIpsCsv, cDc);
+    return cstr_to_jstring_and_free(env, err);
+}
+
+JNIEXPORT void JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeStopTgWs(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    mwStopTgWs();
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeGetTgWsInfo(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, mwGetTgWsInfo());
+}
+#endif

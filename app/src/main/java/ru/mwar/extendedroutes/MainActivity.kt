@@ -207,6 +207,10 @@ import ru.mwar.extendedroutes.service.MwVpnService
 import ru.mwar.extendedroutes.service.ParsedWdttLink
 import ru.mwar.extendedroutes.service.PwdttPrefs
 import ru.mwar.extendedroutes.service.PwdttProfile
+import ru.mwar.extendedroutes.service.TgWsManager
+import ru.mwar.extendedroutes.service.TgWsPrefs
+import ru.mwar.extendedroutes.service.TgWsReleaseCheck
+import ru.mwar.extendedroutes.service.TgWsSettings
 import ru.mwar.extendedroutes.ui.YamlSyntaxVisualTransformation
 import ru.mwar.extendedroutes.ui.findAllMatches
 import ru.mwar.extendedroutes.update.ReleaseUpdateInfo
@@ -2020,7 +2024,7 @@ private fun MwAppRoot(
 
     val availableProxyGroups = remember(proxyGroupEntries, activeProxyNames) {
         val activeGroups = proxyGroupEntries.filter { it.enabled }.map { it.name }
-        val combined = (activeGroups + activeProxyNames).distinct()
+        val combined = (activeGroups + activeProxyNames + listOf(TgWsSettings.PROXY_NAME)).distinct()
         if (combined.isEmpty()) listOf("PROXY") else combined
     }
 
@@ -2533,7 +2537,7 @@ private fun MwAppRoot(
                     proxiesField = proxiesField,
                     rulesField = rulesField,
                     allProxyGroupNames = remember(proxyGroupEntries, activeProxyNames) {
-                        (proxyGroupEntries.map { it.name } + activeProxyNames + listOf("DIRECT", "REJECT")).distinct()
+                        (proxyGroupEntries.map { it.name } + activeProxyNames + listOf(TgWsSettings.PROXY_NAME, "DIRECT", "REJECT")).distinct()
                     },
                     onStartVpn = { onToggleVpn(false) },
                     onRestartVpn = onRestartVpn,
@@ -4213,8 +4217,35 @@ private fun DashboardTab(
     val nonPwdttYamlProxies = remember(yamlProxies, pwdttNamesLower) {
         yamlProxies.filterNot { entry ->
             entry.name.equals("ByeDPI", ignoreCase = true) ||
+                entry.name.equals(TgWsSettings.PROXY_NAME, ignoreCase = true) ||
                 entry.name.lowercase() in pwdttNamesLower ||
                 (entry.name.equals("PWDTT", ignoreCase = true) && pwdttProfiles.isEmpty() && entry.serverSummary == "127.0.0.1:10808")
+        }
+    }
+
+    var tgWsSettings by remember { mutableStateOf(TgWsPrefs.load(context)) }
+    var tgWsExpanded by remember { mutableStateOf(false) }
+    var tgWsCheckingUpdate by remember { mutableStateOf(false) }
+    var tgWsUpdateCheck by remember { mutableStateOf<TgWsReleaseCheck?>(null) }
+
+    fun applyTgWsSettings(next: TgWsSettings, syncYamlToggle: Boolean = false, note: String = "") {
+        tgWsSettings = next
+        TgWsPrefs.save(context, next)
+        if (syncYamlToggle && yamlProxies.any { it.name.equals(TgWsSettings.PROXY_NAME, ignoreCase = true) }) {
+            onToggleProxyEnabled(TgWsSettings.PROXY_NAME, next.enabled)
+        }
+        if (CoreState.state.value.running) {
+            context.startService(
+                Intent(context, MwVpnService::class.java)
+                    .setAction(MwVpnService.ACTION_RESTART_TGWS)
+            )
+            context.startService(
+                Intent(context, MwVpnService::class.java)
+                    .setAction(MwVpnService.ACTION_RELOAD)
+            )
+        }
+        if (note.isNotEmpty()) {
+            unifiedProxyHint = note
         }
     }
 
@@ -4240,6 +4271,7 @@ private fun DashboardTab(
         if (pingingAll) return
         val targets = buildList {
             if (byeDpiEnabled) add("ByeDPI")
+            if (tgWsSettings.enabled) add(TgWsSettings.PROXY_NAME)
             pwdttProfiles.filter { it.enabled }.forEach { add(it.proxyName) }
             nonPwdttYamlProxies.filter { it.enabled }.forEach { add(it.name) }
         }.distinct()
@@ -4356,8 +4388,8 @@ private fun DashboardTab(
         }
 
         // ЕДИНЫЙ ПОЛНОСТЬЮ СВОРАЧИВАЕМЫЙ БЛОК: «Прокси и подключения» (ByeDPI + PWDTT + все ручные/импортированные прокси + группы)
-        val totalProxyItems = 1 + pwdttProfiles.size + nonPwdttYamlProxies.size
-        val enabledProxyItems = (if (byeDpiEnabled) 1 else 0) + pwdttProfiles.count { it.enabled } + nonPwdttYamlProxies.count { it.enabled }
+        val totalProxyItems = 2 + pwdttProfiles.size + nonPwdttYamlProxies.size
+        val enabledProxyItems = (if (byeDpiEnabled) 1 else 0) + (if (tgWsSettings.enabled) 1 else 0) + pwdttProfiles.count { it.enabled } + nonPwdttYamlProxies.count { it.enabled }
         val activeProxyGroupNames = remember(detailedProxyGroups) {
             detailedProxyGroups.filter { it.enabled }.map { it.name }
         }
@@ -4617,6 +4649,51 @@ private fun DashboardTab(
                     onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
                     onEditGroup = { grp -> openGroupEditorFor(grp) },
                     onCreateGroupForByeDpi = { openNewGroupEditorForProxy("ByeDPI") },
+                    onMutateRulesYaml = onMutateRulesYaml
+                )
+
+                // 1б. Встроенный TG-WS-Proxy (Telegram MTProto over WSS, база v1.12.0)
+                DashboardTgWsRow(
+                    settings = tgWsSettings,
+                    coreState = coreState,
+                    palette = palette,
+                    expanded = tgWsExpanded,
+                    delayMs = proxyDelays[TgWsSettings.PROXY_NAME],
+                    isTestingDelay = TgWsSettings.PROXY_NAME in pingingProxies,
+                    checkingUpdate = tgWsCheckingUpdate,
+                    updateCheck = tgWsUpdateCheck,
+                    detailedProxyGroups = detailedProxyGroups,
+                    rulesYaml = rulesYaml,
+                    onToggleExpanded = { tgWsExpanded = !tgWsExpanded },
+                    onToggleEnabled = { checked ->
+                        applyTgWsSettings(
+                            next = tgWsSettings.copy(enabled = checked),
+                            syncYamlToggle = true,
+                            note = if (checked) {
+                                "TG-WS-Proxy v${TgWsSettings.RECOMMENDED_VERSION} включён (:${tgWsSettings.port})"
+                            } else {
+                                "TG-WS-Proxy выключен (ресурсы освобождены)"
+                            }
+                        )
+                    },
+                    onSaveSettings = { updated ->
+                        applyTgWsSettings(
+                            next = updated,
+                            syncYamlToggle = false,
+                            note = "Настройки TG-WS-Proxy сохранены (:${updated.port})"
+                        )
+                    },
+                    onPing = { pingSingleProxy(TgWsSettings.PROXY_NAME) },
+                    onCheckUpdates = {
+                        if (!tgWsCheckingUpdate) {
+                            scope.launch {
+                                tgWsCheckingUpdate = true
+                                val res = withContext(Dispatchers.IO) { TgWsManager.checkLatestRelease() }
+                                tgWsUpdateCheck = res
+                                tgWsCheckingUpdate = false
+                            }
+                        }
+                    },
                     onMutateRulesYaml = onMutateRulesYaml
                 )
 
@@ -5851,6 +5928,248 @@ private fun DashboardByeDpiConnectionCard(
                         onMutateRulesYaml = onMutateRulesYaml
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashboardTgWsRow(
+    settings: TgWsSettings,
+    coreState: CoreUiState,
+    palette: MwPalette,
+    expanded: Boolean,
+    delayMs: Int?,
+    isTestingDelay: Boolean,
+    checkingUpdate: Boolean,
+    updateCheck: TgWsReleaseCheck?,
+    detailedProxyGroups: List<ProxyGroupYamlEntry>,
+    rulesYaml: String,
+    onToggleExpanded: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSaveSettings: (TgWsSettings) -> Unit,
+    onPing: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onMutateRulesYaml: (String, String) -> Unit
+) {
+    var portInput by remember(settings.port) { mutableStateOf(settings.port.toString()) }
+    var dcIpsInput by remember(settings.dcIps) { mutableStateOf(settings.dcIps) }
+    var verboseInput by remember(settings.verbose) { mutableStateOf(settings.verbose) }
+    var routingExpanded by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.editorBg, RoundedCornerShape(8.dp))
+            .border(
+                width = 1.dp,
+                color = if (settings.enabled) palette.primary.copy(alpha = 0.45f) else palette.border.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(8.dp)
+            )
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = TgWsSettings.PROXY_NAME,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (settings.enabled) palette.textPrimary else palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "v${TgWsSettings.RECOMMENDED_VERSION} :${settings.port}",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (settings.enabled) palette.primary else palette.textMuted,
+                        modifier = Modifier
+                            .background(if (settings.enabled) palette.primarySoftBg else palette.surface, RoundedCornerShape(4.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                    if (settings.enabled) {
+                        val badgeText = when {
+                            isTestingDelay -> "…"
+                            delayMs == null -> "⚡"
+                            delayMs < 0 -> "✕"
+                            else -> "${delayMs}ms"
+                        }
+                        val badgeColor = when {
+                            isTestingDelay -> palette.primary
+                            delayMs == null -> palette.textMuted
+                            delayMs < 0 -> palette.danger
+                            delayMs < 180 -> palette.success
+                            delayMs < 450 -> palette.warning
+                            else -> palette.danger
+                        }
+                        Text(
+                            text = badgeText,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = badgeColor,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(palette.surface)
+                                .border(0.75.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                .clickable(onClick = onPing)
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = if (settings.enabled) coreState.tgWsStatus else "Telegram WSS · выключен (не тратит ресурсы)",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (coreState.tgWsRunning) palette.success else palette.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (expanded) palette.primarySoftBg else palette.surface)
+                    .border(1.dp, if (expanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                    .clickable(onClick = onToggleExpanded),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("⚙", fontSize = 13.sp, color = palette.primary)
+            }
+            Switch(
+                checked = settings.enabled,
+                onCheckedChange = onToggleEnabled
+            )
+        }
+
+        if (expanded) {
+            HorizontalDivider(color = palette.divider)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = portInput,
+                    onValueChange = { portInput = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Порт", fontSize = 10.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.textPrimary),
+                    modifier = Modifier.width(86.dp)
+                )
+                OutlinedTextField(
+                    value = dcIpsInput,
+                    onValueChange = { dcIpsInput = it },
+                    label = { Text("dc_ip (DC:IP через запятую)", fontSize = 10.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.textPrimary),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Checkbox(
+                        checked = verboseInput,
+                        onCheckedChange = { verboseInput = it }
+                    )
+                    Text("Подробный лог (verbose)", fontSize = 11.sp, color = palette.textSecondary)
+                }
+                Button(
+                    onClick = {
+                        val parsedPort = portInput.toIntOrNull()?.coerceIn(1024, 65535) ?: TgWsSettings.DEFAULT_PORT
+                        onSaveSettings(
+                            settings.copy(
+                                port = parsedPort,
+                                dcIps = dcIpsInput.trim().ifBlank { TgWsSettings.DEFAULT_DC_IPS },
+                                verbose = verboseInput
+                            )
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = palette.primaryContent),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text("Сохранить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryContent)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Встроенная база: Flowseal/tg-ws-proxy v${TgWsSettings.RECOMMENDED_VERSION}",
+                    fontSize = 10.sp,
+                    color = palette.textMuted,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    enabled = !checkingUpdate,
+                    onClick = onCheckUpdates,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text(
+                        text = if (checkingUpdate) "Проверка…" else "Проверить версии",
+                        fontSize = 10.sp,
+                        color = palette.primary
+                    )
+                }
+            }
+            if (updateCheck != null && updateCheck.message.isNotBlank()) {
+                Text(
+                    text = updateCheck.message,
+                    fontSize = 10.sp,
+                    color = if (updateCheck.hasUpdate) palette.warning else palette.textSecondary
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { routingExpanded = !routingExpanded }
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Правила маршрутизации TG-WS-Proxy",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = if (routingExpanded) "▴" else "▾",
+                    fontSize = 11.sp,
+                    color = palette.primary
+                )
+            }
+            if (routingExpanded) {
+                ConnectionRulesPanel(
+                    proxyName = TgWsSettings.PROXY_NAME,
+                    detailedProxyGroups = detailedProxyGroups,
+                    rulesYaml = rulesYaml,
+                    palette = palette,
+                    onMutateRulesYaml = onMutateRulesYaml
+                )
             }
         }
     }

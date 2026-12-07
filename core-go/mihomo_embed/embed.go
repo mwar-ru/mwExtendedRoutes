@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/constant"
@@ -25,6 +24,7 @@ type LogFunc func(level, message string)
 var (
 	mu            sync.Mutex
 	activeTunFd   int
+	desktopActive bool
 	logCallback   atomic.Value
 	logSubStarted sync.Once
 )
@@ -50,6 +50,7 @@ func VersionString() string {
 
 func stopLocked() {
 	activeTunFd = 0
+	desktopActive = false
 	// ВАЖНО: executor.Shutdown() сам закрывает tunFd внутри sing-tun.
 	// Повторный syscall.Close(oldFd) на Android 10+ вызывает краш fdsan (SIGABRT) при переиспользовании fd!
 	executor.Shutdown()
@@ -60,7 +61,7 @@ func Start(tunFd int, homeDir string, configYaml string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if activeTunFd > 0 {
+	if activeTunFd > 0 || desktopActive {
 		stopLocked()
 	}
 
@@ -71,11 +72,30 @@ func Start(tunFd int, homeDir string, configYaml string) error {
 	if err != nil {
 		// Закрываем дублированный tunFd при ошибке парсинга, чтобы не оставлять висячий VPN-интерфейс
 		if tunFd > 0 {
-			_ = syscall.Close(tunFd)
+			closeTunFd(tunFd)
 		}
 		return fmt.Errorf("parse config.yaml: %w", err)
 	}
 	activeTunFd = tunFd
+	executor.ApplyConfig(cfg, true)
+	return nil
+}
+
+func StartDesktop(homeDir string, configYaml string) error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	if desktopActive || activeTunFd > 0 {
+		stopLocked()
+	}
+
+	constant.SetHomeDir(homeDir)
+
+	cfg, err := executor.ParseWithBytes([]byte(configYaml))
+	if err != nil {
+		return fmt.Errorf("parse config.yaml: %w", err)
+	}
+	desktopActive = true
 	executor.ApplyConfig(cfg, true)
 	return nil
 }
@@ -86,6 +106,18 @@ func Reload(configYaml string) error {
 
 	patched := injectAndroidTunBlock(configYaml, activeTunFd)
 	cfg, err := executor.ParseWithBytes([]byte(patched))
+	if err != nil {
+		return fmt.Errorf("reload parse config.yaml: %w", err)
+	}
+	executor.ApplyConfig(cfg, true)
+	return nil
+}
+
+func ReloadDesktop(configYaml string) error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	cfg, err := executor.ParseWithBytes([]byte(configYaml))
 	if err != nil {
 		return fmt.Errorf("reload parse config.yaml: %w", err)
 	}

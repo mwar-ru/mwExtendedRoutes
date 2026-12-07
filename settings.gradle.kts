@@ -3,6 +3,7 @@ pluginManagement {
         google()
         mavenCentral()
         gradlePluginPortal()
+        maven("https://maven.pkg.jetbrains.space/public/p/compose/dev")
     }
 }
 
@@ -11,8 +12,16 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven("https://maven.pkg.jetbrains.space/public/p/compose/dev")
     }
 }
 
 rootProject.name = "mwExtendedRoutes"
-include(":app")
+
+val target = System.getenv("MW_BUILD_TARGET")?.lowercase() ?: "all"
+if (target == "all" || target == "android") {
+    include(":app")
+}
+if (target == "all" || target == "desktop") {
+    include(":desktop")
+}

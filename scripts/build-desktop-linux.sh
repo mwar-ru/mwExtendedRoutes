@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(pwd)"
+OUT_DIR="$ROOT_DIR/desktop/runtime-bin/linux-x64"
+mkdir -p "$OUT_DIR/bin" "$OUT_DIR/zapret"
+
+echo "[1/4] Сборка mwcore-desktop (mihomo + tg-ws-proxy v1.12.0) для linux/amd64..."
+(
+  cd "$ROOT_DIR/core-go"
+  go get github.com/metacubex/mihomo@latest
+  go mod tidy
+  MIHOMO_VER=$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+    -tags="with_gvisor" -trimpath \
+    -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=$MIHOMO_VER" \
+    -o "$OUT_DIR/bin/mwcore-desktop" ./cmd/mwcore-desktop
+  chmod +x "$OUT_DIR/bin/mwcore-desktop"
+)
+
+echo "[2/4] Сборка ciadpi (hufrea/byedpi) для linux/amd64..."
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+git clone --depth 1 https://github.com/hufrea/byedpi.git "$BUILD_DIR/byedpi"
+(
+  cd "$BUILD_DIR/byedpi"
+  make CC=gcc CFLAGS="-I. -std=c99 -O2"
+  strip ciadpi || true
+  cp -f ciadpi "$OUT_DIR/bin/ciadpi"
+  chmod +x "$OUT_DIR/bin/ciadpi"
+)
+
+echo "[3/4] Сборка pwdtt для linux/amd64..."
+(
+  cd "$ROOT_DIR/pwdtt-android"
+  go mod tidy || true
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" \
+    -o "$OUT_DIR/bin/pwdtt" .
+  chmod +x "$OUT_DIR/bin/pwdtt"
+)
+
+echo "[4/4] Загрузка рекомендуемого набора стратегий Flowseal/zapret-discord-youtube v2.0.0..."
+ZAPRET_VER="2.0.0"
+ZAPRET_ZIP="$BUILD_DIR/zapret-${ZAPRET_VER}.zip"
+if curl -fsSL "https://github.com/Flowseal/zapret-discord-youtube/releases/download/${ZAPRET_VER}/zapret-discord-youtube-${ZAPRET_VER}.zip" -o "$ZAPRET_ZIP"; then
+  unzip -qo "$ZAPRET_ZIP" -d "$OUT_DIR/zapret"
+else
+  echo "::warning::Не удалось скачать архив zapret v${ZAPRET_VER} на этапе CI — пользователь сможет скачать его из приложения."
+fi
+printf "%s\n" "$ZAPRET_VER" > "$OUT_DIR/zapret/zapret.version"
+
+ls -lh "$OUT_DIR/bin"
+echo "Готово: desktop runtime-bin для linux-x64 собран."

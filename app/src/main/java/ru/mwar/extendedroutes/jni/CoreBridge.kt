@@ -66,6 +66,24 @@ object CoreBridge {
     external fun nativeGetProxiesJson(): String
     external fun nativeSelectProxy(groupName: String, proxyName: String): String
     external fun nativeTestProxyDelay(proxyName: String, testUrl: String, timeoutMs: Int): Int
+    external fun nativeStartTgWs(listenAddr: String, dcIpsCsv: String, verbose: Boolean): String
+    external fun nativeStopTgWs()
+    external fun nativeGetTgWsInfo(): String
+
+    fun startTgWs(listenAddr: String, dcIpsCsv: String, verbose: Boolean): String {
+        if (!isNativeLoaded()) return "libmwcore.so не загружен"
+        return runCatching { nativeStartTgWs(listenAddr, dcIpsCsv, verbose) }.getOrDefault("Ошибка JNI")
+    }
+
+    fun stopTgWs() {
+        if (!isNativeLoaded()) return
+        runCatching { nativeStopTgWs() }
+    }
+
+    fun getTgWsInfo(): String {
+        if (!isNativeLoaded()) return "tg-ws-proxy 1.12.0"
+        return runCatching { nativeGetTgWsInfo() }.getOrDefault("tg-ws-proxy 1.12.0")
+    }
 
     fun getConnectionsSnapshotJson(): String {
         if (!isNativeLoaded()) return "{}"

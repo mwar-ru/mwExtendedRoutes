@@ -53,6 +53,8 @@ data class CoreUiState(
     val cachedPackages: Int = 0,
     val byeDpiRunning: Boolean = false,
     val byeDpiStatus: String = "Остановлен",
+    val tgWsRunning: Boolean = false,
+    val tgWsStatus: String = "Отключён (v1.12.0)",
     val pwdttRunning: Boolean = false,
     val pwdttStatus: String = "Не настроен",
     val configNeedsRestart: Boolean = false,
@@ -347,6 +349,10 @@ object CoreState {
         _state.update { it.copy(byeDpiRunning = running, byeDpiStatus = status) }
     }
 
+    fun setTgWsState(running: Boolean, status: String) {
+        _state.update { it.copy(tgWsRunning = running, tgWsStatus = status) }
+    }
+
     fun setPwdttState(running: Boolean, status: String) {
         _state.update { it.copy(pwdttRunning = running, pwdttStatus = status) }
     }
@@ -519,6 +525,14 @@ proxies:
     server: 127.0.0.1
     port: 10809
     udp: false
+
+  # Встроенный TG-WS-Proxy (v1.12.0 — Telegram MTProto over WSS; выключен по умолчанию)
+  # Раскомментируйте и включите на Главной, если нужен обход для Telegram без лишнего расхода ресурсов
+  # - name: "TG-WS-Proxy"
+  #   type: socks5
+  #   server: 127.0.0.1
+  #   port: 10810
+  #   udp: false
 
   # Демо WireGuard (актуальные поля mihomo: persistent-keepalive, remote-dns-resolve, dns)
   - name: "wgProxy"

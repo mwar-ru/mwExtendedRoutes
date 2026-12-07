@@ -38,6 +38,7 @@ class MwVpnService : VpnService() {
     private val sessionGen = AtomicInteger(0)
     private lateinit var connectivityManager: ConnectivityManager
     private val byeDpiManager by lazy { ByeDpiManager(this) }
+    private val tgWsManager by lazy { TgWsManager(this) }
     private val pwdttManager by lazy { PwdttManager(this) }
     @Volatile
     private var lastTransportTag: String = ""
@@ -120,6 +121,10 @@ class MwVpnService : VpnService() {
                 executor.execute { restartByeDpiOnly() }
                 return START_STICKY
             }
+            ACTION_RESTART_TGWS -> {
+                executor.execute { restartTgWsOnly() }
+                return START_STICKY
+            }
             ACTION_RESTART_PWDTT -> {
                 executor.execute { restartPwdttOnly() }
                 return START_STICKY
@@ -185,6 +190,8 @@ class MwVpnService : VpnService() {
 
             val byeDpiSettings = ByeDpiPrefs.load(this)
             val byeDpiOk = byeDpiManager.start(byeDpiSettings)
+            val tgWsSettings = TgWsPrefs.load(this)
+            val tgWsOk = tgWsManager.startIfActive(tgWsSettings, rawYaml)
             val pwdttCount = pwdttManager.startAll(PwdttPrefs.loadProfiles(this))
 
             val builder = Builder()
@@ -236,7 +243,7 @@ class MwVpnService : VpnService() {
             CoreState.setConfigNeedsRestart(false)
             CoreState.setRunning(true, "Активен · $modeLabel · tun0")
             CoreState.appendLog("INFO", "VpnService", "Ядро mihomo успешно запущено ($modeLabel)")
-            updateNotification(buildActiveNotificationText(modeLabel, byeDpiOk, pwdttCount > 0))
+            updateNotification(buildActiveNotificationText(modeLabel, byeDpiOk, pwdttCount > 0, tgWsOk))
             requestTileSync()
         } catch (t: Throwable) {
             val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
@@ -247,10 +254,16 @@ class MwVpnService : VpnService() {
         }
     }
 
-    private fun buildActiveNotificationText(modeLabel: String, byeDpiActive: Boolean, pwdttActive: Boolean): String {
+    private fun buildActiveNotificationText(
+        modeLabel: String,
+        byeDpiActive: Boolean,
+        pwdttActive: Boolean,
+        tgWsActive: Boolean = false
+    ): String {
         val extras = mutableListOf<String>()
         if (pwdttActive) extras.add("PWDTT")
         if (byeDpiActive) extras.add("ByeDPI :10809")
+        if (tgWsActive) extras.add("TG-WS")
         return if (extras.isNotEmpty()) {
             "Активен ($modeLabel) · ${extras.joinToString(" + ")}"
         } else {
@@ -271,7 +284,25 @@ class MwVpnService : VpnService() {
         val settings = ByeDpiPrefs.load(this)
         val ok = byeDpiManager.start(settings)
         val uiState = CoreState.state.value
-        updateNotification(buildActiveNotificationText(uiState.routingMode.label, ok, uiState.pwdttRunning))
+        updateNotification(buildActiveNotificationText(uiState.routingMode.label, ok, uiState.pwdttRunning, uiState.tgWsRunning))
+    }
+
+    private fun restartTgWsOnly() {
+        CoreState.clearErrorBanner()
+        val settings = TgWsPrefs.load(this)
+        val rawYaml = runCatching { ensureConfigFile().readText() }.getOrDefault("")
+        if (!CoreState.state.value.running) {
+            val status = when {
+                !settings.enabled -> "Отключён (v${TgWsSettings.RECOMMENDED_VERSION})"
+                tgWsManager.isExplicitlyCommentedOutInYaml(rawYaml) -> "Закомментирован в YAML"
+                else -> "Ожидает запуска VPN (v${TgWsSettings.RECOMMENDED_VERSION})"
+            }
+            CoreState.setTgWsState(false, status)
+            return
+        }
+        val ok = tgWsManager.startIfActive(settings, rawYaml)
+        val uiState = CoreState.state.value
+        updateNotification(buildActiveNotificationText(uiState.routingMode.label, uiState.byeDpiRunning, uiState.pwdttRunning, ok))
     }
 
     private fun restartPwdttOnly() {
@@ -288,21 +319,23 @@ class MwVpnService : VpnService() {
         }
         val started = pwdttManager.startAll(profiles)
         val uiState = CoreState.state.value
-        updateNotification(buildActiveNotificationText(uiState.routingMode.label, uiState.byeDpiRunning, started > 0))
+        updateNotification(buildActiveNotificationText(uiState.routingMode.label, uiState.byeDpiRunning, started > 0, uiState.tgWsRunning))
     }
 
     private fun reloadYaml() {
         CoreState.clearErrorBanner()
         try {
             val configFile = ensureConfigFile()
+            val rawYaml = configFile.readText()
             val uiState = CoreState.state.value
             val (runtimeYaml, _) = buildRuntimeYaml(
-                rawYaml = configFile.readText(),
+                rawYaml = rawYaml,
                 mode = uiState.routingMode,
                 globalGroup = uiState.globalProxyGroup,
                 globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
                 globalProxyChain = uiState.globalProxyChain
             )
+            tgWsManager.startIfActive(TgWsPrefs.load(this), rawYaml)
             val err = CoreBridge.nativeReloadYaml(runtimeYaml)
             if (err.isNotEmpty()) {
                 CoreState.appendLog("ERROR", "mihomo", "ReloadYaml ошибка: $err")
@@ -319,6 +352,7 @@ class MwVpnService : VpnService() {
     }
 
     private fun stopEngine(finalStatus: String = "Остановлен", silent: Boolean = false) {
+        tgWsManager.stop(silent = silent)
         pwdttManager.stopAll(silent = silent)
         byeDpiManager.stop(silent = silent)
         if (CoreBridge.isNativeLoaded()) {
@@ -501,12 +535,13 @@ class MwVpnService : VpnService() {
         globalSelectedAppsOnly: Boolean = false,
         globalProxyChain: List<String> = emptyList()
     ): Pair<String, String> {
+        val preparedYaml = TgWsManager.ensureInjectedInRuntimeYaml(rawYaml, TgWsPrefs.load(this))
         val (candidateYaml, label) = when (mode) {
-            RoutingMode.RULE -> replaceOrPrependTopLevelMode(rawYaml, "rule") to "Rules"
-            RoutingMode.DIRECT -> return replaceOrPrependTopLevelMode(rawYaml, "direct") to "Direct"
+            RoutingMode.RULE -> replaceOrPrependTopLevelMode(preparedYaml, "rule") to "Rules"
+            RoutingMode.DIRECT -> return replaceOrPrependTopLevelMode(preparedYaml, "direct") to "Direct"
             RoutingMode.GLOBAL -> {
-                val activeGroups = extractActiveProxyGroupNames(rawYaml)
-                val activeProxyNames = ProxyLinkParser.extractProxiesFromYaml(rawYaml)
+                val activeGroups = extractActiveProxyGroupNames(preparedYaml)
+                val activeProxyNames = ProxyLinkParser.extractProxiesFromYaml(preparedYaml)
                     .filter { it.enabled }
                     .map { it.name }
                     .toSet()
@@ -519,9 +554,9 @@ class MwVpnService : VpnService() {
                 val useChain = validChain.size >= 2
                 val targetExpr = if (useChain) validChain.joinToString(",") else chosen
                 val chainDisplay = validChain.joinToString(" → ")
-                val baseRuleYaml = replaceOrPrependTopLevelMode(rawYaml, "rule")
+                val baseRuleYaml = replaceOrPrependTopLevelMode(preparedYaml, "rule")
                 if (globalSelectedAppsOnly) {
-                    val apps = extractActiveNonDirectProcessApps(rawYaml)
+                    val apps = extractActiveNonDirectProcessApps(preparedYaml)
                     val syntheticRules = ArrayList<String>(apps.size + 1)
                     apps.forEach { pkg -> syntheticRules.add("PROCESS-NAME,$pkg,$targetExpr") }
                     syntheticRules.add("MATCH,DIRECT")
@@ -679,6 +714,7 @@ class MwVpnService : VpnService() {
         const val ACTION_RESTART = "ru.mwar.extendedroutes.RESTART"
         const val ACTION_RELOAD = "ru.mwar.extendedroutes.RELOAD"
         const val ACTION_RESTART_BYEDPI = "ru.mwar.extendedroutes.RESTART_BYEDPI"
+        const val ACTION_RESTART_TGWS = "ru.mwar.extendedroutes.RESTART_TGWS"
         const val ACTION_RESTART_PWDTT = "ru.mwar.extendedroutes.RESTART_PWDTT"
         const val CONFIG_FILE_NAME = "config.yaml"
         private const val CHANNEL_ID = "mw_vpn_channel"

@@ -1,0 +1,378 @@
+package ru.mwar.extendedroutes.desktop
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+
+enum class DesktopOs { WINDOWS, LINUX, MAC }
+
+object DesktopPlatform {
+    val os: DesktopOs by lazy {
+        val name = System.getProperty("os.name").orEmpty().lowercase(Locale.US)
+        when {
+            name.contains("win") -> DesktopOs.WINDOWS
+            name.contains("mac") -> DesktopOs.MAC
+            else -> DesktopOs.LINUX
+        }
+    }
+    val isWindows: Boolean get() = os == DesktopOs.WINDOWS
+    val isLinux: Boolean get() = os == DesktopOs.LINUX
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.0"
+    val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
+    val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
+    val exeSuffix: String get() = if (isWindows) ".exe" else ""
+}
+
+object DesktopDirs {
+    val appDir: File by lazy {
+        val override = System.getProperty("mw.app.dir")?.takeIf { it.isNotBlank() }
+        if (override != null) {
+            File(override)
+        } else {
+            val codeSrc = runCatching {
+                File(DesktopDirs::class.java.protectionDomain.codeSource.location.toURI()).parentFile
+            }.getOrNull()
+            val cwd = File(System.getProperty("user.dir") ?: ".")
+            when {
+                codeSrc != null && (File(codeSrc, "bin").exists() || File(codeSrc, "zapret").exists()) -> codeSrc
+                codeSrc?.parentFile != null && (File(codeSrc.parentFile, "bin").exists() || File(codeSrc.parentFile, "zapret").exists()) -> codeSrc.parentFile
+                codeSrc?.parentFile?.parentFile != null && (File(codeSrc.parentFile.parentFile, "bin").exists() || File(codeSrc.parentFile.parentFile, "zapret").exists()) -> codeSrc.parentFile.parentFile
+                File(cwd, "bin").exists() || File(cwd, "zapret").exists() -> cwd
+                else -> cwd
+            }
+        }
+    }
+
+    val dataDir: File by lazy {
+        val base = when (DesktopPlatform.os) {
+            DesktopOs.WINDOWS -> {
+                val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
+                if (appData != null) File(appData, "mwExtendedRoutes")
+                else File(System.getProperty("user.home"), "mwExtendedRoutes")
+            }
+            else -> {
+                val xdg = System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }
+                if (xdg != null) File(xdg, "mwExtendedRoutes")
+                else File(System.getProperty("user.home"), ".config/mwExtendedRoutes")
+            }
+        }
+        base.mkdirs()
+        base
+    }
+
+    val defaultZapretDir: File get() = File(appDir, "zapret")
+    val defaultTgWsDir: File get() = File(appDir, "tg-ws-proxy")
+    val binDir: File get() = File(appDir, "bin")
+    val configFile: File get() = File(dataDir, "config.yaml")
+    val settingsFile: File get() = File(dataDir, "settings.json")
+
+    fun resolveBin(name: String): File {
+        val withExt = name + DesktopPlatform.exeSuffix
+        val direct = File(binDir, withExt)
+        if (direct.exists()) return direct
+        val inApp = File(appDir, withExt)
+        if (inApp.exists()) return inApp
+        return direct
+    }
+}
+
+enum class DesktopRoutingMode(val key: String, val label: String) {
+    RULE("rule", "Rules"),
+    GLOBAL("global", "Global"),
+    DIRECT("direct", "Direct");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: RULE
+    }
+}
+
+enum class DesktopTrafficMode(val key: String, val label: String) {
+    SYSTEM_PROXY("system_proxy", "Системный прокси"),
+    TUN("tun", "TUN (весь трафик)");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: SYSTEM_PROXY
+    }
+}
+
+enum class DesktopThemeMode(val key: String, val label: String) {
+    SYSTEM("system", "Системная"),
+    LIGHT("light", "Светлая"),
+    DARK("dark", "Тёмная");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: SYSTEM
+    }
+}
+
+data class DesktopSettings(
+    val routingMode: DesktopRoutingMode = DesktopRoutingMode.RULE,
+    val trafficMode: DesktopTrafficMode = DesktopTrafficMode.SYSTEM_PROXY,
+    val mixedPort: Int = 7897,
+    val globalProxyChain: List<String> = emptyList(),
+    val themeMode: DesktopThemeMode = DesktopThemeMode.DARK,
+    val accentColorHex: String = "#2563EB",
+    val accentButtonsStrength: Int = 85,
+    val accentSurfacesStrength: Int = 55,
+    val byeDpiEnabled: Boolean = true,
+    val byeDpiPort: Int = 10809,
+    val byeDpiArgs: String = "-o1 -r1+s -d1 -f-1 --tlsrec 1+s",
+    val byeDpiSni: String = "www.google.com",
+    val zapretEnabled: Boolean = false,
+    val zapretDirPath: String = "",
+    val zapretStrategy: String = "general.bat",
+    val tgWsEnabled: Boolean = false,
+    val tgWsPort: Int = 10810,
+    val tgWsDcIps: String = "2:149.154.167.220,4:149.154.167.220",
+    val tgWsVerbose: Boolean = false,
+    val tgWsUseExternalBinary: Boolean = false,
+    val deviceName: String = runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop"),
+    val lanBypassEnabled: Boolean = true,
+    val minimizeToTray: Boolean = true
+) {
+    fun resolvedZapretDir(): File =
+        if (zapretDirPath.isNotBlank()) File(zapretDirPath) else DesktopDirs.defaultZapretDir
+}
+
+object DesktopSettingsStore {
+    fun load(): DesktopSettings {
+        val f = DesktopDirs.settingsFile
+        if (!f.exists()) return DesktopSettings()
+        return runCatching {
+            val j = JSONObject(f.readText(Charsets.UTF_8))
+            val chainArr = j.optJSONArray("globalProxyChain") ?: JSONArray()
+            val chain = (0 until chainArr.length()).mapNotNull { chainArr.optString(it).takeIf(String::isNotBlank) }
+            DesktopSettings(
+                routingMode = DesktopRoutingMode.fromKey(j.optString("routingMode")),
+                trafficMode = DesktopTrafficMode.fromKey(j.optString("trafficMode")),
+                mixedPort = j.optInt("mixedPort", 7897).coerceIn(1024, 65535),
+                globalProxyChain = chain,
+                themeMode = DesktopThemeMode.fromKey(j.optString("themeMode", "dark")),
+                accentColorHex = j.optString("accentColorHex", "#2563EB"),
+                accentButtonsStrength = j.optInt("accentButtonsStrength", 85).coerceIn(0, 100),
+                accentSurfacesStrength = j.optInt("accentSurfacesStrength", 55).coerceIn(0, 100),
+                byeDpiEnabled = j.optBoolean("byeDpiEnabled", true),
+                byeDpiPort = j.optInt("byeDpiPort", 10809).coerceIn(1024, 65535),
+                byeDpiArgs = j.optString("byeDpiArgs", "-o1 -r1+s -d1 -f-1 --tlsrec 1+s"),
+                byeDpiSni = j.optString("byeDpiSni", "www.google.com"),
+                zapretEnabled = j.optBoolean("zapretEnabled", false),
+                zapretDirPath = j.optString("zapretDirPath", ""),
+                zapretStrategy = j.optString("zapretStrategy", "general.bat"),
+                tgWsEnabled = j.optBoolean("tgWsEnabled", false),
+                tgWsPort = j.optInt("tgWsPort", 10810).coerceIn(1024, 65535),
+                tgWsDcIps = j.optString("tgWsDcIps", "2:149.154.167.220,4:149.154.167.220"),
+                tgWsVerbose = j.optBoolean("tgWsVerbose", false),
+                tgWsUseExternalBinary = j.optBoolean("tgWsUseExternalBinary", false),
+                deviceName = j.optString("deviceName", DesktopSettings().deviceName),
+                lanBypassEnabled = j.optBoolean("lanBypassEnabled", true),
+                minimizeToTray = j.optBoolean("minimizeToTray", true)
+            )
+        }.getOrDefault(DesktopSettings())
+    }
+
+    fun save(s: DesktopSettings) {
+        val j = JSONObject().apply {
+            put("routingMode", s.routingMode.key)
+            put("trafficMode", s.trafficMode.key)
+            put("mixedPort", s.mixedPort)
+            put("globalProxyChain", JSONArray(s.globalProxyChain))
+            put("themeMode", s.themeMode.key)
+            put("accentColorHex", s.accentColorHex)
+            put("accentButtonsStrength", s.accentButtonsStrength)
+            put("accentSurfacesStrength", s.accentSurfacesStrength)
+            put("byeDpiEnabled", s.byeDpiEnabled)
+            put("byeDpiPort", s.byeDpiPort)
+            put("byeDpiArgs", s.byeDpiArgs)
+            put("byeDpiSni", s.byeDpiSni)
+            put("zapretEnabled", s.zapretEnabled)
+            put("zapretDirPath", s.zapretDirPath)
+            put("zapretStrategy", s.zapretStrategy)
+            put("tgWsEnabled", s.tgWsEnabled)
+            put("tgWsPort", s.tgWsPort)
+            put("tgWsDcIps", s.tgWsDcIps)
+            put("tgWsVerbose", s.tgWsVerbose)
+            put("tgWsUseExternalBinary", s.tgWsUseExternalBinary)
+            put("deviceName", s.deviceName)
+            put("lanBypassEnabled", s.lanBypassEnabled)
+            put("minimizeToTray", s.minimizeToTray)
+        }
+        DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
+    }
+
+    fun exportSharedJsonV1(settings: DesktopSettings, configYaml: String): String {
+        val profile = JSONObject().apply {
+            put("id", "desktop-default")
+            put("name", "Desktop (${settings.deviceName})")
+            put("configYaml", configYaml)
+            put("routingMode", settings.routingMode.key)
+            put("byeDpiEnabled", settings.byeDpiEnabled)
+            put("byeDpiArgs", settings.byeDpiArgs)
+            put("byeDpiSni", settings.byeDpiSni)
+        }
+        val root = JSONObject().apply {
+            put("schemaVersion", 1)
+            put("updatedAt", System.currentTimeMillis())
+            put("profiles", JSONArray().put(profile))
+            put("deviceBindings", JSONObject().put(settings.deviceName, "desktop-default"))
+            put("backupExtras", JSONObject().apply {
+                put("systemSettings", JSONObject().apply {
+                    put("lanBypassEnabled", settings.lanBypassEnabled)
+                    put("themeMode", settings.themeMode.key)
+                    put("accentColorHex", settings.accentColorHex)
+                    put("accentButtonsStrength", settings.accentButtonsStrength)
+                    put("accentSurfacesStrength", settings.accentSurfacesStrength)
+                })
+                put("tgWsSettings", JSONObject().apply {
+                    put("enabled", settings.tgWsEnabled)
+                    put("port", settings.tgWsPort)
+                    put("dcIps", settings.tgWsDcIps)
+                    put("verbose", settings.tgWsVerbose)
+                })
+                put("zapretSettings", JSONObject().apply {
+                    put("enabled", settings.zapretEnabled)
+                    put("dirPath", settings.zapretDirPath)
+                    put("strategy", settings.zapretStrategy)
+                })
+            })
+        }
+        return root.toString(2)
+    }
+
+    fun importSharedJsonV1(rawJson: String, current: DesktopSettings): Pair<DesktopSettings, String?> {
+        val root = JSONObject(rawJson)
+        val profiles = root.optJSONArray("profiles")
+        val firstProfile = if (profiles != null && profiles.length() > 0) profiles.optJSONObject(0) else null
+        val extras = root.optJSONObject("backupExtras")
+        val sys = extras?.optJSONObject("systemSettings")
+        val tg = extras?.optJSONObject("tgWsSettings")
+        val zap = extras?.optJSONObject("zapretSettings")
+
+        val next = current.copy(
+            routingMode = DesktopRoutingMode.fromKey(firstProfile?.optString("routingMode", current.routingMode.key)),
+            byeDpiEnabled = firstProfile?.optBoolean("byeDpiEnabled", current.byeDpiEnabled) ?: current.byeDpiEnabled,
+            byeDpiArgs = firstProfile?.optString("byeDpiArgs", current.byeDpiArgs)?.ifBlank { current.byeDpiArgs } ?: current.byeDpiArgs,
+            byeDpiSni = firstProfile?.optString("byeDpiSni", current.byeDpiSni)?.ifBlank { current.byeDpiSni } ?: current.byeDpiSni,
+            lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", current.lanBypassEnabled) ?: current.lanBypassEnabled,
+            themeMode = DesktopThemeMode.fromKey(sys?.optString("themeMode", current.themeMode.key)),
+            accentColorHex = sys?.optString("accentColorHex", current.accentColorHex) ?: current.accentColorHex,
+            accentButtonsStrength = sys?.optInt("accentButtonsStrength", current.accentButtonsStrength)?.coerceIn(0, 100) ?: current.accentButtonsStrength,
+            accentSurfacesStrength = sys?.optInt("accentSurfacesStrength", current.accentSurfacesStrength)?.coerceIn(0, 100) ?: current.accentSurfacesStrength,
+            tgWsEnabled = tg?.optBoolean("enabled", current.tgWsEnabled) ?: current.tgWsEnabled,
+            tgWsPort = tg?.optInt("port", current.tgWsPort)?.coerceIn(1024, 65535) ?: current.tgWsPort,
+            tgWsDcIps = tg?.optString("dcIps", current.tgWsDcIps)?.ifBlank { current.tgWsDcIps } ?: current.tgWsDcIps,
+            tgWsVerbose = tg?.optBoolean("verbose", current.tgWsVerbose) ?: current.tgWsVerbose,
+            zapretEnabled = zap?.optBoolean("enabled", current.zapretEnabled) ?: current.zapretEnabled,
+            zapretDirPath = zap?.optString("dirPath", current.zapretDirPath) ?: current.zapretDirPath,
+            zapretStrategy = zap?.optString("strategy", current.zapretStrategy)?.ifBlank { current.zapretStrategy } ?: current.zapretStrategy
+        )
+        val importedYaml = firstProfile?.optString("configYaml")?.takeIf { it.isNotBlank() }
+        return next to importedYaml
+    }
+}
+
+object DefaultDesktopConfig {
+    val defaultYaml: String = """
+# ----------------
+# Основные настройки Mihomo (Desktop: Windows / Linux)
+# ----------------
+mode: rule
+mixed-port: 7897
+allow-lan: false
+log-level: info
+ipv6: false
+tcp-concurrent: true
+find-process-mode: strict
+unified-delay: false
+
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  nameserver:
+    - tls://1.1.1.1:853
+    - https://dns.google/dns-query
+
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+
+# ----------------
+# Прокси (подключения)
+# ----------------
+proxies:
+  # Встроенный ByeDPI (локальный SOCKS5 обход DPI)
+  - name: "ByeDPI"
+    type: socks5
+    server: 127.0.0.1
+    port: 10809
+    udp: false
+
+  # Встроенный TG-WS-Proxy (v1.12.0 — Telegram MTProto over WSS; выключен по умолчанию)
+  # Раскомментируйте и включите на Главной, если нужен обход Telegram без лишнего расхода ресурсов
+  # - name: "TG-WS-Proxy"
+  #   type: socks5
+  #   server: 127.0.0.1
+  #   port: 10810
+  #   udp: false
+
+  # Встроенный Zapret (Desktop-only, рекомендуемая v2.0.0; выключен по умолчанию)
+  # Маршрут Zapret направляет трафик напрямую под пакетный фильтр zapret (winws/nfqws)
+  # - name: "Zapret"
+  #   type: direct
+
+  # Встроенный PWDTT (VK Calls TURN)
+  # - name: "PWDTT"
+  #   type: socks5
+  #   server: 127.0.0.1
+  #   port: 10808
+  #   udp: true
+
+# ----------------
+# Группы прокси и правила маршрутизации
+# ----------------
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "ByeDPI"
+      - DIRECT
+
+  - name: "Proxy-ByeDPI"
+    type: select
+    proxies:
+      - "ByeDPI"
+      - DIRECT
+
+rules:
+  - DOMAIN-SUFFIX,local,DIRECT
+  - DOMAIN-SUFFIX,lan,DIRECT
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,youtube.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,youtu.be,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,googlevideo.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,ytimg.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,discord.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,discord.gg,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,discordapp.com,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,telegram.org,Proxy-ByeDPI
+  - DOMAIN-SUFFIX,t.me,Proxy-ByeDPI
+  - MATCH,DIRECT
+""".trimIndent() + "\n"
+}

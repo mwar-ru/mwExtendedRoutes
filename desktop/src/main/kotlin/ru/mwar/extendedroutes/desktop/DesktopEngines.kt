@@ -293,25 +293,58 @@ class DesktopByeDpiManager {
         )
 
         val BUILTIN_PRESETS = listOf(
-            DesktopByeDpiPreset("Split + TLSRec (универсальный)", "-o1 -r1+s -d1 -f-1 -n {sni} --tlsrec 1+s"),
-            DesktopByeDpiPreset("Disorder + Fake TTL", "-d1 -s1+s -f-1 -n {sni} --ttl 8 --auto=torst"),
+            DesktopByeDpiPreset("Split + TLSRec (универсальный)", "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}"),
+            DesktopByeDpiPreset("Disorder + Fake TTL", "-d1 -s1+s -f-1 --ttl 8 -n {sni} --auto=torst"),
             DesktopByeDpiPreset("OOB + TLSRec", "-o1 -o25+s -T3 -At -n {sni} --tlsrec 1+s"),
-            DesktopByeDpiPreset("Fake + Disorder + Mod-HTTP", "-d1 -f-1 -r1+s -n {sni} -Mh,d,s --tlsrec 3+s"),
+            DesktopByeDpiPreset("Fake + Disorder + Mod-HTTP", "-d1 -f-1 --ttl 8 -r1+s -n {sni} -Mh,d,s --tlsrec 3+s"),
             DesktopByeDpiPreset("Split 2 + Auto Torst", "-s2 -d3+s -a1 -n {sni} --auto=torst"),
-            DesktopByeDpiPreset("OOB + Split + Fake SNI", "-o1 -s1+s -f-1 -n {sni} --tlsrec 2+s"),
-            DesktopByeDpiPreset("Quic + Disorder TLSRec", "-d1 -r1+s -f-1 -n {sni} --tlsrec 1+s --udp-fake 2")
+            DesktopByeDpiPreset("OOB + Split + Fake SNI", "-o1 -s1+s -f-1 --ttl 8 -n {sni} --tlsrec 2+s"),
+            DesktopByeDpiPreset("Quic + Disorder TLSRec", "-d1 -r1+s -f-1 --ttl 8 -n {sni} --tlsrec 1+s --udp-fake 2")
         )
     }
 
     private var proc: Process? = null
+    private val pidFile: File get() = File(DesktopDirs.dataDir, "ciadpi.pid")
     @Volatile var isRunning: Boolean = false
         private set
     @Volatile var statusText: String = "Остановлен"
         private set
 
+    private fun killStaleCiadpi(onLog: (String, String) -> Unit = { _, _ -> }) {
+        val ownPid = proc?.pid()
+        runCatching {
+            if (pidFile.exists()) {
+                val oldPid = pidFile.readText(Charsets.UTF_8).trim().toLongOrNull()
+                if (oldPid != null && oldPid != ownPid) {
+                    ProcessHandle.of(oldPid).ifPresent { ph ->
+                        if (ph.info().command().orElse("").lowercase().contains("ciadpi")) {
+                            ph.destroy()
+                            Thread.sleep(100)
+                            if (ph.isAlive) ph.destroyForcibly()
+                        }
+                    }
+                }
+                pidFile.delete()
+            }
+            // Дополнительно останавливаем любые сторонние/зависшие процессы ciadpi
+            ProcessHandle.allProcesses().forEach { ph ->
+                if (ph.pid() == ownPid || !ph.isAlive) return@forEach
+                val base = ph.info().command().orElse("")
+                    .substringAfterLast('\\').substringAfterLast('/').lowercase().removeSuffix(".exe")
+                if (base == "ciadpi") {
+                    onLog("WARN", "ByeDPI: остановка конфликтующего процесса ciadpi (PID ${ph.pid()})")
+                    ph.destroy()
+                    Thread.sleep(80)
+                    if (ph.isAlive) ph.destroyForcibly()
+                }
+            }
+        }
+    }
+
     @Synchronized
     fun start(settings: DesktopSettings, onLog: (String, String) -> Unit): Boolean {
         stop()
+        killStaleCiadpi(onLog)
         if (!settings.byeDpiEnabled) {
             statusText = "Отключён"
             return false
@@ -323,22 +356,32 @@ class DesktopByeDpiManager {
             return false
         }
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
-        val rawArgs = if (settings.byeDpiArgs.contains("{sni}") || settings.byeDpiArgs.contains("-n ")) {
+        var rawArgs = if (settings.byeDpiArgs.contains("{sni}") || settings.byeDpiArgs.contains("-n ")) {
             settings.byeDpiArgs.replace("{sni}", settings.byeDpiSni)
         } else if (settings.byeDpiSni.isNotBlank()) {
             "${settings.byeDpiArgs} -n ${settings.byeDpiSni}"
         } else {
             settings.byeDpiArgs
         }
+        // Защита от старого дефолта с -f-1 без --ttl/-t: без TTL фейковый пакет доходит до сервера и рвёт TLS
+        if (Regex("(^|\\s)-f").containsMatchIn(rawArgs) && !Regex("(^|\\s)(--ttl|-t)(\\s|=)").containsMatchIn(rawArgs)) {
+            rawArgs = "$rawArgs --ttl 8"
+        }
         val tokens = rawArgs.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         return try {
             val cmd = listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", settings.byeDpiPort.toString()) + tokens
             val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            Thread.sleep(180)
+            Thread.sleep(220)
             if (!p.isAlive) {
+                val errOut = runCatching { p.inputStream.bufferedReader().readText().take(260) }.getOrDefault("")
                 statusText = "Ошибка запуска ciadpi"
+                onLog("ERROR", "ByeDPI завершился сразу: $errOut")
                 return false
             }
+            runCatching { pidFile.writeText(p.pid().toString(), Charsets.UTF_8) }
+            Thread {
+                runCatching { p.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
+            }.apply { isDaemon = true; name = "ciadpi-stdout-drain" }.start()
             proc = p
             isRunning = true
             statusText = "Активен :${settings.byeDpiPort} (SNI: ${settings.byeDpiSni})"
@@ -346,6 +389,7 @@ class DesktopByeDpiManager {
             true
         } catch (t: Throwable) {
             statusText = "Ошибка: ${t.message}"
+            onLog("ERROR", "ByeDPI сбой запуска: $statusText")
             false
         }
     }
@@ -359,6 +403,7 @@ class DesktopByeDpiManager {
             runCatching { p.destroy() }
             runCatching { if (p.isAlive) p.destroyForcibly() }
         }
+        runCatching { pidFile.delete() }
         statusText = "Остановлен"
     }
 
@@ -371,7 +416,10 @@ class DesktopByeDpiManager {
         val scores = linkedMapOf<String, Int>()
         snis.forEachIndexed { idx, sni ->
             onProgress("Тест Fake SNI ${idx + 1}/${snis.size}: $sni...")
-            val resolved = if (currentArgs.contains("{sni}")) currentArgs.replace("{sni}", sni) else "$currentArgs -n $sni"
+            var resolved = if (currentArgs.contains("{sni}")) currentArgs.replace("{sni}", sni) else "$currentArgs -n $sni"
+            if (Regex("(^|\\s)-f").containsMatchIn(resolved) && !Regex("(^|\\s)(--ttl|-t)(\\s|=)").containsMatchIn(resolved)) {
+                resolved = "$resolved --ttl 8"
+            }
             val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
             val p = runCatching {
                 ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
@@ -510,6 +558,9 @@ class DesktopPwdttManager {
                 statusText = "Ошибка запуска pwdtt"
                 return false
             }
+            Thread {
+                runCatching { p.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
+            }.apply { isDaemon = true; name = "pwdtt-stdout-drain" }.start()
             proc = p
             isRunning = true
             statusText = "Активен 127.0.0.1:${settings.pwdttPort}"
@@ -556,36 +607,127 @@ class DesktopTgWsManager(private val coreClient: DesktopCoreClient) {
             }
         }
 
+        private fun findRunningTelegramDesktopWindows(): Pair<String, List<String>>? {
+            val tgNames = setOf("telegram.exe", "ayugram.exe", "64gram.exe", "kotatogram.exe", "materialgram.exe")
+            return runCatching {
+                val handles = ProcessHandle.allProcesses().collect(java.util.stream.Collectors.toList())
+                for (ph in handles) {
+                    val cmd = ph.info().command().orElse("").trim()
+                    if (cmd.isEmpty()) continue
+                    val file = File(cmd)
+                    if (file.name.lowercase(Locale.US) in tgNames && file.exists()) {
+                        val extraArgs = mutableListOf<String>()
+                        val argsOpt = ph.info().arguments()
+                        if (argsOpt.isPresent) {
+                            val args = argsOpt.get()
+                            val wdIdx = args.indexOfFirst { it.equals("-workdir", ignoreCase = true) }
+                            if (wdIdx >= 0 && wdIdx + 1 < args.size) {
+                                extraArgs.add("-workdir")
+                                extraArgs.add(args[wdIdx + 1])
+                            }
+                        }
+                        return@runCatching file.absolutePath to extraArgs
+                    }
+                }
+                null
+            }.getOrNull()
+        }
+
+        private fun findRegisteredTelegramExeWindows(): String? {
+            val browserNames = setOf("chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "browser.exe", "yandex.exe", "brave.exe", "vivaldi.exe", "iexplore.exe")
+            val regKeys = listOf(
+                "HKCU\\Software\\Classes\\tg\\shell\\open\\command",
+                "HKCU\\Software\\Classes\\tdesktop.tg\\shell\\open\\command",
+                "HKCR\\tg\\shell\\open\\command",
+                "HKCR\\tdesktop.tg\\shell\\open\\command"
+            )
+            val exeRx = Regex("\"([^\"]+\\.exe)\"|([^\\s\"]+\\.exe)", RegexOption.IGNORE_CASE)
+            for (key in regKeys) {
+                val found = runCatching {
+                    val p = ProcessBuilder("reg", "query", key, "/ve").redirectErrorStream(true).start()
+                    val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+                    val m = exeRx.find(out) ?: return@runCatching null
+                    val path = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim()
+                    val f = File(path)
+                    if (f.exists() && f.name.lowercase(Locale.US) !in browserNames) f.absolutePath else null
+                }.getOrNull()
+                if (found != null) return found
+            }
+            val appData = System.getenv("APPDATA").orEmpty()
+            val localAppData = System.getenv("LOCALAPPDATA").orEmpty()
+            val candidates = listOf(
+                File(appData, "Telegram Desktop\\Telegram.exe"),
+                File(localAppData, "Telegram Desktop\\Telegram.exe"),
+                File("C:\\Program Files\\Telegram Desktop\\Telegram.exe"),
+                File("C:\\Program Files (x86)\\Telegram Desktop\\Telegram.exe")
+            )
+            return candidates.firstOrNull { it.exists() }?.absolutePath
+        }
+
         fun openInTelegramApp(port: Int): Boolean {
             val tgUrl = tgSocksLink(port)
             val webUrl = webSocksLink(port)
-            return runCatching {
-                if (java.awt.Desktop.isDesktopSupported() && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)) {
-                    java.awt.Desktop.getDesktop().browse(java.net.URI(tgUrl))
-                    true
-                } else if (DesktopPlatform.isWindows) {
-                    ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", tgUrl).start()
-                    true
-                } else {
-                    ProcessBuilder("xdg-open", tgUrl).start()
-                    true
+            if (DesktopPlatform.isWindows) {
+                // 1. Если Telegram Desktop / AyuGram / 64Gram уже запущен — передаём tg:// напрямую (работает даже для portable-версий)
+                val running = findRunningTelegramDesktopWindows()
+                if (running != null) {
+                    val ok = runCatching {
+                        ProcessBuilder(listOf(running.first) + running.second + listOf("--", tgUrl)).start()
+                        true
+                    }.getOrDefault(false)
+                    if (ok) return true
                 }
-            }.getOrElse {
+                // 2. Ищем установленный Telegram.exe в реестре (tg://) или стандартных папках
+                val exePath = findRegisteredTelegramExeWindows()
+                if (exePath != null) {
+                    val ok = runCatching {
+                        ProcessBuilder(exePath, "--", tgUrl).start()
+                        true
+                    }.getOrDefault(false)
+                    if (ok) return true
+                }
+                // 3. Для Store/UWP-клиентов (например, Unigram) запускаем tg:// через PowerShell Start-Process (одинарные кавычки сохраняют '&')
+                val psOk = runCatching {
+                    val p = ProcessBuilder(
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                        "-Command", "Start-Process -FilePath '$tgUrl'"
+                    ).redirectErrorStream(true).start()
+                    p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+                }.getOrDefault(false)
+                if (psOk) return true
+
+                // 4. Если Telegram не найден — копируем tg:// и открываем корректную https://t.me/socks?... (никакой пустой вкладки!)
+                copyLinkToClipboard(tgUrl)
                 runCatching {
-                    if (DesktopPlatform.isWindows) {
-                        ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", tgUrl).start()
-                        true
-                    } else if (DesktopPlatform.isLinux) {
-                        ProcessBuilder("xdg-open", tgUrl).start()
-                        true
-                    } else {
+                    if (java.awt.Desktop.isDesktopSupported() && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)) {
                         java.awt.Desktop.getDesktop().browse(java.net.URI(webUrl))
-                        true
                     }
-                }.getOrElse {
-                    copyLinkToClipboard(tgUrl)
-                    false
                 }
+                return false
+            }
+
+            if (DesktopPlatform.isLinux) {
+                val xdgOk = runCatching {
+                    val p = ProcessBuilder("xdg-open", tgUrl).redirectErrorStream(true).start()
+                    p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+                }.getOrDefault(false)
+                if (xdgOk) return true
+                val tgBinOk = runCatching {
+                    ProcessBuilder("telegram-desktop", "--", tgUrl).start()
+                    true
+                }.getOrDefault(false)
+                if (tgBinOk) return true
+                copyLinkToClipboard(tgUrl)
+                return false
+            }
+
+            return runCatching {
+                ProcessBuilder("open", tgUrl).start()
+                true
+            }.getOrElse {
+                copyLinkToClipboard(tgUrl)
+                false
             }
         }
     }
@@ -1457,18 +1599,97 @@ object DesktopYamlHelper {
         return out
     }
 
-    fun buildRuntimeYaml(rawYaml: String, settings: DesktopSettings): String {
+    private val LOOP_GUARD_RULES = listOf(
+        "PROCESS-NAME,ciadpi.exe,DIRECT",
+        "PROCESS-NAME,ciadpi,DIRECT",
+        "PROCESS-NAME,pwdtt.exe,DIRECT",
+        "PROCESS-NAME,pwdtt,DIRECT",
+        "PROCESS-NAME,mwcore-desktop.exe,DIRECT",
+        "PROCESS-NAME,mwcore-desktop,DIRECT",
+        "PROCESS-NAME,winws.exe,DIRECT",
+        "PROCESS-NAME,winws2.exe,DIRECT"
+    )
+
+    fun extractDnsListenPort(yaml: String): Int {
+        var inDns = false
+        for (line in yaml.replace("\r\n", "\n").lines()) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                inDns = t.startsWith("dns:")
+                continue
+            }
+            if (inDns && !t.startsWith("#") && t.startsWith("listen:")) {
+                val raw = t.substringAfter("listen:").trim().trim('"', '\'')
+                val port = raw.substringAfterLast(":").takeWhile(Char::isDigit).toIntOrNull()
+                if (port != null && port in 1..65535) return port
+            }
+        }
+        return 1053
+    }
+
+    private fun replaceDnsListenPort(yaml: String, port: Int): String {
+        val lines = yaml.split("\n").toMutableList()
+        var inDns = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                inDns = t.startsWith("dns:")
+                continue
+            }
+            if (inDns && !t.startsWith("#") && t.startsWith("listen:")) {
+                val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+                lines[i] = "${indent}listen: 127.0.0.1:$port"
+                return lines.joinToString("\n")
+            }
+        }
+        return yaml
+    }
+
+    private fun prependLoopGuardRules(yaml: String): String {
+        val lines = yaml.split("\n").toMutableList()
+        val rulesIdx = lines.indexOfFirst {
+            it.isNotEmpty() && it[0] != ' ' && it[0] != '\t' && !it.trim().startsWith("#") && it.trim().startsWith("rules:")
+        }
+        if (rulesIdx < 0) {
+            return yaml + "\nrules:\n" + LOOP_GUARD_RULES.joinToString("\n") { "  - $it" } + "\n  - MATCH,DIRECT\n"
+        }
+        val existing = lines.drop(rulesIdx + 1).take(20).map { it.trim().removePrefix("-").trim().lowercase(Locale.US) }.toSet()
+        val toInsert = LOOP_GUARD_RULES.filterNot { it.lowercase(Locale.US) in existing }
+        if (toInsert.isNotEmpty()) {
+            lines.addAll(rulesIdx + 1, toInsert.map { "  - $it" })
+        }
+        return lines.joinToString("\n")
+    }
+
+    fun buildRuntimeYaml(
+        rawYaml: String,
+        settings: DesktopSettings,
+        effectiveMixedPort: Int = settings.mixedPort,
+        effectiveDnsPort: Int? = null
+    ): String {
         var yaml = rawYaml.replace("\r\n", "\n")
-        // 1. Обновляем mode, mixed-port и DNS enhanced-mode (fake-ip / redir-host)
+        // 1. Обновляем mode, mixed-port, dns.listen (если порт занят) и DNS enhanced-mode (fake-ip / redir-host)
         val topMode = if (settings.routingMode == DesktopRoutingMode.APPS_ONLY) "rule" else settings.routingMode.key
         yaml = replaceTopLevelScalar(yaml, "mode", topMode)
-        yaml = replaceTopLevelScalar(yaml, "mixed-port", settings.mixedPort.toString())
+        yaml = replaceTopLevelScalar(yaml, "mixed-port", effectiveMixedPort.toString())
+        if (effectiveDnsPort != null) {
+            yaml = replaceDnsListenPort(yaml, effectiveDnsPort)
+        }
         yaml = applyDesktopDnsEnhancedMode(yaml, settings.dnsEnhancedMode)
 
         // 2. Управляем блоком tun: в зависимости от режима трафика (Системный прокси vs TUN)
         yaml = upsertDesktopTunBlock(yaml, enabled = settings.trafficMode == DesktopTrafficMode.TUN)
 
-        // 3. Автодобавление встроенных TG-WS-Proxy, PWDTT и Zapret в runtime-конфиг при явном включении
+        // 3. Автодобавление встроенных ByeDPI, TG-WS-Proxy, PWDTT и Zapret в runtime-конфиг при явном включении
+        if (settings.byeDpiEnabled) {
+            yaml = ensureProxyPresent(
+                yaml, "ByeDPI",
+                "  - name: \"ByeDPI\"\n    type: socks5\n    server: 127.0.0.1\n    port: ${settings.byeDpiPort}\n    udp: false"
+            )
+        }
         if (settings.tgWsEnabled) {
             yaml = ensureProxyPresent(
                 yaml, DesktopTgWsManager.PROXY_NAME,
@@ -1481,7 +1702,7 @@ object DesktopYamlHelper {
                 "  - name: \"${DesktopPwdttManager.PROXY_NAME}\"\n    type: socks5\n    server: 127.0.0.1\n    port: ${settings.pwdttPort}\n    udp: true"
             )
         }
-        if (settings.zapretEnabled && !isProxyExplicitlyCommentedOut(yaml, ZapretManager.PROXY_NAME)) {
+        if (settings.zapretEnabled) {
             yaml = ensureProxyPresent(
                 yaml, ZapretManager.PROXY_NAME,
                 "  - name: \"${ZapretManager.PROXY_NAME}\"\n    type: direct"
@@ -1527,6 +1748,9 @@ object DesktopYamlHelper {
                 yaml = replaceRules(yaml, blRules)
             }
         }
+
+        // 6. Анти-петля TUN: процессы локальных движков (ciadpi, pwdtt, winws, mwcore-desktop) всегда идут в DIRECT
+        yaml = prependLoopGuardRules(yaml)
 
         return expandMultiHopRules(yaml)
     }
@@ -1592,7 +1816,7 @@ object DesktopYamlHelper {
             if (!skipping) out.add(line)
         }
         val tunYaml = if (enabled) {
-            "\ntun:\n  enable: true\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n"
+            "\ntun:\n  enable: true\n  device: mwExtendedRoutes\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n"
         } else {
             "\ntun:\n  enable: false\n"
         }

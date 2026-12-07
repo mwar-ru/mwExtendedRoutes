@@ -55,12 +55,209 @@ class DesktopCoreClient {
 
     private fun baseUrl(path: String): String = "http://127.0.0.1:$apiPort$path"
 
+    private val pidFile: File get() = File(DesktopDirs.dataDir, "mwcore-desktop.pid")
+
+    private fun exeBaseName(ph: ProcessHandle): String {
+        val raw = ph.info().command().orElse("").trim()
+        if (raw.isEmpty()) return ""
+        val fileName = raw.substringAfterLast('\\').substringAfterLast('/').lowercase()
+        return fileName.removeSuffix(".exe")
+    }
+
+    private fun isWindowsServiceRunning(serviceName: String): Boolean {
+        if (!DesktopPlatform.isWindows) return false
+        return runCatching {
+            val p = ProcessBuilder("sc.exe", "query", serviceName)
+                .redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+            out.contains("RUNNING", ignoreCase = true)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Ищет и принудительно останавливает конфликтующие процессы и службы mihomo / clash / старые mwcore-desktop
+     * перед запуском нашего ядра, чтобы освободить порты (7897 / 1053) и WinTUN без костыльной смены порта.
+     */
+    fun stopConflictingMihomoProcesses(onLog: (String, String) -> Unit): Int {
+        val selfPid = ProcessHandle.current().pid()
+        val myDaemonPid = process?.pid()
+        val conflictTargets = mutableListOf<Pair<ProcessHandle, String>>()
+
+        runCatching {
+            ProcessHandle.allProcesses().forEach { ph ->
+                val pid = ph.pid()
+                if (pid == selfPid || pid == myDaemonPid || !ph.isAlive) return@forEach
+                val base = exeBaseName(ph)
+                val isConflict = base == "mwcore-desktop" ||
+                    base == "mihomo" ||
+                    base.startsWith("mihomo-") ||
+                    base.startsWith("verge-mihomo") ||
+                    base == "clash" ||
+                    base == "clash-meta" ||
+                    base == "clash-core" ||
+                    base == "clash-verge-service" ||
+                    base == "clash-nyanpasu-service" ||
+                    base == "flclashcore"
+                if (isConflict) {
+                    conflictTargets.add(ph to base)
+                }
+            }
+        }
+
+        val runningServices = if (DesktopPlatform.isWindows) {
+            listOf(
+                "clash_verge_service",
+                "Clash Verge Service",
+                "MihomoPartyService",
+                "ClashMetaService",
+                "mihomo",
+                "mihomo-service",
+                "clash-verge-service"
+            ).filter { isWindowsServiceRunning(it) }
+        } else {
+            emptyList()
+        }
+
+        if (conflictTargets.isEmpty() && runningServices.isEmpty()) {
+            return 0
+        }
+
+        var stoppedCount = 0
+        val stubborn = mutableListOf<Pair<Long, String>>()
+        for ((ph, base) in conflictTargets) {
+            val pid = ph.pid()
+            onLog("WARN", "Обнаружен конфликтующий процесс $base (PID $pid) — принудительная остановка...")
+            runCatching { ph.destroy() }
+        }
+        if (conflictTargets.isNotEmpty()) {
+            Thread.sleep(150)
+        }
+        for ((ph, base) in conflictTargets) {
+            if (ph.isAlive) {
+                runCatching { ph.destroyForcibly() }
+            }
+        }
+        if (conflictTargets.isNotEmpty()) {
+            Thread.sleep(150)
+        }
+        for ((ph, base) in conflictTargets) {
+            if (ph.isAlive) {
+                stubborn.add(ph.pid() to base)
+            } else {
+                stoppedCount++
+                onLog("INFO", "Остановлен конфликтующий процесс $base (PID ${ph.pid()})")
+            }
+        }
+
+        if (DesktopPlatform.isWindows && (stubborn.isNotEmpty() || runningServices.isNotEmpty())) {
+            val scriptFile = File(DesktopDirs.dataDir, "stop-mihomo-conflicts.ps1")
+            val ps = buildString {
+                for (svc in runningServices) {
+                    val safeSvc = svc.replace("'", "''")
+                    append("Stop-Service -Name '$safeSvc' -Force -ErrorAction SilentlyContinue\n")
+                    append("sc.exe stop '$safeSvc' | Out-Null\n")
+                }
+                for ((pid, _) in stubborn) {
+                    append("Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue\n")
+                    append("taskkill.exe /F /PID $pid 2>\$null | Out-Null\n")
+                }
+                // На случай если служба успела перезапустить дочерний mihomo до своей остановки
+                if (runningServices.isNotEmpty()) {
+                    append("Start-Sleep -Milliseconds 150\n")
+                    append("Get-Process -ErrorAction SilentlyContinue | Where-Object { \$_.ProcessName -match '^(mihomo|verge-mihomo|clash-meta|clash-core|clash-verge-service|flclashcore)' } | Stop-Process -Force -ErrorAction SilentlyContinue\n")
+                }
+            }
+            runCatching { scriptFile.writeText(ps, Charsets.UTF_8) }
+            if (runningServices.isNotEmpty()) {
+                onLog("WARN", "Остановка конфликтующих служб Windows: ${runningServices.joinToString(", ")}")
+            }
+            val ok = runCatching {
+                val cmd = if (DesktopPlatform.isAdmin) {
+                    listOf(
+                        "powershell.exe", "-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                        "-File", scriptFile.absolutePath
+                    )
+                } else {
+                    val safeScript = scriptFile.absolutePath.replace("'", "''")
+                    onLog("INFO", "Запрос UAC для остановки системных процессов/служб mihomo...")
+                    listOf(
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                        "-Command", "Start-Process powershell.exe -ArgumentList '-ExecutionPolicy','Bypass','-NoProfile','-WindowStyle','Hidden','-File','$safeScript' -Verb RunAs -WindowStyle Hidden -Wait"
+                    )
+                }
+                val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+                p.waitFor(18, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+            }.getOrDefault(false)
+            if (ok) {
+                stoppedCount += stubborn.size + runningServices.size
+                onLog("INFO", "Конфликтующие процессы/службы mihomo остановлены")
+            } else {
+                onLog("WARN", "Не удалось полностью остановить часть конфликтующих процессов mihomo (возможно отклонён UAC)")
+            }
+        } else if (DesktopPlatform.isLinux && stubborn.isNotEmpty()) {
+            val pidArgs = stubborn.map { it.first.toString() }
+            val ok = runCatching {
+                val p = ProcessBuilder(listOf("pkexec", "kill", "-9") + pidArgs)
+                    .redirectErrorStream(true).start()
+                p.waitFor(12, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+            }.getOrDefault(false)
+            if (ok) {
+                stoppedCount += stubborn.size
+                onLog("INFO", "Конфликтующие процессы mihomo остановлены через pkexec")
+            }
+        }
+
+        if (stoppedCount > 0) {
+            Thread.sleep(350)
+        }
+        return stoppedCount
+    }
+
+    private fun killStaleDaemon() {
+        runCatching {
+            if (!pidFile.exists()) return
+            val oldPid = pidFile.readText(Charsets.UTF_8).trim().toLongOrNull() ?: return
+            ProcessHandle.of(oldPid).ifPresent { ph ->
+                val cmd = ph.info().command().orElse("").lowercase()
+                if (cmd.contains("mwcore-desktop")) {
+                    ph.destroy()
+                    Thread.sleep(150)
+                    if (ph.isAlive) ph.destroyForcibly()
+                }
+            }
+            pidFile.delete()
+        }
+    }
+
+    fun isTcpPortAvailable(port: Int): Boolean = runCatching {
+        ServerSocket(port, 1, java.net.InetAddress.getByName("127.0.0.1")).use { true }
+    }.getOrDefault(false)
+
+    fun isUdpPortAvailable(port: Int): Boolean = runCatching {
+        java.net.DatagramSocket(port, java.net.InetAddress.getByName("127.0.0.1")).use { true }
+    }.getOrDefault(false)
+
+    fun findFreePort(preferred: Int, requireUdp: Boolean = false): Int {
+        if (isTcpPortAvailable(preferred) && (!requireUdp || isUdpPortAvailable(preferred))) {
+            return preferred
+        }
+        val base = if (preferred < 10000) preferred + 10000 else preferred + 100
+        for (candidate in base..(base + 60)) {
+            if (candidate in 1024..65535 && isTcpPortAvailable(candidate) && (!requireUdp || isUdpPortAvailable(candidate))) {
+                return candidate
+            }
+        }
+        return runCatching { ServerSocket(0).use { it.localPort } }.getOrDefault(preferred + 1)
+    }
+
     @Synchronized
     fun ensureDaemonRunning(): Result<Unit> {
         val p = process
         if (p != null && p.isAlive && checkHealth()) {
             return Result.success(Unit)
         }
+        killStaleDaemon()
         val bin = DesktopDirs.resolveBin("mwcore-desktop")
         if (!bin.exists()) {
             return Result.failure(IllegalStateException("Бинарник ядра не найден: ${bin.absolutePath}"))
@@ -75,7 +272,12 @@ class DesktopCoreClient {
             "-token", token
         ).directory(DesktopDirs.dataDir)
         pb.redirectErrorStream(true)
-        process = pb.start()
+        val started = pb.start()
+        process = started
+        runCatching { pidFile.writeText(started.pid().toString(), Charsets.UTF_8) }
+        Thread {
+            runCatching { started.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
+        }.apply { isDaemon = true; name = "mwcore-stdout-drain" }.start()
 
         repeat(30) {
             Thread.sleep(100)
@@ -238,8 +440,17 @@ class DesktopCoreClient {
 
     fun shutdown() {
         runCatching { request("POST", "/api/shutdown", "{}") }
-        runCatching { process?.destroy() }
+        runCatching {
+            val p = process
+            if (p != null) {
+                p.destroy()
+                if (!p.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly()
+                }
+            }
+        }
         process = null
+        runCatching { pidFile.delete() }
     }
 
     private fun request(method: String, path: String, body: String?): String {

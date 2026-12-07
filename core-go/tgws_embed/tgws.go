@@ -47,6 +47,11 @@ func init() {
 		"91.108.56.0/22",
 		"95.161.64.0/20",
 		"185.76.151.0/24",
+		"2001:b28:f23d::/48",
+		"2001:b28:f23f::/48",
+		"2001:67c:4e8::/48",
+		"2001:b28:f23c::/48",
+		"2a0a:f280::/32",
 	}
 	for _, c := range rawCidrs {
 		if _, ipNet, err := net.ParseCIDR(c); err == nil {
@@ -57,17 +62,209 @@ func init() {
 
 type LogFunc func(level, message string)
 
-var (
-	mu          sync.Mutex
-	listener    net.Listener
-	running     atomic.Bool
-	activeAddr  string
-	activeDcIps map[int]string
-	verboseFlag atomic.Bool
-	logFn       atomic.Value
-	wsConns     atomic.Int64
-	tcpConns    atomic.Int64
+type wsPoolKey struct {
+	dc      int
+	isMedia bool
+}
+
+type pooledWS struct {
+	ws        *rawWS
+	createdAt time.Time
+}
+
+const (
+	wsPoolSize   = 4
+	wsPoolMaxAge = 75 * time.Second
 )
+
+type wsConnPool struct {
+	mu        sync.Mutex
+	idle      map[wsPoolKey][]pooledWS
+	refilling map[wsPoolKey]bool
+	gen       atomic.Uint64
+}
+
+var (
+	mu             sync.Mutex
+	listener       net.Listener
+	running        atomic.Bool
+	activeAddr     string
+	activeDcIps    map[int]string
+	verboseFlag    atomic.Bool
+	logFn          atomic.Value
+	wsConns        atomic.Int64
+	tcpConns       atomic.Int64
+	wsSessionCache = tls.NewLRUClientSessionCache(64)
+	globalPool     = &wsConnPool{
+		idle:      make(map[wsPoolKey][]pooledWS),
+		refilling: make(map[wsPoolKey]bool),
+	}
+)
+
+func (p *wsConnPool) reset() uint64 {
+	newGen := p.gen.Add(1)
+	p.mu.Lock()
+	oldIdle := p.idle
+	p.idle = make(map[wsPoolKey][]pooledWS)
+	p.refilling = make(map[wsPoolKey]bool)
+	p.mu.Unlock()
+	for _, list := range oldIdle {
+		for _, item := range list {
+			_ = item.ws.Close()
+		}
+	}
+	return newGen
+}
+
+func (p *wsConnPool) idleCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	total := 0
+	for _, list := range p.idle {
+		total += len(list)
+	}
+	return total
+}
+
+func (p *wsConnPool) get(dc int, isMedia bool, dcIP string) *rawWS {
+	key := wsPoolKey{dc: dc, isMedia: isMedia}
+	now := time.Now()
+	gen := p.gen.Load()
+
+	p.mu.Lock()
+	list := p.idle[key]
+	var chosen *rawWS
+	var expired []*rawWS
+	for len(list) > 0 {
+		// LIFO: берём самое свежее WSS-соединение из пула
+		last := list[len(list)-1]
+		list = list[:len(list)-1]
+		if now.Sub(last.createdAt) < wsPoolMaxAge {
+			chosen = last.ws
+			break
+		}
+		expired = append(expired, last.ws)
+	}
+	if len(list) == 0 {
+		delete(p.idle, key)
+	} else {
+		p.idle[key] = list
+	}
+	needRefill := running.Load() && len(list) < wsPoolSize && !p.refilling[key]
+	if needRefill {
+		p.refilling[key] = true
+	}
+	p.mu.Unlock()
+
+	for _, stale := range expired {
+		_ = stale.Close()
+	}
+
+	if needRefill {
+		go p.refill(key, dcIP, gen, wsPoolSize)
+	}
+	return chosen
+}
+
+func (p *wsConnPool) warm(dc int, isMedia bool, dcIP string, gen uint64, target int) {
+	if dcIP == "" || !running.Load() || p.gen.Load() != gen {
+		return
+	}
+	key := wsPoolKey{dc: dc, isMedia: isMedia}
+	p.mu.Lock()
+	if p.refilling[key] || len(p.idle[key]) >= target {
+		p.mu.Unlock()
+		return
+	}
+	p.refilling[key] = true
+	p.mu.Unlock()
+	go p.refill(key, dcIP, gen, target)
+}
+
+func (p *wsConnPool) refill(key wsPoolKey, dcIP string, gen uint64, target int) {
+	defer func() {
+		p.mu.Lock()
+		delete(p.refilling, key)
+		p.mu.Unlock()
+	}()
+
+	p.mu.Lock()
+	current := len(p.idle[key])
+	p.mu.Unlock()
+	needed := target - current
+	if needed <= 0 {
+		return
+	}
+	if needed > wsPoolSize {
+		needed = wsPoolSize
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < needed; i++ {
+		if !running.Load() || p.gen.Load() != gen {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ws, err := dialTelegramWSS(key.dc, key.isMedia, dcIP)
+			if err != nil {
+				return
+			}
+			if !running.Load() || p.gen.Load() != gen {
+				_ = ws.Close()
+				return
+			}
+			p.mu.Lock()
+			if !running.Load() || p.gen.Load() != gen || len(p.idle[key]) >= wsPoolSize {
+				p.mu.Unlock()
+				_ = ws.Close()
+				return
+			}
+			p.idle[key] = append(p.idle[key], pooledWS{ws: ws, createdAt: time.Now()})
+			p.mu.Unlock()
+		}()
+	}
+	wg.Wait()
+}
+
+func (p *wsConnPool) sweepLoop(gen uint64) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if !running.Load() || p.gen.Load() != gen {
+			return
+		}
+		now := time.Now()
+		var expired []*rawWS
+		p.mu.Lock()
+		for k, list := range p.idle {
+			kept := list[:0]
+			for _, item := range list {
+				if now.Sub(item.createdAt) < wsPoolMaxAge {
+					kept = append(kept, item)
+				} else {
+					expired = append(expired, item.ws)
+				}
+			}
+			if len(kept) == 0 {
+				delete(p.idle, k)
+			} else {
+				p.idle[k] = kept
+			}
+		}
+		p.mu.Unlock()
+		for _, stale := range expired {
+			_ = stale.Close()
+		}
+	}
+}
+
+func setTCPNoDelay(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+}
 
 func SetLogger(fn LogFunc) {
 	if fn != nil {
@@ -96,7 +293,7 @@ func StatusSummary() string {
 	mu.Lock()
 	addr := activeAddr
 	mu.Unlock()
-	return fmt.Sprintf("Активен %s (v%s · WSS:%d TCP:%d)", addr, RecommendedVersion, wsConns.Load(), tcpConns.Load())
+	return fmt.Sprintf("Активен %s (v%s · WSS:%d · пул:%d)", addr, RecommendedVersion, wsConns.Load(), globalPool.idleCount())
 }
 
 func parseDcIpOverrides(csv string) map[int]string {
@@ -121,7 +318,7 @@ func parseDcIpOverrides(csv string) map[int]string {
 	return out
 }
 
-// Start запускает встроенный локальный SOCKS5-сервер tg-ws-proxy.
+// Start запускает встроенный локальный SOCKS5-сервер tg-ws-proxy с прогретым пулом WSS-соединений.
 func Start(listenAddr string, dcIpsCsv string, verbose bool) error {
 	mu.Lock()
 	defer mu.Unlock()
@@ -131,6 +328,7 @@ func Start(listenAddr string, dcIpsCsv string, verbose bool) error {
 		listener = nil
 		running.Store(false)
 	}
+	gen := globalPool.reset()
 
 	addr := strings.TrimSpace(listenAddr)
 	if addr == "" {
@@ -149,19 +347,30 @@ func Start(listenAddr string, dcIpsCsv string, verbose bool) error {
 	wsConns.Store(0)
 	tcpConns.Store(0)
 
-	emitLog("INFO", fmt.Sprintf("TG-WS-Proxy v%s запущен на %s", RecommendedVersion, addr))
+	emitLog("INFO", fmt.Sprintf("TG-WS-Proxy v%s запущен на %s (WSS-пул включён)", RecommendedVersion, addr))
+
+	// Прогреваем WSS-пул для основных DC2 и DC4, чтобы первый же пинг в Telegram шёл без задержки рукопожатия
+	go globalPool.sweepLoop(gen)
+	if ip2 := activeDcIps[2]; ip2 != "" {
+		globalPool.warm(2, false, ip2, gen, 2)
+	}
+	if ip4 := activeDcIps[4]; ip4 != "" {
+		globalPool.warm(4, false, ip4, gen, 2)
+	}
 
 	go acceptLoop(ln, activeDcIps)
 	return nil
 }
 
-// Stop останавливает встроенный SOCKS5-сервер tg-ws-proxy.
+// Stop останавливает встроенный SOCKS5-сервер tg-ws-proxy и закрывает все сокеты в пуле.
 func Stop() {
 	mu.Lock()
 	ln := listener
 	listener = nil
 	running.Store(false)
 	mu.Unlock()
+
+	globalPool.reset()
 
 	if ln != nil {
 		_ = ln.Close()
@@ -178,6 +387,7 @@ func acceptLoop(ln net.Listener, dcMap map[int]string) {
 			}
 			continue
 		}
+		setTCPNoDelay(conn)
 		go handleClient(conn, dcMap)
 	}
 }
@@ -241,6 +451,7 @@ func guessDcByIP(host string) int {
 
 func handleClient(client net.Conn, dcMap map[int]string) {
 	defer client.Close()
+	setTCPNoDelay(client)
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 
 	targetHost, targetPort, err := socks5Handshake(client)
@@ -256,24 +467,25 @@ func handleClient(client net.Conn, dcMap map[int]string) {
 		return
 	}
 
-	// Читаем первые 64 байта для инспекции MTProto obfuscated2
-	initBuf := make([]byte, 64)
+	// Читаем первые >=64 байт одним чтением (объединяем obfuscated2-заголовок и первый MTProto-пакет в один WS-фрейм)
+	firstBuf := make([]byte, 32*1024)
 	_ = client.SetReadDeadline(time.Now().Add(4 * time.Second))
-	n, readErr := io.ReadFull(client, initBuf)
+	n, readErr := io.ReadAtLeast(client, firstBuf, 64)
 	_ = client.SetReadDeadline(time.Time{})
 	if readErr != nil || n < 64 {
 		if n > 0 {
-			bridgeDirectTCP(client, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), initBuf[:n])
+			bridgeDirectTCP(client, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), firstBuf[:n])
 		}
 		return
 	}
+	firstPacket := firstBuf[:n]
 
-	dc, isMedia, ok := extractMtprotoDC(initBuf)
+	dc, isMedia, ok := extractMtprotoDC(firstPacket[:64])
 	if !ok || dc < 1 || dc > 5 {
 		dc = guessDcByIP(targetHost)
 	}
 	if dc < 1 || dc > 5 {
-		bridgeDirectTCP(client, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), initBuf)
+		bridgeDirectTCP(client, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), firstPacket)
 		return
 	}
 
@@ -282,13 +494,35 @@ func handleClient(client net.Conn, dcMap map[int]string) {
 		dcIP = targetHost
 	}
 
-	ws, err := dialTelegramWSS(dc, isMedia, dcIP)
-	if err != nil {
-		if verboseFlag.Load() {
-			emitLog("WARN", fmt.Sprintf("TG-WS DC%d fallback TCP (%s): %v", dc, targetHost, err))
+	// Сначала пробуем взять уже прогретое WSS-соединение из пула (0 RTT на TCP+TLS+Upgrade)
+	ws := globalPool.get(dc, isMedia, dcIP)
+	fromPool := ws != nil
+	if ws == nil {
+		ws, err = dialTelegramWSS(dc, isMedia, dcIP)
+		if err != nil {
+			if verboseFlag.Load() {
+				emitLog("WARN", fmt.Sprintf("TG-WS DC%d fallback TCP (%s): %v", dc, targetHost, err))
+			}
+			bridgeDirectTCP(client, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), firstPacket)
+			return
 		}
-		bridgeDirectTCP(client, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), initBuf)
-		return
+	}
+
+	if err := ws.WriteBinary(firstPacket); err != nil {
+		_ = ws.Close()
+		if !fromPool {
+			return
+		}
+		// Сокет из пула успел закрыться — делаем быстрое свежее подключение
+		ws, err = dialTelegramWSS(dc, isMedia, dcIP)
+		if err != nil {
+			bridgeDirectTCP(client, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), firstPacket)
+			return
+		}
+		if err := ws.WriteBinary(firstPacket); err != nil {
+			_ = ws.Close()
+			return
+		}
 	}
 	defer ws.Close()
 
@@ -300,11 +534,11 @@ func handleClient(client net.Conn, dcMap map[int]string) {
 		if isMedia {
 			suffix = "-1"
 		}
-		emitLog("INFO", fmt.Sprintf("TG-WS DC%d -> wss://kws%d%s.web.telegram.org/apiws via %s", dc, dc, suffix, dcIP))
-	}
-
-	if err := ws.WriteBinary(initBuf); err != nil {
-		return
+		src := "direct"
+		if fromPool {
+			src = "pool"
+		}
+		emitLog("INFO", fmt.Sprintf("TG-WS DC%d [%s] -> wss://kws%d%s.web.telegram.org/apiws via %s", dc, src, dc, suffix, dcIP))
 	}
 
 	done := make(chan struct{}, 2)
@@ -381,6 +615,7 @@ func bridgeDirectTCP(client net.Conn, targetAddr string, prefix []byte) {
 		return
 	}
 	defer up.Close()
+	setTCPNoDelay(up)
 
 	tcpConns.Add(1)
 	defer tcpConns.Add(-1)
@@ -495,10 +730,12 @@ func dialWSSAttempt(targetIP, wsHost, subprotocol string) (*rawWS, error) {
 	if err != nil {
 		return nil, err
 	}
+	setTCPNoDelay(rawConn)
 
 	tlsConn := tls.Client(rawConn, &tls.Config{
-		ServerName: wsHost,
-		MinVersion: tls.VersionTLS12,
+		ServerName:         wsHost,
+		MinVersion:         tls.VersionTLS12,
+		ClientSessionCache: wsSessionCache,
 	})
 	_ = tlsConn.SetDeadline(time.Now().Add(7 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
@@ -565,34 +802,38 @@ func (w *rawWS) writeFrame(opcode byte, data []byte) error {
 	_, _ = rand.Read(maskKey[:])
 
 	n := len(data)
-	header := make([]byte, 0, 14)
-	header = append(header, 0x80|opcode)
+	hdrLen := 6
+	if n >= 126 && n <= 65535 {
+		hdrLen = 8
+	} else if n > 65535 {
+		hdrLen = 14
+	}
+
+	// Один буфер и один вызов Write: исключаем лишний TLS-фрейм и задержку Nagle/Delayed ACK
+	frame := make([]byte, hdrLen+n)
+	frame[0] = 0x80 | opcode
+	pos := 2
 	switch {
 	case n < 126:
-		header = append(header, 0x80|byte(n))
+		frame[1] = 0x80 | byte(n)
 	case n <= 65535:
-		header = append(header, 0x80|126, byte(n>>8), byte(n))
+		frame[1] = 0x80 | 126
+		frame[2] = byte(n >> 8)
+		frame[3] = byte(n)
+		pos = 4
 	default:
-		header = append(header, 0x80|127,
-			byte(uint64(n)>>56), byte(uint64(n)>>48), byte(uint64(n)>>40), byte(uint64(n)>>32),
-			byte(uint64(n)>>24), byte(uint64(n)>>16), byte(uint64(n)>>8), byte(n))
+		frame[1] = 0x80 | 127
+		binary.BigEndian.PutUint64(frame[2:10], uint64(n))
+		pos = 10
 	}
-	header = append(header, maskKey[:]...)
-
-	masked := make([]byte, n)
+	copy(frame[pos:pos+4], maskKey[:])
+	payloadDst := frame[pos+4:]
 	for i := 0; i < n; i++ {
-		masked[i] = data[i] ^ maskKey[i&3]
+		payloadDst[i] = data[i] ^ maskKey[i&3]
 	}
 
-	if _, err := w.conn.Write(header); err != nil {
-		return err
-	}
-	if n > 0 {
-		if _, err := w.conn.Write(masked); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := w.conn.Write(frame)
+	return err
 }
 
 func (w *rawWS) ReadMessage() ([]byte, error) {

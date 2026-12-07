@@ -109,9 +109,19 @@ replace wg-turn-client => ../pwdtt/core
     Write-Host "[5/5] Bundling recommended Flowseal/zapret-discord-youtube v2.0.0..."
     $ZapretVer = "2.0.0"
     $ZapretZip = Join-Path $TmpDir "zapret-$ZapretVer.zip"
+    $ZapretUnpack = Join-Path $TmpDir "zapret-unpack"
     try {
         Invoke-WebRequest -Uri "https://github.com/Flowseal/zapret-discord-youtube/releases/download/$ZapretVer/zapret-discord-youtube-$ZapretVer.zip" -OutFile $ZapretZip -UseBasicParsing
-        Expand-Archive -Path $ZapretZip -DestinationPath $ZapretDir -Force
+        Expand-Archive -Path $ZapretZip -DestinationPath $ZapretUnpack -Force
+        $Nested = Get-ChildItem -Path $ZapretUnpack -Directory | Where-Object { $_.Name -like "zapret-discord-youtube*" } | Select-Object -First 1
+        $SrcRoot = if ($Nested) { $Nested.FullName } else { $ZapretUnpack }
+        Copy-Item -Force -Recurse (Join-Path $SrcRoot "*") $ZapretDir
+        $ListsDir = Join-Path $ZapretDir "lists"
+        New-Item -ItemType Directory -Force -Path $ListsDir | Out-Null
+        foreach ($uf in @("ipset-exclude-user.txt", "list-general-user.txt", "list-exclude-user.txt")) {
+            $ufPath = Join-Path $ListsDir $uf
+            if (-not (Test-Path $ufPath)) { Set-Content -Path $ufPath -Value "" -NoNewline }
+        }
     } catch {
         Write-Warning "Failed to pre-bundle zapret v${ZapretVer}: $($_) (user can install from app)"
     }

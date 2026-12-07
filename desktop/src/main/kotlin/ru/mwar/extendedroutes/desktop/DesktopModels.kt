@@ -18,10 +18,44 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.1"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.2"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
+
+    val isAdmin: Boolean by lazy {
+        runCatching {
+            if (isWindows) {
+                val p = ProcessBuilder("net", "session").redirectErrorStream(true).start()
+                p.inputStream.use { it.readBytes() }
+                p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+            } else {
+                val p = ProcessBuilder("id", "-u").redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader().use { it.readText().trim() }
+                p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && out == "0"
+            }
+        }.getOrDefault(false)
+    }
+
+    fun relaunchAsAdmin(): Boolean {
+        if (!isWindows) return false
+        return runCatching {
+            val currentExe = ProcessHandle.current().info().command().orElse("").trim()
+            val jpackageExe = File(DesktopDirs.appDir, "mwExtendedRoutes.exe")
+            val targetExe = when {
+                jpackageExe.exists() -> jpackageExe.absolutePath
+                currentExe.isNotBlank() -> currentExe
+                else -> return@runCatching false
+            }
+            val safeExe = targetExe.replace("'", "''")
+            val safeWd = DesktopDirs.appDir.absolutePath.replace("'", "''")
+            val p = ProcessBuilder(
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-Command", "Start-Process -FilePath '$safeExe' -WorkingDirectory '$safeWd' -Verb RunAs"
+            ).redirectErrorStream(true).start()
+            p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+        }.getOrDefault(false)
+    }
 }
 
 object DesktopDirs {
@@ -134,7 +168,7 @@ data class DesktopSettings(
     val accentSurfacesStrength: Int = 55,
     val byeDpiEnabled: Boolean = true,
     val byeDpiPort: Int = 10809,
-    val byeDpiArgs: String = "-o1 -r1+s -d1 -f-1 --tlsrec 1+s",
+    val byeDpiArgs: String = "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}",
     val byeDpiSni: String = "www.google.com",
     val byeDpiFavoriteSnis: List<String> = listOf("www.google.com", "eh.vk.com", "yandex.ru", "st.ozone.ru"),
     val byeDpiCustomSnis: List<String> = emptyList(),
@@ -197,7 +231,7 @@ object DesktopSettingsStore {
                 accentSurfacesStrength = j.optInt("accentSurfacesStrength", 55).coerceIn(0, 100),
                 byeDpiEnabled = j.optBoolean("byeDpiEnabled", true),
                 byeDpiPort = j.optInt("byeDpiPort", 10809).coerceIn(1024, 65535),
-                byeDpiArgs = j.optString("byeDpiArgs", "-o1 -r1+s -d1 -f-1 --tlsrec 1+s"),
+                byeDpiArgs = j.optString("byeDpiArgs", "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}"),
                 byeDpiSni = j.optString("byeDpiSni", "www.google.com"),
                 byeDpiFavoriteSnis = favSnis,
                 byeDpiCustomSnis = custSnis,

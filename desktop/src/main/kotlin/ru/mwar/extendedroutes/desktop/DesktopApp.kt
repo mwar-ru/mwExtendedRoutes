@@ -65,6 +65,53 @@ class DesktopAppController {
     var updateBusy by mutableStateOf(false)
     var updateProgressPct by mutableIntStateOf(0)
     var updateStatusMsg by mutableStateOf("")
+    var tgWsRunning by mutableStateOf(false)
+    var tgWsStatus by mutableStateOf("Отключён (v${DesktopTgWsManager.RECOMMENDED_VERSION})")
+    var zapretRunning by mutableStateOf(false)
+    var zapretStatus by mutableStateOf("Отключён (рек. v${ZapretManager.RECOMMENDED_VERSION})")
+    var byeDpiRunning by mutableStateOf(false)
+    var byeDpiStatus by mutableStateOf("Остановлен")
+    var activeMixedPort by mutableIntStateOf(settings.mixedPort)
+    var activeDnsPort by mutableIntStateOf(1053)
+    val isAdmin: Boolean = DesktopPlatform.isAdmin
+
+    fun syncTgWs(targetSettings: DesktopSettings = settings): Boolean {
+        val ok = tgWsManager.startIfActive(targetSettings, configYaml) { lvl, m -> addLog(lvl, "TG-WS", m) }
+        tgWsRunning = tgWsManager.isRunning
+        tgWsStatus = tgWsManager.statusText
+        return ok
+    }
+
+    fun stopTgWsNow() {
+        tgWsManager.stop()
+        tgWsRunning = false
+        tgWsStatus = tgWsManager.statusText
+    }
+
+    fun syncZapret(targetSettings: DesktopSettings = settings): Boolean {
+        val ok = zapretManager.startIfActive(targetSettings, configYaml) { lvl, m -> addLog(lvl, "Zapret", m) }
+        zapretRunning = zapretManager.isRunning
+        zapretStatus = zapretManager.statusText
+        return ok
+    }
+
+    fun stopZapretNow() {
+        zapretManager.stop()
+        zapretRunning = false
+        zapretStatus = zapretManager.statusText
+    }
+
+    fun syncByeDpi(targetSettings: DesktopSettings = settings): Boolean {
+        val ok = if (targetSettings.byeDpiEnabled) {
+            byeDpiManager.start(targetSettings) { lvl, m -> addLog(lvl, "ByeDPI", m) }
+        } else {
+            byeDpiManager.stop()
+            false
+        }
+        byeDpiRunning = byeDpiManager.isRunning
+        byeDpiStatus = byeDpiManager.statusText
+        return ok
+    }
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -122,28 +169,67 @@ class DesktopAppController {
     fun startAll(): Boolean {
         bannerText = ""
         val s = settings
-        val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(configYaml, s)
 
-        // Запускаем вспомогательные движки ТОЛЬКО если явно включены и не закомментированы
-        if (s.byeDpiEnabled) {
-            byeDpiManager.start(s) { lvl, m -> addLog(lvl, "ByeDPI", m) }
-        } else {
-            byeDpiManager.stop()
+        if (s.trafficMode == DesktopTrafficMode.TUN && DesktopPlatform.isWindows && !isAdmin) {
+            bannerText = "Режим TUN (весь трафик) на Windows требует прав администратора — нажмите «🛡 Перезапустить от администратора» либо выберите режим «Системный прокси»."
+            addLog("WARN", "Router", bannerText)
         }
+
+        // 1. В первую очередь находим и принудительно останавливаем конфликтующие процессы/службы mihomo/clash
+        coreClient.stopConflictingMihomoProcesses { lvl, m -> addLog(lvl, "Router", m) }
+
+        // 2. Смена порта — только крайняя мера, если после очистки mihomo порт всё ещё занят сторонней программой
+        val effMixedPort = coreClient.findFreePort(s.mixedPort, requireUdp = false)
+        if (effMixedPort != s.mixedPort) {
+            addLog("WARN", "Router", "Порт ${s.mixedPort} занят сторонним процессом (не mihomo) — резервный переход на свободный порт $effMixedPort")
+        }
+        val desiredDnsPort = DesktopYamlHelper.extractDnsListenPort(configYaml)
+        val effDnsPort = coreClient.findFreePort(desiredDnsPort, requireUdp = true)
+        if (effDnsPort != desiredDnsPort) {
+            addLog("WARN", "Router", "DNS-порт $desiredDnsPort занят сторонним процессом (не mihomo) — резервный переход на свободный порт $effDnsPort")
+        }
+        activeMixedPort = effMixedPort
+        activeDnsPort = effDnsPort
+
+        val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
+            rawYaml = configYaml,
+            settings = s,
+            effectiveMixedPort = effMixedPort,
+            effectiveDnsPort = if (effDnsPort != desiredDnsPort) effDnsPort else null
+        )
+
+        // Запускаем вспомогательные движки ТОЛЬКО если явно включены
+        syncByeDpi(s)
         pwdttManager.startIfActive(s) { lvl, m -> addLog(lvl, "PWDTT", m) }
-        zapretManager.startIfActive(s, configYaml) { lvl, m -> addLog(lvl, "Zapret", m) }
+        if (s.zapretEnabled && !zapretRunning) {
+            syncZapret(s)
+        } else if (!s.zapretEnabled && zapretRunning) {
+            stopZapretNow()
+        }
 
         val res = coreClient.startCore(runtimeYaml)
         return res.fold(
             onSuccess = { info ->
                 coreInfo = info
-                tgWsManager.startIfActive(s, configYaml) { lvl, m -> addLog(lvl, "TG-WS", m) }
+                syncTgWs(s)
                 if (s.trafficMode == DesktopTrafficMode.SYSTEM_PROXY) {
-                    SystemProxyHelper.enable(s.mixedPort)
+                    SystemProxyHelper.enable(effMixedPort)
+                }
+                Thread.sleep(250)
+                val coreLogs = coreClient.fetchLogs()
+                if (coreLogs.isNotEmpty()) {
+                    logs = (coreLogs.reversed() + logs).distinctBy { it.time + it.tag + it.message }.take(s.logMaxLines)
+                }
+                val tunErr = coreLogs.takeLast(15).firstOrNull {
+                    it.level == "ERROR" && (it.message.contains("Start TUN", true) || it.message.contains("Start Mixed", true))
+                }
+                if (tunErr != null) {
+                    bannerText = "Ошибка ядра mihomo: ${tunErr.message}"
                 }
                 liveProxyGroups = coreClient.getProxyGroupsLive()
                 running = true
-                statusText = "Активен · ${s.routingMode.label} · ${s.trafficMode.label}"
+                val portNote = if (effMixedPort != s.mixedPort) " (порт $effMixedPort)" else ""
+                statusText = "Активен · ${s.routingMode.label} · ${s.trafficMode.label}$portNote"
                 addLog("INFO", "Router", "Запущен ($statusText)")
                 true
             },
@@ -160,10 +246,17 @@ class DesktopAppController {
     fun reloadIfRunning() {
         if (!running) return
         val s = settings
-        val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(configYaml, s)
+        val desiredDnsPort = DesktopYamlHelper.extractDnsListenPort(configYaml)
+        val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
+            rawYaml = configYaml,
+            settings = s,
+            effectiveMixedPort = activeMixedPort,
+            effectiveDnsPort = if (activeDnsPort != desiredDnsPort) activeDnsPort else null
+        )
+        syncByeDpi(s)
         pwdttManager.startIfActive(s) { lvl, m -> addLog(lvl, "PWDTT", m) }
-        zapretManager.startIfActive(s, configYaml) { lvl, m -> addLog(lvl, "Zapret", m) }
-        tgWsManager.startIfActive(s, configYaml) { lvl, m -> addLog(lvl, "TG-WS", m) }
+        syncZapret(s)
+        syncTgWs(s)
         coreClient.reloadCore(runtimeYaml).onSuccess {
             liveProxyGroups = coreClient.getProxyGroupsLive()
         }.onFailure { err ->
@@ -175,11 +268,15 @@ class DesktopAppController {
     fun stopAll() {
         SystemProxyHelper.disable()
         if (!settings.tgWsEnabled) {
-            tgWsManager.stop()
+            stopTgWsNow()
+        }
+        if (!settings.zapretEnabled) {
+            stopZapretNow()
         }
         pwdttManager.stop()
-        zapretManager.stop()
         byeDpiManager.stop()
+        byeDpiRunning = false
+        byeDpiStatus = byeDpiManager.statusText
         coreClient.stopCore()
         running = false
         statusText = "Остановлен"
@@ -190,10 +287,11 @@ class DesktopAppController {
 
     fun shutdown() {
         SystemProxyHelper.disable()
-        tgWsManager.stop()
+        stopTgWsNow()
+        stopZapretNow()
         pwdttManager.stop()
-        zapretManager.stop()
         byeDpiManager.stop()
+        byeDpiRunning = false
         coreClient.stopCore()
         coreClient.shutdown()
     }
@@ -218,8 +316,13 @@ fun DesktopAppRoot(controller: DesktopAppController) {
         withContext(Dispatchers.IO) {
             if (s.autoStartRouter && !controller.running) {
                 controller.startAll()
-            } else if (s.tgWsEnabled && !controller.tgWsManager.isRunning) {
-                controller.tgWsManager.startIfActive(s, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+            } else {
+                if (s.tgWsEnabled && !controller.tgWsRunning) {
+                    controller.syncTgWs(s)
+                }
+                if (s.zapretEnabled && !controller.zapretRunning) {
+                    controller.syncZapret(s)
+                }
             }
             DesktopUpdateManager.checkLatestRelease().onSuccess { info ->
                 controller.releaseInfo = info
@@ -372,10 +475,22 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             .background(palette.danger.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
                             .border(1.dp, palette.danger.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(controller.bannerText, fontSize = 11.sp, color = palette.danger, modifier = Modifier.weight(1f))
+                        if (DesktopPlatform.isWindows && !controller.isAdmin) {
+                            OutlinedButton(onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    if (DesktopPlatform.relaunchAsAdmin()) {
+                                        controller.shutdown()
+                                        kotlin.system.exitProcess(0)
+                                    }
+                                }
+                            }) {
+                                Text("🛡 От администратора", fontSize = 10.sp)
+                            }
+                        }
                         TextButton(onClick = { controller.bannerText = "" }) {
                             Text("Скрыть", fontSize = 11.sp, color = palette.danger)
                         }
@@ -1306,17 +1421,18 @@ private fun DesktopDashboardZapretCard(
     val s = controller.settings
     val scope = rememberCoroutineScope()
     var zapretExpanded by remember { mutableStateOf(false) }
-    var zapretPathInput by remember(s.zapretDirPath) { mutableStateOf(s.zapretDirPath.ifBlank { DesktopDirs.defaultZapretDir.absolutePath }) }
+    val effZapretDir = remember(s.zapretDirPath) { controller.zapretManager.resolveEffectiveDir(s.resolvedZapretDir()) }
+    var zapretPathInput by remember(s.zapretDirPath) { mutableStateOf(s.zapretDirPath.ifBlank { effZapretDir.absolutePath }) }
     var zapretVersionInfo by remember(s.zapretDirPath) {
         mutableStateOf(
             ZapretVersionInfo(
-                installedVersion = controller.zapretManager.readInstalledVersion(s.resolvedZapretDir()),
-                folderExists = s.resolvedZapretDir().exists()
+                installedVersion = controller.zapretManager.readInstalledVersion(effZapretDir),
+                folderExists = effZapretDir.exists()
             )
         )
     }
     var zapretStrategies by remember(s.zapretDirPath, zapretVersionInfo.installedVersion) {
-        mutableStateOf(controller.zapretManager.listStrategies(s.resolvedZapretDir()))
+        mutableStateOf(controller.zapretManager.listStrategies(effZapretDir))
     }
     var zapretBusyMsg by remember { mutableStateOf("") }
     var zapretSpeedTop by remember { mutableIntStateOf(5) }
@@ -1354,12 +1470,23 @@ private fun DesktopDashboardZapretCard(
                                 fontFamily = FontFamily.Monospace,
                                 color = palette.textSecondary
                             )
+                            if (DesktopPlatform.isWindows && !controller.isAdmin) {
+                                Text(
+                                    text = "UAC по запросу",
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.warning,
+                                    modifier = Modifier
+                                        .background(palette.warning.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                            }
                         }
                         Text(
-                            text = if (s.zapretEnabled) controller.zapretManager.statusText else "Выключен (ресурсы не расходуются)",
+                            text = if (s.zapretEnabled) controller.zapretStatus else "Выключен (ресурсы не расходуются · стратегий: ${zapretStrategies.size})",
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
-                            color = if (controller.zapretManager.isRunning) palette.success else palette.textMuted
+                            color = if (controller.zapretRunning) palette.success else palette.textMuted
                         )
                     }
                     OutlinedButton(onClick = { zapretExpanded = !zapretExpanded }) {
@@ -1368,14 +1495,44 @@ private fun DesktopDashboardZapretCard(
                     Switch(
                         checked = s.zapretEnabled,
                         onCheckedChange = { checked ->
-                            controller.updateSettings(s.copy(zapretEnabled = checked))
-                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                            val next = s.copy(zapretEnabled = checked)
+                            controller.updateSettings(next)
+                            scope.launch(Dispatchers.IO) {
+                                controller.syncZapret(next)
+                                if (controller.running) controller.reloadIfRunning()
+                            }
                         }
                     )
                 }
 
                 if (zapretExpanded) {
                     HorizontalDivider(color = palette.divider)
+                    if (DesktopPlatform.isWindows && !controller.isAdmin) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.warning.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.warning.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Программа запущена без прав администратора. При включении Zapret запросит права (UAC) на ходу; для авто-теста всех стратегий без лишних окон UAC лучше перезапустить от администратора.",
+                                fontSize = 10.sp,
+                                color = palette.warning,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    if (DesktopPlatform.relaunchAsAdmin()) {
+                                        controller.shutdown()
+                                        kotlin.system.exitProcess(0)
+                                    }
+                                }
+                            }) { Text("🛡 Права адм. (UAC)", fontSize = 10.sp) }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1394,17 +1551,20 @@ private fun DesktopDashboardZapretCard(
                                 fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
                             }
                             if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                zapretPathInput = chooser.selectedFile.absolutePath
+                                val resolved = controller.zapretManager.resolveEffectiveDir(chooser.selectedFile)
+                                zapretPathInput = resolved.absolutePath
                                 controller.updateSettings(s.copy(zapretDirPath = zapretPathInput))
                             }
                         }) { Text("Обзор…", fontSize = 11.sp) }
                         Button(onClick = {
-                            controller.updateSettings(s.copy(zapretDirPath = zapretPathInput.trim()))
+                            val resolved = controller.zapretManager.resolveEffectiveDir(File(zapretPathInput.trim()))
+                            zapretPathInput = resolved.absolutePath
+                            controller.updateSettings(s.copy(zapretDirPath = resolved.absolutePath))
                             zapretVersionInfo = ZapretVersionInfo(
-                                installedVersion = controller.zapretManager.readInstalledVersion(File(zapretPathInput.trim())),
-                                folderExists = File(zapretPathInput.trim()).exists()
+                                installedVersion = controller.zapretManager.readInstalledVersion(resolved),
+                                folderExists = resolved.exists()
                             )
-                            zapretStrategies = controller.zapretManager.listStrategies(File(zapretPathInput.trim()))
+                            zapretStrategies = controller.zapretManager.listStrategies(resolved)
                         }) { Text("Применить", fontSize = 11.sp) }
                     }
 
@@ -1477,17 +1637,29 @@ private fun DesktopDashboardZapretCard(
                         Button(
                             enabled = zapretBusyMsg.isEmpty() && zapretStrategies.isNotEmpty(),
                             onClick = {
-                                scope.launch {
-                                    zapretTestResults = controller.zapretManager.testAllStrategies(
-                                        dir = s.resolvedZapretDir(),
-                                        speedTopCount = zapretSpeedTop,
-                                        onProgress = { zapretBusyMsg = it },
-                                        onLog = { lvl, m -> controller.addLog(lvl, "ZapretTest", m) }
-                                    )
-                                    zapretBusyMsg = ""
+                                if (DesktopPlatform.isWindows && !controller.isAdmin) {
+                                    scope.launch(Dispatchers.IO) {
+                                        zapretBusyMsg = "Запрос прав администратора (UAC) для теста всех стратегий..."
+                                        if (DesktopPlatform.relaunchAsAdmin()) {
+                                            controller.shutdown()
+                                            kotlin.system.exitProcess(0)
+                                        } else {
+                                            zapretBusyMsg = "Запрос UAC отклонён — тест стратегий требует прав администратора"
+                                        }
+                                    }
+                                } else {
+                                    scope.launch {
+                                        zapretTestResults = controller.zapretManager.testAllStrategies(
+                                            dir = s.resolvedZapretDir(),
+                                            speedTopCount = zapretSpeedTop,
+                                            onProgress = { zapretBusyMsg = it },
+                                            onLog = { lvl, m -> controller.addLog(lvl, "ZapretTest", m) }
+                                        )
+                                        zapretBusyMsg = ""
+                                    }
                                 }
                             }
-                        ) { Text("Тест всех стратегий (${zapretStrategies.size})", fontSize = 11.sp) }
+                        ) { Text(if (DesktopPlatform.isWindows && !controller.isAdmin) "🛡 Тест стратегий (UAC · ${zapretStrategies.size})" else "Тест всех стратегий (${zapretStrategies.size})", fontSize = 11.sp) }
                     }
 
                     if (zapretTestResults.isNotEmpty()) {
@@ -1501,8 +1673,12 @@ private fun DesktopDashboardZapretCard(
                                         .background(if (isSelected) palette.primarySoftBg else palette.surface)
                                         .border(1.dp, if (isSelected) palette.primary else palette.border, RoundedCornerShape(6.dp))
                                         .clickable {
-                                            controller.updateSettings(s.copy(zapretStrategy = res.strategy.fileName, zapretEnabled = true))
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                            val next = s.copy(zapretStrategy = res.strategy.fileName, zapretEnabled = true)
+                                            controller.updateSettings(next)
+                                            scope.launch(Dispatchers.IO) {
+                                                controller.syncZapret(next)
+                                                if (controller.running) controller.reloadIfRunning()
+                                            }
                                         }
                                         .padding(horizontal = 8.dp, vertical = 5.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1531,8 +1707,14 @@ private fun DesktopDashboardZapretCard(
                                         .background(if (active) palette.primary else palette.surface)
                                         .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
                                         .clickable {
-                                            controller.updateSettings(s.copy(zapretStrategy = st.fileName))
-                                            if (controller.running && s.zapretEnabled) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                            val next = s.copy(zapretStrategy = st.fileName)
+                                            controller.updateSettings(next)
+                                            if (next.zapretEnabled) {
+                                                scope.launch(Dispatchers.IO) {
+                                                    controller.syncZapret(next)
+                                                    if (controller.running) controller.reloadIfRunning()
+                                                }
+                                            }
                                         }
                                         .padding(horizontal = 7.dp, vertical = 4.dp)
                                 ) {
@@ -1599,10 +1781,10 @@ private fun DesktopDashboardTgWsCard(
                             }
                         }
                         Text(
-                            text = if (s.tgWsEnabled) controller.tgWsManager.statusText else "Telegram WSS · выключен (ресурсы не расходуются)",
+                            text = if (s.tgWsEnabled) controller.tgWsStatus else "Telegram WSS · выключен (ресурсы не расходуются)",
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
-                            color = if (controller.tgWsManager.isRunning) palette.success else palette.textMuted
+                            color = if (controller.tgWsRunning) palette.success else palette.textMuted
                         )
                     }
                     OutlinedButton(onClick = { tgWsExpanded = !tgWsExpanded }) {
@@ -1614,7 +1796,7 @@ private fun DesktopDashboardTgWsCard(
                             val next = s.copy(tgWsEnabled = checked)
                             controller.updateSettings(next)
                             scope.launch(Dispatchers.IO) {
-                                controller.tgWsManager.startIfActive(next, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+                                controller.syncTgWs(next)
                                 if (controller.running) controller.reloadIfRunning()
                             }
                         }
@@ -1635,14 +1817,14 @@ private fun DesktopDashboardTgWsCard(
                                     controller.updateSettings(next)
                                 }
                                 scope.launch(Dispatchers.IO) {
-                                    if (!controller.tgWsManager.isRunning) {
-                                        controller.tgWsManager.startIfActive(next, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+                                    if (!controller.tgWsRunning) {
+                                        controller.syncTgWs(next)
                                     }
                                     val opened = DesktopTgWsManager.openInTelegramApp(next.tgWsPort)
                                     tgWsLinkFeedback = if (opened) {
                                         "Открыто окно добавления прокси в Telegram (${DesktopTgWsManager.tgSocksLink(next.tgWsPort)})"
                                     } else {
-                                        "Ссылка скопирована в буфер: ${DesktopTgWsManager.tgSocksLink(next.tgWsPort)}"
+                                        "Telegram не найден автоматически — ссылка скопирована: ${DesktopTgWsManager.tgSocksLink(next.tgWsPort)}"
                                     }
                                 }
                             }
@@ -1691,7 +1873,7 @@ private fun DesktopDashboardTgWsCard(
                             val next = s.copy(tgWsPort = port, tgWsDcIps = tgWsDcInput.trim())
                             controller.updateSettings(next)
                             scope.launch(Dispatchers.IO) {
-                                controller.tgWsManager.startIfActive(next, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+                                controller.syncTgWs(next)
                                 if (controller.running) controller.reloadIfRunning()
                             }
                         }) { Text("Сохранить", fontSize = 11.sp) }
@@ -1766,8 +1948,8 @@ private fun DesktopDashboardTgWsCard(
                                     val next = if (!s.tgWsEnabled) s.copy(tgWsEnabled = true) else s
                                     if (!s.tgWsEnabled) controller.updateSettings(next)
                                     scope.launch(Dispatchers.IO) {
-                                        if (!controller.tgWsManager.isRunning) {
-                                            controller.tgWsManager.startIfActive(next, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+                                        if (!controller.tgWsRunning) {
+                                            controller.syncTgWs(next)
                                         }
                                         DesktopTgWsManager.openInTelegramApp(next.tgWsPort)
                                     }

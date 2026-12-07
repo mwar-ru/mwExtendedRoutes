@@ -2,6 +2,12 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v0.6.2] — Исправление Zapret (автопоиск, пробелы в пути, UAC на ходу), ByeDPI (анти-петля TUN и TTL), коллизий портов/TUN и пинг TG-WS-Proxy ~70 мс
+### Исправлено и улучшено
+- **Zapret v2.0.0 на ПК (`ZapretManager.kt`, `build-desktop-windows.ps1`, `build-desktop-linux.sh`, `DesktopApp.kt`)**: убрана лишняя вложенная папка в архиве и добавлен автопоиск `resolveEffectiveDir`; пути `%BIN%` / `%LISTS%` переведены на относительные (поддержка пробелов в пути); автосоздание `ipset-exclude-user.txt` и пользовательских списков; снята блокировка по комментарию в YAML; добавлен запрос прав администратора (UAC) на ходу при включении Zapret и кнопка перезапуска от администратора для теста всех стратегий.
+- **ByeDPI и mihomo TUN на ПК (`DesktopEngines.kt`, `DesktopCoreClient.kt`, `ZapretManager.kt`, `DesktopApp.kt`)**: добавлена анти-петля `PROCESS-NAME → DIRECT` для `ciadpi` / `pwdtt` / `mwcore-desktop` / `winws2` во всех режимах, автоподстановка `--ttl 8` для стратегий с `-f` без TTL, уникальное имя TUN-адаптера `device: mwExtendedRoutes`, принудительный поиск и остановка конфликтующих процессов/служб `mihomo`/`clash`/`winws`/`zapret`/`ciadpi` перед запуском (смена порта `7897`/`1053` только как крайняя мера при занятии сторонним приложением) и дренаж `stdout/stderr`.
+- **TG-WS-Proxy (`core-go/tgws_embed/tgws.go`, `DesktopEngines.kt`)**: добавлен прогреваемый пул WSS-соединений, `TCP_NODELAY`, кеш TLS-сессий, объединение 64-байтного заголовка с первым пакетом и однократная запись WS-фрейма (пинг ~70 мс вместо 300+ мс); исправлена кнопка «📲 Подключить в Telegram» на Windows (прямой запуск `Telegram.exe` без пустой вкладки браузера).
+
 ## [v0.6.1] — Полный паритет функций Desktop и Android, автообновление на ПК в 1 клик, переключатель DNS fake-ip / redir-host, подключение TG-WS-Proxy в Telegram в 1 клик и сглаживание иконки
 ### Добавлено и улучшено
 - **Автообновление Desktop-версии в 1 клик (`DesktopUpdateManager`, `DesktopApp.kt`)**: проверка свежих релизов на GitHub, просмотр описания релиза, скачивание архива с прогрессом и автоматическая установка обновления через `apply-update.ps1` / `apply-update.sh` с перезапуском приложения и полным сохранением пользовательских данных в `%APPDATA%\mwExtendedRoutes` / `~/.config/mwExtendedRoutes`.

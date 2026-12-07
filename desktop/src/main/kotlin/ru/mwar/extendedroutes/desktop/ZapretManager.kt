@@ -56,6 +56,7 @@ class ZapretManager {
     }
 
     private var activeProcess: Process? = null
+    private var elevatedPid: Long? = null
     @Volatile
     var isRunning: Boolean = false
         private set
@@ -63,23 +64,51 @@ class ZapretManager {
     var statusText: String = "Отключён (рек. v$RECOMMENDED_VERSION)"
         private set
 
-    fun readInstalledVersion(dir: File): String {
-        val vf = File(dir, VERSION_FILE_NAME)
-        if (vf.exists()) {
-            val txt = runCatching { vf.readText(Charsets.UTF_8).trim() }.getOrDefault("")
-            if (txt.isNotEmpty()) return txt
+    /**
+     * Если пользователь указал родительскую папку (или архив v0.6.1 распаковался в zapret/zapret-discord-youtube-2.0.0),
+     * автоматически находит реальную корневую папку zapret с general*.bat и bin/winws*.exe.
+     */
+    fun resolveEffectiveDir(dir: File): File {
+        if (!dir.exists() || !dir.isDirectory) return dir
+        val hasBatHere = dir.listFiles { f ->
+            f.isFile && f.name.lowercase().endsWith(".bat") && f.name.lowercase().startsWith("general")
+        }?.isNotEmpty() == true
+        if (hasBatHere || File(dir, "bin/winws2.exe").exists() || File(dir, "bin/winws.exe").exists()) {
+            return dir
         }
-        return if (dir.exists() && listStrategies(dir).isNotEmpty()) "неизвестна" else "не установлен"
+        val child = dir.listFiles { f -> f.isDirectory }
+            ?.sortedByDescending { it.name.lowercase().startsWith("zapret") }
+            ?.firstOrNull { sub ->
+                sub.listFiles { f ->
+                    f.isFile && f.name.lowercase().endsWith(".bat") && f.name.lowercase().startsWith("general")
+                }?.isNotEmpty() == true || File(sub, "bin/winws2.exe").exists() || File(sub, "bin/winws.exe").exists()
+            }
+        return child ?: dir
+    }
+
+    fun readInstalledVersion(dir: File): String {
+        val eff = resolveEffectiveDir(dir)
+        val candidates = listOf(File(eff, VERSION_FILE_NAME), File(dir, VERSION_FILE_NAME))
+        for (vf in candidates) {
+            if (vf.exists()) {
+                val txt = runCatching { vf.readText(Charsets.UTF_8).trim() }.getOrDefault("")
+                if (txt.isNotEmpty()) return txt
+            }
+        }
+        val m = Regex("zapret-discord-youtube-([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)", RegexOption.IGNORE_CASE).find(eff.name)
+        if (m != null) return m.groupValues[1]
+        return if (eff.exists() && listStrategies(eff).isNotEmpty()) "неизвестна" else "не установлен"
     }
 
     fun listStrategies(dir: File): List<ZapretStrategyItem> {
-        if (!dir.exists() || !dir.isDirectory) return emptyList()
-        val files = dir.listFiles { f ->
+        val eff = resolveEffectiveDir(dir)
+        if (!eff.exists() || !eff.isDirectory) return emptyList()
+        val files = eff.listFiles { f ->
             f.isFile && f.name.lowercase().endsWith(".bat") && f.name.lowercase().startsWith("general")
         }?.sortedBy { it.name.lowercase() } ?: return emptyList()
 
         return files.mapNotNull { bat ->
-            val args = parseBatWinwsArgs(bat, dir)
+            val args = parseBatWinwsArgs(bat, eff)
             if (args.isEmpty()) null
             else ZapretStrategyItem(
                 fileName = bat.name,
@@ -91,7 +120,7 @@ class ZapretManager {
 
     /**
      * Извлекает аргументы запуска winws.exe / winws2.exe из general*.bat,
-     * подставляя пути %BIN% и %LISTS% без необходимости запускать cmd-окно.
+     * используя относительные пути bin\ и lists\ (не ломается на путях с пробелами вроде «VPN DATA»).
      */
     fun parseBatWinwsArgs(batFile: File, zapretDir: File): List<String> {
         val raw = runCatching { batFile.readText(Charsets.UTF_8) }.getOrDefault("")
@@ -106,18 +135,44 @@ class ZapretManager {
 
         val afterExe = cmdLine.substringAfter("winws2.exe", cmdLine.substringAfter("winws.exe", "")).trim()
             .removePrefix("\"").trim()
+            .substringBefore("&&").trim()
         if (afterExe.isEmpty()) return emptyList()
 
-        val binPath = File(zapretDir, "bin").absolutePath + File.separator
-        val listsPath = File(zapretDir, "lists").absolutePath + File.separator
+        val sep = File.separator
+        val binRel = "bin$sep"
+        val listsRel = "lists$sep"
         val resolved = afterExe
-            .replace("%BIN%", binPath, ignoreCase = true)
-            .replace("%LISTS%", listsPath, ignoreCase = true)
+            .replace("%BIN%", binRel, ignoreCase = true)
+            .replace("%LISTS%", listsRel, ignoreCase = true)
+            .replace("%~dp0", "", ignoreCase = true)
             .replace("%GameFilter%", "1024-65535", ignoreCase = true)
             .replace("%GameFilterTCP%", "1024-65535", ignoreCase = true)
             .replace("%GameFilterUDP%", "1024-65535", ignoreCase = true)
 
-        return splitShellArgs(resolved)
+        return splitShellArgs(resolved).filterNot { it.equals("2>nul", true) || it.equals(">nul", true) }
+    }
+
+    private fun ensureReferencedListFiles(effDir: File, args: List<String>) {
+        val listsDir = File(effDir, "lists")
+        if (!listsDir.exists()) runCatching { listsDir.mkdirs() }
+        val defaultUserFiles = listOf("ipset-exclude-user.txt", "list-general-user.txt", "list-exclude-user.txt")
+        for (name in defaultUserFiles) {
+            val f = File(listsDir, name)
+            if (!f.exists()) runCatching { f.writeText("", Charsets.UTF_8) }
+        }
+        val prefixes = listOf("--ipset-exclude=", "--ipset=", "--hostlist-exclude=", "--hostlist=")
+        for (arg in args) {
+            val matchedPrefix = prefixes.firstOrNull { arg.startsWith(it, ignoreCase = true) } ?: continue
+            val rawPath = arg.substring(matchedPrefix.length).trim().trim('"')
+            if (rawPath.isBlank()) continue
+            val target = if (File(rawPath).isAbsolute) File(rawPath) else File(effDir, rawPath)
+            if (!target.exists()) {
+                runCatching {
+                    target.parentFile?.mkdirs()
+                    target.writeText("", Charsets.UTF_8)
+                }
+            }
+        }
     }
 
     private fun splitShellArgs(input: String): List<String> {
@@ -140,14 +195,11 @@ class ZapretManager {
         return out
     }
 
-    fun shouldRun(settings: DesktopSettings, rawYaml: String): Boolean {
-        if (!settings.zapretEnabled) return false
-        if (DesktopYamlHelper.isProxyExplicitlyCommentedOut(rawYaml, PROXY_NAME)) return false
-        return true
-    }
+    fun shouldRun(settings: DesktopSettings, rawYaml: String = ""): Boolean = settings.zapretEnabled
 
     fun syncRuleHosts(dir: File, rawYaml: String) {
-        val listsDir = File(dir, "lists")
+        val eff = resolveEffectiveDir(dir)
+        val listsDir = File(eff, "lists")
         if (!listsDir.exists()) return
         val hosts = DesktopYamlHelper.extractDomainsRoutedTo(rawYaml, PROXY_NAME)
         if (hosts.isEmpty()) return
@@ -158,58 +210,294 @@ class ZapretManager {
 
     @Synchronized
     fun startIfActive(settings: DesktopSettings, rawYaml: String, onLog: (String, String) -> Unit): Boolean {
+        val eff = resolveEffectiveDir(settings.resolvedZapretDir())
         if (!settings.zapretEnabled) {
             stop(silent = true)
-            statusText = "Отключён (v${readInstalledVersion(settings.resolvedZapretDir())})"
+            statusText = "Отключён (v${readInstalledVersion(eff)})"
             return false
         }
-        if (DesktopYamlHelper.isProxyExplicitlyCommentedOut(rawYaml, PROXY_NAME)) {
-            stop(silent = true)
-            statusText = "Закомментирован в YAML"
-            onLog("INFO", "Zapret закомментирован в YAML — запуск пропущен")
-            return false
-        }
-        val dir = settings.resolvedZapretDir()
-        val strategies = listStrategies(dir)
+        val strategies = listStrategies(eff)
         val chosen = strategies.firstOrNull { it.fileName.equals(settings.zapretStrategy, ignoreCase = true) }
             ?: strategies.firstOrNull()
         if (chosen == null) {
             stop(silent = true)
-            statusText = "Стратегии не найдены в ${dir.name}"
-            onLog("WARN", "Zapret: не найдены файлы general*.bat в ${dir.absolutePath}")
+            statusText = "Стратегии не найдены в ${eff.name}"
+            onLog("WARN", "Zapret: не найдены файлы general*.bat в ${eff.absolutePath}")
             return false
         }
-        syncRuleHosts(dir, rawYaml)
-        return startStrategy(dir, chosen, onLog)
+        syncRuleHosts(eff, rawYaml)
+        return startStrategy(eff, chosen, onLog)
+    }
+
+    private fun quoteWindowsArg(arg: String): String {
+        if (arg.none { it.isWhitespace() || it == '"' }) return arg
+        return "\"" + arg.replace("\"", "\\\"") + "\""
+    }
+
+    private fun exeBaseName(ph: ProcessHandle): String {
+        val raw = ph.info().command().orElse("").trim()
+        if (raw.isEmpty()) return ""
+        val fileName = raw.substringAfterLast('\\').substringAfterLast('/').lowercase()
+        return fileName.removeSuffix(".exe")
+    }
+
+    private fun isWindowsServiceRunning(serviceName: String): Boolean {
+        if (!DesktopPlatform.isWindows) return false
+        return runCatching {
+            val p = ProcessBuilder("sc.exe", "query", serviceName)
+                .redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+            out.contains("RUNNING", ignoreCase = true)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Обнаруживает и останавливает сторонние/зависшие процессы winws/winws2/nfqws и службы zapret.
+     * Возвращает пару (оставшиеся повышенные PID, запущенные службы Windows), чтобы при запуске через UAC
+     * остановить их в одном общем окне UAC вместе с запуском нового процесса.
+     */
+    fun stopConflictingZapretInstances(
+        onLog: (String, String) -> Unit,
+        allowElevation: Boolean = true
+    ): Pair<List<Long>, List<String>> {
+        val ownPids = setOfNotNull(activeProcess?.pid(), elevatedPid)
+        val targets = mutableListOf<Pair<ProcessHandle, String>>()
+        runCatching {
+            ProcessHandle.allProcesses().forEach { ph ->
+                val pid = ph.pid()
+                if (pid in ownPids || !ph.isAlive) return@forEach
+                val base = exeBaseName(ph)
+                if (base == "winws" || base == "winws2" || base == "nfqws") {
+                    targets.add(ph to base)
+                }
+            }
+        }
+        val runningServices = if (DesktopPlatform.isWindows) {
+            listOf("zapret", "zapret2", "winws", "winws2").filter { isWindowsServiceRunning(it) }
+        } else {
+            emptyList()
+        }
+        if (targets.isEmpty() && runningServices.isEmpty()) {
+            return emptyList<Long>() to emptyList()
+        }
+
+        val stubbornPids = mutableListOf<Long>()
+        for ((ph, base) in targets) {
+            onLog("WARN", "Zapret: найден уже запущенный $base (PID ${ph.pid()}) — принудительная остановка...")
+            runCatching { ph.destroy() }
+        }
+        if (targets.isNotEmpty()) Thread.sleep(120)
+        for ((ph, _) in targets) {
+            if (ph.isAlive) runCatching { ph.destroyForcibly() }
+        }
+        if (targets.isNotEmpty()) Thread.sleep(120)
+        for ((ph, base) in targets) {
+            if (ph.isAlive) {
+                stubbornPids.add(ph.pid())
+            } else {
+                onLog("INFO", "Zapret: остановлен сторонний $base (PID ${ph.pid()})")
+            }
+        }
+
+        if (DesktopPlatform.isWindows && allowElevation && (stubbornPids.isNotEmpty() || runningServices.isNotEmpty())) {
+            val scriptFile = File(DesktopDirs.dataDir, "zapret-stop-conflicts.ps1")
+            val ps = buildString {
+                for (svc in runningServices) {
+                    val safeSvc = svc.replace("'", "''")
+                    append("Stop-Service -Name '$safeSvc' -Force -ErrorAction SilentlyContinue\n")
+                    append("sc.exe stop '$safeSvc' | Out-Null\n")
+                }
+                for (pid in stubbornPids) {
+                    append("Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue\n")
+                    append("taskkill.exe /F /PID $pid 2>\$null | Out-Null\n")
+                }
+                append("Get-Process -Name winws,winws2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\n")
+            }
+            runCatching { scriptFile.writeText(ps, Charsets.UTF_8) }
+            if (runningServices.isNotEmpty()) {
+                onLog("WARN", "Zapret: остановка конфликтующих служб Windows: ${runningServices.joinToString(", ")}")
+            }
+            val cmd = if (DesktopPlatform.isAdmin) {
+                listOf(
+                    "powershell.exe", "-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                    "-File", scriptFile.absolutePath
+                )
+            } else {
+                val safeScript = scriptFile.absolutePath.replace("'", "''")
+                listOf(
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                    "-Command", "Start-Process powershell.exe -ArgumentList '-ExecutionPolicy','Bypass','-NoProfile','-WindowStyle','Hidden','-File','$safeScript' -Verb RunAs -WindowStyle Hidden -Wait"
+                )
+            }
+            runCatching {
+                val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+                p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            Thread.sleep(250)
+            return emptyList<Long>() to emptyList()
+        } else if (DesktopPlatform.isLinux && allowElevation && stubbornPids.isNotEmpty()) {
+            runCatching {
+                val p = ProcessBuilder(listOf("pkexec", "kill", "-9") + stubbornPids.map { it.toString() })
+                    .redirectErrorStream(true).start()
+                p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            Thread.sleep(200)
+            return emptyList<Long>() to emptyList()
+        }
+
+        if (targets.isNotEmpty() && stubbornPids.isEmpty()) {
+            Thread.sleep(200)
+        }
+        return stubbornPids to runningServices
+    }
+
+    private fun startElevatedWindows(
+        exe: File,
+        effDir: File,
+        strategy: ZapretStrategyItem,
+        conflictingPids: List<Long>,
+        conflictingServices: List<String>,
+        onLog: (String, String) -> Unit
+    ): Boolean {
+        val argStr = strategy.winwsArgs.joinToString(" ") { quoteWindowsArg(it) }
+        val scriptFile = File(DesktopDirs.dataDir, "zapret-elevate.ps1")
+        val pidOutFile = File(DesktopDirs.dataDir, "zapret-elevate.pid")
+        val hasConflicts = conflictingPids.isNotEmpty() || conflictingServices.isNotEmpty()
+
+        val pid: Long?
+        if (!hasConflicts) {
+            val psScript = buildString {
+                append("\$ErrorActionPreference = 'Stop'\n")
+                append("\$exe = '").append(exe.absolutePath.replace("'", "''")).append("'\n")
+                append("\$wd = '").append(effDir.absolutePath.replace("'", "''")).append("'\n")
+                append("\$argLine = '").append(argStr.replace("'", "''")).append("'\n")
+                append("\$p = Start-Process -FilePath \$exe -ArgumentList \$argLine -WorkingDirectory \$wd -Verb RunAs -WindowStyle Hidden -PassThru\n")
+                append("Write-Output \$p.Id\n")
+            }
+            scriptFile.writeText(psScript, Charsets.UTF_8)
+            onLog("INFO", "Zapret: запрос прав администратора (UAC) для ${strategy.displayName}...")
+            val launcher = ProcessBuilder(
+                "powershell.exe", "-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-File", scriptFile.absolutePath
+            ).redirectErrorStream(true).start()
+            val out = launcher.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+            launcher.waitFor(20, java.util.concurrent.TimeUnit.SECONDS)
+            if (launcher.exitValue() != 0) {
+                statusText = "Запрос UAC отклонён пользователем"
+                onLog("WARN", "Zapret: не получены права администратора (UAC): ${out.take(180)}")
+                return false
+            }
+            pid = out.lines().mapNotNull { it.trim().toLongOrNull() }.lastOrNull()
+        } else {
+            // Единый запрос UAC: сначала останавливаем сторонние службы/процессы zapret/winws, затем запускаем наш экземпляр
+            runCatching { pidOutFile.delete() }
+            val workerFile = File(DesktopDirs.dataDir, "zapret-elevate-worker.ps1")
+            val workerPs = buildString {
+                append("\$ErrorActionPreference = 'Continue'\n")
+                for (svc in conflictingServices) {
+                    val safeSvc = svc.replace("'", "''")
+                    append("Stop-Service -Name '$safeSvc' -Force -ErrorAction SilentlyContinue\n")
+                    append("sc.exe stop '$safeSvc' | Out-Null\n")
+                }
+                for (cpid in conflictingPids) {
+                    append("Stop-Process -Id $cpid -Force -ErrorAction SilentlyContinue\n")
+                    append("taskkill.exe /F /PID $cpid 2>\$null | Out-Null\n")
+                }
+                append("Get-Process -Name winws,winws2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\n")
+                append("Start-Sleep -Milliseconds 250\n")
+                append("\$exe = '").append(exe.absolutePath.replace("'", "''")).append("'\n")
+                append("\$wd = '").append(effDir.absolutePath.replace("'", "''")).append("'\n")
+                append("\$argLine = '").append(argStr.replace("'", "''")).append("'\n")
+                append("\$p = Start-Process -FilePath \$exe -ArgumentList \$argLine -WorkingDirectory \$wd -WindowStyle Hidden -PassThru\n")
+                append("Set-Content -Path '").append(pidOutFile.absolutePath.replace("'", "''")).append("' -Value \$p.Id -NoNewline\n")
+            }
+            workerFile.writeText(workerPs, Charsets.UTF_8)
+            val safeWorker = workerFile.absolutePath.replace("'", "''")
+            val psScript = "Start-Process powershell.exe -ArgumentList '-ExecutionPolicy','Bypass','-NoProfile','-WindowStyle','Hidden','-File','$safeWorker' -Verb RunAs -WindowStyle Hidden -Wait\n"
+            scriptFile.writeText(psScript, Charsets.UTF_8)
+            onLog("WARN", "Zapret: остановка конфликтующих winws/служб и запуск ${strategy.displayName} через единый запрос UAC...")
+            val launcher = ProcessBuilder(
+                "powershell.exe", "-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-File", scriptFile.absolutePath
+            ).redirectErrorStream(true).start()
+            val out = launcher.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+            launcher.waitFor(25, java.util.concurrent.TimeUnit.SECONDS)
+            if (launcher.exitValue() != 0) {
+                statusText = "Запрос UAC отклонён пользователем"
+                onLog("WARN", "Zapret: не получены права администратора (UAC): ${out.take(180)}")
+                return false
+            }
+            pid = runCatching { pidOutFile.readText(Charsets.UTF_8).trim().toLongOrNull() }.getOrNull()
+        }
+
+        Thread.sleep(350)
+        val alive = pid != null && ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+        if (!alive) {
+            statusText = "Zapret завершился сразу после UAC"
+            onLog("ERROR", "Zapret (${exe.name}) завершился после UAC-запуска — проверьте стратегию ${strategy.displayName}")
+            return false
+        }
+        elevatedPid = pid
+        isRunning = true
+        val ver = readInstalledVersion(effDir)
+        statusText = "Активен (UAC) · ${strategy.displayName} (v$ver)"
+        onLog("INFO", "Zapret запущен с правами администратора (PID $pid): ${strategy.displayName} (v$ver)")
+        return true
     }
 
     @Synchronized
     fun startStrategy(dir: File, strategy: ZapretStrategyItem, onLog: (String, String) -> Unit): Boolean {
         stop(silent = true)
+        val effDir = resolveEffectiveDir(dir)
+        ensureReferencedListFiles(effDir, strategy.winwsArgs)
         return try {
-            val cmd = buildLaunchCommand(dir, strategy)
+            if (DesktopPlatform.isWindows) {
+                val winws2 = File(effDir, "bin/winws2.exe")
+                val winws = File(effDir, "bin/winws.exe")
+                val exe = when {
+                    winws2.exists() -> winws2
+                    winws.exists() -> winws
+                    else -> {
+                        statusText = "winws.exe / winws2.exe не найден в ${effDir.absolutePath}"
+                        onLog("ERROR", "Zapret: $statusText")
+                        return false
+                    }
+                }
+                if (!DesktopPlatform.isAdmin) {
+                    val (stubbornPids, runningServices) = stopConflictingZapretInstances(onLog, allowElevation = false)
+                    return startElevatedWindows(exe, effDir, strategy, stubbornPids, runningServices, onLog)
+                }
+                stopConflictingZapretInstances(onLog, allowElevation = true)
+            } else {
+                stopConflictingZapretInstances(onLog, allowElevation = true)
+            }
+            val cmd = buildLaunchCommand(effDir, strategy)
             if (cmd.isEmpty()) {
                 statusText = if (DesktopPlatform.isLinux) {
                     "Установите nfqws (zapret) в системе"
                 } else {
-                    "winws.exe не найден в ${dir.absolutePath}"
+                    "winws.exe не найден в ${effDir.absolutePath}"
                 }
                 onLog("ERROR", "Zapret: $statusText")
                 return false
             }
-            val pb = ProcessBuilder(cmd).directory(dir)
+            val pb = ProcessBuilder(cmd).directory(effDir)
             pb.redirectErrorStream(true)
             val proc = pb.start()
-            Thread.sleep(250)
+            Thread.sleep(300)
             if (!proc.isAlive) {
-                val errOut = runCatching { proc.inputStream.bufferedReader().readText().take(240) }.getOrDefault("")
-                statusText = "Не запустился (нужны права администратора)"
+                val errOut = runCatching { proc.inputStream.bufferedReader().readText().take(360) }.getOrDefault("")
+                statusText = "Ошибка запуска Zapret"
                 onLog("ERROR", "Zapret завершился сразу: $errOut")
                 return false
             }
+            Thread {
+                runCatching { proc.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
+            }.apply { isDaemon = true; name = "zapret-stdout-drain" }.start()
             activeProcess = proc
             isRunning = true
-            val ver = readInstalledVersion(dir)
+            val ver = readInstalledVersion(effDir)
             statusText = "Активен · ${strategy.displayName} (v$ver)"
             onLog("INFO", "Zapret запущен: ${strategy.displayName} (v$ver)")
             true
@@ -248,10 +536,26 @@ class ZapretManager {
     fun stop(silent: Boolean = false) {
         val p = activeProcess
         activeProcess = null
+        val ep = elevatedPid
+        elevatedPid = null
         isRunning = false
         if (p != null) {
             runCatching { p.destroy() }
             runCatching { if (p.isAlive) p.destroyForcibly() }
+        }
+        if (ep != null) {
+            runCatching {
+                val ph = ProcessHandle.of(ep).orElse(null)
+                if (ph != null && ph.isAlive) {
+                    val killed = ph.destroy() || ph.destroyForcibly()
+                    if (!killed && DesktopPlatform.isWindows) {
+                        ProcessBuilder(
+                            "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                            "-Command", "Start-Process taskkill -ArgumentList '/F','/PID','$ep' -Verb RunAs -WindowStyle Hidden -Wait"
+                        ).start().waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+            }
         }
         if (!silent) {
             statusText = "Остановлен"

@@ -61,8 +61,18 @@ EOF
 echo "[4/4] Загрузка рекомендуемого набора стратегий Flowseal/zapret-discord-youtube v2.0.0..."
 ZAPRET_VER="2.0.0"
 ZAPRET_ZIP="$BUILD_DIR/zapret-${ZAPRET_VER}.zip"
+ZAPRET_TMP="$BUILD_DIR/zapret-unpack"
+mkdir -p "$ZAPRET_TMP"
 if curl -fsSL "https://github.com/Flowseal/zapret-discord-youtube/releases/download/${ZAPRET_VER}/zapret-discord-youtube-${ZAPRET_VER}.zip" -o "$ZAPRET_ZIP"; then
-  unzip -qo "$ZAPRET_ZIP" -d "$OUT_DIR/zapret"
+  unzip -qo "$ZAPRET_ZIP" -d "$ZAPRET_TMP"
+  SUBDIR=$(find "$ZAPRET_TMP" -mindepth 1 -maxdepth 1 -type d -name "zapret-discord-youtube*" | head -n 1 || true)
+  if [[ -n "$SUBDIR" ]]; then
+    cp -af "$SUBDIR/." "$OUT_DIR/zapret/"
+  else
+    cp -af "$ZAPRET_TMP/." "$OUT_DIR/zapret/"
+  fi
+  mkdir -p "$OUT_DIR/zapret/lists"
+  touch "$OUT_DIR/zapret/lists/ipset-exclude-user.txt" "$OUT_DIR/zapret/lists/list-general-user.txt" "$OUT_DIR/zapret/lists/list-exclude-user.txt"
 else
   echo "::warning::Не удалось скачать архив zapret v${ZAPRET_VER} на этапе CI — пользователь сможет скачать его из приложения."
 fi

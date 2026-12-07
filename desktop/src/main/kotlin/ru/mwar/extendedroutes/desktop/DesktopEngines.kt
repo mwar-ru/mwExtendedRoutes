@@ -784,7 +784,7 @@ object DesktopStoreManager {
         }
 
         val decoded = if (!body.contains("proxies:") && !body.contains("://")) {
-            runCatching { String(Base64.getDecoder().decode(body.replace("\s".toRegex(), "")), Charsets.UTF_8) }.getOrDefault(body)
+            runCatching { String(Base64.getDecoder().decode(body.replace("\\s".toRegex(), "")), Charsets.UTF_8) }.getOrDefault(body)
         } else body
 
         var updated = currentYaml
@@ -1171,7 +1171,7 @@ object DesktopYamlHelper {
         return runCatching {
             val uri = URI(u)
             val fragment = uri.rawFragment?.let { URLDecoder.decode(it, "UTF-8") }?.trim().orEmpty()
-            val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
             val port = if (uri.port > 0) uri.port else 443
             val userInfo = uri.rawUserInfo?.let { URLDecoder.decode(it, "UTF-8") }.orEmpty()
             val queryMap = linkedMapOf<String, String>()
@@ -1180,7 +1180,7 @@ object DesktopYamlHelper {
                 val v = URLDecoder.decode(kv.substringAfter("=", ""), "UTF-8").trim()
                 if (k.isNotEmpty()) queryMap[k] = v
             }
-            val name = fragment.ifBlank { "${scheme.uppercase()}-$host:$port" }.replace(""", "")
+            val name = fragment.ifBlank { "${scheme.uppercase()}-$host:$port" }.replace("\"", "")
             val block = when (scheme) {
                 "vless" -> {
                     val sni = queryMap["sni"] ?: queryMap["servername"] ?: host
@@ -1269,7 +1269,7 @@ object DesktopYamlHelper {
                         append("    udp: true")
                     }
                 }
-                else -> return null
+                else -> return@runCatching null
             }
             insertRawProxyBlock(yaml, name, block) to name
         }.getOrNull()

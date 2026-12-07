@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -4320,7 +4321,8 @@ private fun DashboardTab(
             }.getOrDefault(false)
         }
         if (!opened) {
-            clipboard.setText(AnnotatedString(tgUri.toString()))
+            (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                ?.setPrimaryClip(ClipData.newPlainText("tg-ws-proxy", tgUri.toString()))
             unifiedProxyHint = "Ссылка скопирована: $tgUri (откройте её в Telegram)"
         }
     }
@@ -4765,7 +4767,8 @@ private fun DashboardTab(
                     },
                     onOpenInTelegram = { openTelegramSocksProxy(tgWsSettings.port) },
                     onCopyTelegramLink = {
-                        clipboard.setText(AnnotatedString(tgWsSettings.tgSocksLink))
+                        (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                            ?.setPrimaryClip(ClipData.newPlainText("tg-ws-proxy", tgWsSettings.tgSocksLink))
                         unifiedProxyHint = "Ссылка скопирована: ${tgWsSettings.tgSocksLink}"
                     },
                     onPing = { pingSingleProxy(TgWsSettings.PROXY_NAME) },
@@ -6322,21 +6325,40 @@ private fun DashboardTgWsRow(
 
     if (showHowToDialog) {
         CompactModalDialog(
-            onDismissRequest = { showHowToDialog = false },
-            palette = palette
+            title = "Как пользоваться TG-WS-Proxy (v${TgWsSettings.RECOMMENDED_VERSION})",
+            palette = palette,
+            onDismiss = { showHowToDialog = false },
+            footer = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            showHowToDialog = false
+                            onOpenInTelegram()
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("📲 Подключить в Telegram", fontSize = 11.sp, color = palette.primary)
+                    }
+                    Button(
+                        onClick = { showHowToDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = palette.primaryContent),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("Понятно", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "Как пользоваться TG-WS-Proxy (v${TgWsSettings.RECOMMENDED_VERSION})",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
                 Text(
                     text = "1. Основной способ — прокси внутри самого Telegram (рекомендуется, без config.yaml):",
                     fontSize = 12.sp,
@@ -6364,30 +6386,6 @@ private fun DashboardTgWsRow(
                     fontSize = 11.sp,
                     color = palette.textSecondary
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            showHowToDialog = false
-                            onOpenInTelegram()
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Text("📲 Подключить в Telegram", fontSize = 11.sp, color = palette.primary)
-                    }
-                    Button(
-                        onClick = { showHowToDialog = false },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = palette.primaryContent),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Text("Понятно", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
             }
         }
     }

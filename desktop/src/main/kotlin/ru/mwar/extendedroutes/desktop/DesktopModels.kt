@@ -447,6 +447,5 @@ rules:
   - DOMAIN-SUFFIX,telegram.org,Proxy-ByeDPI
   - DOMAIN-SUFFIX,t.me,Proxy-ByeDPI
   - MATCH,DIRECT
-""".trimIndent() + "
-"
+""".trimIndent() + "\n"
 }

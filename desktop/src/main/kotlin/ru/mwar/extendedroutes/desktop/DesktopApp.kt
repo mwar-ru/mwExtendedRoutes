@@ -1679,12 +1679,9 @@ private fun DesktopDashboardTab(
                                 color = palette.primary
                             )
                             Text(
-                                text = "• Включите переключатель TG-WS-Proxy и нажмите кнопку «📲 Подключить в Telegram».
-" +
-                                    "• Откроется сам Telegram Desktop с готовым окном добавления локального SOCKS5-прокси 127.0.0.1:${s.tgWsPort} (${DesktopTgWsManager.tgSocksLink(s.tgWsPort)}).
-" +
-                                    "• В config.yaml этот прокси прописывать НЕ нужно — Telegram сам отправляет свой MTProto-трафик напрямую в 127.0.0.1:${s.tgWsPort}.
-" +
+                                text = "• Включите переключатель TG-WS-Proxy и нажмите кнопку «📲 Подключить в Telegram».\n" +
+                                    "• Откроется сам Telegram Desktop с готовым окном добавления локального SOCKS5-прокси 127.0.0.1:${s.tgWsPort} (${DesktopTgWsManager.tgSocksLink(s.tgWsPort)}).\n" +
+                                    "• В config.yaml этот прокси прописывать НЕ нужно — Telegram сам отправляет свой MTProto-трафик напрямую в 127.0.0.1:${s.tgWsPort}.\n" +
                                     "• Работает даже при выключенном основном роутере mihomo и без режима TUN / прав администратора (а если основной роутер запущен, для Telegram.exe в правилах оставьте DIRECT).",
                                 fontSize = 11.sp,
                                 color = palette.textSecondary
@@ -1697,8 +1694,7 @@ private fun DesktopDashboardTab(
                                 color = palette.primary
                             )
                             Text(
-                                text = "• Если вы используете режим TUN и не хотите добавлять прокси внутри Telegram, можно во вкладке «Приложения» (или в режиме «Только прил.») выбрать для процесса Telegram.exe маршрут TG-WS-Proxy.
-" +
+                                text = "• Если вы используете режим TUN и не хотите добавлять прокси внутри Telegram, можно во вкладке «Приложения» (или в режиме «Только прил.») выбрать для процесса Telegram.exe маршрут TG-WS-Proxy.\n" +
                                     "• В режиме «Системный прокси» используйте Способ 1 (кнопку «📲 Подключить в Telegram»), так как Telegram Desktop по умолчанию игнорирует системный HTTP-прокси ОС.",
                                 fontSize = 11.sp,
                                 color = palette.textSecondary
@@ -2323,9 +2319,7 @@ private fun DesktopYamlTab(
                 )
                 val matchesCount = remember(part1, part2, part3, findQuery) {
                     if (findQuery.isEmpty()) 0 else {
-                        val all = "$part1
-$part2
-$part3"
+                        val all = "$part1\n$part2\n$part3"
                         Regex(Regex.escape(findQuery), RegexOption.IGNORE_CASE).findAll(all).count()
                     }
                 }
@@ -2383,7 +2377,7 @@ $part3"
                         val value = when (idx) { 1 -> part1; 2 -> part2; else -> part3 }
                         OutlinedTextField(
                             value = value,
-                            onValueChange = { nextVal ->
+                            onValueChange = { nextVal: String ->
                                 pushUndo()
                                 when (idx) {
                                     1 -> part1 = nextVal
@@ -2411,8 +2405,7 @@ $part3"
                 showChainInsert = false
                 if (hops.isNotEmpty()) {
                     pushUndo()
-                    part3 = part3.trimEnd() + "
-  - DOMAIN-SUFFIX,example.com,${hops.joinToString(",")}"
+                    part3 = part3.trimEnd() + "\n  - DOMAIN-SUFFIX,example.com,${hops.joinToString(",")}"
                 }
             }
         )
@@ -2471,7 +2464,7 @@ $part3"
             text = {
                 OutlinedTextField(
                     value = DefaultDesktopConfig.defaultYaml,
-                    onValueChange = {},
+                    onValueChange = { _: String -> },
                     readOnly = true,
                     textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.textSecondary),
                     modifier = Modifier.fillMaxWidth().height(340.dp)
@@ -2557,8 +2550,7 @@ private fun DesktopLogAndTopologyTab(
                         }
                     }
                     OutlinedButton(onClick = {
-                        val text = controller.logs.joinToString("
-") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
+                        val text = controller.logs.joinToString("\n") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
                         DesktopTgWsManager.copyLinkToClipboard(text)
                     }) { Text("Копировать", fontSize = 10.sp) }
                     OutlinedButton(onClick = { controller.logs = emptyList() }) { Text("Очистить", fontSize = 10.sp) }

@@ -6344,12 +6344,9 @@ private fun DashboardTgWsRow(
                     color = palette.primary
                 )
                 Text(
-                    text = "• Включите переключатель TG-WS-Proxy и нажмите кнопку «📲 Подключить в Telegram».
-" +
-                        "• Откроется сам Telegram с предложением добавить локальный SOCKS5-прокси 127.0.0.1:${settings.port} (${settings.tgSocksLink}).
-" +
-                        "• В config.yaml этот прокси прописывать НЕ нужно — Telegram сам отправляет свой MTProto-трафик напрямую в 127.0.0.1:${settings.port} (он работает даже при выключенном основном VPN).
-" +
+                    text = "• Включите переключатель TG-WS-Proxy и нажмите кнопку «📲 Подключить в Telegram».\n" +
+                        "• Откроется сам Telegram с предложением добавить локальный SOCKS5-прокси 127.0.0.1:${settings.port} (${settings.tgSocksLink}).\n" +
+                        "• В config.yaml этот прокси прописывать НЕ нужно — Telegram сам отправляет свой MTProto-трафик напрямую в 127.0.0.1:${settings.port} (он работает даже при выключенном основном VPN).\n" +
                         "• Если параллельно включён основной VPN (mihomo), для приложения Telegram в списке приложений оставьте DIRECT, чтобы избежать двойного проксирования.",
                     fontSize = 11.sp,
                     color = palette.textSecondary
@@ -6362,8 +6359,7 @@ private fun DashboardTgWsRow(
                     color = palette.primary
                 )
                 Text(
-                    text = "• Если вы не хотите включать SOCKS5 внутри самого Telegram, включите TG-WS-Proxy и при запущенном VPN выберите маршрут TG-WS-Proxy для приложения Telegram во вкладке «Приложения» (или в режиме «Только прил.»).
-" +
+                    text = "• Если вы не хотите включать SOCKS5 внутри самого Telegram, включите TG-WS-Proxy и при запущенном VPN выберите маршрут TG-WS-Proxy для приложения Telegram во вкладке «Приложения» (или в режиме «Только прил.»).\n" +
                         "• Так как Telegram подключается к своим дата-центрам (149.154.160.0/20, 91.108.x.x) напрямую по IP, mihomo в режиме TUN перехватит эти подключения и направит их в локальный порт 127.0.0.1:${settings.port}.",
                     fontSize = 11.sp,
                     color = palette.textSecondary

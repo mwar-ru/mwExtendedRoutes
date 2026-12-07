@@ -178,6 +178,7 @@ import ru.mwar.extendedroutes.data.ConfigVersion
 import ru.mwar.extendedroutes.data.CoreErrorBannerEvent
 import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.data.CoreUiState
+import ru.mwar.extendedroutes.data.DnsEnhancedMode
 import ru.mwar.extendedroutes.data.EditableRuleEntry
 import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.ParsedProxyLink
@@ -4267,11 +4268,22 @@ private fun DashboardTab(
     var tgWsCheckingUpdate by remember { mutableStateOf(false) }
     var tgWsUpdateCheck by remember { mutableStateOf<TgWsReleaseCheck?>(null) }
 
+    LaunchedEffect(Unit) {
+        if (tgWsSettings.enabled && !CoreState.state.value.tgWsRunning) {
+            withContext(Dispatchers.IO) {
+                TgWsManager(context).startIfActive(tgWsSettings)
+            }
+        }
+    }
+
     fun applyTgWsSettings(next: TgWsSettings, syncYamlToggle: Boolean = false, note: String = "") {
         tgWsSettings = next
         TgWsPrefs.save(context, next)
         if (syncYamlToggle && yamlProxies.any { it.name.equals(TgWsSettings.PROXY_NAME, ignoreCase = true) }) {
             onToggleProxyEnabled(TgWsSettings.PROXY_NAME, next.enabled)
+        }
+        scope.launch(Dispatchers.IO) {
+            TgWsManager(context).startIfActive(next)
         }
         if (CoreState.state.value.running) {
             context.startService(
@@ -4285,6 +4297,31 @@ private fun DashboardTab(
         }
         if (note.isNotEmpty()) {
             unifiedProxyHint = note
+        }
+    }
+
+    fun openTelegramSocksProxy(port: Int) {
+        if (!tgWsSettings.enabled) {
+            applyTgWsSettings(
+                next = tgWsSettings.copy(enabled = true, port = port),
+                syncYamlToggle = true,
+                note = "TG-WS-Proxy включён на 127.0.0.1:$port"
+            )
+        }
+        val tgUri = Uri.parse("tg://socks?server=127.0.0.1&port=$port")
+        val webUri = Uri.parse("https://t.me/socks?server=127.0.0.1&port=$port")
+        val opened = runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, tgUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrElse {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, webUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+        }
+        if (!opened) {
+            clipboard.setText(AnnotatedString(tgUri.toString()))
+            unifiedProxyHint = "Ссылка скопирована: $tgUri (откройте её в Telegram)"
         }
     }
 
@@ -4713,7 +4750,7 @@ private fun DashboardTab(
                             next = tgWsSettings.copy(enabled = checked),
                             syncYamlToggle = true,
                             note = if (checked) {
-                                "TG-WS-Proxy v${TgWsSettings.RECOMMENDED_VERSION} включён (:${tgWsSettings.port})"
+                                "TG-WS-Proxy v${TgWsSettings.RECOMMENDED_VERSION} включён (127.0.0.1:${tgWsSettings.port})"
                             } else {
                                 "TG-WS-Proxy выключен (ресурсы освобождены)"
                             }
@@ -4723,8 +4760,13 @@ private fun DashboardTab(
                         applyTgWsSettings(
                             next = updated,
                             syncYamlToggle = false,
-                            note = "Настройки TG-WS-Proxy сохранены (:${updated.port})"
+                            note = "Настройки TG-WS-Proxy сохранены (127.0.0.1:${updated.port})"
                         )
+                    },
+                    onOpenInTelegram = { openTelegramSocksProxy(tgWsSettings.port) },
+                    onCopyTelegramLink = {
+                        clipboard.setText(AnnotatedString(tgWsSettings.tgSocksLink))
+                        unifiedProxyHint = "Ссылка скопирована: ${tgWsSettings.tgSocksLink}"
                     },
                     onPing = { pingSingleProxy(TgWsSettings.PROXY_NAME) },
                     onCheckUpdates = {
@@ -5991,6 +6033,8 @@ private fun DashboardTgWsRow(
     onToggleExpanded: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onSaveSettings: (TgWsSettings) -> Unit,
+    onOpenInTelegram: () -> Unit,
+    onCopyTelegramLink: () -> Unit,
     onPing: () -> Unit,
     onCheckUpdates: () -> Unit,
     onMutateRulesYaml: (String, String) -> Unit
@@ -5999,6 +6043,7 @@ private fun DashboardTgWsRow(
     var dcIpsInput by remember(settings.dcIps) { mutableStateOf(settings.dcIps) }
     var verboseInput by remember(settings.verbose) { mutableStateOf(settings.verbose) }
     var routingExpanded by remember { mutableStateOf(false) }
+    var showHowToDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -6020,7 +6065,7 @@ private fun DashboardTgWsRow(
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Text(
                         text = TgWsSettings.PROXY_NAME,
@@ -6039,6 +6084,22 @@ private fun DashboardTgWsRow(
                             .background(if (settings.enabled) palette.primarySoftBg else palette.surface, RoundedCornerShape(4.dp))
                             .padding(horizontal = 5.dp, vertical = 1.dp)
                     )
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(palette.surface)
+                            .border(1.dp, palette.border, CircleShape)
+                            .clickable { showHowToDialog = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "?",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.primary
+                        )
+                    }
                     if (settings.enabled) {
                         val badgeText = when {
                             isTestingDelay -> "…"
@@ -6095,8 +6156,50 @@ private fun DashboardTgWsRow(
             )
         }
 
+        // Быстрая панель подключения прокси прямо в Telegram (1 клик по ссылке tg://socks?server=127.0.0.1&port=...)
+        if (settings.enabled || expanded) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = onOpenInTelegram,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primarySoftBg,
+                        contentColor = palette.primary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(30.dp)
+                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                ) {
+                    Text(
+                        text = "📲 Подключить в Telegram (127.0.0.1:${settings.port})",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onCopyTelegramLink,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text("📋 Ссылка", fontSize = 10.sp, color = palette.textPrimary)
+                }
+            }
+        }
+
         if (expanded) {
             HorizontalDivider(color = palette.divider)
+            Text(
+                text = "Основной режим: нажмите «📲 Подключить в Telegram» — откроется окно добавления SOCKS5 (127.0.0.1:${settings.port}) внутри Telegram. В config.yaml при этом ничего прописывать не нужно (работает даже без запуска основного VPN).",
+                fontSize = 10.sp,
+                color = palette.textSecondary
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -6194,7 +6297,7 @@ private fun DashboardTgWsRow(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Правила маршрутизации TG-WS-Proxy",
+                    text = "Альтернативно: правила mihomo (только для TUN без прокси в Telegram)",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary
@@ -6213,6 +6316,82 @@ private fun DashboardTgWsRow(
                     palette = palette,
                     onMutateRulesYaml = onMutateRulesYaml
                 )
+            }
+        }
+    }
+
+    if (showHowToDialog) {
+        CompactModalDialog(
+            onDismissRequest = { showHowToDialog = false },
+            palette = palette
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Как пользоваться TG-WS-Proxy (v${TgWsSettings.RECOMMENDED_VERSION})",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "1. Основной способ — прокси внутри самого Telegram (рекомендуется, без config.yaml):",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary
+                )
+                Text(
+                    text = "• Включите переключатель TG-WS-Proxy и нажмите кнопку «📲 Подключить в Telegram».
+" +
+                        "• Откроется сам Telegram с предложением добавить локальный SOCKS5-прокси 127.0.0.1:${settings.port} (${settings.tgSocksLink}).
+" +
+                        "• В config.yaml этот прокси прописывать НЕ нужно — Telegram сам отправляет свой MTProto-трафик напрямую в 127.0.0.1:${settings.port} (он работает даже при выключенном основном VPN).
+" +
+                        "• Если параллельно включён основной VPN (mihomo), для приложения Telegram в списке приложений оставьте DIRECT, чтобы избежать двойного проксирования.",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
+                )
+                HorizontalDivider(color = palette.divider)
+                Text(
+                    text = "2. Альтернативный способ — через маршрутизацию mihomo (только в режиме TUN):",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary
+                )
+                Text(
+                    text = "• Если вы не хотите включать SOCKS5 внутри самого Telegram, включите TG-WS-Proxy и при запущенном VPN выберите маршрут TG-WS-Proxy для приложения Telegram во вкладке «Приложения» (или в режиме «Только прил.»).
+" +
+                        "• Так как Telegram подключается к своим дата-центрам (149.154.160.0/20, 91.108.x.x) напрямую по IP, mihomo в режиме TUN перехватит эти подключения и направит их в локальный порт 127.0.0.1:${settings.port}.",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            showHowToDialog = false
+                            onOpenInTelegram()
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("📲 Подключить в Telegram", fontSize = 11.sp, color = palette.primary)
+                    }
+                    Button(
+                        onClick = { showHowToDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = palette.primaryContent),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("Понятно", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
     }
@@ -6638,6 +6817,107 @@ private fun DashboardVpnRoutingCard(
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = if (selected) Color.White else palette.textPrimary,
                             maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            // Переключатель DNS enhanced-mode (fake-ip / redir-host) + всплывающая подсказка «?»
+            val dnsCtx = LocalContext.current
+            var showDnsModeTooltip by remember { mutableStateOf(false) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = "Режим DNS:",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textSecondary
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border, CircleShape)
+                            .clickable { showDnsModeTooltip = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "?",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.primary
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .background(palette.editorBg, RoundedCornerShape(7.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                        .padding(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    DnsEnhancedMode.entries.forEach { dnsMode ->
+                        val active = state.dnsEnhancedMode == dnsMode
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(if (active) palette.primary else Color.Transparent)
+                                .clickable {
+                                    if (state.dnsEnhancedMode != dnsMode) {
+                                        CoreState.setDnsEnhancedMode(dnsCtx, dnsMode)
+                                        if (state.running) {
+                                            onRestartVpn()
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = dnsMode.label,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) Color.White else palette.textPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showDnsModeTooltip) {
+                CompactModalDialog(
+                    title = "Режим DNS: fake-ip или redir-host",
+                    palette = palette,
+                    onDismiss = { showDnsModeTooltip = false },
+                    footer = {
+                        TextButton(onClick = { showDnsModeTooltip = false }) { Text("Понятно") }
+                    }
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(
+                            text = "• fake-ip — мгновенно возвращает приложениям виртуальный IP из подсети 198.18.0.1/16 без ожидания DNS-ответа. Сайты открываются максимально быстро, но играм, P2P/STUN, Xbox и приложениям с проверкой настоящего IP могут требоваться исключения в fake-ip-filter.",
+                            fontSize = 12.sp,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "• redir-host (+ sniffer) — DNS сразу возвращает приложениям настоящие IP-адреса. Игры, STUN/WebRTC, голосовые чаты и все DIRECT-приложения или сайты работают с реальными IP без необходимости вручную пополнять список fake-ip-filter.",
+                            fontSize = 12.sp,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "Ваш существующий блок fake-ip-filter в конфиге удалять не нужно — в режиме redir-host он просто игнорируется и не мешает работе.",
+                            fontSize = 11.sp,
+                            color = palette.primary
                         )
                     }
                 }

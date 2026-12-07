@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.0"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.1"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -88,6 +88,15 @@ enum class DesktopRoutingMode(val key: String, val label: String) {
     }
 }
 
+enum class DesktopDnsEnhancedMode(val key: String, val label: String) {
+    FAKE_IP("fake-ip", "fake-ip"),
+    REDIR_HOST("redir-host", "redir-host");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key.equals(k?.trim(), ignoreCase = true) } ?: FAKE_IP
+    }
+}
+
 enum class DesktopTrafficMode(val key: String, val label: String) {
     SYSTEM_PROXY("system_proxy", "Системный прокси"),
     TUN("tun", "TUN (весь трафик)");
@@ -109,6 +118,7 @@ enum class DesktopThemeMode(val key: String, val label: String) {
 
 data class DesktopSettings(
     val routingMode: DesktopRoutingMode = DesktopRoutingMode.RULE,
+    val dnsEnhancedMode: DesktopDnsEnhancedMode = DesktopDnsEnhancedMode.FAKE_IP,
     val trafficMode: DesktopTrafficMode = DesktopTrafficMode.SYSTEM_PROXY,
     val mixedPort: Int = 7897,
     val globalProxyChain: List<String> = emptyList(),
@@ -151,6 +161,7 @@ object DesktopSettingsStore {
             val blProcs = (0 until blArr.length()).mapNotNull { blArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             DesktopSettings(
                 routingMode = DesktopRoutingMode.fromKey(j.optString("routingMode")),
+                dnsEnhancedMode = DesktopDnsEnhancedMode.fromKey(j.optString("dnsEnhancedMode", "fake-ip")),
                 trafficMode = DesktopTrafficMode.fromKey(j.optString("trafficMode")),
                 mixedPort = j.optInt("mixedPort", 7897).coerceIn(1024, 65535),
                 globalProxyChain = chain,
@@ -183,6 +194,7 @@ object DesktopSettingsStore {
     fun save(s: DesktopSettings) {
         val j = JSONObject().apply {
             put("routingMode", s.routingMode.key)
+            put("dnsEnhancedMode", s.dnsEnhancedMode.key)
             put("trafficMode", s.trafficMode.key)
             put("mixedPort", s.mixedPort)
             put("globalProxyChain", JSONArray(s.globalProxyChain))
@@ -343,13 +355,9 @@ proxies:
     port: 10809
     udp: false
 
-  # Встроенный TG-WS-Proxy (v1.12.0 — Telegram MTProto over WSS; выключен по умолчанию)
-  # Раскомментируйте и включите на Главной, если нужен обход Telegram без лишнего расхода ресурсов
-  # - name: "TG-WS-Proxy"
-  #   type: socks5
-  #   server: 127.0.0.1
-  #   port: 10810
-  #   udp: false
+  # Встроенный TG-WS-Proxy (v1.12.0 — Telegram MTProto over WSS) управляется напрямую с Главной
+  # через кнопку «Подключить в Telegram» (tg://socks?server=127.0.0.1&port=10810) и не требует прописывания в YAML.
+  # Если вы также используете его в правилах mihomo (режим TUN), узел подставляется в runtime-конфиг автоматически.
 
   # Встроенный Zapret (Desktop-only, рекомендуемая v2.0.0; выключен по умолчанию)
   # Маршрут Zapret направляет трафик напрямую под пакетный фильтр zapret (winws/nfqws)

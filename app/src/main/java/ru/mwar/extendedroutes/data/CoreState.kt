@@ -35,6 +35,16 @@ enum class RoutingMode(val key: String, val label: String) {
     }
 }
 
+enum class DnsEnhancedMode(val key: String, val label: String) {
+    FAKE_IP("fake-ip", "fake-ip"),
+    REDIR_HOST("redir-host", "redir-host");
+
+    companion object {
+        fun fromKey(key: String?): DnsEnhancedMode =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: FAKE_IP
+    }
+}
+
 enum class AppThemeMode(val key: String, val label: String) {
     SYSTEM("system", "Системная"),
     LIGHT("light", "Светлая"),
@@ -64,6 +74,7 @@ data class CoreUiState(
     val lanBypassEnabled: Boolean = true,
     val activeNetworkLabel: String = "",
     val routingMode: RoutingMode = RoutingMode.RULE,
+    val dnsEnhancedMode: DnsEnhancedMode = DnsEnhancedMode.FAKE_IP,
     val globalProxyGroup: String = "",
     val globalProxyChain: List<String> = emptyList(),
     val globalSelectedAppsOnly: Boolean = false,
@@ -88,6 +99,7 @@ object CoreState {
     private const val KEY_MAX_LOGS = "max_log_entries"
     private const val KEY_EDITOR_FONT_SIZE = "editor_font_size_sp"
     private const val KEY_ROUTING_MODE = "routing_mode"
+    private const val KEY_DNS_ENHANCED_MODE = "dns_enhanced_mode"
     private const val KEY_GLOBAL_PROXY_GROUP = "global_proxy_group"
     private const val KEY_GLOBAL_PROXY_CHAIN = "global_proxy_chain"
     private const val KEY_GLOBAL_SELECTED_APPS_ONLY = "global_selected_apps_only"
@@ -123,6 +135,7 @@ object CoreState {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val savedLogs = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
         val savedMode = RoutingMode.fromKey(prefs.getString(KEY_ROUTING_MODE, RoutingMode.RULE.key))
+        val savedDnsMode = DnsEnhancedMode.fromKey(prefs.getString(KEY_DNS_ENHANCED_MODE, DnsEnhancedMode.FAKE_IP.key))
         val savedGlobalGroup = prefs.getString(KEY_GLOBAL_PROXY_GROUP, "").orEmpty()
         val savedGlobalChain = prefs.getString(KEY_GLOBAL_PROXY_CHAIN, "").orEmpty()
             .split("|")
@@ -164,6 +177,7 @@ object CoreState {
                 maxLogs = savedLogs,
                 logs = it.logs.take(savedLogs),
                 routingMode = savedMode,
+                dnsEnhancedMode = savedDnsMode,
                 globalProxyGroup = savedGlobalGroup,
                 globalProxyChain = savedGlobalChain,
                 globalSelectedAppsOnly = savedGlobalSelectedApps,
@@ -246,6 +260,14 @@ object CoreState {
             .putString(KEY_ROUTING_MODE, mode.key)
             .apply()
         _state.update { it.copy(routingMode = mode) }
+    }
+
+    fun setDnsEnhancedMode(context: Context, mode: DnsEnhancedMode) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DNS_ENHANCED_MODE, mode.key)
+            .apply()
+        _state.update { it.copy(dnsEnhancedMode = mode) }
     }
 
     fun setGlobalProxyGroup(context: Context, groupName: String) {
@@ -569,13 +591,9 @@ proxies:
     port: 10809
     udp: false
 
-  # Встроенный TG-WS-Proxy (v1.12.0 — Telegram MTProto over WSS; выключен по умолчанию)
-  # Раскомментируйте и включите на Главной, если нужен обход для Telegram без лишнего расхода ресурсов
-  # - name: "TG-WS-Proxy"
-  #   type: socks5
-  #   server: 127.0.0.1
-  #   port: 10810
-  #   udp: false
+  # Встроенный TG-WS-Proxy (v1.12.0 — Telegram MTProto over WSS) управляется напрямую с Главной
+  # через кнопку «Подключить в Telegram» (tg://socks?server=127.0.0.1&port=10810) и не требует прописывания в YAML.
+  # Если вы также используете его в правилах mihomo (режим TUN), узел подставляется в runtime-конфиг автоматически.
 
   # Демо WireGuard (актуальные поля mihomo: persistent-keepalive, remote-dns-resolve, dns)
   - name: "wgProxy"

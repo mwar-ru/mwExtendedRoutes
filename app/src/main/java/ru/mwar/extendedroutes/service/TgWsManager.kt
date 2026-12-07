@@ -14,6 +14,12 @@ data class TgWsSettings(
     val dcIps: String = DEFAULT_DC_IPS,
     val verbose: Boolean = false
 ) {
+    val tgSocksLink: String
+        get() = "tg://socks?server=127.0.0.1&port=$port"
+
+    val webSocksLink: String
+        get() = "https://t.me/socks?server=127.0.0.1&port=$port"
+
     companion object {
         const val RECOMMENDED_VERSION = "1.12.0"
         const val PROXY_NAME = "TG-WS-Proxy"
@@ -61,32 +67,14 @@ object TgWsPrefs {
 
 class TgWsManager(private val context: Context) {
 
-    /**
-     * Проверяет, присутствует ли TG-WS-Proxy в YAML исключительно в закомментированном виде.
-     * Если пользователь явно закомментировал узел в YAML — не запускаем процесс и не тратим ресурсы.
-     */
-    fun isExplicitlyCommentedOutInYaml(rawYaml: String): Boolean {
-        val entries = ProxyLinkParser.extractProxiesFromYaml(rawYaml)
-            .filter { it.name.equals(TgWsSettings.PROXY_NAME, ignoreCase = true) }
-        return entries.isNotEmpty() && entries.none { it.enabled }
+    fun shouldRun(settings: TgWsSettings, rawYaml: String = ""): Boolean {
+        return settings.enabled
     }
 
-    fun shouldRun(settings: TgWsSettings, rawYaml: String): Boolean {
-        if (!settings.enabled) return false
-        if (isExplicitlyCommentedOutInYaml(rawYaml)) return false
-        return true
-    }
-
-    fun startIfActive(settings: TgWsSettings, rawYaml: String): Boolean {
+    fun startIfActive(settings: TgWsSettings, rawYaml: String = ""): Boolean {
         if (!settings.enabled) {
             stop(silent = true)
             CoreState.setTgWsState(false, "Отключён (v${TgWsSettings.RECOMMENDED_VERSION})")
-            return false
-        }
-        if (isExplicitlyCommentedOutInYaml(rawYaml)) {
-            stop(silent = true)
-            CoreState.setTgWsState(false, "Закомментирован в YAML")
-            CoreState.appendLog("INFO", "TG-WS", "TG-WS-Proxy закомментирован в YAML — запуск пропущен")
             return false
         }
         if (!CoreBridge.isNativeLoaded()) {
@@ -96,7 +84,7 @@ class TgWsManager(private val context: Context) {
         val listenAddr = "127.0.0.1:${settings.port}"
         val err = CoreBridge.startTgWs(listenAddr, settings.dcIps, settings.verbose)
         return if (err.isBlank()) {
-            CoreState.setTgWsState(true, "Активен :${settings.port} (v${TgWsSettings.RECOMMENDED_VERSION})")
+            CoreState.setTgWsState(true, "Активен 127.0.0.1:${settings.port} (v${TgWsSettings.RECOMMENDED_VERSION})")
             CoreState.appendLog("INFO", "TG-WS", "Встроенный TG-WS-Proxy v${TgWsSettings.RECOMMENDED_VERSION} запущен на $listenAddr")
             true
         } else {
@@ -110,13 +98,7 @@ class TgWsManager(private val context: Context) {
         if (CoreBridge.isNativeLoaded()) {
             CoreBridge.stopTgWs()
         }
-        val settings = TgWsPrefs.load(context)
-        val status = if (settings.enabled) {
-            "Ожидает запуска VPN (v${TgWsSettings.RECOMMENDED_VERSION})"
-        } else {
-            "Отключён (v${TgWsSettings.RECOMMENDED_VERSION})"
-        }
-        CoreState.setTgWsState(false, status)
+        CoreState.setTgWsState(false, "Отключён (v${TgWsSettings.RECOMMENDED_VERSION})")
         if (!silent) {
             CoreState.appendLog("INFO", "TG-WS", "TG-WS-Proxy остановлен")
         }
@@ -125,14 +107,14 @@ class TgWsManager(private val context: Context) {
     companion object {
         /**
          * Автоматически добавляет TG-WS-Proxy в runtime-YAML при явном включении,
-         * если узел отсутствует в пользовательском конфиге (и не закомментирован вручную).
+         * если пользователь также использует его через правила mihomo в режиме TUN.
+         * В основном режиме (через ссылку tg://socks внутри Telegram) запись в YAML не требуется.
          */
         fun ensureInjectedInRuntimeYaml(rawYaml: String, settings: TgWsSettings): String {
             if (!settings.enabled) return rawYaml
             val entries = ProxyLinkParser.extractProxiesFromYaml(rawYaml)
                 .filter { it.name.equals(TgWsSettings.PROXY_NAME, ignoreCase = true) }
-            if (entries.isNotEmpty()) {
-                // Если уже есть (активный или намеренно закомментированный) — уважаем YAML пользователя
+            if (entries.any { it.enabled }) {
                 return rawYaml
             }
             val block = buildString {

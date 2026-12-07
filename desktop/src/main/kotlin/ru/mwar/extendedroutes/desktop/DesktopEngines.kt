@@ -166,6 +166,49 @@ class DesktopTgWsManager(private val coreClient: DesktopCoreClient) {
     companion object {
         const val PROXY_NAME = "TG-WS-Proxy"
         const val RECOMMENDED_VERSION = "1.12.0"
+
+        fun tgSocksLink(port: Int): String = "tg://socks?server=127.0.0.1&port=$port"
+        fun webSocksLink(port: Int): String = "https://t.me/socks?server=127.0.0.1&port=$port"
+
+        fun copyLinkToClipboard(link: String) {
+            runCatching {
+                val sel = java.awt.datatransfer.StringSelection(link)
+                java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+            }
+        }
+
+        fun openInTelegramApp(port: Int): Boolean {
+            val tgUrl = tgSocksLink(port)
+            val webUrl = webSocksLink(port)
+            return runCatching {
+                if (java.awt.Desktop.isDesktopSupported() && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)) {
+                    java.awt.Desktop.getDesktop().browse(java.net.URI(tgUrl))
+                    true
+                } else if (DesktopPlatform.isWindows) {
+                    ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", tgUrl).start()
+                    true
+                } else {
+                    ProcessBuilder("xdg-open", tgUrl).start()
+                    true
+                }
+            }.getOrElse {
+                runCatching {
+                    if (DesktopPlatform.isWindows) {
+                        ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", tgUrl).start()
+                        true
+                    } else if (DesktopPlatform.isLinux) {
+                        ProcessBuilder("xdg-open", tgUrl).start()
+                        true
+                    } else {
+                        java.awt.Desktop.getDesktop().browse(java.net.URI(webUrl))
+                        true
+                    }
+                }.getOrElse {
+                    copyLinkToClipboard(tgUrl)
+                    false
+                }
+            }
+        }
     }
 
     @Volatile var isRunning: Boolean = false
@@ -173,16 +216,14 @@ class DesktopTgWsManager(private val coreClient: DesktopCoreClient) {
     @Volatile var statusText: String = "Отключён (v$RECOMMENDED_VERSION)"
         private set
 
-    fun startIfActive(settings: DesktopSettings, rawYaml: String, onLog: (String, String) -> Unit): Boolean {
+    fun startIfActive(
+        settings: DesktopSettings,
+        rawYaml: String = "",
+        onLog: (String, String) -> Unit = { _, _ -> }
+    ): Boolean {
         if (!settings.tgWsEnabled) {
             stop()
             statusText = "Отключён (v$RECOMMENDED_VERSION)"
-            return false
-        }
-        if (DesktopYamlHelper.isProxyExplicitlyCommentedOut(rawYaml, PROXY_NAME)) {
-            stop()
-            statusText = "Закомментирован в YAML"
-            onLog("INFO", "TG-WS-Proxy закомментирован в YAML — запуск пропущен")
             return false
         }
         val res = coreClient.startEmbeddedTgWs(
@@ -441,16 +482,17 @@ object DesktopYamlHelper {
 
     fun buildRuntimeYaml(rawYaml: String, settings: DesktopSettings): String {
         var yaml = rawYaml.replace("\r\n", "\n")
-        // 1. Обновляем mode и mixed-port
+        // 1. Обновляем mode, mixed-port и DNS enhanced-mode (fake-ip / redir-host)
         val topMode = if (settings.routingMode == DesktopRoutingMode.APPS_ONLY) "rule" else settings.routingMode.key
         yaml = replaceTopLevelScalar(yaml, "mode", topMode)
         yaml = replaceTopLevelScalar(yaml, "mixed-port", settings.mixedPort.toString())
+        yaml = applyDesktopDnsEnhancedMode(yaml, settings.dnsEnhancedMode)
 
         // 2. Управляем блоком tun: в зависимости от режима трафика (Системный прокси vs TUN)
         yaml = upsertDesktopTunBlock(yaml, enabled = settings.trafficMode == DesktopTrafficMode.TUN)
 
-        // 3. Автодобавление встроенных TG-WS-Proxy и Zapret в runtime-конфиг, только если явно включены и не закомментированы
-        if (settings.tgWsEnabled && !isProxyExplicitlyCommentedOut(yaml, DesktopTgWsManager.PROXY_NAME)) {
+        // 3. Автодобавление встроенных TG-WS-Proxy и Zapret в runtime-конфиг при явном включении
+        if (settings.tgWsEnabled) {
             yaml = ensureProxyPresent(
                 yaml, DesktopTgWsManager.PROXY_NAME,
                 "  - name: \"${DesktopTgWsManager.PROXY_NAME}\"\n    type: socks5\n    server: 127.0.0.1\n    port: ${settings.tgWsPort}\n    udp: false"
@@ -498,6 +540,43 @@ object DesktopYamlHelper {
         val idx = lines.indexOfFirst { it.isNotEmpty() && it[0] != ' ' && it[0] != '\t' && it.trim().startsWith("$key:") }
         if (idx >= 0) lines[idx] = "$key: $value" else lines.add(0, "$key: $value")
         return lines.joinToString("\n")
+    }
+
+    private fun applyDesktopDnsEnhancedMode(yaml: String, dnsMode: DesktopDnsEnhancedMode): String {
+        val lines = yaml.split("\n").toMutableList()
+        var inDns = false
+        var dnsIdx = -1
+        var enhancedIdx = -1
+        var hasSnifferTop = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                if (t.startsWith("dns:")) {
+                    inDns = true
+                    dnsIdx = i
+                } else {
+                    inDns = false
+                    if (t.startsWith("sniffer:")) hasSnifferTop = true
+                }
+                continue
+            }
+            if (inDns && !t.startsWith("#") && t.startsWith("enhanced-mode:")) {
+                enhancedIdx = i
+            }
+        }
+        if (enhancedIdx >= 0) {
+            val indent = lines[enhancedIdx].takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+            lines[enhancedIdx] = "${indent}enhanced-mode: ${dnsMode.key}"
+        } else if (dnsIdx >= 0) {
+            lines.add(dnsIdx + 1, "  enhanced-mode: ${dnsMode.key}")
+        }
+        var out = lines.joinToString("\n")
+        if (dnsMode == DesktopDnsEnhancedMode.REDIR_HOST && !hasSnifferTop) {
+            out += "\nsniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n      override-destination: true\n    TLS:\n      ports: [443, 8443]\n"
+        }
+        return out
     }
 
     private fun upsertDesktopTunBlock(yaml: String, enabled: Boolean): String {

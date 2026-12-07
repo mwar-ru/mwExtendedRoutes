@@ -131,7 +131,9 @@ class DesktopAppController {
 
     fun stopAll() {
         SystemProxyHelper.disable()
-        tgWsManager.stop()
+        if (!settings.tgWsEnabled) {
+            tgWsManager.stop()
+        }
         zapretManager.stop()
         byeDpiManager.stop()
         coreClient.stopCore()
@@ -142,7 +144,11 @@ class DesktopAppController {
     }
 
     fun shutdown() {
-        stopAll()
+        SystemProxyHelper.disable()
+        tgWsManager.stop()
+        zapretManager.stop()
+        byeDpiManager.stop()
+        coreClient.stopCore()
         coreClient.shutdown()
     }
 }
@@ -334,6 +340,16 @@ private fun DesktopDashboardTab(
     var tgWsDcInput by remember(s.tgWsDcIps) { mutableStateOf(s.tgWsDcIps) }
     var tgWsCheck by remember { mutableStateOf<DesktopTgWsVersionCheck?>(null) }
     var tgWsChecking by remember { mutableStateOf(false) }
+    var showTgWsHowToDialog by remember { mutableStateOf(false) }
+    var tgWsLinkFeedback by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        if (s.tgWsEnabled && !controller.tgWsManager.isRunning) {
+            withContext(Dispatchers.IO) {
+                controller.tgWsManager.startIfActive(s, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+            }
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(scroll),
@@ -415,6 +431,74 @@ private fun DesktopDashboardTab(
                     ) {
                         Text(rm.label, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary)
                     }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                var showDesktopDnsTooltip by remember { mutableStateOf(false) }
+                Text("DNS:", fontSize = 11.sp, color = palette.textSecondary)
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.border, CircleShape)
+                        .clickable { showDesktopDnsTooltip = true },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+                }
+                DesktopDnsEnhancedMode.entries.forEach { dm ->
+                    val active = s.dnsEnhancedMode == dm
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (active) palette.primary else palette.editorBg)
+                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .clickable {
+                                if (s.dnsEnhancedMode != dm) {
+                                    controller.updateSettings(s.copy(dnsEnhancedMode = dm))
+                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                }
+                            }
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    ) {
+                        Text(dm.label, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = if (active) palette.primaryContent else palette.textPrimary)
+                    }
+                }
+                if (showDesktopDnsTooltip) {
+                    AlertDialog(
+                        onDismissRequest = { showDesktopDnsTooltip = false },
+                        containerColor = palette.surface,
+                        title = {
+                            Text(
+                                text = "Режим DNS: fake-ip или redir-host",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "• fake-ip — мгновенно возвращает приложениям виртуальный IP из диапазона 198.18.0.1/16 без ожидания DNS-ответа. Сайты открываются максимально быстро, но для игр, P2P/STUN, Xbox и прямых проверок IP могут требоваться исключения в fake-ip-filter.",
+                                    fontSize = 12.sp,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "• redir-host (+ sniffer) — DNS сразу возвращает всем приложениям настоящие IP-адреса. Игры, STUN/WebRTC, голосовые чаты и все DIRECT-приложения или сайты работают с реальными IP без необходимости вручную пополнять список fake-ip-filter.",
+                                    fontSize = 12.sp,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "Ваш существующий блок fake-ip-filter в конфиге удалять не нужно — в режиме redir-host он просто игнорируется и не мешает работе.",
+                                    fontSize = 11.sp,
+                                    color = palette.primary
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showDesktopDnsTooltip = false }) { Text("Понятно") }
+                        }
+                    )
                 }
             }
 
@@ -970,6 +1054,17 @@ private fun DesktopDashboardTab(
                                     .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             )
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, CircleShape)
+                                    .clickable { showTgWsHowToDialog = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("?", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+                            }
                         }
                         Text(
                             text = if (s.tgWsEnabled) controller.tgWsManager.statusText else "Telegram WSS · выключен (ресурсы не расходуются)",
@@ -984,14 +1079,66 @@ private fun DesktopDashboardTab(
                     Switch(
                         checked = s.tgWsEnabled,
                         onCheckedChange = { checked ->
-                            controller.updateSettings(s.copy(tgWsEnabled = checked))
-                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                            val next = s.copy(tgWsEnabled = checked)
+                            controller.updateSettings(next)
+                            scope.launch(Dispatchers.IO) {
+                                controller.tgWsManager.startIfActive(next, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+                                if (controller.running) controller.reloadIfRunning()
+                            }
                         }
                     )
                 }
 
+                // Быстрое подключение прокси прямо внутри Telegram (tg://socks?server=127.0.0.1&port=...)
+                if (s.tgWsEnabled || tgWsExpanded) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = {
+                                val next = if (!s.tgWsEnabled) s.copy(tgWsEnabled = true) else s
+                                if (!s.tgWsEnabled) {
+                                    controller.updateSettings(next)
+                                }
+                                scope.launch(Dispatchers.IO) {
+                                    if (!controller.tgWsManager.isRunning) {
+                                        controller.tgWsManager.startIfActive(next, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+                                    }
+                                    val opened = DesktopTgWsManager.openInTelegramApp(next.tgWsPort)
+                                    tgWsLinkFeedback = if (opened) {
+                                        "Открыто окно добавления прокси в Telegram (${DesktopTgWsManager.tgSocksLink(next.tgWsPort)})"
+                                    } else {
+                                        "Ссылка скопирована в буфер: ${DesktopTgWsManager.tgSocksLink(next.tgWsPort)}"
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("📲 Подключить в Telegram (127.0.0.1:${s.tgWsPort})", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val link = DesktopTgWsManager.tgSocksLink(s.tgWsPort)
+                                DesktopTgWsManager.copyLinkToClipboard(link)
+                                tgWsLinkFeedback = "Ссылка скопирована: $link"
+                            }
+                        ) {
+                            Text("📋 Копировать ссылку", fontSize = 11.sp)
+                        }
+                    }
+                    if (tgWsLinkFeedback.isNotBlank()) {
+                        Text(tgWsLinkFeedback, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.primary)
+                    }
+                }
+
                 if (tgWsExpanded) {
                     HorizontalDivider(color = palette.divider)
+                    Text(
+                        text = "Основной режим: нажмите «📲 Подключить в Telegram» — Telegram сам добавит локальный SOCKS5 (127.0.0.1:${s.tgWsPort}). В config.yaml при этом ничего прописывать не нужно (работает даже без запуска основного роутера и без прав администратора).",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = tgWsPortInput,
@@ -1009,8 +1156,12 @@ private fun DesktopDashboardTab(
                         )
                         Button(onClick = {
                             val port = tgWsPortInput.toIntOrNull()?.coerceIn(1024, 65535) ?: 10810
-                            controller.updateSettings(s.copy(tgWsPort = port, tgWsDcIps = tgWsDcInput.trim()))
-                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                            val next = s.copy(tgWsPort = port, tgWsDcIps = tgWsDcInput.trim())
+                            controller.updateSettings(next)
+                            scope.launch(Dispatchers.IO) {
+                                controller.tgWsManager.startIfActive(next, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+                                if (controller.running) controller.reloadIfRunning()
+                            }
                         }) { Text("Сохранить", fontSize = 11.sp) }
                     }
                     Row(horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -1030,6 +1181,78 @@ private fun DesktopDashboardTab(
                         Text(chk.message, fontSize = 11.sp, color = if (chk.hasUpdate) palette.warning else palette.textSecondary)
                     }
                 }
+            }
+
+            if (showTgWsHowToDialog) {
+                AlertDialog(
+                    onDismissRequest = { showTgWsHowToDialog = false },
+                    containerColor = palette.surface,
+                    title = {
+                        Text(
+                            text = "Как пользоваться TG-WS-Proxy (v${DesktopTgWsManager.RECOMMENDED_VERSION})",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "1. Основной способ — прокси внутри самого Telegram (рекомендуется, без config.yaml):",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary
+                            )
+                            Text(
+                                text = "• Включите переключатель TG-WS-Proxy и нажмите кнопку «📲 Подключить в Telegram».
+" +
+                                    "• Откроется сам Telegram Desktop с готовым окном добавления локального SOCKS5-прокси 127.0.0.1:${s.tgWsPort} (${DesktopTgWsManager.tgSocksLink(s.tgWsPort)}).
+" +
+                                    "• В config.yaml этот прокси прописывать НЕ нужно — Telegram сам отправляет свой MTProto-трафик напрямую в 127.0.0.1:${s.tgWsPort}.
+" +
+                                    "• Работает даже при выключенном основном роутере mihomo и без режима TUN / прав администратора (а если основной роутер запущен, для Telegram.exe в правилах оставьте DIRECT).",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary
+                            )
+                            HorizontalDivider(color = palette.divider)
+                            Text(
+                                text = "2. Альтернативный способ — через маршрутизацию mihomo (только в режиме TUN):",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary
+                            )
+                            Text(
+                                text = "• Если вы используете режим TUN и не хотите добавлять прокси внутри Telegram, можно во вкладке «Приложения» (или в режиме «Только прил.») выбрать для процесса Telegram.exe маршрут TG-WS-Proxy.
+" +
+                                    "• В режиме «Системный прокси» используйте Способ 1 (кнопку «📲 Подключить в Telegram»), так как Telegram Desktop по умолчанию игнорирует системный HTTP-прокси ОС.",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    showTgWsHowToDialog = false
+                                    val next = if (!s.tgWsEnabled) s.copy(tgWsEnabled = true) else s
+                                    if (!s.tgWsEnabled) controller.updateSettings(next)
+                                    scope.launch(Dispatchers.IO) {
+                                        if (!controller.tgWsManager.isRunning) {
+                                            controller.tgWsManager.startIfActive(next, controller.configYaml) { l, m -> controller.addLog(l, "TG-WS", m) }
+                                        }
+                                        DesktopTgWsManager.openInTelegramApp(next.tgWsPort)
+                                    }
+                                }
+                            ) {
+                                Text("📲 Подключить в Telegram")
+                            }
+                            TextButton(onClick = { showTgWsHowToDialog = false }) {
+                                Text("Понятно")
+                            }
+                        }
+                    }
+                )
             }
 
             // 3. ByeDPI (ciadpi)

@@ -555,6 +555,7 @@ object ProfileStore {
                     put("accentColorHex", uiState.accentColorHex)
                     put("accentButtonsStrength", uiState.accentButtonsStrength)
                     put("accentSurfacesStrength", uiState.accentSurfacesStrength)
+                    put("dnsEnhancedMode", uiState.dnsEnhancedMode.key)
                     put("appsOnlyBlacklist", uiState.appsOnlyBlacklist)
                     put("appsOnlyProxyTarget", uiState.appsOnlyProxyTarget)
                     put("appsOnlyBlacklistPackages", JSONArray(uiState.appsOnlyBlacklistPackages))
@@ -697,6 +698,9 @@ object ProfileStore {
                 }
                 if (sys.has("accentSurfacesStrength")) {
                     CoreState.setAccentSurfacesStrength(context, sys.optInt("accentSurfacesStrength", CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH))
+                }
+                if (sys.has("dnsEnhancedMode")) {
+                    CoreState.setDnsEnhancedMode(context, DnsEnhancedMode.fromKey(sys.optString("dnsEnhancedMode")))
                 }
                 if (sys.has("appsOnlyBlacklist")) {
                     CoreState.setAppsOnlyBlacklist(context, sys.optBoolean("appsOnlyBlacklist", false))

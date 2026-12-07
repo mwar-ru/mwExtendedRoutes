@@ -23,8 +23,8 @@ android {
         applicationId = "ru.mwar.extendedroutes"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.6.0"
+        versionCode = 30
+        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.6.1"
 
         buildConfigField("String", "GITHUB_OWNER", "\"mwar-ru\"")
         buildConfigField("String", "GITHUB_REPO", "\"mwExtendedRoutes\"")
@@ -90,13 +90,117 @@ base {
 }
 
 val generateCompositeAppIcons by tasks.registering {
-    description = "Composites root Icon.png (1024x1024) with bottom-left blue shield badge and generates launcher + monochrome notification/tile icons"
+    description = "Composites root Icon.png (1024x1024) with bottom-left blue shield badge and generates multi-step smoothed launcher + monochrome notification/tile icons"
     doLast {
         System.setProperty("java.awt.headless", "true")
         val resDir = project.file("src/main/res")
         // Удаляем старые векторные заглушки, чтобы anydpi не перекрывал сгенерированные PNG
         project.file("src/main/res/drawable/ic_vpn_tile.xml").delete()
         project.file("src/main/res/drawable/ic_launcher_foreground.xml").delete()
+
+        fun applyQualityHints(g: java.awt.Graphics2D) {
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDERING_QUALITY)
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+            g.setRenderingHint(RenderingHints.KEY_ALPHA_INTERPOLATION, RenderingHints.VALUE_ALPHA_INTERPOLATION_QUALITY)
+            g.setRenderingHint(RenderingHints.KEY_COLOR_RENDERING, RenderingHints.VALUE_COLOR_RENDER_QUALITY)
+            g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+        }
+
+        // 3x3 Гауссово сглаживание в premultiplied-alpha пространстве (убирает резкие пиксельные «ступеньки» и ореолы на прозрачном фоне)
+        fun gaussianSmoothPremultiplied(img: BufferedImage): BufferedImage {
+            val w = img.width
+            val h = img.height
+            val srcPixels = IntArray(w * h)
+            img.getRGB(0, 0, w, h, srcPixels, 0, w)
+            val dstPixels = IntArray(w * h)
+            val kernel = intArrayOf(
+                1, 2, 1,
+                2, 4, 2,
+                1, 2, 1
+            )
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    var sumA = 0.0
+                    var sumPr = 0.0
+                    var sumPg = 0.0
+                    var sumPb = 0.0
+                    var kIdx = 0
+                    for (ky in -1..1) {
+                        val sy = (y + ky).coerceIn(0, h - 1)
+                        val rowOffset = sy * w
+                        for (kx in -1..1) {
+                            val sx = (x + kx).coerceIn(0, w - 1)
+                            val weight = kernel[kIdx++]
+                            val argb = srcPixels[rowOffset + sx]
+                            val a = (argb ushr 24) and 0xFF
+                            val r = (argb ushr 16) and 0xFF
+                            val g = (argb ushr 8) and 0xFF
+                            val b = argb and 0xFF
+                            val af = a / 255.0
+                            sumA += a * weight
+                            sumPr += (r * af) * weight
+                            sumPg += (g * af) * weight
+                            sumPb += (b * af) * weight
+                        }
+                    }
+                    val outA = (sumA / 16.0).toInt().coerceIn(0, 255)
+                    if (outA <= 0) {
+                        dstPixels[y * w + x] = 0
+                    } else {
+                        val normA = (sumA / 16.0) / 255.0
+                        val outR = ((sumPr / 16.0) / normA).toInt().coerceIn(0, 255)
+                        val outG = ((sumPg / 16.0) / normA).toInt().coerceIn(0, 255)
+                        val outB = ((sumPb / 16.0) / normA).toInt().coerceIn(0, 255)
+                        dstPixels[y * w + x] = (outA shl 24) or (outR shl 16) or (outG shl 8) or outB
+                    }
+                }
+            }
+            val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+            out.setRGB(0, 0, w, h, dstPixels, 0, w)
+            return out
+        }
+
+        // Многоступенчатое прогрессивное уменьшение (1024 -> 512 -> 256 -> 128 -> ...) с предварительной фильтрацией на каждом шаге
+        fun smoothDownscale(src: BufferedImage, targetSize: Int, insetRatio: Double = 1.0): BufferedImage {
+            var current = if (insetRatio < 0.999) {
+                val padded = BufferedImage(src.width, src.height, BufferedImage.TYPE_INT_ARGB)
+                val g = padded.createGraphics()
+                applyQualityHints(g)
+                val drawW = (src.width * insetRatio).toInt().coerceAtLeast(1)
+                val drawH = (src.height * insetRatio).toInt().coerceAtLeast(1)
+                val ox = (src.width - drawW) / 2
+                val oy = (src.height - drawH) / 2
+                g.drawImage(src, ox, oy, drawW, drawH, null)
+                g.dispose()
+                padded
+            } else {
+                src
+            }
+            current = gaussianSmoothPremultiplied(current)
+            var curW = current.width
+            while (curW / 2 >= targetSize && curW > 32) {
+                val nextW = curW / 2
+                val preFiltered = gaussianSmoothPremultiplied(current)
+                val stepImg = BufferedImage(nextW, nextW, BufferedImage.TYPE_INT_ARGB)
+                val g = stepImg.createGraphics()
+                applyQualityHints(g)
+                g.drawImage(preFiltered, 0, 0, nextW, nextW, null)
+                g.dispose()
+                current = stepImg
+                curW = nextW
+            }
+            if (curW != targetSize) {
+                val preFiltered = gaussianSmoothPremultiplied(current)
+                val finalImg = BufferedImage(targetSize, targetSize, BufferedImage.TYPE_INT_ARGB)
+                val g = finalImg.createGraphics()
+                applyQualityHints(g)
+                g.drawImage(preFiltered, 0, 0, targetSize, targetSize, null)
+                g.dispose()
+                current = finalImg
+            }
+            return current
+        }
 
         val rootIconFile = listOf("Icon.png", "icon.png", "ICON.PNG")
             .map { rootProject.file(it) }
@@ -105,8 +209,7 @@ val generateCompositeAppIcons by tasks.registering {
         val baseImg = BufferedImage(1024, 1024, BufferedImage.TYPE_INT_ARGB)
         run {
             val g = baseImg.createGraphics()
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+            applyQualityHints(g)
             val loaded = rootIconFile?.let { runCatching { ImageIO.read(it) }.getOrNull() }
             if (loaded != null) {
                 g.drawImage(loaded, 0, 0, 1024, 1024, null)
@@ -118,8 +221,8 @@ val generateCompositeAppIcons by tasks.registering {
         }
 
         // Координаты исходного синего щита с галочкой в левой нижней четверти (x: 0..512, y: 512..1024 на всю четверть)
-        fun qx(vx: Double): Double = 256.0 + (vx - 54.0) * 6.65
-        fun qy(vy: Double): Double = 518.0 + (vy - 18.0) * 6.65
+        fun qx(vx: Double): Double = 256.0 + (vx - 54.0) * 6.55
+        fun qy(vy: Double): Double = 520.0 + (vy - 18.0) * 6.55
 
         val shieldPath = GeneralPath().apply {
             moveTo(qx(54.0), qy(18.0))
@@ -140,17 +243,29 @@ val generateCompositeAppIcons by tasks.registering {
             closePath()
         }
 
-        // 1. Полноцветная композитная иконка 1024x1024 (Icon.png + синий щит с галочкой в левой нижней четверти)
+        // 1. Полноцветная композитная иконка 1024x1024 с мягким антиалиасингом контура щита и скруглёнными углами
         val colorComposite = BufferedImage(1024, 1024, BufferedImage.TYPE_INT_ARGB)
         run {
             val g = colorComposite.createGraphics()
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+            applyQualityHints(g)
             g.drawImage(baseImg, 0, 0, 1024, 1024, null)
+            // Мягкая полупрозрачная тень-ореол для плавного перехода между щитом и базовой иконкой
+            g.color = Color(0x00, 0x00, 0x00, 38)
+            g.stroke = BasicStroke(18f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.draw(shieldPath)
+            g.color = Color(0x25, 0x63, 0xEB, 120)
+            g.stroke = BasicStroke(10f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.draw(shieldPath)
+            // Основная заливка щита со скруглённым обводом
             g.color = Color(0x25, 0x63, 0xEB)
             g.fill(shieldPath)
+            g.stroke = BasicStroke(6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.draw(shieldPath)
+            // Белая галочка с мягким скруглением углов
             g.color = Color.WHITE
             g.fill(checkPath)
+            g.stroke = BasicStroke(4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.draw(checkPath)
             g.dispose()
         }
 
@@ -160,7 +275,7 @@ val generateCompositeAppIcons by tasks.registering {
             for (x in 0 until 1024) {
                 val argb = baseImg.getRGB(x, y)
                 val a = (argb ushr 24) and 0xFF
-                if (a >= 20) {
+                if (a >= 16) {
                     val r = (argb ushr 16) and 0xFF
                     val gr = (argb ushr 8) and 0xFF
                     val b = argb and 0xFF
@@ -172,15 +287,17 @@ val generateCompositeAppIcons by tasks.registering {
         }
         run {
             val g = monoComposite.createGraphics()
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            applyQualityHints(g)
             // Прозрачный контур вокруг щита, чтобы он чётко отделялся от монохромной подложки Icon.png
             g.composite = AlphaComposite.Clear
-            g.stroke = BasicStroke(28f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.stroke = BasicStroke(30f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
             g.draw(shieldPath)
             // Белый силуэт щита
             g.composite = AlphaComposite.SrcOver
             g.color = Color.WHITE
             g.fill(shieldPath)
+            g.stroke = BasicStroke(6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.draw(shieldPath)
             // Прозрачный вырез галочки внутри щита
             g.composite = AlphaComposite.Clear
             g.fill(checkPath)
@@ -189,14 +306,7 @@ val generateCompositeAppIcons by tasks.registering {
 
         fun writeScaledPng(src: BufferedImage, outFile: File, size: Int, insetRatio: Double = 1.0) {
             outFile.parentFile?.mkdirs()
-            val dst = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
-            val g = dst.createGraphics()
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
-            val drawSize = (size * insetRatio).toInt().coerceAtLeast(1)
-            val offset = (size - drawSize) / 2
-            g.drawImage(src, offset, offset, drawSize, drawSize, null)
-            g.dispose()
+            val dst = smoothDownscale(src, size, insetRatio)
             ImageIO.write(dst, "PNG", outFile)
         }
 

@@ -291,18 +291,11 @@ class MwVpnService : VpnService() {
         CoreState.clearErrorBanner()
         val settings = TgWsPrefs.load(this)
         val rawYaml = runCatching { ensureConfigFile().readText() }.getOrDefault("")
-        if (!CoreState.state.value.running) {
-            val status = when {
-                !settings.enabled -> "Отключён (v${TgWsSettings.RECOMMENDED_VERSION})"
-                tgWsManager.isExplicitlyCommentedOutInYaml(rawYaml) -> "Закомментирован в YAML"
-                else -> "Ожидает запуска VPN (v${TgWsSettings.RECOMMENDED_VERSION})"
-            }
-            CoreState.setTgWsState(false, status)
-            return
-        }
         val ok = tgWsManager.startIfActive(settings, rawYaml)
         val uiState = CoreState.state.value
-        updateNotification(buildActiveNotificationText(uiState.routingMode.label, uiState.byeDpiRunning, uiState.pwdttRunning, ok))
+        if (uiState.running) {
+            updateNotification(buildActiveNotificationText(uiState.routingMode.label, uiState.byeDpiRunning, uiState.pwdttRunning, ok))
+        }
     }
 
     private fun restartPwdttOnly() {
@@ -352,7 +345,11 @@ class MwVpnService : VpnService() {
     }
 
     private fun stopEngine(finalStatus: String = "Остановлен", silent: Boolean = false) {
-        tgWsManager.stop(silent = silent)
+        CoreBridge.setProtectCallback(null)
+        val tgWsSettings = TgWsPrefs.load(this)
+        if (!tgWsSettings.enabled) {
+            tgWsManager.stop(silent = silent)
+        }
         pwdttManager.stopAll(silent = silent)
         byeDpiManager.stop(silent = silent)
         if (CoreBridge.isNativeLoaded()) {
@@ -570,6 +567,48 @@ class MwVpnService : VpnService() {
         return result.toList()
     }
 
+    private fun applyDnsEnhancedModeToYaml(
+        yamlText: String,
+        dnsMode: ru.mwar.extendedroutes.data.DnsEnhancedMode
+    ): String {
+        val lines = yamlText.replace("\r\n", "\n").split("\n").toMutableList()
+        var inDns = false
+        var dnsIdx = -1
+        var enhancedIdx = -1
+        var hasSnifferTop = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                if (t.startsWith("dns:")) {
+                    inDns = true
+                    dnsIdx = i
+                } else {
+                    inDns = false
+                    if (t.startsWith("sniffer:")) {
+                        hasSnifferTop = true
+                    }
+                }
+                continue
+            }
+            if (inDns && !t.startsWith("#") && t.startsWith("enhanced-mode:")) {
+                enhancedIdx = i
+            }
+        }
+        if (enhancedIdx >= 0) {
+            val indent = lines[enhancedIdx].takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+            lines[enhancedIdx] = "${indent}enhanced-mode: ${dnsMode.key}"
+        } else if (dnsIdx >= 0) {
+            lines.add(dnsIdx + 1, "  enhanced-mode: ${dnsMode.key}")
+        }
+        var out = lines.joinToString("\n")
+        if (dnsMode == ru.mwar.extendedroutes.data.DnsEnhancedMode.REDIR_HOST && !hasSnifferTop) {
+            out += "\nsniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n      override-destination: true\n    TLS:\n      ports: [443, 8443]\n"
+        }
+        return out
+    }
+
     /**
      * Собирает рабочий YAML в памяти под выбранный режим (Rules / Только приложения / Global / Direct),
      * не изменяя пользовательский config.yaml на диске.
@@ -581,7 +620,8 @@ class MwVpnService : VpnService() {
         globalSelectedAppsOnly: Boolean = false,
         globalProxyChain: List<String> = emptyList()
     ): Pair<String, String> {
-        val preparedYaml = TgWsManager.ensureInjectedInRuntimeYaml(rawYaml, TgWsPrefs.load(this))
+        val dnsAdjustedYaml = applyDnsEnhancedModeToYaml(rawYaml, CoreState.state.value.dnsEnhancedMode)
+        val preparedYaml = TgWsManager.ensureInjectedInRuntimeYaml(dnsAdjustedYaml, TgWsPrefs.load(this))
         val (candidateYaml, label) = when (mode) {
             RoutingMode.RULE -> replaceOrPrependTopLevelMode(preparedYaml, "rule") to "Rules"
             RoutingMode.DIRECT -> return replaceOrPrependTopLevelMode(preparedYaml, "direct") to "Direct"

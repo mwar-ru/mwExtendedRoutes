@@ -2,6 +2,13 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v0.6.1] — Переключатель DNS fake-ip / redir-host, подключение TG-WS-Proxy в Telegram в 1 клик (tg://socks), прогрессивное сглаживание иконки и чистые ассеты релиза
+### Добавлено и улучшено
+- **Переключатель DNS `fake-ip` / `redir-host` с подсказкой `?` на Главной (`CoreState.kt`, `MwVpnService.kt`, `MainActivity.kt`, `DesktopModels.kt`, `DesktopApp.kt`)**: добавлен переключатель режима DNS прямо в карточку выбора режима маршрутизации на Android и Desktop; в режиме `redir-host` автоматически включается `sniffer: enable: true`, а блок `fake-ip-filter` безопасно сохраняется в конфиге на случай возврата к `fake-ip`.
+- **Подключение `TG-WS-Proxy` в Telegram в 1 клик (`tg://socks?server=127.0.0.1&port=10810`), автономный запуск без `config.yaml` и подсказка `?` (`TgWsManager.kt`, `MainActivity.kt`, `DesktopEngines.kt`, `DesktopApp.kt`)**: добавлены кнопки «📲 Подключить в Telegram», «📋 Ссылка» и подробная подсказка `?` по двум способам работы; локальный SOCKS5 стартует сразу при включении тумблера даже без запуска основного VPN и без записей в `config.yaml`.
+- **Прогрессивное сглаживание составной иконки (`app/build.gradle.kts`, `desktop/build.gradle.kts`)**: добавлен многоступенчатый 2× mipmap-даунскейл с 3×3 гауссовым фильтром в premultiplied-alpha пространстве (`gaussianSmoothPremultiplied` + `smoothDownscale`), мягкое сглаживание контура щита в левой нижней четверти и мультиразмерный `icon.ico` (`256, 64, 48, 32, 24, 16 px`) для Windows.
+- **Чистые релизные ассеты (`.github/workflows/android-build.yml`)**: исключены дубликаты `*-latest.*` из GitHub Releases.
+
 ## [v0.6.0] — Десктоп-версия Windows и Linux, Zapret v2.0.0 и встроенный TG-WS-Proxy v1.12.0
 ### Добавлено и улучшено
 - **Windows x64 и Linux x64 (`desktop/`, `core-go/cmd/mwcore-desktop/`)**: добавлено десктопное приложение на Compose Multiplatform с нативным Go-демоном `mwcore-desktop`, нативными `ciadpi` и `pwdtt`, режимами «Системный прокси» и TUN, треем, списком процессов ОС, адаптивной топологией, нумерованными цепочками, темами с ползунками 0–100% и JSON v1 синхронизацией.

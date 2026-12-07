@@ -16,6 +16,13 @@ data class DesktopLogEntry(
     val message: String
 )
 
+data class DesktopProxyGroupLive(
+    val name: String,
+    val type: String,
+    val now: String,
+    val all: List<String>
+)
+
 data class DesktopConnectionItem(
     val id: String,
     val host: String,
@@ -179,9 +186,40 @@ class DesktopCoreClient {
         runCatching { request("POST", "/api/connections/close?id=$enc", "{}") }
     }
 
-    fun testProxyDelay(name: String): Int = runCatching {
+    fun getProxyGroupsLive(): List<DesktopProxyGroupLive> = runCatching {
+        val j = JSONObject(request("GET", "/api/proxies", null))
+        val proxiesObj = j.optJSONObject("proxies") ?: j
+        val out = mutableListOf<DesktopProxyGroupLive>()
+        for (key in proxiesObj.keys()) {
+            val item = proxiesObj.optJSONObject(key) ?: continue
+            val allArr = item.optJSONArray("all") ?: continue
+            val all = (0 until allArr.length()).mapNotNull { allArr.optString(it).takeIf(String::isNotBlank) }
+            if (all.isEmpty()) continue
+            out.add(
+                DesktopProxyGroupLive(
+                    name = item.optString("name", key),
+                    type = item.optString("type", "Selector"),
+                    now = item.optString("now", all.firstOrNull().orEmpty()),
+                    all = all
+                )
+            )
+        }
+        out.sortedBy { it.name.lowercase() }
+    }.getOrDefault(emptyList())
+
+    fun selectProxyInGroup(groupName: String, proxyName: String): Boolean = runCatching {
+        val payload = JSONObject().apply {
+            put("group", groupName)
+            put("proxy", proxyName)
+        }
+        val j = JSONObject(request("POST", "/api/proxies/select", payload.toString()))
+        j.optBoolean("ok", false)
+    }.getOrDefault(false)
+
+    fun testProxyDelay(name: String, url: String = "https://www.gstatic.com/generate_204"): Int = runCatching {
         val enc = URLEncoder.encode(name, Charsets.UTF_8)
-        val j = JSONObject(request("GET", "/api/proxies/delay?name=$enc", null))
+        val encUrl = URLEncoder.encode(url, Charsets.UTF_8)
+        val j = JSONObject(request("GET", "/api/proxies/delay?name=$enc&url=$encUrl", null))
         j.optInt("delay", -1)
     }.getOrDefault(-1)
 

@@ -121,7 +121,10 @@ data class DesktopSettings(
     val dnsEnhancedMode: DesktopDnsEnhancedMode = DesktopDnsEnhancedMode.FAKE_IP,
     val trafficMode: DesktopTrafficMode = DesktopTrafficMode.SYSTEM_PROXY,
     val mixedPort: Int = 7897,
+    val globalSelectedGroup: String = "PROXY",
     val globalProxyChain: List<String> = emptyList(),
+    val globalTunnelAppsOnly: Boolean = false,
+    val globalTunnelProcesses: List<String> = emptyList(),
     val appsOnlyBlacklist: Boolean = false,
     val appsOnlyProxyTarget: String = "",
     val appsOnlyBlacklistProcesses: List<String> = emptyList(),
@@ -133,6 +136,8 @@ data class DesktopSettings(
     val byeDpiPort: Int = 10809,
     val byeDpiArgs: String = "-o1 -r1+s -d1 -f-1 --tlsrec 1+s",
     val byeDpiSni: String = "www.google.com",
+    val byeDpiFavoriteSnis: List<String> = listOf("www.google.com", "eh.vk.com", "yandex.ru", "st.ozone.ru"),
+    val byeDpiCustomSnis: List<String> = emptyList(),
     val zapretEnabled: Boolean = false,
     val zapretDirPath: String = "",
     val zapretStrategy: String = "general.bat",
@@ -141,9 +146,16 @@ data class DesktopSettings(
     val tgWsDcIps: String = "2:149.154.167.220,4:149.154.167.220",
     val tgWsVerbose: Boolean = false,
     val tgWsUseExternalBinary: Boolean = false,
+    val pwdttEnabled: Boolean = false,
+    val pwdttPort: Int = 10808,
+    val pwdttLink: String = "",
     val deviceName: String = runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop"),
     val lanBypassEnabled: Boolean = true,
-    val minimizeToTray: Boolean = true
+    val minimizeToTray: Boolean = true,
+    val autoStartRouter: Boolean = false,
+    val autoSyncFilePath: String = "",
+    val activeProfileId: String = "desktop-default",
+    val logMaxLines: Int = 500
 ) {
     fun resolvedZapretDir(): File =
         if (zapretDirPath.isNotBlank()) File(zapretDirPath) else DesktopDirs.defaultZapretDir
@@ -157,14 +169,25 @@ object DesktopSettingsStore {
             val j = JSONObject(f.readText(Charsets.UTF_8))
             val chainArr = j.optJSONArray("globalProxyChain") ?: JSONArray()
             val chain = (0 until chainArr.length()).mapNotNull { chainArr.optString(it).takeIf(String::isNotBlank) }
+            val glProcsArr = j.optJSONArray("globalTunnelProcesses") ?: JSONArray()
+            val glProcs = (0 until glProcsArr.length()).mapNotNull { glProcsArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             val blArr = j.optJSONArray("appsOnlyBlacklistProcesses") ?: JSONArray()
             val blProcs = (0 until blArr.length()).mapNotNull { blArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            val favSnisArr = j.optJSONArray("byeDpiFavoriteSnis")
+            val favSnis = if (favSnisArr != null) {
+                (0 until favSnisArr.length()).mapNotNull { favSnisArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            } else DesktopSettings().byeDpiFavoriteSnis
+            val custSnisArr = j.optJSONArray("byeDpiCustomSnis") ?: JSONArray()
+            val custSnis = (0 until custSnisArr.length()).mapNotNull { custSnisArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             DesktopSettings(
                 routingMode = DesktopRoutingMode.fromKey(j.optString("routingMode")),
                 dnsEnhancedMode = DesktopDnsEnhancedMode.fromKey(j.optString("dnsEnhancedMode", "fake-ip")),
                 trafficMode = DesktopTrafficMode.fromKey(j.optString("trafficMode")),
                 mixedPort = j.optInt("mixedPort", 7897).coerceIn(1024, 65535),
+                globalSelectedGroup = j.optString("globalSelectedGroup", "PROXY").ifBlank { "PROXY" },
                 globalProxyChain = chain,
+                globalTunnelAppsOnly = j.optBoolean("globalTunnelAppsOnly", false),
+                globalTunnelProcesses = glProcs,
                 appsOnlyBlacklist = j.optBoolean("appsOnlyBlacklist", false),
                 appsOnlyProxyTarget = j.optString("appsOnlyProxyTarget", "").trim(),
                 appsOnlyBlacklistProcesses = blProcs,
@@ -176,6 +199,8 @@ object DesktopSettingsStore {
                 byeDpiPort = j.optInt("byeDpiPort", 10809).coerceIn(1024, 65535),
                 byeDpiArgs = j.optString("byeDpiArgs", "-o1 -r1+s -d1 -f-1 --tlsrec 1+s"),
                 byeDpiSni = j.optString("byeDpiSni", "www.google.com"),
+                byeDpiFavoriteSnis = favSnis,
+                byeDpiCustomSnis = custSnis,
                 zapretEnabled = j.optBoolean("zapretEnabled", false),
                 zapretDirPath = j.optString("zapretDirPath", ""),
                 zapretStrategy = j.optString("zapretStrategy", "general.bat"),
@@ -184,9 +209,16 @@ object DesktopSettingsStore {
                 tgWsDcIps = j.optString("tgWsDcIps", "2:149.154.167.220,4:149.154.167.220"),
                 tgWsVerbose = j.optBoolean("tgWsVerbose", false),
                 tgWsUseExternalBinary = j.optBoolean("tgWsUseExternalBinary", false),
+                pwdttEnabled = j.optBoolean("pwdttEnabled", false),
+                pwdttPort = j.optInt("pwdttPort", 10808).coerceIn(1024, 65535),
+                pwdttLink = j.optString("pwdttLink", ""),
                 deviceName = j.optString("deviceName", DesktopSettings().deviceName),
                 lanBypassEnabled = j.optBoolean("lanBypassEnabled", true),
-                minimizeToTray = j.optBoolean("minimizeToTray", true)
+                minimizeToTray = j.optBoolean("minimizeToTray", true),
+                autoStartRouter = j.optBoolean("autoStartRouter", false),
+                autoSyncFilePath = j.optString("autoSyncFilePath", ""),
+                activeProfileId = j.optString("activeProfileId", "desktop-default").ifBlank { "desktop-default" },
+                logMaxLines = j.optInt("logMaxLines", 500).coerceIn(100, 5000)
             )
         }.getOrDefault(DesktopSettings())
     }
@@ -197,7 +229,10 @@ object DesktopSettingsStore {
             put("dnsEnhancedMode", s.dnsEnhancedMode.key)
             put("trafficMode", s.trafficMode.key)
             put("mixedPort", s.mixedPort)
+            put("globalSelectedGroup", s.globalSelectedGroup)
             put("globalProxyChain", JSONArray(s.globalProxyChain))
+            put("globalTunnelAppsOnly", s.globalTunnelAppsOnly)
+            put("globalTunnelProcesses", JSONArray(s.globalTunnelProcesses))
             put("appsOnlyBlacklist", s.appsOnlyBlacklist)
             put("appsOnlyProxyTarget", s.appsOnlyProxyTarget)
             put("appsOnlyBlacklistProcesses", JSONArray(s.appsOnlyBlacklistProcesses))
@@ -209,6 +244,8 @@ object DesktopSettingsStore {
             put("byeDpiPort", s.byeDpiPort)
             put("byeDpiArgs", s.byeDpiArgs)
             put("byeDpiSni", s.byeDpiSni)
+            put("byeDpiFavoriteSnis", JSONArray(s.byeDpiFavoriteSnis))
+            put("byeDpiCustomSnis", JSONArray(s.byeDpiCustomSnis))
             put("zapretEnabled", s.zapretEnabled)
             put("zapretDirPath", s.zapretDirPath)
             put("zapretStrategy", s.zapretStrategy)
@@ -217,16 +254,23 @@ object DesktopSettingsStore {
             put("tgWsDcIps", s.tgWsDcIps)
             put("tgWsVerbose", s.tgWsVerbose)
             put("tgWsUseExternalBinary", s.tgWsUseExternalBinary)
+            put("pwdttEnabled", s.pwdttEnabled)
+            put("pwdttPort", s.pwdttPort)
+            put("pwdttLink", s.pwdttLink)
             put("deviceName", s.deviceName)
             put("lanBypassEnabled", s.lanBypassEnabled)
             put("minimizeToTray", s.minimizeToTray)
+            put("autoStartRouter", s.autoStartRouter)
+            put("autoSyncFilePath", s.autoSyncFilePath)
+            put("activeProfileId", s.activeProfileId)
+            put("logMaxLines", s.logMaxLines)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
     }
 
     fun exportSharedJsonV1(settings: DesktopSettings, configYaml: String): String {
         val profile = JSONObject().apply {
-            put("id", "desktop-default")
+            put("id", settings.activeProfileId)
             put("name", "Desktop (${settings.deviceName})")
             put("configYaml", configYaml)
             put("routingMode", settings.routingMode.key)
@@ -238,7 +282,7 @@ object DesktopSettingsStore {
             put("schemaVersion", 1)
             put("updatedAt", System.currentTimeMillis())
             put("profiles", JSONArray().put(profile))
-            put("deviceBindings", JSONObject().put(settings.deviceName, "desktop-default"))
+            put("deviceBindings", JSONObject().put(settings.deviceName, settings.activeProfileId))
             put("backupExtras", JSONObject().apply {
                 put("systemSettings", JSONObject().apply {
                     put("lanBypassEnabled", settings.lanBypassEnabled)
@@ -403,5 +447,6 @@ rules:
   - DOMAIN-SUFFIX,telegram.org,Proxy-ByeDPI
   - DOMAIN-SUFFIX,t.me,Proxy-ByeDPI
   - MATCH,DIRECT
-""".trimIndent() + "\n"
+""".trimIndent() + "
+"
 }

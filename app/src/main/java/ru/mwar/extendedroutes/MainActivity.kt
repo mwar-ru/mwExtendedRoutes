@@ -2029,6 +2029,7 @@ private fun MwAppRoot(
     }
 
     var editorFontSizeSp by remember { mutableIntStateOf(CoreState.getEditorFontSize(context)) }
+    val coreState by CoreState.state.collectAsState()
 
     LaunchedEffect(tab, coreState.routingMode) {
         if ((tab == 1 || coreState.routingMode == RoutingMode.APPS_ONLY) && appsLoading && cachedApps.isEmpty()) {
@@ -2210,7 +2211,7 @@ private fun MwAppRoot(
                     deviceApps = cachedApps,
                     onRequestLoadDeviceApps = {
                         if (cachedApps.isEmpty()) {
-                            scope.launch {
+                            rootScope.launch {
                                 val loaded = withContext(Dispatchers.IO) { loadInstalledApps(context) }
                                 cachedApps = loaded
                                 appsLoading = false

@@ -260,7 +260,12 @@ data class RunningProcessItem(
     val processName: String,
     val fullPath: String,
     val count: Int
-)
+) {
+    val name: String get() = processName
+    val instances: Int get() = count
+}
+
+typealias DesktopProcessItem = RunningProcessItem
 
 object DesktopProcessScanner {
     fun listRunningProcesses(): List<RunningProcessItem> {
@@ -281,9 +286,13 @@ object DesktopProcessScanner {
             .map { (name, pair) -> RunningProcessItem(name, pair.first, pair.second) }
             .sortedBy { it.processName.lowercase() }
     }
+
+    fun scanRunningProcesses(): List<RunningProcessItem> = listRunningProcesses()
 }
 
 object DesktopYamlHelper {
+    fun extractAllTargetsForPicker(yaml: String): List<String> = extractAllTargetCandidates(yaml)
+
     fun extractAllTargetCandidates(yaml: String): List<String> {
         val out = LinkedHashSet<String>()
         val nameRegex = Regex("^\\s*-\\s+(?:\\{\\s*)?name\\s*:\\s*(.+)$")

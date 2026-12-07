@@ -6,6 +6,7 @@ import java.awt.RenderingHints
 import java.awt.geom.GeneralPath
 import java.awt.geom.RoundRectangle2D
 import java.awt.image.BufferedImage
+import java.io.File
 import javax.imageio.ImageIO
 
 plugins {
@@ -186,7 +187,7 @@ val generateCompositeAppIcons by tasks.registering {
             g.dispose()
         }
 
-        fun writeScaledPng(src: BufferedImage, outFile: java.io.File, size: Int, insetRatio: Double = 1.0) {
+        fun writeScaledPng(src: BufferedImage, outFile: File, size: Int, insetRatio: Double = 1.0) {
             outFile.parentFile?.mkdirs()
             val dst = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
             val g = dst.createGraphics()
@@ -207,12 +208,12 @@ val generateCompositeAppIcons by tasks.registering {
             "mipmap-xxxhdpi" to 192
         )
         for ((folder, px) in mipmapSizes) {
-            writeScaledPng(colorComposite, java.io.File(resDir, "$folder/ic_launcher.png"), px, 1.0)
-            writeScaledPng(colorComposite, java.io.File(resDir, "$folder/ic_launcher_round.png"), px, 1.0)
+            writeScaledPng(colorComposite, File(resDir, "$folder/ic_launcher.png"), px, 1.0)
+            writeScaledPng(colorComposite, File(resDir, "$folder/ic_launcher_round.png"), px, 1.0)
         }
         // Слои для Adaptive Icon (API 26+) с безопасным отступом 70% внутри 108dp маски
-        writeScaledPng(colorComposite, java.io.File(resDir, "mipmap-xxxhdpi/ic_launcher_fg.png"), 432, 0.70)
-        writeScaledPng(monoComposite, java.io.File(resDir, "mipmap-xxxhdpi/ic_launcher_mono.png"), 432, 0.70)
+        writeScaledPng(colorComposite, File(resDir, "mipmap-xxxhdpi/ic_launcher_fg.png"), 432, 0.70)
+        writeScaledPng(monoComposite, File(resDir, "mipmap-xxxhdpi/ic_launcher_mono.png"), 432, 0.70)
 
         val notifySizes = listOf(
             "drawable-mdpi" to 24,
@@ -222,7 +223,7 @@ val generateCompositeAppIcons by tasks.registering {
             "drawable-xxxhdpi" to 96
         )
         for ((folder, px) in notifySizes) {
-            writeScaledPng(monoComposite, java.io.File(resDir, "$folder/ic_vpn_tile.png"), px, 0.94)
+            writeScaledPng(monoComposite, File(resDir, "$folder/ic_vpn_tile.png"), px, 0.94)
         }
     }
 }

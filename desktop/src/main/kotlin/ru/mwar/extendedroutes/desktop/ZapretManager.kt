@@ -291,10 +291,8 @@ class ZapretManager {
         }
     }
 
-    /**
-     * Скачивает и распаковывает выбранную версию (рекомендуемую 2.0.0 или latest) в целевую папку zapret,
-     * сохраняя пользовательские файлы lists/*-user.txt и обновляя zapret.version.
-     */
+    // Скачивает и распаковывает выбранную версию (рекомендуемую 2.0.0 или latest) в целевую папку zapret,
+    // сохраняя пользовательские списки (user / mw-rules-hosts.txt) и обновляя zapret.version.
     fun installOrUpdate(dir: File, targetVersion: String?, onProgress: (String) -> Unit): Result<String> = runCatching {
         stop(silent = true)
         val version = if (targetVersion.isNullOrBlank() || targetVersion == "latest") {

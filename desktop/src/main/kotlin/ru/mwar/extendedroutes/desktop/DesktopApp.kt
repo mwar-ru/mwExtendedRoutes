@@ -404,54 +404,6 @@ private fun DesktopDashboardTab(
     val scope = rememberCoroutineScope()
     val scroll = rememberScrollState()
 
-    var showGlobalChainDialog by remember { mutableStateOf(false) }
-    var showGlobalAppTooltip by remember { mutableStateOf(false) }
-
-    // Состояния карточки «Прокси и подключения»
-    var proxiesCardExpanded by remember { mutableStateOf(true) }
-    var proxyUriInput by remember { mutableStateOf("") }
-    var proxyImportFeedback by remember { mutableStateOf("") }
-    var expandedRulesForTarget by remember { mutableStateOf<String?>(null) }
-    var newRuleType by remember { mutableStateOf("DOMAIN-SUFFIX") }
-    var newRuleValue by remember { mutableStateOf("") }
-    var pingingAll by remember { mutableStateOf(false) }
-
-    // Состояния Zapret
-    var zapretExpanded by remember { mutableStateOf(false) }
-    var zapretPathInput by remember(s.zapretDirPath) { mutableStateOf(s.zapretDirPath.ifBlank { DesktopDirs.defaultZapretDir.absolutePath }) }
-    var zapretVersionInfo by remember(s.zapretDirPath) {
-        mutableStateOf(
-            ZapretVersionInfo(
-                installedVersion = controller.zapretManager.readInstalledVersion(s.resolvedZapretDir()),
-                folderExists = s.resolvedZapretDir().exists()
-            )
-        )
-    }
-    var zapretStrategies by remember(s.zapretDirPath, zapretVersionInfo.installedVersion) {
-        mutableStateOf(controller.zapretManager.listStrategies(s.resolvedZapretDir()))
-    }
-    var zapretBusyMsg by remember { mutableStateOf("") }
-    var zapretSpeedTop by remember { mutableIntStateOf(5) } // 3, 5, 10, 0 (= Все)
-    var zapretTestResults by remember { mutableStateOf<List<ZapretTestResult>>(emptyList()) }
-
-    // Состояния ByeDPI
-    var byeDpiExpanded by remember { mutableStateOf(false) }
-    var byeDpiBusyMsg by remember { mutableStateOf("") }
-    var byeDpiSpeedTop by remember { mutableIntStateOf(5) }
-    var byeDpiTestResults by remember { mutableStateOf<List<DesktopByeDpiTestResult>>(emptyList()) }
-    var byeDpiSniScores by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    var customSniInput by remember { mutableStateOf("") }
-    var customArgsInput by remember(s.byeDpiArgs) { mutableStateOf(s.byeDpiArgs) }
-
-    // Состояния TG-WS-Proxy
-    var tgWsExpanded by remember { mutableStateOf(false) }
-    var tgWsPortInput by remember(s.tgWsPort) { mutableStateOf(s.tgWsPort.toString()) }
-    var tgWsDcInput by remember(s.tgWsDcIps) { mutableStateOf(s.tgWsDcIps) }
-    var tgWsCheck by remember { mutableStateOf<DesktopTgWsVersionCheck?>(null) }
-    var tgWsChecking by remember { mutableStateOf(false) }
-    var showTgWsHowToDialog by remember { mutableStateOf(false) }
-    var tgWsLinkFeedback by remember { mutableStateOf("") }
-
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(scroll),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -487,8 +439,42 @@ private fun DesktopDashboardTab(
             }
         }
 
-        // Карточка запуска и режимов маршрутизации
+        DesktopDashboardRoutingCard(controller, palette, targetCandidates)
+        DesktopDashboardProxiesCard(controller, palette)
+
+        // Карточка «Встроенные подключения»: ByeDPI + Zapret (Desktop) + TG-WS-Proxy + PWDTT
         Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.surface, RoundedCornerShape(12.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("Встроенные подключения (запускаются только при явном включении)", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+            DesktopDashboardZapretCard(controller, palette)
+            DesktopDashboardTgWsCard(controller, palette)
+            DesktopDashboardByeDpiCard(controller, palette)
+            DesktopDashboardPwdttCard(controller, palette)
+        }
+
+        DesktopDashboardUpdateCard(controller, palette)
+    }
+}
+
+@Composable
+private fun DesktopDashboardRoutingCard(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    targetCandidates: List<String>
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var showGlobalChainDialog by remember { mutableStateOf(false) }
+    var showGlobalAppTooltip by remember { mutableStateOf(false) }
+
+    // Карточка запуска и режимов маршрутизации
+    Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.surface, RoundedCornerShape(12.dp))
@@ -719,9 +705,36 @@ private fun DesktopDashboardTab(
             }
 
             if (s.routingMode == DesktopRoutingMode.APPS_ONLY) {
-                var showAddProcessDialog by remember { mutableStateOf(false) }
-                var editingProcessForChain by remember { mutableStateOf<String?>(null) }
-                var showBlacklistChainDialog by remember { mutableStateOf(false) }
+                DesktopDashboardAppsOnlyPanel(controller, palette)
+            }
+        }
+
+    if (showGlobalChainDialog) {
+        DesktopProxyChainDialog(
+            title = "Цепочка прокси (Global)",
+            candidates = targetCandidates,
+            initialHops = s.globalProxyChain,
+            palette = palette,
+            onDismiss = { showGlobalChainDialog = false },
+            onConfirm = { hops ->
+                showGlobalChainDialog = false
+                controller.updateSettings(s.copy(globalProxyChain = hops))
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DesktopDashboardAppsOnlyPanel(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var showAddProcessDialog by remember { mutableStateOf(false) }
+    var editingProcessForChain by remember { mutableStateOf<String?>(null) }
+    var showBlacklistChainDialog by remember { mutableStateOf(false) }
 
                 val allCandidates = remember(controller.configYaml) {
                     DesktopYamlHelper.extractAllTargetsForPicker(controller.configYaml)
@@ -990,14 +1003,28 @@ private fun DesktopDashboardTab(
                         )
                     }
                 }
-            }
-        }
+}
 
-        // Карточка «Прокси и подключения» (URI-ссылки vless/hy2/trojan/ss/socks5, PWDTT, прокси из YAML, правила и пинг ms)
-        val parsedProxies = remember(controller.configYaml) {
-            DesktopYamlHelper.parseProxyEntries(controller.configYaml)
-        }
-        Column(
+@Composable
+private fun DesktopDashboardProxiesCard(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var proxiesCardExpanded by remember { mutableStateOf(true) }
+    var proxyUriInput by remember { mutableStateOf("") }
+    var proxyImportFeedback by remember { mutableStateOf("") }
+    var expandedRulesForTarget by remember { mutableStateOf<String?>(null) }
+    var newRuleType by remember { mutableStateOf("DOMAIN-SUFFIX") }
+    var newRuleValue by remember { mutableStateOf("") }
+    var pingingAll by remember { mutableStateOf(false) }
+
+    // Карточка «Прокси и подключения» (URI-ссылки vless/hy2/trojan/ss/socks5, PWDTT, прокси из YAML, правила и пинг ms)
+    val parsedProxies = remember(controller.configYaml) {
+        DesktopYamlHelper.parseProxyEntries(controller.configYaml)
+    }
+    Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.surface, RoundedCornerShape(12.dp))
@@ -1269,20 +1296,34 @@ private fun DesktopDashboardTab(
                 }
             }
         }
+}
 
-        // Карточка «Встроенные подключения»: ByeDPI + Zapret (Desktop) + TG-WS-Proxy + PWDTT
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.surface, RoundedCornerShape(12.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text("Встроенные подключения (запускаются только при явном включении)", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+@Composable
+private fun DesktopDashboardZapretCard(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var zapretExpanded by remember { mutableStateOf(false) }
+    var zapretPathInput by remember(s.zapretDirPath) { mutableStateOf(s.zapretDirPath.ifBlank { DesktopDirs.defaultZapretDir.absolutePath }) }
+    var zapretVersionInfo by remember(s.zapretDirPath) {
+        mutableStateOf(
+            ZapretVersionInfo(
+                installedVersion = controller.zapretManager.readInstalledVersion(s.resolvedZapretDir()),
+                folderExists = s.resolvedZapretDir().exists()
+            )
+        )
+    }
+    var zapretStrategies by remember(s.zapretDirPath, zapretVersionInfo.installedVersion) {
+        mutableStateOf(controller.zapretManager.listStrategies(s.resolvedZapretDir()))
+    }
+    var zapretBusyMsg by remember { mutableStateOf("") }
+    var zapretSpeedTop by remember { mutableIntStateOf(5) }
+    var zapretTestResults by remember { mutableStateOf<List<ZapretTestResult>>(emptyList()) }
 
-            // 1. Zapret (Desktop-only, рекомендуемая v2.0.0)
-            Column(
+    // 1. Zapret (Desktop-only, рекомендуемая v2.0.0)
+    Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(palette.editorBg, RoundedCornerShape(10.dp))
@@ -1502,9 +1543,25 @@ private fun DesktopDashboardTab(
                     }
                 }
             }
+}
 
-            // 2. TG-WS-Proxy (встроенная база v1.12.0, выключен по умолчанию)
-            Column(
+@Composable
+private fun DesktopDashboardTgWsCard(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var tgWsExpanded by remember { mutableStateOf(false) }
+    var tgWsPortInput by remember(s.tgWsPort) { mutableStateOf(s.tgWsPort.toString()) }
+    var tgWsDcInput by remember(s.tgWsDcIps) { mutableStateOf(s.tgWsDcIps) }
+    var tgWsCheck by remember { mutableStateOf<DesktopTgWsVersionCheck?>(null) }
+    var tgWsChecking by remember { mutableStateOf(false) }
+    var showTgWsHowToDialog by remember { mutableStateOf(false) }
+    var tgWsLinkFeedback by remember { mutableStateOf("") }
+
+    // 2. TG-WS-Proxy (встроенная база v1.12.0, выключен по умолчанию)
+    Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(palette.editorBg, RoundedCornerShape(10.dp))
@@ -1725,10 +1782,25 @@ private fun DesktopDashboardTab(
                     }
                 )
             }
+}
 
-            // 3. ByeDPI (ciadpi)
-            // 3. ByeDPI (ciadpi) с выбором Fake SNI, избранными SNI и тестом стратегий/SNI
-            Column(
+@Composable
+private fun DesktopDashboardByeDpiCard(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var byeDpiExpanded by remember { mutableStateOf(false) }
+    var byeDpiBusyMsg by remember { mutableStateOf("") }
+    var byeDpiSpeedTop by remember { mutableIntStateOf(5) }
+    var byeDpiTestResults by remember { mutableStateOf<List<DesktopByeDpiTestResult>>(emptyList()) }
+    var byeDpiSniScores by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var customSniInput by remember { mutableStateOf("") }
+    var customArgsInput by remember(s.byeDpiArgs) { mutableStateOf(s.byeDpiArgs) }
+
+    // 3. ByeDPI (ciadpi) с выбором Fake SNI, избранными SNI и тестом стратегий/SNI
+    Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(palette.editorBg, RoundedCornerShape(10.dp))
@@ -1939,38 +2011,52 @@ private fun DesktopDashboardTab(
                     }
                 }
             }
+}
 
-            // 4. PWDTT (VK Calls TURN туннель wdtt:// / qwdtt://)
-            if (s.pwdttLink.isNotBlank() || s.pwdttEnabled) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.editorBg, RoundedCornerShape(10.dp))
-                        .border(1.dp, if (s.pwdttEnabled) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(10.dp))
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("PWDTT (127.0.0.1:${s.pwdttPort})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                        Text(controller.pwdttManager.statusText, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = if (controller.pwdttManager.isRunning) palette.success else palette.textMuted)
-                    }
-                    Switch(
-                        checked = s.pwdttEnabled,
-                        onCheckedChange = { checked ->
-                            val next = s.copy(pwdttEnabled = checked)
-                            controller.updateSettings(next)
-                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                        }
-                    )
-                }
+@Composable
+private fun DesktopDashboardPwdttCard(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    // 4. PWDTT (VK Calls TURN туннель wdtt:// / qwdtt://)
+    if (s.pwdttLink.isNotBlank() || s.pwdttEnabled) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.editorBg, RoundedCornerShape(10.dp))
+                .border(1.dp, if (s.pwdttEnabled) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("PWDTT (127.0.0.1:${s.pwdttPort})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                Text(controller.pwdttManager.statusText, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = if (controller.pwdttManager.isRunning) palette.success else palette.textMuted)
             }
+            Switch(
+                checked = s.pwdttEnabled,
+                onCheckedChange = { checked ->
+                    val next = s.copy(pwdttEnabled = checked)
+                    controller.updateSettings(next)
+                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                }
+            )
         }
+    }
+}
 
-        // Карточка «Обновление приложения (GitHub Releases)» — автообновление ПК в 1 клик + описание релиза
-        var releaseNotesExpanded by remember { mutableStateOf(false) }
-        var checkingAppUpdate by remember { mutableStateOf(false) }
-        Column(
+@Composable
+private fun DesktopDashboardUpdateCard(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val scope = rememberCoroutineScope()
+    // Карточка «Обновление приложения (GitHub Releases)» — автообновление ПК в 1 клик + описание релиза
+    var releaseNotesExpanded by remember { mutableStateOf(false) }
+    var checkingAppUpdate by remember { mutableStateOf(false) }
+    Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.surface, RoundedCornerShape(12.dp))
@@ -2064,22 +2150,6 @@ private fun DesktopDashboardTab(
                 )
             }
         }
-    }
-
-    if (showGlobalChainDialog) {
-        DesktopProxyChainDialog(
-            title = "Цепочка прокси (Global)",
-            candidates = targetCandidates,
-            initialHops = s.globalProxyChain,
-            palette = palette,
-            onDismiss = { showGlobalChainDialog = false },
-            onConfirm = { hops ->
-                showGlobalChainDialog = false
-                controller.updateSettings(s.copy(globalProxyChain = hops))
-                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-            }
-        )
-    }
 }
 
 @Composable

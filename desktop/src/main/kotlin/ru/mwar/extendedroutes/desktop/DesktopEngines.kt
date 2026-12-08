@@ -132,7 +132,19 @@ object DesktopUpdateManager {
         }
         val archiveFile = File(updatesDir, fileName)
 
-        onProgress(2, "Скачивание ${fileName}...")
+        fun fmtSize(bytes: Long): String = when {
+            bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ", bytes / (1024.0 * 1024.0))
+            bytes >= 1024L -> String.format(Locale.US, "%.0f КБ", bytes / 1024.0)
+            else -> "$bytes Б"
+        }
+
+        fun fmtSpeed(bps: Long): String = when {
+            bps >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ/с", bps / (1024.0 * 1024.0))
+            bps >= 1024L -> String.format(Locale.US, "%.0f КБ/с", bps / 1024.0)
+            else -> "$bps Б/с"
+        }
+
+        onProgress(0, "Подключение к серверу загрузок...")
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             instanceFollowRedirects = true
@@ -143,8 +155,14 @@ object DesktopUpdateManager {
         try {
             val code = conn.responseCode
             if (code !in 200..299) error("HTTP $code при скачивании архива обновления")
-            val total = conn.contentLengthLong.coerceAtLeast(1L)
+            val knownTotal = conn.contentLengthLong.takeIf { it > 0L }
+                ?: (info.downloadSizeMb * 1024.0 * 1024.0).toLong().takeIf { it > 0L }
+                ?: 0L
             var downloaded = 0L
+            var lastEmitMs = System.currentTimeMillis()
+            var lastWindowMs = lastEmitMs
+            var lastWindowBytes = 0L
+            var smoothedSpeed = 0L
             conn.inputStream.use { inp ->
                 FileOutputStream(archiveFile).use { out ->
                     val buf = ByteArray(32 * 1024)
@@ -153,11 +171,26 @@ object DesktopUpdateManager {
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         downloaded += n
-                        val pct = ((downloaded * 80L) / total).toInt().coerceIn(2, 82)
-                        onProgress(pct, "Скачано ${downloaded / (1024 * 1024)} МБ...")
+                        val now = System.currentTimeMillis()
+                        val dtWin = now - lastWindowMs
+                        if (dtWin >= 250L) {
+                            val instant = (((downloaded - lastWindowBytes) * 1000L) / dtWin).coerceAtLeast(0L)
+                            smoothedSpeed = if (smoothedSpeed <= 0L) instant else ((smoothedSpeed * 6L + instant * 4L) / 10L)
+                            lastWindowMs = now
+                            lastWindowBytes = downloaded
+                        }
+                        if (now - lastEmitMs >= 150L || (knownTotal > 0L && downloaded >= knownTotal)) {
+                            lastEmitMs = now
+                            val pct = if (knownTotal > 0L) ((downloaded * 100L) / knownTotal).toInt().coerceIn(0, 100) else 0
+                            val sizePart = if (knownTotal > 0L) "${fmtSize(downloaded)} / ${fmtSize(knownTotal)}" else fmtSize(downloaded)
+                            val speedPart = if (smoothedSpeed > 0L) " · ${fmtSpeed(smoothedSpeed)}" else ""
+                            onProgress(pct, "Скачивание: $pct% · $sizePart$speedPart")
+                        }
                     }
                 }
             }
+            val finalSize = fmtSize(downloaded)
+            onProgress(100, "Скачано: 100% · $finalSize / ${if (knownTotal > 0L) fmtSize(knownTotal) else finalSize}")
         } finally {
             conn.disconnect()
         }
@@ -166,7 +199,7 @@ object DesktopUpdateManager {
             if (exists()) deleteRecursively()
             mkdirs()
         }
-        onProgress(86, "Распаковка обновления...")
+        onProgress(100, "Распаковка обновления...")
         if (archiveFile.name.endsWith(".zip", ignoreCase = true)) {
             unzipArchive(archiveFile, stageDir)
         } else if (archiveFile.name.endsWith(".tar.gz", ignoreCase = true)) {
@@ -280,7 +313,8 @@ enum class DesktopUnifiedTestScope(val label: String) {
     FAVORITES("★ Избранные"),
     BYEDPI_ONLY("Только ByeDPI"),
     ZAPRET_ONLY("Только Zapret"),
-    CURRENT("Текущая")
+    CURRENT("Текущая"),
+    SNI_ONLY("Только SNI")
 }
 
 enum class DesktopByeDpiTestScope(val label: String) {
@@ -293,6 +327,12 @@ enum class DesktopByeDpiSniMode(val label: String) {
     CURRENT("Текущий SNI"),
     FAVORITES("Избранные SNI"),
     ALL("Все SNI")
+}
+
+enum class DesktopDpiResultSort(val label: String) {
+    SCORE("По рейтингу"),
+    LATENCY("По пингу"),
+    SPEED("По скорости")
 }
 
 data class DesktopByeDpiSiteCheck(
@@ -343,6 +383,143 @@ data class DesktopUnifiedDpiResult(
         val reqLow = requiredDomains.map { it.lowercase() }.toSet()
         return siteChecks.filter { it.ok && it.domain.lowercase() in reqLow }
             .map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: avgLatencyMs
+    }
+}
+
+data class DesktopDpiTestCache(
+    val results: List<DesktopUnifiedDpiResult> = emptyList(),
+    val sniScores: Map<String, Int> = emptyMap(),
+    val savedAtMs: Long = 0L
+)
+
+object DesktopDpiTestCacheStore {
+    private val cacheFile: File get() = File(DesktopDirs.dataDir, "last_dpi_test_results.json")
+
+    fun save(results: List<DesktopUnifiedDpiResult>, sniScores: Map<String, Int>, savedAtMs: Long = System.currentTimeMillis()) {
+        runCatching {
+            val root = JSONObject()
+            root.put("savedAtMs", savedAtMs)
+            val resArr = JSONArray()
+            results.forEach { r ->
+                val o = JSONObject()
+                o.put("engine", r.engine.name)
+                o.put("key", r.key)
+                o.put("title", r.title)
+                o.put("subtitle", r.subtitle)
+                o.put("sni", r.sni)
+                o.put("resolvedArgs", r.resolvedArgs)
+                o.put("usesSni", r.usesSni)
+                o.put("passed", r.passed)
+                o.put("total", r.total)
+                o.put("avgLatencyMs", r.avgLatencyMs)
+                if (r.speedMbps != null) o.put("speedMbps", r.speedMbps)
+                o.put("speedTested", r.speedTested)
+                r.byeDpiPreset?.let { p ->
+                    o.put("byeDpiPreset", JSONObject().apply {
+                        put("title", p.title)
+                        put("args", p.args)
+                        put("description", p.description)
+                        put("isCustom", p.isCustom)
+                    })
+                }
+                r.zapretStrategy?.let { z ->
+                    o.put("zapretStrategy", JSONObject().apply {
+                        put("fileName", z.fileName)
+                        put("displayName", z.displayName)
+                        put("winwsArgs", JSONArray(z.winwsArgs))
+                    })
+                }
+                val checksArr = JSONArray()
+                r.siteChecks.forEach { c ->
+                    checksArr.put(JSONObject().apply {
+                        put("domain", c.domain)
+                        put("ok", c.ok)
+                        put("latencyMs", c.latencyMs)
+                    })
+                }
+                o.put("siteChecks", checksArr)
+                resArr.put(o)
+            }
+            root.put("results", resArr)
+            val sniObj = JSONObject()
+            sniScores.forEach { (k, v) -> sniObj.put(k, v) }
+            root.put("sniScores", sniObj)
+            cacheFile.writeText(root.toString(2), Charsets.UTF_8)
+        }
+    }
+
+    fun load(): DesktopDpiTestCache {
+        val f = cacheFile
+        if (!f.exists()) return DesktopDpiTestCache()
+        return runCatching {
+            val root = JSONObject(f.readText(Charsets.UTF_8))
+            val savedAtMs = root.optLong("savedAtMs", 0L)
+            val results = mutableListOf<DesktopUnifiedDpiResult>()
+            val resArr = root.optJSONArray("results") ?: JSONArray()
+            for (i in 0 until resArr.length()) {
+                val o = resArr.optJSONObject(i) ?: continue
+                val engine = runCatching { DesktopDpiEngineType.valueOf(o.optString("engine", "BYEDPI")) }
+                    .getOrDefault(DesktopDpiEngineType.BYEDPI)
+                val pObj = o.optJSONObject("byeDpiPreset")
+                val byePreset = pObj?.let {
+                    DesktopByeDpiPreset(
+                        title = it.optString("title", ""),
+                        args = it.optString("args", ""),
+                        description = it.optString("description", ""),
+                        isCustom = it.optBoolean("isCustom", false)
+                    )
+                }
+                val zObj = o.optJSONObject("zapretStrategy")
+                val zapStrat = zObj?.let {
+                    val argsArr = it.optJSONArray("winwsArgs") ?: JSONArray()
+                    val wArgs = (0 until argsArr.length()).mapNotNull { idx -> argsArr.optString(idx) }
+                    ZapretStrategyItem(
+                        fileName = it.optString("fileName", ""),
+                        displayName = it.optString("displayName", ""),
+                        winwsArgs = wArgs
+                    )
+                }
+                val checksArr = o.optJSONArray("siteChecks") ?: JSONArray()
+                val checks = (0 until checksArr.length()).mapNotNull { idx ->
+                    val c = checksArr.optJSONObject(idx) ?: return@mapNotNull null
+                    val dom = c.optString("domain", "").trim()
+                    if (dom.isEmpty()) null else DesktopByeDpiSiteCheck(
+                        domain = dom,
+                        ok = c.optBoolean("ok", false),
+                        latencyMs = c.optInt("latencyMs", 0)
+                    )
+                }
+                results.add(
+                    DesktopUnifiedDpiResult(
+                        engine = engine,
+                        key = o.optString("key", ""),
+                        title = o.optString("title", ""),
+                        subtitle = o.optString("subtitle", ""),
+                        sni = o.optString("sni", ""),
+                        resolvedArgs = o.optString("resolvedArgs", ""),
+                        usesSni = o.optBoolean("usesSni", false),
+                        byeDpiPreset = byePreset,
+                        zapretStrategy = zapStrat,
+                        passed = o.optInt("passed", 0),
+                        total = o.optInt("total", 0),
+                        avgLatencyMs = o.optInt("avgLatencyMs", 9999),
+                        siteChecks = checks,
+                        speedMbps = if (o.has("speedMbps") && !o.isNull("speedMbps")) o.optDouble("speedMbps") else null,
+                        speedTested = o.optBoolean("speedTested", false)
+                    )
+                )
+            }
+            val sniScores = linkedMapOf<String, Int>()
+            val sniObj = root.optJSONObject("sniScores")
+            if (sniObj != null) {
+                val keys = sniObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    sniScores[k] = sniObj.optInt(k, 0)
+                }
+            }
+            DesktopDpiTestCache(results = results, sniScores = sniScores, savedAtMs = savedAtMs)
+        }.getOrDefault(DesktopDpiTestCache())
     }
 }
 

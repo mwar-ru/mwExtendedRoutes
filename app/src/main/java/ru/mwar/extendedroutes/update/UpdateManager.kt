@@ -14,6 +14,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 data class ReleaseUpdateInfo(
     val latestTag: String,
@@ -331,7 +332,8 @@ object UpdateManager {
     suspend fun downloadApk(
         context: Context,
         info: ReleaseUpdateInfo,
-        onProgress: (Int) -> Unit
+        onProgress: (Int) -> Unit,
+        onDetail: (String) -> Unit = {}
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val candidates = listOf(info.directApkUrl, info.fallbackApkUrl)
@@ -349,7 +351,7 @@ object UpdateManager {
             var lastError: Throwable? = null
             for (candidateUrl in candidates) {
                 val attempt = runCatching {
-                    downloadSingleUrl(candidateUrl, outFile, info.assetSizeBytes, onProgress)
+                    downloadSingleUrl(candidateUrl, outFile, info.assetSizeBytes, onProgress, onDetail)
                 }
                 if (attempt.isSuccess) {
                     return@runCatching attempt.getOrThrow()
@@ -365,11 +367,24 @@ object UpdateManager {
         }
     }
 
+    private fun fmtUpdateSize(bytes: Long): String = when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.0f КБ", bytes / 1024.0)
+        else -> "$bytes Б"
+    }
+
+    private fun fmtUpdateSpeed(bps: Long): String = when {
+        bps >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ/с", bps / (1024.0 * 1024.0))
+        bps >= 1024L -> String.format(Locale.US, "%.0f КБ/с", bps / 1024.0)
+        else -> "$bps Б/с"
+    }
+
     private suspend fun downloadSingleUrl(
         startUrl: String,
         outFile: File,
         fallbackSizeBytes: Long,
-        onProgress: (Int) -> Unit
+        onProgress: (Int) -> Unit,
+        onDetail: (String) -> Unit = {}
     ): File {
         var currentUrl = startUrl
         var conn: HttpURLConnection? = null
@@ -398,9 +413,12 @@ object UpdateManager {
             if (code !in 200..299) {
                 error("Ошибка загрузки APK: HTTP $code")
             }
-            val total = activeConn.contentLengthLong.takeIf { it > 0 } ?: fallbackSizeBytes
+            val total = activeConn.contentLengthLong.takeIf { it > 0L } ?: fallbackSizeBytes
             var downloaded = 0L
-            var lastPct = -1
+            var lastEmitMs = System.currentTimeMillis()
+            var lastWindowMs = lastEmitMs
+            var lastWindowBytes = 0L
+            var smoothedSpeed = 0L
 
             activeConn.inputStream.use { input ->
                 FileOutputStream(outFile).use { output ->
@@ -410,17 +428,34 @@ object UpdateManager {
                         if (read <= 0) break
                         output.write(buffer, 0, read)
                         downloaded += read
-                        if (total > 0) {
-                            val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                withContext(Dispatchers.Main) { onProgress(pct) }
+                        val now = System.currentTimeMillis()
+                        val dtWin = now - lastWindowMs
+                        if (dtWin >= 250L) {
+                            val instant = (((downloaded - lastWindowBytes) * 1000L) / dtWin).coerceAtLeast(0L)
+                            smoothedSpeed = if (smoothedSpeed <= 0L) instant else ((smoothedSpeed * 6L + instant * 4L) / 10L)
+                            lastWindowMs = now
+                            lastWindowBytes = downloaded
+                        }
+                        if (now - lastEmitMs >= 150L || (total > 0L && downloaded >= total)) {
+                            lastEmitMs = now
+                            val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
+                            val sizePart = if (total > 0L) "${fmtUpdateSize(downloaded)} / ${fmtUpdateSize(total)}" else fmtUpdateSize(downloaded)
+                            val speedPart = if (smoothedSpeed > 0L) " · ${fmtUpdateSpeed(smoothedSpeed)}" else ""
+                            val detail = "$pct% · $sizePart$speedPart"
+                            withContext(Dispatchers.Main) {
+                                onProgress(pct)
+                                onDetail(detail)
                             }
                         }
                     }
                 }
             }
-            withContext(Dispatchers.Main) { onProgress(100) }
+            val finalSize = fmtUpdateSize(downloaded)
+            val finalDetail = "100% · $finalSize / ${if (total > 0L) fmtUpdateSize(total) else finalSize}"
+            withContext(Dispatchers.Main) {
+                onProgress(100)
+                onDetail(finalDetail)
+            }
             CoreState.appendLog("INFO", "Updater", "APK загружен: ${outFile.name} (${outFile.length() / 1024} КБ)")
             return outFile
         } finally {

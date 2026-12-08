@@ -58,6 +58,8 @@ class DesktopCoreClient {
     private var apiPort: Int = 19099
     private val token: String = UUID.randomUUID().toString().replace("-", "")
     private var prevConnSampleMs: Long = 0L
+    private var prevTotalUp: Long = 0L
+    private var prevTotalDown: Long = 0L
     private var prevConnMap: Map<String, DesktopConnectionItem> = emptyMap()
     private val recentClosedBuffer = java.util.LinkedList<DesktopConnectionItem>()
 
@@ -327,6 +329,13 @@ class DesktopCoreClient {
 
     fun stopCore() {
         runCatching { request("POST", "/api/stop", "{}") }
+        prevConnSampleMs = 0L
+        prevTotalUp = 0L
+        prevTotalDown = 0L
+        prevConnMap = emptyMap()
+        synchronized(recentClosedBuffer) {
+            recentClosedBuffer.clear()
+        }
     }
 
     fun waitPortsReleased(mixedPort: Int, dnsPort: Int, timeoutMs: Long = 1200L): Boolean {
@@ -383,29 +392,39 @@ class DesktopCoreClient {
             val nowMs = System.currentTimeMillis()
             val dtSec = if (prevConnSampleMs > 0L) ((nowMs - prevConnSampleMs) / 1000.0).coerceAtLeast(0.25) else 1.0
             val j = JSONObject(request("GET", "/api/connections", null))
-            val arr = j.optJSONArray("connections") ?: JSONArray()
+            val snapObj = j.optJSONObject("snapshot") ?: j
+            val arr = snapObj.optJSONArray("connections") ?: JSONArray()
             val list = ArrayList<DesktopConnectionItem>(arr.length())
             val currentMap = LinkedHashMap<String, DesktopConnectionItem>(arr.length())
+            var sumUpSpeed = 0L
+            var sumDownSpeed = 0L
             for (i in 0 until arr.length()) {
                 val c = arr.optJSONObject(i) ?: continue
-                val id = c.optString("id")
+                val id = c.optString("id", "").ifBlank { "conn_$i" }
                 val meta = c.optJSONObject("metadata") ?: JSONObject()
                 val chainsArr = c.optJSONArray("chains") ?: JSONArray()
                 val chains = (0 until chainsArr.length()).mapNotNull { chainsArr.optString(it).takeIf(String::isNotBlank) }
                 val ruleBase = c.optString("rule", "")
                 val rulePayload = c.optString("rulePayload", "")
                 val ruleFull = if (rulePayload.isNotBlank()) "$ruleBase($rulePayload)" else ruleBase
-                val upBytes = c.optLong("upload", 0L)
-                val downBytes = c.optLong("download", 0L)
+                val upBytes = c.optLong("upload", 0L).coerceAtLeast(0L)
+                val downBytes = c.optLong("download", 0L).coerceAtLeast(0L)
                 val prev = prevConnMap[id]
-                val itemUpSpeed = if (prev != null && upBytes >= prev.upload) ((upBytes - prev.upload) / dtSec).toLong() else 0L
-                val itemDownSpeed = if (prev != null && downBytes >= prev.download) ((downBytes - prev.download) / dtSec).toLong() else 0L
+                val itemUpSpeed = if (prev != null && upBytes >= prev.upload) ((upBytes - prev.upload) / dtSec).toLong().coerceAtLeast(0L) else 0L
+                val itemDownSpeed = if (prev != null && downBytes >= prev.download) ((downBytes - prev.download) / dtSec).toLong().coerceAtLeast(0L) else 0L
+                sumUpSpeed += itemUpSpeed
+                sumDownSpeed += itemDownSpeed
+                val rawProc = meta.optString("process", "").trim()
+                val rawProcPath = meta.optString("processPath", "").trim()
+                val procName = rawProc.ifBlank {
+                    rawProcPath.substringAfterLast('/').substringAfterLast('\\').trim()
+                }
                 val item = DesktopConnectionItem(
                     id = id,
-                    host = meta.optString("host", ""),
-                    dstIp = meta.optString("destinationIP", ""),
-                    dstPort = meta.optString("destinationPort", ""),
-                    process = meta.optString("process", ""),
+                    host = meta.optString("host", "").trim(),
+                    dstIp = meta.optString("destinationIP", "").trim(),
+                    dstPort = meta.optString("destinationPort", "").trim(),
+                    process = procName,
                     rule = ruleFull,
                     chains = chains,
                     upload = upBytes,
@@ -440,14 +459,35 @@ class DesktopCoreClient {
                 }
                 closedSnap = recentClosedBuffer.toList()
             }
+            val downloadTotal = snapObj.optLong("downloadTotal", j.optLong("downloadTotal", 0L)).coerceAtLeast(0L)
+            val uploadTotal = snapObj.optLong("uploadTotal", j.optLong("uploadTotal", 0L)).coerceAtLeast(0L)
+            val snapMem = snapObj.optLong("memory", 0L).coerceAtLeast(0L)
+            val envMem = j.optLong("memory", 0L).coerceAtLeast(0L)
+            val memoryBytes = if (snapMem > 0L) snapMem else envMem
+            val reportedUpSpeed = j.optLong("upSpeed", 0L).coerceAtLeast(0L)
+            val reportedDownSpeed = j.optLong("downSpeed", 0L).coerceAtLeast(0L)
+            val deltaUpSpeed = if (prevConnSampleMs > 0L && uploadTotal >= prevTotalUp) ((uploadTotal - prevTotalUp) / dtSec).toLong().coerceAtLeast(0L) else 0L
+            val deltaDownSpeed = if (prevConnSampleMs > 0L && downloadTotal >= prevTotalDown) ((downloadTotal - prevTotalDown) / dtSec).toLong().coerceAtLeast(0L) else 0L
+            val effUpSpeed = when {
+                reportedUpSpeed > 0L -> reportedUpSpeed
+                deltaUpSpeed > 0L -> deltaUpSpeed
+                else -> sumUpSpeed
+            }
+            val effDownSpeed = when {
+                reportedDownSpeed > 0L -> reportedDownSpeed
+                deltaDownSpeed > 0L -> deltaDownSpeed
+                else -> sumDownSpeed
+            }
             prevConnMap = currentMap
+            prevTotalUp = uploadTotal
+            prevTotalDown = downloadTotal
             prevConnSampleMs = nowMs
             DesktopConnectionsSnapshot(
-                upSpeed = j.optLong("upSpeed", 0L),
-                downSpeed = j.optLong("downSpeed", 0L),
-                downloadTotal = j.optLong("downloadTotal", 0L),
-                uploadTotal = j.optLong("uploadTotal", 0L),
-                memoryBytes = j.optLong("memory", 0L),
+                upSpeed = effUpSpeed,
+                downSpeed = effDownSpeed,
+                downloadTotal = downloadTotal,
+                uploadTotal = uploadTotal,
+                memoryBytes = memoryBytes,
                 connections = list,
                 closedConnections = closedSnap
             )

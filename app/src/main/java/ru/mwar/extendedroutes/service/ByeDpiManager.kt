@@ -21,8 +21,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class ByeDpiTestScope(val label: String) {
+    ALL("Все стратегии"),
+    FAVORITES("★ Избранные"),
     CURRENT("Текущая"),
-    ALL("Все стратегии")
+    SNI_ONLY("Только SNI")
+}
+
+enum class ByeDpiResultSort(val label: String) {
+    SCORE("По рейтингу"),
+    LATENCY("По пингу"),
+    SPEED("По скорости")
 }
 
 enum class ByeDpiTestSniMode(val label: String) {
@@ -96,6 +104,12 @@ data class ByeDpiSniSummaryItem(
     val bestScorePercent: Int,
     val avgLatencyMs: Long,
     val avgSpeedMbps: Double = 0.0
+)
+
+data class ByeDpiSavedTestCache(
+    val groupedResults: List<ByeDpiStrategyGroupResult> = emptyList(),
+    val sniSummaries: List<ByeDpiSniSummaryItem> = emptyList(),
+    val savedAtMs: Long = 0L
 )
 
 data class ByeDpiGithubSyncResult(
@@ -669,6 +683,188 @@ object ByeDpiPrefs {
             }
             if (out.isEmpty()) ByeDpiSettings.DEFAULT_TEST_SITES else out.toList()
         }.getOrDefault(ByeDpiSettings.DEFAULT_TEST_SITES)
+    }
+
+    fun saveTestSites(context: Context, sites: List<String>): List<String> {
+        val clean = LinkedHashSet<String>()
+        sites.forEach { raw ->
+            val dom = raw.trim()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore("/")
+                .substringBefore(":")
+                .trim()
+                .lowercase()
+            if (dom.isNotEmpty() && dom.contains(".")) clean.add(dom)
+        }
+        val finalList = if (clean.isEmpty()) ByeDpiSettings.DEFAULT_TEST_SITES else clean.toList()
+        persistStringList(context, KEY_TEST_SITES, finalList)
+        return finalList
+    }
+
+    fun resetTestSites(context: Context): List<String> {
+        persistStringList(context, KEY_TEST_SITES, ByeDpiSettings.DEFAULT_TEST_SITES)
+        return ByeDpiSettings.DEFAULT_TEST_SITES
+    }
+
+    private fun testResultsCacheFile(context: Context): File =
+        File(context.filesDir, "last_byedpi_test_results.json")
+
+    fun saveLastTestResults(
+        context: Context,
+        groupedResults: List<ByeDpiStrategyGroupResult>,
+        sniSummaries: List<ByeDpiSniSummaryItem>,
+        savedAtMs: Long = System.currentTimeMillis()
+    ) {
+        runCatching {
+            fun serializeRun(r: ByeDpiStrategyTestResult): JSONObject = JSONObject().apply {
+                put("title", r.title)
+                put("args", r.args)
+                put("resolvedArgs", r.resolvedArgs)
+                put("sni", r.sni)
+                put("successCount", r.successCount)
+                put("totalCount", r.totalCount)
+                put("scorePercent", r.scorePercent)
+                put("avgLatencyMs", r.avgLatencyMs)
+                put("usesSni", r.usesSni)
+                val sitesArr = JSONArray()
+                r.siteResults.forEach { sc ->
+                    sitesArr.put(JSONObject().apply {
+                        put("domain", sc.domain)
+                        put("ok", sc.ok)
+                        put("statusLabel", sc.statusLabel)
+                        put("latencyMs", sc.latencyMs)
+                    })
+                }
+                put("siteResults", sitesArr)
+                r.speedTest?.let { sp ->
+                    put("speedTest", JSONObject().apply {
+                        put("ok", sp.ok)
+                        put("youtubeMbps", sp.youtubeMbps)
+                        put("youtubeBytes", sp.youtubeBytes)
+                        put("youtubeStalled", sp.youtubeStalled)
+                        put("cdnMbps", sp.cdnMbps)
+                        put("cdnBytes", sp.cdnBytes)
+                        put("cdnStalled", sp.cdnStalled)
+                        put("effectiveMbps", sp.effectiveMbps)
+                        put("summaryLabel", sp.summaryLabel)
+                    })
+                }
+            }
+            val root = JSONObject()
+            root.put("savedAtMs", savedAtMs)
+            val groupsArr = JSONArray()
+            groupedResults.forEach { g ->
+                groupsArr.put(JSONObject().apply {
+                    put("strategyKey", g.strategyKey)
+                    put("title", g.title)
+                    put("templateArgs", g.templateArgs)
+                    put("usesSni", g.usesSni)
+                    put("bestResult", serializeRun(g.bestResult))
+                    val runsArr = JSONArray()
+                    g.sniResults.forEach { runsArr.put(serializeRun(it)) }
+                    put("sniResults", runsArr)
+                })
+            }
+            root.put("groupedResults", groupsArr)
+            val sniArr = JSONArray()
+            sniSummaries.forEach { s ->
+                sniArr.put(JSONObject().apply {
+                    put("sni", s.sni)
+                    put("runsCount", s.runsCount)
+                    put("avgScorePercent", s.avgScorePercent)
+                    put("bestScorePercent", s.bestScorePercent)
+                    put("avgLatencyMs", s.avgLatencyMs)
+                    put("avgSpeedMbps", s.avgSpeedMbps)
+                })
+            }
+            root.put("sniSummaries", sniArr)
+            testResultsCacheFile(context).writeText(root.toString(), Charsets.UTF_8)
+        }
+    }
+
+    fun clearLastTestResults(context: Context) {
+        runCatching { testResultsCacheFile(context).delete() }
+    }
+
+    fun loadLastTestResults(context: Context): ByeDpiSavedTestCache {
+        val f = testResultsCacheFile(context)
+        if (!f.exists()) return ByeDpiSavedTestCache()
+        return runCatching {
+            fun parseRun(o: JSONObject): ByeDpiStrategyTestResult {
+                val sitesArr = o.optJSONArray("siteResults") ?: JSONArray()
+                val sites = (0 until sitesArr.length()).mapNotNull { idx ->
+                    val sc = sitesArr.optJSONObject(idx) ?: return@mapNotNull null
+                    ByeDpiSiteCheckResult(
+                        domain = sc.optString("domain", ""),
+                        ok = sc.optBoolean("ok", false),
+                        statusLabel = sc.optString("statusLabel", ""),
+                        latencyMs = sc.optLong("latencyMs", 0L)
+                    )
+                }
+                val spObj = o.optJSONObject("speedTest")
+                val speed = spObj?.let {
+                    ByeDpiSpeedTestResult(
+                        ok = it.optBoolean("ok", false),
+                        youtubeMbps = it.optDouble("youtubeMbps", 0.0),
+                        youtubeBytes = it.optLong("youtubeBytes", 0L),
+                        youtubeStalled = it.optBoolean("youtubeStalled", false),
+                        cdnMbps = it.optDouble("cdnMbps", 0.0),
+                        cdnBytes = it.optLong("cdnBytes", 0L),
+                        cdnStalled = it.optBoolean("cdnStalled", false),
+                        effectiveMbps = it.optDouble("effectiveMbps", 0.0),
+                        summaryLabel = it.optString("summaryLabel", "")
+                    )
+                }
+                return ByeDpiStrategyTestResult(
+                    title = o.optString("title", ""),
+                    args = o.optString("args", ""),
+                    resolvedArgs = o.optString("resolvedArgs", ""),
+                    sni = o.optString("sni", ""),
+                    successCount = o.optInt("successCount", 0),
+                    totalCount = o.optInt("totalCount", 0),
+                    scorePercent = o.optInt("scorePercent", 0),
+                    avgLatencyMs = o.optLong("avgLatencyMs", 0L),
+                    siteResults = sites,
+                    usesSni = o.optBoolean("usesSni", true),
+                    speedTest = speed
+                )
+            }
+            val root = JSONObject(f.readText(Charsets.UTF_8))
+            val savedAtMs = root.optLong("savedAtMs", 0L)
+            val groupsArr = root.optJSONArray("groupedResults") ?: JSONArray()
+            val groups = (0 until groupsArr.length()).mapNotNull { idx ->
+                val g = groupsArr.optJSONObject(idx) ?: return@mapNotNull null
+                val bestObj = g.optJSONObject("bestResult") ?: return@mapNotNull null
+                val runsArr = g.optJSONArray("sniResults") ?: JSONArray()
+                val runs = (0 until runsArr.length()).mapNotNull { rIdx ->
+                    runsArr.optJSONObject(rIdx)?.let { parseRun(it) }
+                }
+                val best = parseRun(bestObj)
+                ByeDpiStrategyGroupResult(
+                    strategyKey = g.optString("strategyKey", ""),
+                    title = g.optString("title", ""),
+                    templateArgs = g.optString("templateArgs", ""),
+                    usesSni = g.optBoolean("usesSni", true),
+                    bestResult = best,
+                    sniResults = runs.ifEmpty { listOf(best) }
+                )
+            }
+            val sniArr = root.optJSONArray("sniSummaries") ?: JSONArray()
+            val snis = (0 until sniArr.length()).mapNotNull { idx ->
+                val s = sniArr.optJSONObject(idx) ?: return@mapNotNull null
+                val dom = s.optString("sni", "").trim()
+                if (dom.isEmpty()) null else ByeDpiSniSummaryItem(
+                    sni = dom,
+                    runsCount = s.optInt("runsCount", 0),
+                    avgScorePercent = s.optInt("avgScorePercent", 0),
+                    bestScorePercent = s.optInt("bestScorePercent", 0),
+                    avgLatencyMs = s.optLong("avgLatencyMs", 0L),
+                    avgSpeedMbps = s.optDouble("avgSpeedMbps", 0.0)
+                )
+            }
+            ByeDpiSavedTestCache(groupedResults = groups, sniSummaries = snis, savedAtMs = savedAtMs)
+        }.getOrDefault(ByeDpiSavedTestCache())
     }
 
     private fun persistStringList(context: Context, key: String, items: List<String>) {

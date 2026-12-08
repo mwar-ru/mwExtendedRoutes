@@ -89,15 +89,15 @@ mkdir -p "$INSTALL_DIR"
 
 echo "Поиск самой новой версии mwar-ru/mwExtendedRoutes на GitHub..."
 REL_JSON="$(curl -fsSL -H "User-Agent: mwExtendedRoutes-Installer" "https://api.github.com/repos/mwar-ru/mwExtendedRoutes/releases/latest")"
-TAG_NAME="$(printf "%s" "$REL_JSON" | grep -m1 -oE ""tag_name":\s*"[^"]+"" | cut -d""" -f4)"
-ASSET_URL="$(printf "%s" "$REL_JSON" | grep -oE ""browser_download_url":\s*"[^"]+linux-x64[^"]+\.tar\.gz"" | head -n1 | cut -d""" -f4)"
+TAG_NAME="$(printf "%s" "$REL_JSON" | grep -m1 -oE "\"tag_name\":\\s*\"[^\"]+\"" | cut -d"\"" -f4)"
+ASSET_URL="$(printf "%s" "$REL_JSON" | grep -oE "\"browser_download_url\":\\s*\"[^\"]+linux-x64[^\"]+\\.tar\\.gz\"" | head -n1 | cut -d"\"" -f4)"
 if [[ -z "$ASSET_URL" ]]; then
   echo "Ошибка: не найден Linux tar.gz архив в релизе ${TAG_NAME:-latest}" >&2
   exit 1
 fi
 
 TMP_ARC="$(mktemp --suffix=.tar.gz)"
-trap "rm -f "$TMP_ARC"" EXIT
+trap "rm -f \"$TMP_ARC\"" EXIT
 echo "Скачивание $(basename "$ASSET_URL") ($TAG_NAME)..."
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$ASSET_URL" "$TMP_ARC" << "PYEOF"
@@ -124,7 +124,7 @@ with urllib.request.urlopen(req) as resp, open(dest, "wb") as out:
             bar_w = 24
             filled = int(bar_w * pct / 100.0) if total > 0 else 0
             bar = "#" * filled + "-" * (bar_w - filled)
-            sys.stdout.write(f"  [{bar}] {pct:5.1f}% ({done/1048576.0:.2f} / {total/1048576.0:.2f} МБ) · {speed:.2f} МБ/с   ")
+            sys.stdout.write(f"\r  [{bar}] {pct:5.1f}% ({done/1048576.0:.2f} / {total/1048576.0:.2f} МБ) · {speed:.2f} МБ/с   ")
             sys.stdout.flush()
     print()
 PYEOF

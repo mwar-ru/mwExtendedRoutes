@@ -1508,11 +1508,7 @@ private fun DesktopDashboardProxiesCard(
     var editingProxyYamlText by remember { mutableStateOf("") }
     var showAddRawProxyDialog by remember { mutableStateOf(false) }
     var rawProxyBlockInput by remember {
-        mutableStateOf("  - name: "My-Proxy"
-    type: socks5
-    server: 127.0.0.1
-    port: 1080
-    udp: true")
+        mutableStateOf("  - name: \"My-Proxy\"\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n    udp: true")
     }
     var showGroupsManagerDialog by remember { mutableStateOf(false) }
     var editingGroupYamlName by remember { mutableStateOf<String?>(null) }
@@ -1930,8 +1926,7 @@ private fun DesktopDashboardProxiesCard(
                     Button(
                         enabled = editingProxyYamlText.isNotBlank(),
                         onClick = {
-                            val nameMatch = Regex("""names*:s*["']?([^"'
-,}]+)["']?""").find(editingProxyYamlText)
+                            val nameMatch = Regex("""name\s*:\s*["']?([^"'\n,}]+)["']?""").find(editingProxyYamlText)
                             val newName = nameMatch?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() } ?: entry.name
                             val updated = DesktopYamlHelper.renameProxyEverywhere(
                                 yaml = controller.configYaml,
@@ -1973,8 +1968,7 @@ private fun DesktopDashboardProxiesCard(
                     Button(
                         enabled = rawProxyBlockInput.isNotBlank(),
                         onClick = {
-                            val nameMatch = Regex("""names*:s*["']?([^"'
-,}]+)["']?""").find(rawProxyBlockInput)
+                            val nameMatch = Regex("""name\s*:\s*["']?([^"'\n,}]+)["']?""").find(rawProxyBlockInput)
                             val pName = nameMatch?.groupValues?.get(1)?.trim()?.ifEmpty { "Custom-Proxy" } ?: "Custom-Proxy"
                             val updated = DesktopYamlHelper.insertRawProxyBlock(controller.configYaml, rawProxyBlockInput, pName)
                             controller.saveConfigYaml(updated, "Добавлен YAML-прокси $pName")
@@ -2002,10 +1996,7 @@ private fun DesktopDashboardProxiesCard(
                         Text("Управление группами секции proxy-groups:", fontSize = 11.sp, color = palette.textSecondary)
                         OutlinedButton(onClick = {
                             editingGroupYamlName = ""
-                            editingGroupYamlBlock = "  - name: "New-Group"
-    type: select
-    proxies:
-      - DIRECT"
+                            editingGroupYamlBlock = "  - name: \"New-Group\"\n    type: select\n    proxies:\n      - DIRECT"
                         }) { Text("+ Новая группа", fontSize = 10.5.sp) }
                     }
                     LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2071,8 +2062,7 @@ private fun DesktopDashboardProxiesCard(
                     Button(
                         enabled = editingGroupYamlBlock.isNotBlank(),
                         onClick = {
-                            val nameMatch = Regex("""names*:s*["']?([^"'
-,}]+)["']?""").find(editingGroupYamlBlock)
+                            val nameMatch = Regex("""name\s*:\s*["']?([^"'\n,}]+)["']?""").find(editingGroupYamlBlock)
                             val targetName = origName.ifEmpty { nameMatch?.groupValues?.get(1)?.trim() ?: "New-Group" }
                             val updated = DesktopYamlHelper.upsertProxyGroupBlock(controller.configYaml, targetName, editingGroupYamlBlock)
                             controller.saveConfigYaml(updated, "Сохранена группа $targetName")

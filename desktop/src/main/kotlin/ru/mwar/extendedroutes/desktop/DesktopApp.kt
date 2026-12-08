@@ -7,6 +7,8 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -25,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -32,20 +35,28 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +64,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.awt.event.KeyEvent as AwtKeyEvent
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,9 +95,36 @@ data class DesktopYamlMatch(
 class DesktopYamlUiState(initialYaml: String) {
     private val initialSplit = DesktopYamlHelper.splitYamlInto3Parts(initialYaml)
     var lastSyncedConfig by mutableStateOf(initialYaml)
-    var part1 by mutableStateOf(initialSplit.first)
-    var part2 by mutableStateOf(initialSplit.second)
-    var part3 by mutableStateOf(initialSplit.third)
+    var field1 by mutableStateOf(TextFieldValue(initialSplit.first))
+    var field2 by mutableStateOf(TextFieldValue(initialSplit.second))
+    var field3 by mutableStateOf(TextFieldValue(initialSplit.third))
+    var focusedSection by mutableIntStateOf(-1)
+
+    var part1: String
+        get() = field1.text
+        set(v) {
+            if (field1.text != v) {
+                val cur = field1.selection.start.coerceIn(0, v.length)
+                field1 = TextFieldValue(v, TextRange(cur))
+            }
+        }
+    var part2: String
+        get() = field2.text
+        set(v) {
+            if (field2.text != v) {
+                val cur = field2.selection.start.coerceIn(0, v.length)
+                field2 = TextFieldValue(v, TextRange(cur))
+            }
+        }
+    var part3: String
+        get() = field3.text
+        set(v) {
+            if (field3.text != v) {
+                val cur = field3.selection.start.coerceIn(0, v.length)
+                field3 = TextFieldValue(v, TextRange(cur))
+            }
+        }
+
     var showSearchBar by mutableStateOf(false)
     var findFieldValue by mutableStateOf(TextFieldValue(""))
     var replaceQuery by mutableStateOf("")
@@ -96,9 +135,9 @@ class DesktopYamlUiState(initialYaml: String) {
     fun syncFromExternalConfig(configYaml: String) {
         if (configYaml != lastSyncedConfig) {
             val split = DesktopYamlHelper.splitYamlInto3Parts(configYaml)
-            part1 = split.first
-            part2 = split.second
-            part3 = split.third
+            field1 = TextFieldValue(split.first)
+            field2 = TextFieldValue(split.second)
+            field3 = TextFieldValue(split.third)
             lastSyncedConfig = configYaml
         }
     }
@@ -1051,8 +1090,6 @@ private fun DesktopDashboardTab(
             DesktopDashboardTgWsCard(controller, palette)
             DesktopDashboardPwdttCard(controller, palette)
         }
-
-        DesktopDashboardUpdateCard(controller, palette)
     }
 }
 
@@ -4067,13 +4104,246 @@ private fun DesktopDashboardPwdttCard(
     }
 }
 
+private fun parseDesktopInlineMarkdown(text: String, palette: DesktopPalette): AnnotatedString {
+    return buildAnnotatedString {
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            when {
+                text[i] == '\u0060' -> {
+                    val end = text.indexOf('\u0060', i + 1)
+                    if (end > i + 1) {
+                        withStyle(
+                            SpanStyle(
+                                fontFamily = DesktopMonoFont,
+                                color = palette.primary,
+                                background = palette.surface
+                            )
+                        ) {
+                            append(text.substring(i + 1, end))
+                        }
+                        i = end + 1
+                    } else {
+                        append(text[i])
+                        i++
+                    }
+                }
+                text.startsWith("**", i) -> {
+                    val end = text.indexOf("**", i + 2)
+                    if (end > i + 2) {
+                        withStyle(
+                            SpanStyle(
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                        ) {
+                            append(text.substring(i + 2, end))
+                        }
+                        i = end + 2
+                    } else {
+                        append("**")
+                        i += 2
+                    }
+                }
+                text[i] == '[' -> {
+                    val closeBracket = text.indexOf(']', i + 1)
+                    if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
+                        val closeParen = text.indexOf(')', closeBracket + 2)
+                        if (closeParen > closeBracket + 2) {
+                            withStyle(
+                                SpanStyle(
+                                    color = palette.primary,
+                                    textDecoration = TextDecoration.Underline
+                                )
+                            ) {
+                                append(text.substring(i + 1, closeBracket))
+                            }
+                            i = closeParen + 1
+                        } else {
+                            append(text[i])
+                            i++
+                        }
+                    } else {
+                        append(text[i])
+                        i++
+                    }
+                }
+                text[i] == '*' && i + 1 < n && text[i + 1] != ' ' && text[i + 1] != '*' -> {
+                    val end = text.indexOf('*', i + 1)
+                    if (end > i + 1) {
+                        withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                            append(text.substring(i + 1, end))
+                        }
+                        i = end + 1
+                    } else {
+                        append(text[i])
+                        i++
+                    }
+                }
+                else -> {
+                    append(text[i])
+                    i++
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopMarkdownReleaseNotesText(
+    markdown: String,
+    palette: DesktopPalette,
+    modifier: Modifier = Modifier
+) {
+    val lines = remember(markdown) {
+        markdown.replace("\r\n", "\n").replace("\r", "\n").split('\n')
+    }
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        var inCodeBlock = false
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("\u0060\u0060\u0060")) {
+                inCodeBlock = !inCodeBlock
+                continue
+            }
+            if (inCodeBlock) {
+                Text(
+                    text = rawLine,
+                    fontSize = 11.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.primary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surface, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+                continue
+            }
+            if (trimmed.isEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                continue
+            }
+            if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
+                HorizontalDivider(color = palette.divider)
+                continue
+            }
+            val leadingSpaces = rawLine.takeWhile { it == ' ' || it == '\t' }.length
+            val numberedMatch = Regex("""^(\d+\.)\s+(.*)$""").matchEntire(trimmed)
+            when {
+                trimmed.startsWith("### ") -> {
+                    Text(
+                        text = parseDesktopInlineMarkdown(trimmed.removePrefix("### ").trim(), palette),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.primary,
+                        modifier = Modifier.padding(top = 3.dp)
+                    )
+                }
+                trimmed.startsWith("## ") -> {
+                    Text(
+                        text = parseDesktopInlineMarkdown(trimmed.removePrefix("## ").trim(), palette),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+                trimmed.startsWith("# ") -> {
+                    Text(
+                        text = parseDesktopInlineMarkdown(trimmed.removePrefix("# ").trim(), palette),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+                trimmed.startsWith("> ") -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.surface.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                            .border(1.dp, palette.divider, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = parseDesktopInlineMarkdown(trimmed.removePrefix("> ").trim(), palette),
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+                trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ") -> {
+                    val body = trimmed.substring(2).trim()
+                    val isNested = leadingSpaces >= 2
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = if (isNested) 14.dp else 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = if (isNested) "◦" else "•",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.primary
+                        )
+                        Text(
+                            text = parseDesktopInlineMarkdown(body, palette),
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                numberedMatch != null -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = numberedMatch.groupValues[1],
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primary
+                        )
+                        Text(
+                            text = parseDesktopInlineMarkdown(numberedMatch.groupValues[2].trim(), palette),
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                else -> {
+                    Text(
+                        text = parseDesktopInlineMarkdown(trimmed, palette),
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                        color = palette.textSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun DesktopDashboardUpdateCard(
     controller: DesktopAppController,
     palette: DesktopPalette
 ) {
     val scope = rememberCoroutineScope()
-    // Карточка «Обновление приложения (GitHub Releases)» — автообновление ПК в 1 клик + описание релиза
+    // Карточка «Обновление приложения (GitHub Releases)» — автообновление ПК в 1 клик + Markdown-описание релиза
     var releaseNotesExpanded by remember { mutableStateOf(false) }
     var checkingAppUpdate by remember { mutableStateOf(false) }
     val isCompact = LocalCompactMode.current
@@ -4158,11 +4428,9 @@ private fun DesktopDashboardUpdateCard(
             }
             if (releaseNotesExpanded && controller.releaseInfo != null) {
                 HorizontalDivider(color = palette.divider)
-                Text(
-                    text = controller.releaseInfo?.releaseNotes.orEmpty(),
-                    fontSize = 11.sp,
-                    fontFamily = DesktopMonoFont,
-                    color = palette.textSecondary,
+                DesktopMarkdownReleaseNotesText(
+                    markdown = controller.releaseInfo?.releaseNotes.orEmpty(),
+                    palette = palette,
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(palette.editorBg, RoundedCornerShape(8.dp))
@@ -4416,23 +4684,64 @@ private fun findAllDesktopYamlMatches(text: String, query: String): List<IntRang
     return out
 }
 
+private fun toggleDesktopCommentOnSelection(field: TextFieldValue): TextFieldValue {
+    val text = field.text
+    val selMin = minOf(field.selection.start, field.selection.end).coerceIn(0, text.length)
+    val selMax = maxOf(field.selection.start, field.selection.end).coerceIn(0, text.length)
+    val effectiveEnd = if (selMax > selMin && text[selMax - 1] == '\n') selMax - 1 else selMax
+
+    val blockStart = if (selMin == 0) 0 else text.lastIndexOf('\n', selMin - 1) + 1
+    val nlAfter = text.indexOf('\n', effectiveEnd)
+    val blockEnd = if (nlAfter < 0) text.length else nlAfter
+
+    val originalBlock = text.substring(blockStart, blockEnd)
+    val lines = originalBlock.split('\n')
+    val transformedLines = lines.map { line ->
+        val firstNonWs = line.indexOfFirst { it != ' ' && it != '\t' }
+        if (firstNonWs >= 0 && line[firstNonWs] == '#') {
+            val removeLen = if (firstNonWs + 1 < line.length && line[firstNonWs + 1] == ' ') 2 else 1
+            line.substring(0, firstNonWs) + line.substring(firstNonWs + removeLen)
+        } else if (firstNonWs < 0) {
+            line + "# "
+        } else {
+            line.substring(0, firstNonWs) + "# " + line.substring(firstNonWs)
+        }
+    }
+
+    val replacement = transformedLines.joinToString("\n")
+    val newText = text.substring(0, blockStart) + replacement + text.substring(blockEnd)
+    val newSelection = if (selMin == selMax && lines.size == 1) {
+        val delta = transformedLines[0].length - lines[0].length
+        val newCursor = (selMin + delta).coerceIn(blockStart, blockStart + transformedLines[0].length)
+        TextRange(newCursor)
+    } else {
+        TextRange(blockStart, blockStart + replacement.length)
+    }
+    return TextFieldValue(text = newText, selection = newSelection)
+}
+
 @Composable
 private fun DesktopYamlCodeBlock(
-    value: String,
-    onValueChange: (String) -> Unit,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    onFocusChanged: (Boolean) -> Unit,
     fontSizeSp: Int,
     palette: DesktopPalette,
     visualTransformation: VisualTransformation,
     onTextLayout: (TextLayoutResult) -> Unit,
     onFieldPositioned: (LayoutCoordinates) -> Unit
 ) {
-    val lineCount = remember(value) { (value.count { it == '\n' } + 1).coerceAtLeast(1) }
+    val lineCount = remember(value.text) { (value.text.count { it == '\n' } + 1).coerceAtLeast(1) }
     val lineNumbersText = remember(lineCount) { (1..lineCount).joinToString("\n") }
     val lineHeightSp = remember(fontSizeSp) { (fontSizeSp * 1.45f).sp }
     val minHeightDp = remember(fontSizeSp) { (fontSizeSp * 1.45f * 4f + 16f).dp }
     val hScroll = rememberScrollState()
     val density = LocalDensity.current
     var codeViewportWidthDp by remember { mutableStateOf(480.dp) }
+    var localLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var isFieldFocused by remember { mutableStateOf(false) }
+    val latestValue by rememberUpdatedState(value)
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
 
     Row(
         modifier = Modifier
@@ -4490,9 +4799,34 @@ private fun DesktopYamlCodeBlock(
                 ),
                 visualTransformation = visualTransformation,
                 cursorBrush = SolidColor(palette.primary),
-                onTextLayout = onTextLayout,
+                onTextLayout = { layout ->
+                    localLayout = layout
+                    onTextLayout(layout)
+                },
                 modifier = Modifier
                     .defaultMinSize(minWidth = (codeViewportWidthDp - 20.dp).coerceAtLeast(240.dp), minHeight = (minHeightDp - 16.dp).coerceAtLeast(64.dp))
+                    .onFocusChanged { st ->
+                        isFieldFocused = st.isFocused
+                        onFocusChanged(st.isFocused)
+                    }
+                    // При клике по неактивному полю (например, после скролла к найденному совпадению)
+                    // выставляем курсор в точку клика на фазе Initial ДО того, как BasicTextField
+                    // получит фокус и вызовет bringIntoView к старой позиции курсора.
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            if (!isFieldFocused) {
+                                val layout = localLayout
+                                if (layout != null) {
+                                    val cur = latestValue
+                                    val clickedOffset = layout.getOffsetForPosition(down.position).coerceIn(0, cur.text.length)
+                                    if (cur.selection.start != clickedOffset || cur.selection.end != clickedOffset) {
+                                        latestOnValueChange(cur.copy(selection = TextRange(clickedOffset)))
+                                    }
+                                }
+                            }
+                        }
+                    }
                     .onGloballyPositioned(onFieldPositioned)
             )
         }
@@ -4614,6 +4948,14 @@ private fun DesktopYamlTab(
     }
 
     fun scrollToMatch(match: DesktopYamlMatch) {
+        // Заодно сдвигаем курсор неактивного блока к найденному совпадению, чтобы исключить откат скролла при фокусе
+        if (yamlState.focusedSection != match.section) {
+            when (match.section) {
+                0 -> yamlState.field1 = yamlState.field1.copy(selection = TextRange(match.range.first.coerceIn(0, yamlState.field1.text.length)))
+                1 -> yamlState.field2 = yamlState.field2.copy(selection = TextRange(match.range.first.coerceIn(0, yamlState.field2.text.length)))
+                else -> yamlState.field3 = yamlState.field3.copy(selection = TextRange(match.range.first.coerceIn(0, yamlState.field3.text.length)))
+            }
+        }
         activeScrollJob?.cancel()
         activeScrollJob = scope.launch {
             scrollToOffsetInSection(match.section, match.range.first)
@@ -4767,13 +5109,44 @@ private fun DesktopYamlTab(
         )
     }
 
+    fun performToggleComment(): Boolean {
+        val sec = yamlState.focusedSection
+        if (sec !in 0..2) return false
+        val cur = when (sec) {
+            0 -> yamlState.field1
+            1 -> yamlState.field2
+            else -> yamlState.field3
+        }
+        val toggled = toggleDesktopCommentOnSelection(cur)
+        if (toggled.text != cur.text) {
+            pushUndo()
+        }
+        when (sec) {
+            0 -> yamlState.field1 = toggled
+            1 -> yamlState.field2 = toggled
+            else -> yamlState.field3 = toggled
+        }
+        return true
+    }
+
     val windowKeyHandler by rememberUpdatedState<(KeyEvent) -> Boolean> { ev ->
         if (ev.type != KeyEventType.KeyDown) return@rememberUpdatedState false
         if (showChainInsert || showHistoryDialog || showDefaultRefDialog || showSaveNamedDialog) {
             return@rememberUpdatedState false
         }
         val ctrl = ev.isCtrlPressed || ev.isMetaPressed
+        val isCommentShortcut = ctrl && !ev.isAltPressed && run {
+            val k = ev.key
+            val rawCode = (ev.nativeKeyEvent as? AwtKeyEvent)?.keyCode
+            val ch = ev.utf16CodePoint.takeIf { it > 0 }?.toChar()
+            k == Key.Slash || k == Key.Period || k == Key.NumPadDivide ||
+                rawCode == AwtKeyEvent.VK_SLASH || rawCode == AwtKeyEvent.VK_PERIOD ||
+                ch == '/' || ch == '.'
+        }
         when {
+            isCommentShortcut && yamlState.focusedSection in 0..2 -> {
+                performToggleComment()
+            }
             ctrl && ev.key == Key.F -> {
                 openSearchBarAndSelectAll()
                 true
@@ -5155,14 +5528,28 @@ private fun DesktopYamlTab(
                         }
                     }
                     if (isExpanded) {
+                        val secField = when (secIdx) {
+                            0 -> yamlState.field1
+                            1 -> yamlState.field2
+                            else -> yamlState.field3
+                        }
                         DesktopYamlCodeBlock(
-                            value = secValue,
-                            onValueChange = { nextVal: String ->
-                                pushUndo()
+                            value = secField,
+                            onValueChange = { nextVal: TextFieldValue ->
+                                if (nextVal.text != secField.text) {
+                                    pushUndo()
+                                }
                                 when (secIdx) {
-                                    0 -> yamlState.part1 = nextVal
-                                    1 -> yamlState.part2 = nextVal
-                                    else -> yamlState.part3 = nextVal
+                                    0 -> yamlState.field1 = nextVal
+                                    1 -> yamlState.field2 = nextVal
+                                    else -> yamlState.field3 = nextVal
+                                }
+                            },
+                            onFocusChanged = { focused ->
+                                if (focused) {
+                                    yamlState.focusedSection = secIdx
+                                } else if (yamlState.focusedSection == secIdx) {
+                                    yamlState.focusedSection = -1
                                 }
                             },
                             fontSizeSp = fontSizeSp,
@@ -7299,6 +7686,9 @@ private fun DesktopSettingsTab(
                         valueRange = 0f..100f
                     )
                 }
+
+                // Обновление приложения (GitHub Releases) — в Настройках, как на Android
+                DesktopDashboardUpdateCard(controller, palette)
 
                 if (showHsvPickerDialog) {
                     val initHsv = remember(s.accentColorHex) { hexToHsv(s.accentColorHex) }

@@ -3266,7 +3266,19 @@ object DesktopYamlHelper {
                 break
             }
         }
-        val reqDomains = listOf("+.web.telegram.org", "kws*.web.telegram.org")
+        // Убираем некорректный шаблон "kws*.web.telegram.org" (mihomo требует, чтобы '*' занимал весь label целиком;
+        // "+.web.telegram.org" уже покрывает и web.telegram.org, и все kws2/kws4/kws4-1.web.telegram.org).
+        var removeIdx = snifferStart + 1
+        while (removeIdx < snifferEnd) {
+            val cleaned = lines[removeIdx].trim().removePrefix("-").trim().trim('"', '\'').lowercase(Locale.US)
+            if (cleaned == "kws*.web.telegram.org") {
+                lines.removeAt(removeIdx)
+                snifferEnd--
+            } else {
+                removeIdx++
+            }
+        }
+        val reqDomains = listOf("+.web.telegram.org")
         val reqCidrs = dcIps.map { "$it/32" }
 
         fun injectListKey(keyName: String, requiredItems: List<String>) {

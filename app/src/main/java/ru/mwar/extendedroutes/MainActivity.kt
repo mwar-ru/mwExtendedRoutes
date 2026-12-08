@@ -2727,6 +2727,7 @@ private fun MwAppRoot(
                     scroll = settingsScroll,
                     collection = profileCollection,
                     syncConfig = syncConfig,
+                    baseYaml = baseField.text,
                     proxiesYaml = proxiesField.text,
                     rulesYaml = rulesField.text,
                     updateInfo = updateInfo,
@@ -2757,6 +2758,14 @@ private fun MwAppRoot(
                         val updatedParts = ConfigParts(baseField.text, nextProxies, nextRules)
                         savedParts = updatedParts
                         configVersions = onSaveParts(updatedParts, true, logNote, false)
+                    },
+                    onApplyConfigParts = { nextParts, logNote ->
+                        pushUndoSnapshot(currentSnapshot())
+                        baseField = TextFieldValue(nextParts.base, TextRange(nextParts.base.length))
+                        proxiesField = TextFieldValue(nextParts.proxies, TextRange(nextParts.proxies.length))
+                        rulesField = TextFieldValue(nextParts.rules, TextRange(nextParts.rules.length))
+                        savedParts = nextParts
+                        configVersions = onSaveParts(nextParts, true, logNote, false)
                     },
                     onAfterFullRestore = {
                         reloadFieldsFromDisk()
@@ -6168,6 +6177,8 @@ private fun DashboardTgWsRow(
             ) {
                 Button(
                     onClick = onOpenInTelegram,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.6f)),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.primarySoftBg,
                         contentColor = palette.primary
@@ -6176,7 +6187,6 @@ private fun DashboardTgWsRow(
                     modifier = Modifier
                         .weight(1f)
                         .height(30.dp)
-                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
                 ) {
                     Text(
                         text = "📲 Подключить в Telegram (127.0.0.1:${settings.port})",
@@ -6188,6 +6198,7 @@ private fun DashboardTgWsRow(
                 }
                 OutlinedButton(
                     onClick = onCopyTelegramLink,
+                    shape = RoundedCornerShape(8.dp),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.height(30.dp)
                 ) {

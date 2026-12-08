@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.3"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.4"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -56,6 +56,164 @@ object DesktopPlatform {
             p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
         }.getOrDefault(false)
     }
+
+    fun resolveLauncherExecutable(): File? {
+        val candidates = if (isWindows) {
+            listOf(
+                File(DesktopDirs.appDir, "mwExtendedRoutes.exe"),
+                File(DesktopDirs.appDir, "bin/mwExtendedRoutes.exe")
+            )
+        } else {
+            listOf(
+                File(DesktopDirs.appDir, "bin/mwExtendedRoutes"),
+                File(DesktopDirs.appDir, "bin/mwextendedroutes"),
+                File(DesktopDirs.appDir, "mwExtendedRoutes")
+            )
+        }
+        candidates.firstOrNull { it.exists() && it.isFile }?.let { return it }
+        val currentCmd = runCatching { ProcessHandle.current().info().command().orElse("").trim() }.getOrDefault("")
+        if (currentCmd.isNotBlank()) {
+            val f = File(currentCmd)
+            if (f.exists() && f.isFile) return f
+        }
+        return null
+    }
+}
+
+object DesktopAutoStartManager {
+    private const val WIN_TASK_NAME = "mwExtendedRoutesAutoStart"
+    private const val WIN_LEGACY_REG_PATH = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    private const val WIN_LEGACY_REG_NAME = "mwExtendedRoutes"
+
+    private fun linuxAutostartFile(): File {
+        val xdg = System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }
+        val base = if (xdg != null) File(xdg, "autostart") else File(System.getProperty("user.home"), ".config/autostart")
+        return File(base, "mwextendedroutes.desktop")
+    }
+
+    private fun currentWindowsUserId(): String {
+        val user = (System.getenv("USERNAME") ?: System.getProperty("user.name") ?: "").trim()
+        val domain = (System.getenv("USERDOMAIN") ?: "").trim()
+        return if (domain.isNotBlank() && user.isNotBlank()) "$domain\\$user" else user
+    }
+
+    private fun runWindowsElevatedPsScript(scriptBody: String): Pair<Int, String> {
+        DesktopDirs.dataDir.mkdirs()
+        val scriptFile = File(DesktopDirs.dataDir, "autostart_task_${System.currentTimeMillis()}.ps1")
+        // UTF-8 с BOM, чтобы PowerShell 5.1 корректно читал кириллические пути и пробелы
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        scriptFile.writeBytes(bom + scriptBody.toByteArray(Charsets.UTF_8))
+        return try {
+            if (DesktopPlatform.isAdmin) {
+                val p = ProcessBuilder(
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-WindowStyle", "Hidden", "-File", scriptFile.absolutePath
+                ).redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+                val finished = p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)
+                (if (finished) p.exitValue() else -1) to out
+            } else {
+                val safeScript = scriptFile.absolutePath.replace("'", "''")
+                val wrapper = "try { \$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','$safeScript') -Verb RunAs -Wait -PassThru; exit \$p.ExitCode } catch { Write-Output \$_.Exception.Message; exit 1223 }"
+                val p = ProcessBuilder(
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                    "-Command", wrapper
+                ).redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+                val finished = p.waitFor(45, java.util.concurrent.TimeUnit.SECONDS)
+                (if (finished) p.exitValue() else -1) to out
+            }
+        } finally {
+            runCatching { scriptFile.delete() }
+        }
+    }
+
+    fun isEnabled(): Boolean = runCatching {
+        when (DesktopPlatform.os) {
+            DesktopOs.WINDOWS -> {
+                val p = ProcessBuilder("schtasks.exe", "/Query", "/TN", WIN_TASK_NAME)
+                    .redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader().use { it.readText() }
+                val finished = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+                if (finished && p.exitValue() == 0) return@runCatching true
+                // Если задача создана с RunLevel Highest, без прав админа /Query по имени иногда возвращает Access Denied — это значит задача существует
+                if (out.contains("access is denied", ignoreCase = true) || out.contains("отказано в доступе", ignoreCase = true)) {
+                    return@runCatching true
+                }
+                false
+            }
+            DesktopOs.LINUX -> linuxAutostartFile().exists()
+            DesktopOs.MAC -> false
+        }
+    }.getOrDefault(false)
+
+    fun setEnabled(enabled: Boolean, startMinimized: Boolean): Result<String> = runCatching {
+        when (DesktopPlatform.os) {
+            DesktopOs.WINDOWS -> {
+                if (enabled) {
+                    val exe = DesktopPlatform.resolveLauncherExecutable()
+                        ?: error("Не найден исполняемый файл mwExtendedRoutes.exe")
+                    val safeExe = exe.absolutePath.replace("'", "''")
+                    val safeDir = DesktopDirs.appDir.absolutePath.replace("'", "''")
+                    val safeUser = currentWindowsUserId().replace("'", "''")
+                    val argLine = if (startMinimized) " -Argument '--minimized'" else ""
+                    val ps = buildString {
+                        appendLine("\$ErrorActionPreference = 'Stop'")
+                        appendLine("Remove-ItemProperty -Path '$WIN_LEGACY_REG_PATH' -Name '$WIN_LEGACY_REG_NAME' -ErrorAction SilentlyContinue")
+                        appendLine("\$userId = '$safeUser'")
+                        appendLine("if ([string]::IsNullOrWhiteSpace(\$userId)) { \$userId = \"\$env:USERDOMAIN\\\$env:USERNAME\" }")
+                        appendLine("\$action = New-ScheduledTaskAction -Execute '$safeExe'$argLine -WorkingDirectory '$safeDir'")
+                        appendLine("\$trigger = New-ScheduledTaskTrigger -AtLogOn -User \$userId")
+                        appendLine("\$principal = New-ScheduledTaskPrincipal -UserId \$userId -LogonType Interactive -RunLevel Highest")
+                        appendLine("\$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew")
+                        appendLine("Register-ScheduledTask -TaskName '$WIN_TASK_NAME' -Action \$action -Trigger \$trigger -Principal \$principal -Settings \$settings -Force | Out-Null")
+                    }
+                    val (code, out) = runWindowsElevatedPsScript(ps)
+                    if (code == 1223) error("Отменено пользователем (для задачи без UAC нужно однократное подтверждение прав администратора)")
+                    if (code != 0) error(out.ifBlank { "Не удалось создать задачу автозапуска в Планировщике Windows (код $code)" })
+                    if (startMinimized) "Автозапуск Windows включён (с правами админа, без UAC, в трей)" else "Автозапуск Windows включён (с правами админа, без UAC)"
+                } else {
+                    val ps = buildString {
+                        appendLine("Remove-ItemProperty -Path '$WIN_LEGACY_REG_PATH' -Name '$WIN_LEGACY_REG_NAME' -ErrorAction SilentlyContinue")
+                        appendLine("Unregister-ScheduledTask -TaskName '$WIN_TASK_NAME' -Confirm:\$false -ErrorAction SilentlyContinue")
+                    }
+                    val (code, out) = runWindowsElevatedPsScript(ps)
+                    if (code == 1223) error("Отменено пользователем (нужно подтверждение UAC для удаления задачи Планировщика)")
+                    if (code != 0) error(out.ifBlank { "Не удалось удалить задачу автозапуска (код $code)" })
+                    "Автозапуск Windows отключён"
+                }
+            }
+            DesktopOs.LINUX -> {
+                val file = linuxAutostartFile()
+                if (enabled) {
+                    val exe = DesktopPlatform.resolveLauncherExecutable()
+                        ?: error("Не найден исполняемый файл mwExtendedRoutes")
+                    file.parentFile?.mkdirs()
+                    val execLine = buildString {
+                        append('"').append(exe.absolutePath.replace("\"", "\\\"")).append('"')
+                        if (startMinimized) append(" --minimized")
+                    }
+                    val content = buildString {
+                        appendLine("[Desktop Entry]")
+                        appendLine("Type=Application")
+                        appendLine("Version=1.0")
+                        appendLine("Name=mwExtendedRoutes")
+                        appendLine("Comment=mwExtendedRoutes Desktop Router")
+                        appendLine("Exec=$execLine")
+                        appendLine("Path=${DesktopDirs.appDir.absolutePath}")
+                        appendLine("Terminal=false")
+                        appendLine("X-GNOME-Autostart-enabled=true")
+                    }
+                    file.writeText(content, Charsets.UTF_8)
+                    if (startMinimized) "Автозапуск Linux (~/.config/autostart) включён (в трей)" else "Автозапуск Linux (~/.config/autostart) включён"
+                } else {
+                    if (file.exists()) file.delete()
+                    "Автозапуск Linux отключён"
+                }
+            }
+            DesktopOs.MAC -> error("Автозапуск на macOS пока не поддерживается")
+        }
+    }
 }
 
 object DesktopDirs {
@@ -68,11 +226,18 @@ object DesktopDirs {
                 File(DesktopDirs::class.java.protectionDomain.codeSource.location.toURI()).parentFile
             }.getOrNull()
             val cwd = File(System.getProperty("user.dir") ?: ".")
+            fun isAppRoot(dir: File?): Boolean = dir != null && (
+                File(dir, "bin").exists() ||
+                File(dir, "zapret").exists() ||
+                File(dir, "mwExtendedRoutes.exe").exists() ||
+                File(dir, "bin/mwExtendedRoutes").exists()
+            )
             when {
-                codeSrc != null && (File(codeSrc, "bin").exists() || File(codeSrc, "zapret").exists()) -> codeSrc
-                codeSrc?.parentFile != null && (File(codeSrc.parentFile, "bin").exists() || File(codeSrc.parentFile, "zapret").exists()) -> codeSrc.parentFile
-                codeSrc?.parentFile?.parentFile != null && (File(codeSrc.parentFile.parentFile, "bin").exists() || File(codeSrc.parentFile.parentFile, "zapret").exists()) -> codeSrc.parentFile.parentFile
-                File(cwd, "bin").exists() || File(cwd, "zapret").exists() -> cwd
+                isAppRoot(codeSrc) -> codeSrc!!
+                isAppRoot(codeSrc?.parentFile) -> codeSrc!!.parentFile
+                isAppRoot(codeSrc?.parentFile?.parentFile) -> codeSrc!!.parentFile.parentFile
+                codeSrc?.name == "app" && codeSrc.parentFile != null -> codeSrc.parentFile
+                isAppRoot(cwd) -> cwd
                 else -> cwd
             }
         }
@@ -195,9 +360,14 @@ data class DesktopSettings(
     val pwdttEnabled: Boolean = false,
     val pwdttPort: Int = 10808,
     val pwdttLink: String = "",
+    val pwdttWorkers: Int = 2,
+    val pwdttObfsMode: String = "video",
+    val pwdttTurnTcp: Boolean = false,
     val deviceName: String = runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop"),
     val lanBypassEnabled: Boolean = true,
     val minimizeToTray: Boolean = true,
+    val autoStartWithOs: Boolean = false,
+    val startMinimizedToTray: Boolean = true,
     val autoStartRouter: Boolean = false,
     val autoSyncFilePath: String = "",
     val activeProfileId: String = "desktop-default",
@@ -302,9 +472,14 @@ object DesktopSettingsStore {
                 pwdttEnabled = j.optBoolean("pwdttEnabled", false),
                 pwdttPort = j.optInt("pwdttPort", 10808).coerceIn(1024, 65535),
                 pwdttLink = j.optString("pwdttLink", ""),
+                pwdttWorkers = j.optInt("pwdttWorkers", 2).coerceIn(1, 8),
+                pwdttObfsMode = j.optString("pwdttObfsMode", "video").ifBlank { "video" },
+                pwdttTurnTcp = j.optBoolean("pwdttTurnTcp", false),
                 deviceName = j.optString("deviceName", DesktopSettings().deviceName),
                 lanBypassEnabled = j.optBoolean("lanBypassEnabled", true),
                 minimizeToTray = j.optBoolean("minimizeToTray", true),
+                autoStartWithOs = j.optBoolean("autoStartWithOs", false),
+                startMinimizedToTray = j.optBoolean("startMinimizedToTray", true),
                 autoStartRouter = j.optBoolean("autoStartRouter", false),
                 autoSyncFilePath = j.optString("autoSyncFilePath", ""),
                 activeProfileId = j.optString("activeProfileId", "desktop-default").ifBlank { "desktop-default" },
@@ -352,9 +527,14 @@ object DesktopSettingsStore {
             put("pwdttEnabled", s.pwdttEnabled)
             put("pwdttPort", s.pwdttPort)
             put("pwdttLink", s.pwdttLink)
+            put("pwdttWorkers", s.pwdttWorkers)
+            put("pwdttObfsMode", s.pwdttObfsMode)
+            put("pwdttTurnTcp", s.pwdttTurnTcp)
             put("deviceName", s.deviceName)
             put("lanBypassEnabled", s.lanBypassEnabled)
             put("minimizeToTray", s.minimizeToTray)
+            put("autoStartWithOs", s.autoStartWithOs)
+            put("startMinimizedToTray", s.startMinimizedToTray)
             put("autoStartRouter", s.autoStartRouter)
             put("autoSyncFilePath", s.autoSyncFilePath)
             put("activeProfileId", s.activeProfileId)
@@ -363,21 +543,55 @@ object DesktopSettingsStore {
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
     }
 
-    fun exportSharedJsonV1(settings: DesktopSettings, configYaml: String): String {
-        val profile = JSONObject().apply {
-            put("id", settings.activeProfileId)
-            put("name", "Desktop (${settings.deviceName})")
-            put("configYaml", configYaml)
-            put("routingMode", settings.routingMode.key)
-            put("byeDpiEnabled", settings.byeDpiEnabled)
-            put("byeDpiArgs", settings.byeDpiArgs)
-            put("byeDpiSni", settings.byeDpiSni)
+    fun exportSharedJsonV1(
+        settings: DesktopSettings,
+        configYaml: String,
+        profiles: List<DesktopProfileEntry> = emptyList(),
+        proxyPatches: List<DesktopProxyPatchEntry> = DesktopStoreManager.loadProxyPatches()
+    ): String {
+        val allProfiles = if (profiles.isNotEmpty()) {
+            profiles.map { p ->
+                if (p.id == settings.activeProfileId) p.copy(configYaml = configYaml) else p
+            }
+        } else {
+            listOf(DesktopProfileEntry(settings.activeProfileId, "Desktop (${settings.deviceName})", configYaml))
+        }
+        val profilesArr = JSONArray()
+        allProfiles.forEach { p ->
+            val parts = DesktopYamlHelper.splitYamlInto3Parts(p.configYaml)
+            profilesArr.put(JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("configYaml", p.configYaml)
+                put("baseYaml", parts.first)
+                put("proxiesYaml", parts.second)
+                put("rulesYaml", parts.third)
+                put("deviceNames", JSONArray(p.deviceNames))
+                put("networkTrigger", p.networkTrigger)
+                put("wifiSsids", JSONArray(p.wifiSsids))
+                put("routingMode", settings.routingMode.key)
+                put("byeDpiEnabled", settings.byeDpiEnabled)
+                put("byeDpiArgs", settings.byeDpiArgs)
+                put("byeDpiSni", settings.byeDpiSni)
+                put("updatedAtMs", p.updatedAt)
+            })
+        }
+        val bindingsObj = JSONObject().put(settings.deviceName, settings.activeProfileId)
+        allProfiles.forEach { p ->
+            p.deviceNames.forEach { dev ->
+                if (dev.isNotBlank()) bindingsObj.put(dev, p.id)
+            }
         }
         val root = JSONObject().apply {
             put("schemaVersion", 1)
+            put("format", "mwExtendedRoutes-config-bundle")
             put("updatedAt", System.currentTimeMillis())
-            put("profiles", JSONArray().put(profile))
-            put("deviceBindings", JSONObject().put(settings.deviceName, settings.activeProfileId))
+            put("updatedAtMs", System.currentTimeMillis())
+            put("sourcePlatform", if (DesktopPlatform.isWindows) "windows" else "linux")
+            put("sourceDevice", settings.deviceName)
+            put("profiles", profilesArr)
+            put("deviceBindings", bindingsObj)
+            put("proxyPatches", DesktopStoreManager.serializeProxyPatchesArray(proxyPatches))
             put("backupExtras", JSONObject().apply {
                 put("systemSettings", JSONObject().apply {
                     put("lanBypassEnabled", settings.lanBypassEnabled)
@@ -408,7 +622,28 @@ object DesktopSettingsStore {
     fun importSharedJsonV1(rawJson: String, current: DesktopSettings): Pair<DesktopSettings, String?> {
         val root = JSONObject(rawJson)
         val profiles = root.optJSONArray("profiles")
-        val firstProfile = if (profiles != null && profiles.length() > 0) profiles.optJSONObject(0) else null
+        val bindings = root.optJSONObject("deviceBindings")
+        val boundId = bindings?.optString(current.deviceName, "").orEmpty()
+        var chosenProfile: JSONObject? = null
+        if (profiles != null && profiles.length() > 0) {
+            if (boundId.isNotBlank()) {
+                for (i in 0 until profiles.length()) {
+                    val o = profiles.optJSONObject(i) ?: continue
+                    if (o.optString("id") == boundId) {
+                        chosenProfile = o
+                        break
+                    }
+                }
+            }
+            if (chosenProfile == null) chosenProfile = profiles.optJSONObject(0)
+        }
+        // Подхватываем точечные патчи прокси из JSON v1 (merge по proxyName + profileKey)
+        root.optJSONArray("proxyPatches")?.let { arr ->
+            val incoming = DesktopStoreManager.parseProxyPatchesArray(arr)
+            if (incoming.isNotEmpty()) {
+                DesktopStoreManager.mergeAndSaveProxyPatches(incoming)
+            }
+        }
         val extras = root.optJSONObject("backupExtras")
         val sys = extras?.optJSONObject("systemSettings")
         val tg = extras?.optJSONObject("tgWsSettings")
@@ -418,10 +653,10 @@ object DesktopSettingsStore {
         } ?: current.appsOnlyBlacklistProcesses
 
         val next = current.copy(
-            routingMode = DesktopRoutingMode.fromKey(firstProfile?.optString("routingMode", current.routingMode.key)),
-            byeDpiEnabled = firstProfile?.optBoolean("byeDpiEnabled", current.byeDpiEnabled) ?: current.byeDpiEnabled,
-            byeDpiArgs = firstProfile?.optString("byeDpiArgs", current.byeDpiArgs)?.ifBlank { current.byeDpiArgs } ?: current.byeDpiArgs,
-            byeDpiSni = firstProfile?.optString("byeDpiSni", current.byeDpiSni)?.ifBlank { current.byeDpiSni } ?: current.byeDpiSni,
+            routingMode = DesktopRoutingMode.fromKey(chosenProfile?.optString("routingMode", current.routingMode.key)),
+            byeDpiEnabled = chosenProfile?.optBoolean("byeDpiEnabled", current.byeDpiEnabled) ?: current.byeDpiEnabled,
+            byeDpiArgs = chosenProfile?.optString("byeDpiArgs", current.byeDpiArgs)?.ifBlank { current.byeDpiArgs } ?: current.byeDpiArgs,
+            byeDpiSni = chosenProfile?.optString("byeDpiSni", current.byeDpiSni)?.ifBlank { current.byeDpiSni } ?: current.byeDpiSni,
             lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", current.lanBypassEnabled) ?: current.lanBypassEnabled,
             themeMode = DesktopThemeMode.fromKey(sys?.optString("themeMode", current.themeMode.key)),
             accentColorHex = sys?.optString("accentColorHex", current.accentColorHex) ?: current.accentColorHex,
@@ -438,7 +673,18 @@ object DesktopSettingsStore {
             zapretDirPath = zap?.optString("dirPath", current.zapretDirPath) ?: current.zapretDirPath,
             zapretStrategy = zap?.optString("strategy", current.zapretStrategy)?.ifBlank { current.zapretStrategy } ?: current.zapretStrategy
         )
-        val importedYaml = firstProfile?.optString("configYaml")?.takeIf { it.isNotBlank() }
+        val importedYaml = chosenProfile?.let { prof ->
+            val direct = prof.optString("configYaml").trim()
+            if (direct.isNotEmpty()) direct
+            else {
+                val p1 = prof.optString("baseYaml").trim()
+                val p2 = prof.optString("proxiesYaml").trim()
+                val p3 = prof.optString("rulesYaml").trim()
+                if (p1.isNotEmpty() || p2.isNotEmpty() || p3.isNotEmpty()) {
+                    DesktopYamlHelper.mergeYaml3Parts(p1, p2, p3)
+                } else null
+            }
+        }
         return next to importedYaml
     }
 }

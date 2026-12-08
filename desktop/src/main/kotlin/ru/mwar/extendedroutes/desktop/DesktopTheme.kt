@@ -1,16 +1,40 @@
 package ru.mwar.extendedroutes.desktop
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.Font
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 private fun loadDesktopFontFamily(
     candidates: List<List<Pair<String, FontWeight>>>,
@@ -114,12 +138,12 @@ val DesktopTypography: Typography by lazy {
         titleLarge = base.titleLarge.withSans(),
         titleMedium = base.titleMedium.withSans(),
         titleSmall = base.titleSmall.withSans(),
-        bodyLarge = base.bodyLarge.withSans().copy(fontSize = 14.sp, lineHeight = 20.sp),
-        bodyMedium = base.bodyMedium.withSans().copy(fontSize = 13.sp, lineHeight = 18.sp),
-        bodySmall = base.bodySmall.withSans().copy(fontSize = 12.sp, lineHeight = 16.sp),
-        labelLarge = base.labelLarge.withSans().copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+        bodyLarge = base.bodyLarge.withSans().copy(fontSize = 13.5.sp, lineHeight = 19.sp),
+        bodyMedium = base.bodyMedium.withSans().copy(fontSize = 12.5.sp, lineHeight = 17.sp),
+        bodySmall = base.bodySmall.withSans().copy(fontSize = 11.5.sp, lineHeight = 15.sp),
+        labelLarge = base.labelLarge.withSans().copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
         labelMedium = base.labelMedium.withSans().copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-        labelSmall = base.labelSmall.withSans().copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+        labelSmall = base.labelSmall.withSans().copy(fontSize = 10.sp, fontWeight = FontWeight.Medium)
     )
 }
 
@@ -168,6 +192,46 @@ fun parseHexColor(hex: String, fallback: Color = Color(0xFF2563EB)): Color {
     }.getOrDefault(fallback)
 }
 
+fun hexToHsv(hex: String): Triple<Float, Float, Float> {
+    val c = parseHexColor(hex)
+    val r = c.red
+    val g = c.green
+    val b = c.blue
+    val cMax = max(r, max(g, b))
+    val cMin = min(r, min(g, b))
+    val delta = cMax - cMin
+    val h = when {
+        delta < 0.0001f -> 0f
+        cMax == r -> 60f * (((g - b) / delta) % 6f)
+        cMax == g -> 60f * (((b - r) / delta) + 2f)
+        else -> 60f * (((r - g) / delta) + 4f)
+    }.let { if (it < 0f) it + 360f else it }
+    val s = if (cMax < 0.0001f) 0f else (delta / cMax) * 100f
+    val v = cMax * 100f
+    return Triple(h.coerceIn(0f, 360f), s.coerceIn(0f, 100f), v.coerceIn(0f, 100f))
+}
+
+fun hsvToHex(h: Float, sPct: Float, vPct: Float): String {
+    val hue = h.coerceIn(0f, 360f) % 360f
+    val s = (sPct.coerceIn(0f, 100f)) / 100f
+    val v = (vPct.coerceIn(0f, 100f)) / 100f
+    val c = v * s
+    val x = c * (1f - abs(((hue / 60f) % 2f) - 1f))
+    val m = v - c
+    val (r1, g1, b1) = when {
+        hue < 60f -> Triple(c, x, 0f)
+        hue < 120f -> Triple(x, c, 0f)
+        hue < 180f -> Triple(0f, c, x)
+        hue < 240f -> Triple(0f, x, c)
+        hue < 300f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+    val r = ((r1 + m) * 255f).roundToInt().coerceIn(0, 255)
+    val g = ((g1 + m) * 255f).roundToInt().coerceIn(0, 255)
+    val b = ((b1 + m) * 255f).roundToInt().coerceIn(0, 255)
+    return String.format(Locale.US, "#%02X%02X%02X", r, g, b)
+}
+
 fun buildDesktopPalette(
     isDark: Boolean,
     accentHex: String,
@@ -182,21 +246,21 @@ fun buildDesktopPalette(
     val primary = lerp(neutralBtn, seed, bFrac)
     val primaryContent = if (primary.luminance() > 0.52f) Color(0xFF09090B) else Color.White
 
-    val baseBg = if (isDark) Color(0xFF0B0B0D) else Color(0xFFF4F4F5)
-    val baseSurface = if (isDark) Color(0xFF141417) else Color(0xFFFFFFFF)
-    val baseElevated = if (isDark) Color(0xFF1D1D22) else Color(0xFFF9F9FB)
-    val baseEditor = if (isDark) Color(0xFF0F0F12) else Color(0xFFF1F1F4)
-    val baseBorder = if (isDark) Color(0xFF2A2A30) else Color(0xFFD4D4D8)
-    val baseDivider = if (isDark) Color(0xFF222228) else Color(0xFFE4E4E7)
+    val baseBg = if (isDark) Color(0xFF0A0A0D) else Color(0xFFF3F4F6)
+    val baseSurface = if (isDark) Color(0xFF131317) else Color(0xFFFFFFFF)
+    val baseElevated = if (isDark) Color(0xFF1B1B21) else Color(0xFFF8FAFC)
+    val baseEditor = if (isDark) Color(0xFF0E0E12) else Color(0xFFF1F5F9)
+    val baseBorder = if (isDark) Color(0xFF27272E) else Color(0xFFD1D5DB)
+    val baseDivider = if (isDark) Color(0xFF1F1F26) else Color(0xFFE5E7EB)
 
-    val bg = lerp(baseBg, seed, sFrac * (if (isDark) 0.16f else 0.10f))
-    val surface = lerp(baseSurface, seed, sFrac * (if (isDark) 0.22f else 0.12f))
-    val surfaceElevated = lerp(baseElevated, seed, sFrac * (if (isDark) 0.28f else 0.16f))
-    val editorBg = lerp(baseEditor, seed, sFrac * (if (isDark) 0.18f else 0.08f))
-    val border = lerp(baseBorder, seed, sFrac * 0.55f)
-    val divider = lerp(baseDivider, seed, sFrac * 0.35f)
+    val bg = lerp(baseBg, seed, sFrac * (if (isDark) 0.14f else 0.08f))
+    val surface = lerp(baseSurface, seed, sFrac * (if (isDark) 0.20f else 0.10f))
+    val surfaceElevated = lerp(baseElevated, seed, sFrac * (if (isDark) 0.25f else 0.14f))
+    val editorBg = lerp(baseEditor, seed, sFrac * (if (isDark) 0.16f else 0.07f))
+    val border = lerp(baseBorder, seed, sFrac * 0.50f)
+    val divider = lerp(baseDivider, seed, sFrac * 0.32f)
 
-    val softBg = lerp(surface, primary, if (isDark) 0.22f else 0.14f)
+    val softBg = lerp(surface, primary, if (isDark) 0.20f else 0.13f)
     val softText = if (isDark) lerp(Color.White, primary, 0.45f) else lerp(Color(0xFF111827), primary, 0.72f)
 
     return DesktopPalette(
@@ -206,9 +270,9 @@ fun buildDesktopPalette(
         surfaceElevated = surfaceElevated,
         border = border,
         divider = divider,
-        textPrimary = if (isDark) Color(0xFFF4F4F5) else Color(0xFF141418),
-        textSecondary = if (isDark) Color(0xFFB4B4BC) else Color(0xFF3F3F46),
-        textMuted = if (isDark) Color(0xFF8E8E98) else Color(0xFF5A5A66),
+        textPrimary = if (isDark) Color(0xFFF4F4F5) else Color(0xFF111827),
+        textSecondary = if (isDark) Color(0xFFB4B4BD) else Color(0xFF374151),
+        textMuted = if (isDark) Color(0xFF82828E) else Color(0xFF6B7280),
         primary = primary,
         primaryContent = primaryContent,
         primarySoftBg = softBg,
@@ -217,6 +281,318 @@ fun buildDesktopPalette(
         warning = if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706),
         danger = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626),
         editorBg = editorBg
+    )
+}
+
+val LocalDesktopPalette = compositionLocalOf {
+    buildDesktopPalette(isDark = true, accentHex = "#2563EB", buttonsStrength = 85, surfacesStrength = 55)
+}
+
+// Компактные десктопные элементы управления (заменяют раздутые 40-48dp пилюли Material3)
+@Composable
+fun Button(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = RoundedCornerShape(7.dp),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 11.dp, vertical = 5.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    val palette = LocalDesktopPalette.current
+    val bg = if (enabled) palette.primary else palette.surfaceElevated
+    val fg = if (enabled) palette.primaryContent else palette.textMuted
+    val borderCol = if (enabled) palette.primary.copy(alpha = 0.88f) else palette.border
+    Box(
+        modifier = modifier
+            .heightIn(min = 28.dp)
+            .clip(shape)
+            .background(bg, shape)
+            .border(1.dp, borderCol, shape)
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
+        contentAlignment = Alignment.Center
+    ) {
+        CompositionLocalProvider(
+            LocalContentColor provides fg,
+            LocalTextStyle provides DesktopTypography.labelMedium.copy(
+                color = fg,
+                fontWeight = FontWeight.SemiBold
+            )
+        ) {
+            Row(
+                modifier = Modifier.padding(contentPadding),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+                content = content
+            )
+        }
+    }
+}
+
+@Composable
+fun OutlinedButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = RoundedCornerShape(7.dp),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    val palette = LocalDesktopPalette.current
+    val bg = if (enabled) palette.surfaceElevated else palette.surface.copy(alpha = 0.6f)
+    val fg = if (enabled) palette.textPrimary else palette.textMuted
+    val borderCol = if (enabled) palette.border else palette.divider
+    Box(
+        modifier = modifier
+            .heightIn(min = 28.dp)
+            .clip(shape)
+            .background(bg, shape)
+            .border(1.dp, borderCol, shape)
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
+        contentAlignment = Alignment.Center
+    ) {
+        CompositionLocalProvider(
+            LocalContentColor provides fg,
+            LocalTextStyle provides DesktopTypography.labelMedium.copy(
+                color = fg,
+                fontWeight = FontWeight.Medium
+            )
+        ) {
+            Row(
+                modifier = Modifier.padding(contentPadding),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+                content = content
+            )
+        }
+    }
+}
+
+@Composable
+fun TextButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = RoundedCornerShape(6.dp),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 7.dp, vertical = 4.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    val palette = LocalDesktopPalette.current
+    val fg = if (enabled) palette.primarySoftText else palette.textMuted
+    Box(
+        modifier = modifier
+            .heightIn(min = 24.dp)
+            .clip(shape)
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
+        contentAlignment = Alignment.Center
+    ) {
+        CompositionLocalProvider(
+            LocalContentColor provides fg,
+            LocalTextStyle provides DesktopTypography.labelMedium.copy(
+                color = fg,
+                fontWeight = FontWeight.Medium
+            )
+        ) {
+            Row(
+                modifier = Modifier.padding(contentPadding),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+                content = content
+            )
+        }
+    }
+}
+
+@Composable
+fun Checkbox(
+    checked: Boolean,
+    onCheckedChange: ((Boolean) -> Unit)?,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val palette = LocalDesktopPalette.current
+    val bg = when {
+        !enabled -> palette.editorBg
+        checked -> palette.primary
+        else -> palette.editorBg
+    }
+    val borderCol = when {
+        !enabled -> palette.divider
+        checked -> palette.primary
+        else -> palette.border
+    }
+    Box(
+        modifier = modifier
+            .padding(end = 6.dp)
+            .size(16.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(bg, RoundedCornerShape(4.dp))
+            .border(1.dp, borderCol, RoundedCornerShape(4.dp))
+            .then(
+                if (enabled && onCheckedChange != null) {
+                    Modifier.clickable { onCheckedChange(!checked) }
+                } else Modifier
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (checked) {
+            Text(
+                text = "✓",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (enabled) palette.primaryContent else palette.textMuted
+            )
+        }
+    }
+}
+
+@Composable
+fun Switch(
+    checked: Boolean,
+    onCheckedChange: ((Boolean) -> Unit)?,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val palette = LocalDesktopPalette.current
+    val trackColor = when {
+        !enabled -> palette.editorBg
+        checked -> palette.primary
+        else -> palette.editorBg
+    }
+    val borderColor = when {
+        !enabled -> palette.divider
+        checked -> palette.primary
+        else -> palette.border
+    }
+    val thumbColor = when {
+        !enabled -> palette.textMuted
+        checked -> palette.primaryContent
+        else -> palette.textSecondary
+    }
+    Box(
+        modifier = modifier
+            .width(34.dp)
+            .height(19.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(trackColor, RoundedCornerShape(10.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .then(
+                if (enabled && onCheckedChange != null) {
+                    Modifier.clickable { onCheckedChange(!checked) }
+                } else Modifier
+            )
+            .padding(horizontal = 2.dp),
+        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .size(13.dp)
+                .clip(CircleShape)
+                .background(thumbColor, CircleShape)
+        )
+    }
+}
+
+@Composable
+fun OutlinedTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    readOnly: Boolean = false,
+    textStyle: TextStyle = LocalTextStyle.current,
+    label: @Composable (() -> Unit)? = null,
+    placeholder: @Composable (() -> Unit)? = null,
+    singleLine: Boolean = false,
+    maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
+    minLines: Int = 1
+) {
+    val palette = LocalDesktopPalette.current
+    val resolvedStyle = textStyle.merge(
+        TextStyle(
+            color = if (enabled) palette.textPrimary else palette.textMuted,
+            fontSize = if (textStyle.fontSize == TextUnit.Unspecified) 11.5.sp else textStyle.fontSize,
+            fontFamily = textStyle.fontFamily ?: DesktopSansFont
+        )
+    )
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        enabled = enabled,
+        readOnly = readOnly,
+        textStyle = resolvedStyle,
+        singleLine = singleLine,
+        maxLines = maxLines,
+        minLines = minLines,
+        cursorBrush = SolidColor(palette.primary),
+        decorationBox = { innerTextField ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = if (singleLine && minLines <= 1) (if (label != null) 34.dp else 28.dp) else (minLines * 18 + 12).dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (enabled) palette.editorBg else palette.surface, RoundedCornerShape(7.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                    .padding(horizontal = 9.dp, vertical = if (label != null) 4.dp else 6.dp),
+                contentAlignment = if (singleLine && minLines <= 1 && label == null) Alignment.CenterStart else Alignment.TopStart
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    if (label != null) {
+                        CompositionLocalProvider(
+                            LocalContentColor provides palette.textMuted,
+                            LocalTextStyle provides DesktopTypography.labelSmall.copy(
+                                fontSize = 9.5.sp,
+                                lineHeight = 11.sp,
+                                color = palette.textMuted,
+                                fontWeight = FontWeight.Medium
+                            )
+                        ) {
+                            label()
+                        }
+                    }
+                    Box {
+                        if (value.isEmpty() && placeholder != null) {
+                            CompositionLocalProvider(
+                                LocalContentColor provides palette.textMuted,
+                                LocalTextStyle provides resolvedStyle.copy(color = palette.textMuted)
+                            ) {
+                                placeholder()
+                            }
+                        }
+                        innerTextField()
+                    }
+                }
+            }
+        }
+    )
+}
+
+@Composable
+fun AlertDialog(
+    onDismissRequest: () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    dismissButton: @Composable (() -> Unit)? = null,
+    title: @Composable (() -> Unit)? = null,
+    text: @Composable (() -> Unit)? = null,
+    shape: Shape = RoundedCornerShape(12.dp),
+    containerColor: Color = LocalDesktopPalette.current.surface,
+    titleContentColor: Color = LocalDesktopPalette.current.textPrimary,
+    textContentColor: Color = LocalDesktopPalette.current.textSecondary
+) {
+    val palette = LocalDesktopPalette.current
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismissRequest,
+        confirmButton = confirmButton,
+        modifier = modifier.border(1.dp, palette.border, shape),
+        dismissButton = dismissButton,
+        title = title,
+        text = text,
+        shape = shape,
+        containerColor = containerColor,
+        titleContentColor = titleContentColor,
+        textContentColor = textContentColor,
+        tonalElevation = 0.dp
     )
 }
 

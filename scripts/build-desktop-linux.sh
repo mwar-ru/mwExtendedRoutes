@@ -72,7 +72,9 @@ if curl -fsSL "https://github.com/Flowseal/zapret-discord-youtube/releases/downl
     cp -af "$ZAPRET_TMP/." "$OUT_DIR/zapret/"
   fi
   mkdir -p "$OUT_DIR/zapret/lists"
-  touch "$OUT_DIR/zapret/lists/ipset-exclude-user.txt" "$OUT_DIR/zapret/lists/list-general-user.txt" "$OUT_DIR/zapret/lists/list-exclude-user.txt"
+  [[ -s "$OUT_DIR/zapret/lists/ipset-exclude-user.txt" ]] || printf "203.0.113.113/32\n" > "$OUT_DIR/zapret/lists/ipset-exclude-user.txt"
+  [[ -s "$OUT_DIR/zapret/lists/list-general-user.txt" ]] || printf "# Never leave this file empty\ndomain.example.abc\n" > "$OUT_DIR/zapret/lists/list-general-user.txt"
+  [[ -s "$OUT_DIR/zapret/lists/list-exclude-user.txt" ]] || printf "domain.example.abc\n" > "$OUT_DIR/zapret/lists/list-exclude-user.txt"
 else
   echo "::warning::Не удалось скачать архив zapret v${ZAPRET_VER} на этапе CI — пользователь сможет скачать его из приложения."
 fi

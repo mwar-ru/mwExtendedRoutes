@@ -54,10 +54,19 @@ data class AppProfile(
     )
 }
 
+data class ProxyPatchEntry(
+    val proxyName: String,
+    val profileKey: String,
+    val profileLabel: String,
+    val proxyYamlBlock: String,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
 data class ProfileCollection(
     val schemaVersion: Int = 1,
     val profiles: List<AppProfile>,
     val deviceBindings: Map<String, String> = emptyMap(),
+    val proxyPatches: List<ProxyPatchEntry> = emptyList(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -419,7 +428,15 @@ object ProfileStore {
         val sync = loadSyncConfig(context)
         prefs(context).edit().putString(KEY_ACTIVE_PROFILE_ID, target.id).apply()
 
-        val nextParts = target.toConfigParts()
+        val rawParts = target.toConfigParts()
+        val (patchedProxies, _) = applyProxyPatchesForProfile(
+            proxiesYaml = rawParts.proxies,
+            patches = col.proxyPatches,
+            profileId = target.id,
+            profileName = target.name,
+            deviceName = sync.deviceName
+        )
+        val nextParts = rawParts.copy(proxies = patchedProxies)
         ConfigHistoryManager.saveParts(context.filesDir, nextParts, "Профиль: ${target.name}", isNamed = false)
         CoreState.setRoutingMode(context, target.routingMode)
         CoreState.setGlobalProxyGroup(context, target.globalProxyGroup)
@@ -606,10 +623,17 @@ object ProfileStore {
         if (mergeProfiles) mergedBindings.putAll(localCol.deviceBindings)
         mergedBindings.putAll(importedCol.deviceBindings)
 
+        val mergedPatches = if (mergeProfiles) {
+            mergeProxyPatchLists(localCol.proxyPatches, importedCol.proxyPatches)
+        } else {
+            importedCol.proxyPatches
+        }
+
         val finalCol = ProfileCollection(
             schemaVersion = 1,
             profiles = mergedProfiles,
             deviceBindings = mergedBindings,
+            proxyPatches = mergedPatches,
             updatedAtMs = System.currentTimeMillis()
         )
         saveCollection(context, finalCol)
@@ -787,6 +811,7 @@ object ProfileStore {
         val bindingsObj = JSONObject()
         col.deviceBindings.forEach { (dev, profId) -> bindingsObj.put(dev, profId) }
         root.put("deviceBindings", bindingsObj)
+        root.put("proxyPatches", serializeProxyPatchesArray(col.proxyPatches))
 
         val arr = JSONArray()
         col.profiles.forEach { p ->
@@ -841,6 +866,8 @@ object ProfileStore {
                     chainArr.optString(c).trim().takeIf { it.isNotEmpty() }?.let { chain.add(it) }
                 }
             }
+            val rawCombined = o.optString("configYaml").trim()
+            val fallbackParts = if (rawCombined.isNotEmpty()) parseModularYaml(rawCombined) else Triple(null, null, null)
             profiles.add(
                 AppProfile(
                     id = o.optString("id").ifBlank { "prof-" + UUID.randomUUID().toString().take(8) },
@@ -848,9 +875,9 @@ object ProfileStore {
                     deviceNames = devices,
                     networkTrigger = NetworkTrigger.fromKey(o.optString("networkTrigger")),
                     wifiSsids = ssids,
-                    baseYaml = o.optString("baseYaml").ifBlank { CoreState.defaultBaseConfigYaml },
-                    proxiesYaml = o.optString("proxiesYaml").ifBlank { CoreState.defaultProxiesConfigYaml },
-                    rulesYaml = o.optString("rulesYaml").ifBlank { CoreState.defaultRulesConfigYaml },
+                    baseYaml = o.optString("baseYaml").ifBlank { fallbackParts.first ?: CoreState.defaultBaseConfigYaml },
+                    proxiesYaml = o.optString("proxiesYaml").ifBlank { fallbackParts.second ?: CoreState.defaultProxiesConfigYaml },
+                    rulesYaml = o.optString("rulesYaml").ifBlank { fallbackParts.third ?: CoreState.defaultRulesConfigYaml },
                     routingMode = RoutingMode.fromKey(o.optString("routingMode")),
                     globalProxyGroup = o.optString("globalProxyGroup"),
                     globalProxyChain = chain,
@@ -873,11 +900,299 @@ object ProfileStore {
                 }
             }
         }
+        val patches = root.optJSONArray("proxyPatches")?.let { parseProxyPatchesArray(it) } ?: emptyList()
         return ProfileCollection(
             schemaVersion = root.optInt("schemaVersion", 1),
             profiles = profiles,
             deviceBindings = bindings,
+            proxyPatches = patches,
             updatedAtMs = root.optLong("updatedAtMs", System.currentTimeMillis())
         )
+    }
+
+    // ---- Модульный экспорт / импорт чистого YAML по 3 символическим частям ----
+
+    const val MARKER_PART_1 = "### === MW_PART_1_BASE ==="
+    const val MARKER_PART_2 = "### === MW_PART_2_PROXIES ==="
+    const val MARKER_PART_3 = "### === MW_PART_3_RULES ==="
+
+    fun exportModularYaml(
+        parts: ConfigParts,
+        includePart1: Boolean = true,
+        includePart2: Boolean = true,
+        includePart3: Boolean = true
+    ): String {
+        return buildString {
+            if (includePart1 && parts.base.isNotBlank()) {
+                appendLine(MARKER_PART_1)
+                appendLine(parts.base.trim())
+                appendLine()
+            }
+            if (includePart2 && parts.proxies.isNotBlank()) {
+                appendLine(MARKER_PART_2)
+                appendLine(parts.proxies.trim())
+                appendLine()
+            }
+            if (includePart3 && parts.rules.isNotBlank()) {
+                appendLine(MARKER_PART_3)
+                appendLine(parts.rules.trim())
+                appendLine()
+            }
+        }.trimEnd() + "\n"
+    }
+
+    fun parseModularYaml(rawText: String): Triple<String?, String?, String?> {
+        val normalized = rawText.replace("\r\n", "\n")
+        val hasMarkers = normalized.contains(MARKER_PART_1) ||
+            normalized.contains(MARKER_PART_2) ||
+            normalized.contains(MARKER_PART_3)
+        if (hasMarkers) {
+            val buckets = mutableMapOf<Int, MutableList<String>>()
+            var active: Int? = null
+            for (line in normalized.lines()) {
+                val t = line.trim()
+                when (t) {
+                    MARKER_PART_1 -> { active = 1; buckets.getOrPut(1) { mutableListOf() } }
+                    MARKER_PART_2 -> { active = 2; buckets.getOrPut(2) { mutableListOf() } }
+                    MARKER_PART_3 -> { active = 3; buckets.getOrPut(3) { mutableListOf() } }
+                    else -> if (active != null) buckets.getOrPut(active!!) { mutableListOf() }.add(line)
+                }
+            }
+            return Triple(
+                buckets[1]?.joinToString("\n")?.trim()?.takeIf { it.isNotEmpty() },
+                buckets[2]?.joinToString("\n")?.trim()?.takeIf { it.isNotEmpty() },
+                buckets[3]?.joinToString("\n")?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        }
+        val p1 = mutableListOf<String>()
+        val p2 = mutableListOf<String>()
+        val p3 = mutableListOf<String>()
+        var section = 1
+        for (line in normalized.lines()) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                val key = t.substringBefore(":").trim()
+                section = when (key) {
+                    "proxies", "proxy-providers" -> 2
+                    "proxy-groups", "rules", "rule-providers" -> 3
+                    else -> if (section == 1) 1 else section
+                }
+            } else if (t.startsWith("# Прокси (подключения)")) {
+                section = 2
+            } else if (t.startsWith("# Группы прокси")) {
+                section = 3
+            }
+            when (section) {
+                1 -> p1.add(line)
+                2 -> p2.add(line)
+                else -> p3.add(line)
+            }
+        }
+        return Triple(
+            p1.joinToString("\n").trim().takeIf { it.isNotEmpty() },
+            p2.joinToString("\n").trim().takeIf { it.isNotEmpty() },
+            p3.joinToString("\n").trim().takeIf { it.isNotEmpty() }
+        )
+    }
+
+    fun mergeSelectiveYamlImport(
+        current: ConfigParts,
+        importedText: String,
+        applyPart1: Boolean,
+        applyPart2: Boolean,
+        applyPart3: Boolean
+    ): Pair<ConfigParts, List<String>> {
+        val (imp1, imp2, imp3) = parseModularYaml(importedText)
+        val applied = mutableListOf<String>()
+        val next1 = if (applyPart1 && !imp1.isNullOrBlank()) { applied.add("1. База"); imp1 } else current.base
+        val next2 = if (applyPart2 && !imp2.isNullOrBlank()) { applied.add("2. Прокси"); imp2 } else current.proxies
+        val next3 = if (applyPart3 && !imp3.isNullOrBlank()) { applied.add("3. Группы и правила"); imp3 } else current.rules
+        return ConfigParts(base = next1, proxies = next2, rules = next3) to applied
+    }
+
+    // ---- Точечные патчи прокси (версии конкретного прокси для каждого профиля) ----
+
+    fun enforceProxyBlockName(rawBlock: String, targetProxyName: String): String {
+        val cleanName = targetProxyName.trim().replace("\"", "")
+        if (cleanName.isEmpty()) return rawBlock.trimEnd()
+        val lines = rawBlock.replace("\r\n", "\n").trimEnd().lines().toMutableList()
+        if (lines.isEmpty()) return rawBlock
+        val nameLineRx = Regex("^(\\s*#?\\s*-\\s+name\\s*:\\s*)(.+)$")
+        for (i in lines.indices) {
+            val m = nameLineRx.matchEntire(lines[i])
+            if (m != null) {
+                lines[i] = "${m.groupValues[1]}\"$cleanName\""
+                return lines.joinToString("\n")
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    fun serializeProxyPatchesArray(patches: List<ProxyPatchEntry>): JSONArray {
+        val arr = JSONArray()
+        patches.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("proxyName", p.proxyName)
+                    put("profileKey", p.profileKey)
+                    put("profileLabel", p.profileLabel)
+                    put("proxyYamlBlock", p.proxyYamlBlock)
+                    put("updatedAtMs", p.updatedAtMs)
+                }
+            )
+        }
+        return arr
+    }
+
+    fun parseProxyPatchesArray(arr: JSONArray): List<ProxyPatchEntry> {
+        val out = mutableListOf<ProxyPatchEntry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val proxyName = o.optString("proxyName").trim()
+            val profileKey = o.optString("profileKey").trim()
+            val block = o.optString("proxyYamlBlock").trimEnd()
+            if (proxyName.isNotEmpty() && profileKey.isNotEmpty() && block.isNotBlank()) {
+                out.add(
+                    ProxyPatchEntry(
+                        proxyName = proxyName,
+                        profileKey = profileKey,
+                        profileLabel = o.optString("profileLabel").trim().ifBlank { profileKey },
+                        proxyYamlBlock = block,
+                        updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis())
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun mergeProxyPatchLists(
+        base: List<ProxyPatchEntry>,
+        incoming: List<ProxyPatchEntry>
+    ): List<ProxyPatchEntry> {
+        val map = linkedMapOf<String, ProxyPatchEntry>()
+        base.forEach { p ->
+            map["${p.proxyName.lowercase(Locale.US)}::${p.profileKey.lowercase(Locale.US)}"] = p
+        }
+        incoming.forEach { inc ->
+            val key = "${inc.proxyName.lowercase(Locale.US)}::${inc.profileKey.lowercase(Locale.US)}"
+            val prev = map[key]
+            if (prev == null || inc.updatedAtMs >= prev.updatedAtMs) {
+                map[key] = inc
+            }
+        }
+        return map.values.toList()
+    }
+
+    fun upsertProxyPatch(
+        context: Context,
+        proxyName: String,
+        profileKey: String,
+        profileLabel: String,
+        proxyYamlBlock: String
+    ): ProfileCollection {
+        val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+        val (col, _) = ensureInitialized(context, currentParts)
+        val cleanProxy = proxyName.trim()
+        val cleanKey = profileKey.trim()
+        val cleanBlock = enforceProxyBlockName(proxyYamlBlock, cleanProxy)
+        val now = System.currentTimeMillis()
+        val filtered = col.proxyPatches.filterNot {
+            it.proxyName.equals(cleanProxy, ignoreCase = true) && it.profileKey.equals(cleanKey, ignoreCase = true)
+        }
+        val next = col.copy(
+            proxyPatches = filtered + ProxyPatchEntry(
+                proxyName = cleanProxy,
+                profileKey = cleanKey,
+                profileLabel = profileLabel.trim().ifBlank { cleanKey },
+                proxyYamlBlock = cleanBlock,
+                updatedAtMs = now
+            ),
+            updatedAtMs = now
+        )
+        saveCollection(context, next)
+        maybeAutoWriteSharedFile(context)
+        return next
+    }
+
+    fun deleteProxyPatch(
+        context: Context,
+        proxyName: String,
+        profileKey: String
+    ): ProfileCollection {
+        val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+        val (col, _) = ensureInitialized(context, currentParts)
+        val next = col.copy(
+            proxyPatches = col.proxyPatches.filterNot {
+                it.proxyName.equals(proxyName.trim(), ignoreCase = true) && it.profileKey.equals(profileKey.trim(), ignoreCase = true)
+            },
+            updatedAtMs = System.currentTimeMillis()
+        )
+        saveCollection(context, next)
+        maybeAutoWriteSharedFile(context)
+        return next
+    }
+
+    fun exportProxyPatchesJson(patches: List<ProxyPatchEntry>): String {
+        return JSONObject().apply {
+            put("format", "mwExtendedRoutes-proxy-patches")
+            put("schemaVersion", 1)
+            put("exportedAtMs", System.currentTimeMillis())
+            put("proxyPatches", serializeProxyPatchesArray(patches))
+        }.toString(2)
+    }
+
+    fun importProxyPatchesJson(context: Context, rawJson: String): Result<Pair<ProfileCollection, Int>> = runCatching {
+        val trimmed = rawJson.trim()
+        val arr = if (trimmed.startsWith("[")) {
+            JSONArray(trimmed)
+        } else {
+            val obj = JSONObject(trimmed)
+            obj.optJSONArray("proxyPatches") ?: error("В файле не найден массив proxyPatches")
+        }
+        val parsed = parseProxyPatchesArray(arr)
+        require(parsed.isNotEmpty()) { "В файле нет ни одного точечного патча прокси" }
+        val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+        val (col, _) = ensureInitialized(context, currentParts)
+        val next = col.copy(
+            proxyPatches = mergeProxyPatchLists(col.proxyPatches, parsed),
+            updatedAtMs = System.currentTimeMillis()
+        )
+        saveCollection(context, next)
+        maybeAutoWriteSharedFile(context)
+        next to parsed.size
+    }
+
+    fun applyProxyPatchesForProfile(
+        proxiesYaml: String,
+        patches: List<ProxyPatchEntry>,
+        profileId: String,
+        profileName: String,
+        deviceName: String
+    ): Pair<String, List<String>> {
+        if (patches.isEmpty()) return proxiesYaml to emptyList()
+        val keys = listOf(profileId.trim(), profileName.trim(), deviceName.trim())
+            .filter { it.isNotEmpty() }
+        if (keys.isEmpty()) return proxiesYaml to emptyList()
+        val byProxy = patches.groupBy { it.proxyName.lowercase(Locale.US) }
+        var updated = proxiesYaml
+        val applied = mutableListOf<String>()
+        for ((_, variants) in byProxy) {
+            val matched = keys.firstNotNullOfOrNull { k ->
+                variants.firstOrNull {
+                    it.profileKey.equals(k, ignoreCase = true) || it.profileLabel.equals(k, ignoreCase = true)
+                }
+            } ?: continue
+            val (nextYaml, _) = ProxyLinkParser.replaceOrUpsertProxyBlock(
+                proxiesYaml = updated,
+                oldProxyName = matched.proxyName,
+                rawNewBlock = enforceProxyBlockName(matched.proxyYamlBlock, matched.proxyName),
+                enabled = true
+            )
+            updated = nextYaml
+            applied.add(matched.proxyName)
+        }
+        return updated to applied
     }
 }

@@ -144,7 +144,8 @@ class ZapretManager {
 
     /**
      * Извлекает аргументы запуска winws.exe / winws2.exe из general*.bat,
-     * используя относительные пути bin\ и lists\ (не ломается на путях с пробелами вроде «VPN DATA»).
+     * раскрывая %LUA%, %BIN%, %LISTS%, %YoutubeWSOptions%, %YoutubeWSProfile%, %GameFilter*%
+     * и любые переменные set "VAR=VAL" из батника с относительными путями от корня zapretDir.
      */
     fun parseBatWinwsArgs(batFile: File, zapretDir: File): List<String> {
         val raw = runCatching { batFile.readText(Charsets.UTF_8) }.getOrDefault("")
@@ -165,24 +166,127 @@ class ZapretManager {
         val sep = File.separator
         val binRel = "bin$sep"
         val listsRel = "lists$sep"
-        val resolved = afterExe
+        val luaRel = when {
+            File(zapretDir, "lua").isDirectory -> "lua$sep"
+            File(zapretDir, "bin/lua").isDirectory -> "bin${sep}lua$sep"
+            File(zapretDir, "bin/blobs.lua").exists() || File(zapretDir, "bin/blobs.lua.gz").exists() -> "bin$sep"
+            else -> "lua$sep"
+        }
+
+        // GameFilter из utils/game_filter.enabled (по умолчанию в Flowseal service.bat = "12")
+        val gameFlagFile = File(zapretDir, "utils/game_filter.enabled")
+        var gameMode = "disabled"
+        var gameTcpRange = "1024-65535"
+        var gameUdpRange = "1024-65535"
+        if (gameFlagFile.exists()) {
+            val flagLines = runCatching { gameFlagFile.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+            if (flagLines.isEmpty()) {
+                gameMode = "all"
+            } else {
+                for (fl in flagLines) {
+                    val trimmed = fl.trim()
+                    if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                    val k = trimmed.substringBefore("=").trim().lowercase()
+                    val v = trimmed.substringAfter("=", "").trim()
+                    when (k) {
+                        "mode" -> if (v.isNotEmpty()) gameMode = v.lowercase()
+                        "all" -> gameMode = "all"
+                        "tcp" -> {
+                            if (v.isEmpty()) gameMode = "tcp" else gameTcpRange = v
+                        }
+                        "udp" -> {
+                            if (v.isEmpty()) gameMode = "udp" else gameUdpRange = v
+                        }
+                    }
+                }
+            }
+        }
+        val gameFilterTcp = if (gameMode == "all" || gameMode == "tcp") gameTcpRange else "12"
+        val gameFilterUdp = if (gameMode == "all" || gameMode == "udp") gameUdpRange else "12"
+        val gameFilterAll = if (gameMode != "disabled") "1024-65535" else "12"
+
+        // YoutubeWS из utils/youtube_ws.enabled (по умолчанию в Flowseal v2.0.0 service.bat = "ws-disorder")
+        val ytWsFile = File(zapretDir, "utils/youtube_ws.enabled")
+        val ytWsMode = if (ytWsFile.exists()) {
+            runCatching {
+                ytWsFile.readLines(Charsets.UTF_8)
+                    .firstOrNull { it.trim().startsWith("mode=", ignoreCase = true) }
+                    ?.substringAfter("=")?.trim()?.ifBlank { "ws-disorder" }
+            }.getOrNull() ?: "ws-disorder"
+        } else {
+            "ws-disorder"
+        }
+        val hasWsLua = File(zapretDir, "${luaRel}wssize-compensate.lua").exists() &&
+            File(zapretDir, "${luaRel}wssize-retry.lua").exists()
+        val (youtubeWsOptions, youtubeWsProfile) = if (hasWsLua && !ytWsMode.equals("disabled", ignoreCase = true)) {
+            val actions = when (ytWsMode.lowercase()) {
+                "ws-fake" -> "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero"
+                "ws-disorder2" -> "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero"
+                else -> "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero"
+            }
+            val extra = if (ytWsMode.equals("ws-fake", ignoreCase = true)) " --blob=gz:0x00000000" else ""
+            val opts = "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"${luaRel}wssize-compensate.lua\" --lua-init=@\"${luaRel}wssize-retry.lua\"$extra"
+            val prof = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello $actions --new"
+            opts to prof
+        } else {
+            "" to ""
+        }
+
+        // Парсим дополнительные set "VAR=VAL" из самого .bat файла
+        val customVars = linkedMapOf<String, String>()
+        val setRegex = Regex("^\\s*set\\s+\"?([A-Za-z0-9_]+)=(.*?)\"?\\s*$", RegexOption.IGNORE_CASE)
+        for (line in lines) {
+            if (line === cmdLine) break
+            val m = setRegex.matchEntire(line) ?: continue
+            val k = m.groupValues[1]
+            val v = m.groupValues[2].trim().removeSurrounding("\"")
+            if (k.uppercase() !in setOf("BIN", "LISTS", "LUA", "GAMEFILTER", "GAMEFILTERTCP", "GAMEFILTERUDP", "YOUTUBEWSOPTIONS", "YOUTUBEWSPROFILE")) {
+                customVars[k] = v
+                    .replace("%~dp0", "", ignoreCase = true)
+                    .replace("%BIN%", binRel, ignoreCase = true)
+                    .replace("%LISTS%", listsRel, ignoreCase = true)
+                    .replace("%LUA%", luaRel, ignoreCase = true)
+            }
+        }
+
+        var resolved = afterExe
+            .replace("%YoutubeWSOptions%", youtubeWsOptions, ignoreCase = true)
+            .replace("%YoutubeWSProfile%", youtubeWsProfile, ignoreCase = true)
+            .replace("%LUA%", luaRel, ignoreCase = true)
             .replace("%BIN%", binRel, ignoreCase = true)
             .replace("%LISTS%", listsRel, ignoreCase = true)
             .replace("%~dp0", "", ignoreCase = true)
-            .replace("%GameFilter%", "1024-65535", ignoreCase = true)
-            .replace("%GameFilterTCP%", "1024-65535", ignoreCase = true)
-            .replace("%GameFilterUDP%", "1024-65535", ignoreCase = true)
+            .replace("%GameFilterTCP%", gameFilterTcp, ignoreCase = true)
+            .replace("%GameFilterUDP%", gameFilterUdp, ignoreCase = true)
+            .replace("%GameFilter%", gameFilterAll, ignoreCase = true)
+            .replace("..\\lua\\", luaRel, ignoreCase = true)
+            .replace("../lua/", luaRel, ignoreCase = true)
 
-        return splitShellArgs(resolved).filterNot { it.equals("2>nul", true) || it.equals(">nul", true) }
+        for ((k, v) in customVars) {
+            resolved = resolved.replace("%$k%", v, ignoreCase = true)
+        }
+        // На случай неизвестных пустых batch-переменных вида %SomeVar% убираем остаточные плейсхолдеры
+        resolved = Regex("%[A-Za-z0-9_~]+%").replace(resolved, "")
+
+        return splitShellArgs(resolved)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("2>nul", true) && !it.equals(">nul", true) }
     }
 
     private fun ensureReferencedListFiles(effDir: File, args: List<String>) {
         val listsDir = File(effDir, "lists")
         if (!listsDir.exists()) runCatching { listsDir.mkdirs() }
-        val defaultUserFiles = listOf("ipset-exclude-user.txt", "list-general-user.txt", "list-exclude-user.txt")
-        for (name in defaultUserFiles) {
+        // В соответствии с service.bat (:load_user_lists) пользовательские списки не должны быть 0-байтными пустыми файлами
+        val defaultUserFiles = mapOf(
+            "ipset-exclude-user.txt" to "203.0.113.113/32\n",
+            "list-general-user.txt" to "# Never leave this file empty\ndomain.example.abc\n",
+            "list-exclude-user.txt" to "domain.example.abc\n"
+        )
+        for ((name, defaultContent) in defaultUserFiles) {
             val f = File(listsDir, name)
-            if (!f.exists()) runCatching { f.writeText("", Charsets.UTF_8) }
+            if (!f.exists() || f.length() == 0L) {
+                runCatching { f.writeText(defaultContent, Charsets.UTF_8) }
+            }
         }
         val prefixes = listOf("--ipset-exclude=", "--ipset=", "--hostlist-exclude=", "--hostlist=")
         for (arg in args) {
@@ -190,10 +294,38 @@ class ZapretManager {
             val rawPath = arg.substring(matchedPrefix.length).trim().trim('"')
             if (rawPath.isBlank()) continue
             val target = if (File(rawPath).isAbsolute) File(rawPath) else File(effDir, rawPath)
-            if (!target.exists()) {
+            if (!target.exists() || target.length() == 0L) {
                 runCatching {
                     target.parentFile?.mkdirs()
-                    target.writeText("", Charsets.UTF_8)
+                    val fallback = if (matchedPrefix.contains("ipset", ignoreCase = true)) "203.0.113.113/32\n" else "domain.example.abc\n"
+                    target.writeText(fallback, Charsets.UTF_8)
+                }
+            }
+        }
+        // Автовосстановление недостающих lua-скриптов (--lua-init=@lua/blobs.lua и др.), если папка lua/ была повреждена
+        val luaPrefix = "--lua-init=@"
+        for (arg in args) {
+            if (!arg.startsWith(luaPrefix, ignoreCase = true)) continue
+            val rawLuaPath = arg.substring(luaPrefix.length).trim().trim('"').removePrefix("/").removePrefix("\\")
+            if (rawLuaPath.isBlank()) continue
+            val targetLua = if (File(rawLuaPath).isAbsolute) File(rawLuaPath) else File(effDir, rawLuaPath)
+            if (!targetLua.exists() && !File("${targetLua.path}.gz").exists()) {
+                val luaFileName = targetLua.name
+                val verTag = readInstalledVersion(effDir).takeIf { it.firstOrNull()?.isDigit() == true } ?: RECOMMENDED_VERSION
+                val rawUrl = "https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/$verTag/lua/$luaFileName"
+                runCatching {
+                    targetLua.parentFile?.mkdirs()
+                    val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 6000
+                        readTimeout = 8000
+                        setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
+                    }
+                    if (conn.responseCode in 200..299) {
+                        conn.inputStream.use { inp ->
+                            FileOutputStream(targetLua).use { out -> inp.copyTo(out) }
+                        }
+                    }
+                    conn.disconnect()
                 }
             }
         }
@@ -254,7 +386,7 @@ class ZapretManager {
     }
 
     private fun quoteWindowsArg(arg: String): String {
-        if (arg.none { it.isWhitespace() || it == '"' }) return arg
+        if (arg.none { it.isWhitespace() || it == '"' || it == '(' || it == ')' || it == ';' }) return arg
         return "\"" + arg.replace("\"", "\\\"") + "\""
     }
 
@@ -507,11 +639,12 @@ class ZapretManager {
                 return false
             }
             val pb = ProcessBuilder(cmd).directory(effDir)
+            pb.environment()["EXEDIR"] = File(effDir, "bin").absolutePath
             pb.redirectErrorStream(true)
             val proc = pb.start()
-            Thread.sleep(300)
+            Thread.sleep(350)
             if (!proc.isAlive) {
-                val errOut = runCatching { proc.inputStream.bufferedReader().readText().take(360) }.getOrDefault("")
+                val errOut = runCatching { proc.inputStream.bufferedReader().readText().take(420) }.getOrDefault("")
                 statusText = "Ошибка запуска Zapret"
                 onLog("ERROR", "Zapret завершился сразу: $errOut")
                 return false
@@ -728,7 +861,7 @@ class ZapretManager {
                 onPartialResults(initialResults.sortedWith(compareByDescending<ZapretTestResult> { it.passedSites }.thenBy { it.avgLatencyMs }))
                 continue
             }
-            Thread.sleep(350)
+            Thread.sleep(450)
             val siteChecks = coroutineScope {
                 activeSites.map { url ->
                     async(Dispatchers.IO) { probeSite(url) }
@@ -758,7 +891,7 @@ class ZapretManager {
             if (cancelFlag.get()) break
             onProgress("Этап 2/2 · Скорость ${idx + 1}/${candidatesForSpeed.size}: ${item.strategy.displayName}...")
             if (startStrategy(dir, item.strategy, onLog)) {
-                Thread.sleep(350)
+                Thread.sleep(450)
                 val mbps = measureDownloadMbps()
                 speedByFile[item.strategy.fileName] = mbps
                 stop(silent = true)
@@ -788,12 +921,14 @@ class ZapretManager {
         val t0 = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "HEAD"
+            conn = (URL(urlStr).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
+                requestMethod = "GET"
                 connectTimeout = 3500
                 readTimeout = 3500
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "Mozilla/5.0")
+                useCaches = false
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                setRequestProperty("Connection", "close")
             }
             val code = conn.responseCode
             val ms = (System.currentTimeMillis() - t0).toInt().coerceAtLeast(1)
@@ -809,10 +944,12 @@ class ZapretManager {
         var conn: HttpURLConnection? = null
         return try {
             val t0 = System.nanoTime()
-            conn = (URL(SPEED_TEST_URL).openConnection() as HttpURLConnection).apply {
+            conn = (URL(SPEED_TEST_URL).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
                 connectTimeout = 4500
                 readTimeout = 6000
-                setRequestProperty("User-Agent", "Mozilla/5.0")
+                useCaches = false
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                setRequestProperty("Connection", "close")
             }
             var totalBytes = 0L
             val buf = ByteArray(16 * 1024)

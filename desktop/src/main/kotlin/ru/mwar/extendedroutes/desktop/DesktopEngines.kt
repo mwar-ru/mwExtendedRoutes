@@ -901,11 +901,17 @@ class DesktopPwdttManager {
         }
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
         return try {
-            val p = ProcessBuilder(
+            val cmd = mutableListOf(
                 bin.absolutePath,
                 "-listen", "127.0.0.1:${settings.pwdttPort}",
-                "-link", settings.pwdttLink.trim()
-            ).redirectErrorStream(true).start()
+                "-link", settings.pwdttLink.trim(),
+                "-workers", settings.pwdttWorkers.coerceIn(1, 8).toString(),
+                "-obfs", settings.pwdttObfsMode.ifBlank { "video" }
+            )
+            if (settings.pwdttTurnTcp) {
+                cmd += "-tcp"
+            }
+            val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
             Thread.sleep(160)
             if (!p.isAlive) {
                 statusText = "Ошибка запуска pwdtt"
@@ -916,8 +922,9 @@ class DesktopPwdttManager {
             }.apply { isDaemon = true; name = "pwdtt-stdout-drain" }.start()
             proc = p
             isRunning = true
-            statusText = "Активен 127.0.0.1:${settings.pwdttPort}"
-            onLog("INFO", "PWDTT запущен на 127.0.0.1:${settings.pwdttPort}")
+            val tcpTag = if (settings.pwdttTurnTcp) ", TCP" else ""
+            statusText = "Активен 127.0.0.1:${settings.pwdttPort} (w:${settings.pwdttWorkers}, ${settings.pwdttObfsMode}$tcpTag)"
+            onLog("INFO", "PWDTT запущен на 127.0.0.1:${settings.pwdttPort} (workers=${settings.pwdttWorkers}, obfs=${settings.pwdttObfsMode}$tcpTag)")
             true
         } catch (t: Throwable) {
             statusText = "Ошибка: ${t.message}"
@@ -1175,7 +1182,10 @@ data class DesktopProfileEntry(
     val id: String,
     val name: String,
     val configYaml: String,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val deviceNames: List<String> = emptyList(),
+    val networkTrigger: String = "any",
+    val wifiSsids: List<String> = emptyList()
 )
 
 data class DesktopSubscriptionEntry(
@@ -1186,17 +1196,179 @@ data class DesktopSubscriptionEntry(
     val proxyCount: Int = 0
 )
 
+data class DesktopProxyPatchEntry(
+    val proxyName: String,
+    val profileKey: String,
+    val profileLabel: String,
+    val proxyYamlBlock: String,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
 data class DesktopYamlSnapshot(
     val id: String,
     val label: String,
     val timestamp: String,
-    val yaml: String
+    val yaml: String,
+    val isNamed: Boolean = false
 )
 
 object DesktopStoreManager {
     private val profilesFile: File get() = File(DesktopDirs.dataDir, "profiles.json")
     private val subsFile: File get() = File(DesktopDirs.dataDir, "subscriptions.json")
     private val historyFile: File get() = File(DesktopDirs.dataDir, "yaml_history.json")
+    private val proxyPatchesFile: File get() = File(DesktopDirs.dataDir, "proxy_patches.json")
+
+    fun loadProxyPatches(): List<DesktopProxyPatchEntry> {
+        if (!proxyPatchesFile.exists()) return emptyList()
+        return runCatching {
+            parseProxyPatchesArray(JSONArray(proxyPatchesFile.readText(Charsets.UTF_8)))
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveProxyPatches(patches: List<DesktopProxyPatchEntry>) {
+        proxyPatchesFile.writeText(serializeProxyPatchesArray(patches).toString(2), Charsets.UTF_8)
+    }
+
+    fun serializeProxyPatchesArray(patches: List<DesktopProxyPatchEntry>): JSONArray {
+        val arr = JSONArray()
+        patches.forEach { p ->
+            arr.put(JSONObject().apply {
+                put("proxyName", p.proxyName)
+                put("profileKey", p.profileKey)
+                put("profileLabel", p.profileLabel)
+                put("proxyYamlBlock", p.proxyYamlBlock)
+                put("updatedAtMs", p.updatedAtMs)
+            })
+        }
+        return arr
+    }
+
+    fun parseProxyPatchesArray(arr: JSONArray): List<DesktopProxyPatchEntry> {
+        val out = mutableListOf<DesktopProxyPatchEntry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val proxyName = o.optString("proxyName").trim()
+            val profileKey = o.optString("profileKey").trim()
+            val block = o.optString("proxyYamlBlock").trimEnd()
+            if (proxyName.isNotEmpty() && profileKey.isNotEmpty() && block.isNotBlank()) {
+                out.add(
+                    DesktopProxyPatchEntry(
+                        proxyName = proxyName,
+                        profileKey = profileKey,
+                        profileLabel = o.optString("profileLabel").trim().ifBlank { profileKey },
+                        proxyYamlBlock = block,
+                        updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis())
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun upsertProxyPatch(
+        current: List<DesktopProxyPatchEntry>,
+        proxyName: String,
+        profileKey: String,
+        profileLabel: String,
+        proxyYamlBlock: String
+    ): List<DesktopProxyPatchEntry> {
+        val cleanProxy = proxyName.trim()
+        val cleanKey = profileKey.trim()
+        val cleanBlock = DesktopYamlHelper.enforceProxyBlockName(proxyYamlBlock, cleanProxy)
+        val filtered = current.filterNot {
+            it.proxyName.equals(cleanProxy, ignoreCase = true) && it.profileKey.equals(cleanKey, ignoreCase = true)
+        }
+        val next = filtered + DesktopProxyPatchEntry(
+            proxyName = cleanProxy,
+            profileKey = cleanKey,
+            profileLabel = profileLabel.trim().ifBlank { cleanKey },
+            proxyYamlBlock = cleanBlock,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        saveProxyPatches(next)
+        return next
+    }
+
+    fun deleteProxyPatch(
+        current: List<DesktopProxyPatchEntry>,
+        proxyName: String,
+        profileKey: String
+    ): List<DesktopProxyPatchEntry> {
+        val next = current.filterNot {
+            it.proxyName.equals(proxyName.trim(), ignoreCase = true) && it.profileKey.equals(profileKey.trim(), ignoreCase = true)
+        }
+        saveProxyPatches(next)
+        return next
+    }
+
+    fun mergeAndSaveProxyPatches(incoming: List<DesktopProxyPatchEntry>): List<DesktopProxyPatchEntry> {
+        val byComposite = linkedMapOf<String, DesktopProxyPatchEntry>()
+        loadProxyPatches().forEach { p ->
+            byComposite["${p.proxyName.lowercase(Locale.US)}::${p.profileKey.lowercase(Locale.US)}"] = p
+        }
+        incoming.forEach { inc ->
+            val k = "${inc.proxyName.lowercase(Locale.US)}::${inc.profileKey.lowercase(Locale.US)}"
+            val prev = byComposite[k]
+            if (prev == null || inc.updatedAtMs >= prev.updatedAtMs) {
+                byComposite[k] = inc
+            }
+        }
+        val merged = byComposite.values.toList()
+        saveProxyPatches(merged)
+        return merged
+    }
+
+    fun exportProxyPatchesJson(patches: List<DesktopProxyPatchEntry>): String {
+        return JSONObject().apply {
+            put("format", "mwExtendedRoutes-proxy-patches")
+            put("schemaVersion", 1)
+            put("exportedAtMs", System.currentTimeMillis())
+            put("proxyPatches", serializeProxyPatchesArray(patches))
+        }.toString(2)
+    }
+
+    fun importProxyPatchesJson(rawJson: String): Result<List<DesktopProxyPatchEntry>> = runCatching {
+        val trimmed = rawJson.trim()
+        val arr = if (trimmed.startsWith("[")) {
+            JSONArray(trimmed)
+        } else {
+            val obj = JSONObject(trimmed)
+            obj.optJSONArray("proxyPatches") ?: error("В файле не найден массив proxyPatches")
+        }
+        val parsed = parseProxyPatchesArray(arr)
+        require(parsed.isNotEmpty()) { "В файле нет ни одного точечного патча прокси" }
+        mergeAndSaveProxyPatches(parsed)
+    }
+
+    /**
+     * Применяет все зарезервированные версии прокси, подходящие для данного профиля (по ID, имени профиля или имени устройства).
+     * Возвращает пару (обновлённый YAML, список применённых имён прокси).
+     */
+    fun applyProxyPatchesForProfile(
+        yaml: String,
+        patches: List<DesktopProxyPatchEntry>,
+        profileId: String,
+        profileName: String,
+        deviceName: String
+    ): Pair<String, List<String>> {
+        if (patches.isEmpty()) return yaml to emptyList()
+        val keys = listOf(profileId.trim(), profileName.trim(), deviceName.trim())
+            .filter { it.isNotEmpty() }
+        if (keys.isEmpty()) return yaml to emptyList()
+        val byProxy = patches.groupBy { it.proxyName.lowercase(Locale.US) }
+        var updated = yaml
+        val applied = mutableListOf<String>()
+        for ((_, variants) in byProxy) {
+            val matched = keys.firstNotNullOfOrNull { k ->
+                variants.firstOrNull {
+                    it.profileKey.equals(k, ignoreCase = true) || it.profileLabel.equals(k, ignoreCase = true)
+                }
+            } ?: continue
+            updated = DesktopYamlHelper.replaceOrUpsertProxyBlock(updated, matched.proxyName, matched.proxyYamlBlock)
+            applied.add(matched.proxyName)
+        }
+        return updated to applied
+    }
 
     fun loadProfiles(currentYaml: String): List<DesktopProfileEntry> {
         if (!profilesFile.exists()) {
@@ -1208,11 +1380,22 @@ object DesktopStoreManager {
             val arr = JSONArray(profilesFile.readText(Charsets.UTF_8))
             val list = (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val devArr = o.optJSONArray("deviceNames")
+                val devs = if (devArr != null) {
+                    (0 until devArr.length()).mapNotNull { devArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+                } else emptyList()
+                val ssidArr = o.optJSONArray("wifiSsids")
+                val ssids = if (ssidArr != null) {
+                    (0 until ssidArr.length()).mapNotNull { ssidArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+                } else emptyList()
                 DesktopProfileEntry(
                     id = o.optString("id", "profile-$i"),
                     name = o.optString("name", "Профиль #${i + 1}"),
                     configYaml = o.optString("configYaml", currentYaml),
-                    updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
+                    updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
+                    deviceNames = devs,
+                    networkTrigger = o.optString("networkTrigger", "any").ifBlank { "any" },
+                    wifiSsids = ssids
                 )
             }
             list.ifEmpty { listOf(DesktopProfileEntry("desktop-default", "Основной профиль", currentYaml)) }
@@ -1227,6 +1410,9 @@ object DesktopStoreManager {
                 put("name", p.name)
                 put("configYaml", p.configYaml)
                 put("updatedAt", p.updatedAt)
+                put("deviceNames", JSONArray(p.deviceNames))
+                put("networkTrigger", p.networkTrigger)
+                put("wifiSsids", JSONArray(p.wifiSsids))
             })
         }
         profilesFile.writeText(arr.toString(2), Charsets.UTF_8)
@@ -1348,28 +1534,53 @@ object DesktopStoreManager {
                     id = o.optString("id", "snap-$i"),
                     label = o.optString("label", "Сохранение"),
                     timestamp = o.optString("timestamp", ""),
-                    yaml = o.optString("yaml", "")
+                    yaml = o.optString("yaml", ""),
+                    isNamed = o.optBoolean("isNamed", false)
                 )
             }
         }.getOrDefault(emptyList())
     }
 
-    fun recordYamlSnapshot(yaml: String, label: String = "Изменение конфига") {
-        val current = loadYamlHistory().toMutableList()
-        if (current.firstOrNull()?.yaml == yaml) return
-        val ts = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date())
-        current.add(0, DesktopYamlSnapshot(UUID.randomUUID().toString(), label, ts, yaml))
-        val trimmed = current.take(25)
+    private fun saveYamlHistoryList(list: List<DesktopYamlSnapshot>) {
         val arr = JSONArray()
-        trimmed.forEach { s ->
+        list.forEach { s ->
             arr.put(JSONObject().apply {
                 put("id", s.id)
                 put("label", s.label)
                 put("timestamp", s.timestamp)
                 put("yaml", s.yaml)
+                put("isNamed", s.isNamed)
             })
         }
         runCatching { historyFile.writeText(arr.toString(2), Charsets.UTF_8) }
+    }
+
+    fun recordYamlSnapshot(yaml: String, label: String = "Изменение конфига", isNamed: Boolean = false) {
+        val current = loadYamlHistory().toMutableList()
+        if (!isNamed && current.firstOrNull { !it.isNamed }?.yaml == yaml) return
+        val ts = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date())
+        current.add(0, DesktopYamlSnapshot(UUID.randomUUID().toString(), label, ts, yaml, isNamed = isNamed))
+        // Сохраняем все именованные версии + до 25 авто-снимков
+        val named = current.filter { it.isNamed }
+        val auto = current.filter { !it.isNamed }.take(25)
+        val merged = current.filter { it in named || it in auto }
+        saveYamlHistoryList(merged)
+    }
+
+    fun renameYamlSnapshot(id: String, newLabel: String): List<DesktopYamlSnapshot> {
+        val clean = newLabel.trim()
+        if (clean.isEmpty()) return loadYamlHistory()
+        val updated = loadYamlHistory().map { s ->
+            if (s.id == id) s.copy(label = clean, isNamed = true) else s
+        }
+        saveYamlHistoryList(updated)
+        return updated
+    }
+
+    fun deleteYamlSnapshot(id: String): List<DesktopYamlSnapshot> {
+        val updated = loadYamlHistory().filterNot { it.id == id }
+        saveYamlHistoryList(updated)
+        return updated
     }
 }
 
@@ -1416,11 +1627,20 @@ data class DesktopProxyEntry(
     val rawBlock: String
 )
 
+data class DesktopProxyGroupEntry(
+    val name: String,
+    val type: String,
+    val proxies: List<String>,
+    val commented: Boolean,
+    val rawBlock: String
+)
+
 data class DesktopTargetRuleItem(
     val type: String,
     val value: String,
     val target: String,
-    val rawLine: String
+    val rawLine: String,
+    val commented: Boolean = false
 )
 
 object DesktopYamlHelper {
@@ -1443,7 +1663,6 @@ object DesktopYamlHelper {
                 if (n.isNotEmpty()) out.add(n)
             }
         }
-        // Встроенные маршруты всегда видны в списках, даже если их нет в YAML
         out.add("ByeDPI")
         out.add(ZapretManager.PROXY_NAME)
         out.add(DesktopTgWsManager.PROXY_NAME)
@@ -1474,6 +1693,10 @@ object DesktopYamlHelper {
         return out.toList()
     }
 
+    const val MARKER_PART_1 = "### === MW_PART_1_BASE ==="
+    const val MARKER_PART_2 = "### === MW_PART_2_PROXIES ==="
+    const val MARKER_PART_3 = "### === MW_PART_3_RULES ==="
+
     fun splitYamlInto3Parts(yaml: String): Triple<String, String, String> {
         val normalized = yaml.replace("\r\n", "\n")
         val lines = normalized.lines()
@@ -1483,6 +1706,9 @@ object DesktopYamlHelper {
         var section = 1
         for (line in lines) {
             val t = line.trim()
+            if (t == MARKER_PART_1) { section = 1; continue }
+            if (t == MARKER_PART_2) { section = 2; continue }
+            if (t == MARKER_PART_3) { section = 3; continue }
             val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
             if (isTop) {
                 val key = t.substringBefore(":").trim()
@@ -1503,9 +1729,9 @@ object DesktopYamlHelper {
             }
         }
         return Triple(
-            p1.joinToString("\n").trimEnd(),
-            p2.joinToString("\n").trimEnd(),
-            p3.joinToString("\n").trimEnd()
+            p1.joinToString("\n").trim(),
+            p2.joinToString("\n").trim(),
+            p3.joinToString("\n").trim()
         )
     }
 
@@ -1513,6 +1739,380 @@ object DesktopYamlHelper {
         return listOf(part1.trim(), part2.trim(), part3.trim())
             .filter { it.isNotEmpty() }
             .joinToString("\n\n") + "\n"
+    }
+
+    fun exportModularYaml(
+        yaml: String,
+        includePart1: Boolean = true,
+        includePart2: Boolean = true,
+        includePart3: Boolean = true
+    ): String {
+        val (p1, p2, p3) = splitYamlInto3Parts(yaml)
+        return buildString {
+            if (includePart1 && p1.isNotBlank()) {
+                appendLine(MARKER_PART_1)
+                appendLine(p1)
+                appendLine()
+            }
+            if (includePart2 && p2.isNotBlank()) {
+                appendLine(MARKER_PART_2)
+                appendLine(p2)
+                appendLine()
+            }
+            if (includePart3 && p3.isNotBlank()) {
+                appendLine(MARKER_PART_3)
+                appendLine(p3)
+                appendLine()
+            }
+        }.trimEnd() + "\n"
+    }
+
+    fun parseModularYaml(rawText: String): Triple<String?, String?, String?> {
+        val normalized = rawText.replace("\r\n", "\n")
+        val hasMarkers = normalized.contains(MARKER_PART_1) ||
+            normalized.contains(MARKER_PART_2) ||
+            normalized.contains(MARKER_PART_3)
+        if (hasMarkers) {
+            val buckets = mutableMapOf<Int, MutableList<String>>()
+            var active: Int? = null
+            for (line in normalized.lines()) {
+                val t = line.trim()
+                when (t) {
+                    MARKER_PART_1 -> { active = 1; buckets.getOrPut(1) { mutableListOf() } }
+                    MARKER_PART_2 -> { active = 2; buckets.getOrPut(2) { mutableListOf() } }
+                    MARKER_PART_3 -> { active = 3; buckets.getOrPut(3) { mutableListOf() } }
+                    else -> if (active != null) buckets.getOrPut(active!!) { mutableListOf() }.add(line)
+                }
+            }
+            return Triple(
+                buckets[1]?.joinToString("\n")?.trim()?.takeIf { it.isNotEmpty() },
+                buckets[2]?.joinToString("\n")?.trim()?.takeIf { it.isNotEmpty() },
+                buckets[3]?.joinToString("\n")?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        }
+        val (p1, p2, p3) = splitYamlInto3Parts(normalized)
+        return Triple(
+            p1.takeIf { it.isNotBlank() },
+            p2.takeIf { it.isNotBlank() },
+            p3.takeIf { it.isNotBlank() }
+        )
+    }
+
+    fun mergeSelectiveYamlImport(
+        currentYaml: String,
+        importedText: String,
+        applyPart1: Boolean,
+        applyPart2: Boolean,
+        applyPart3: Boolean
+    ): Pair<String, List<String>> {
+        val (cur1, cur2, cur3) = splitYamlInto3Parts(currentYaml)
+        val (imp1, imp2, imp3) = parseModularYaml(importedText)
+        val applied = mutableListOf<String>()
+        val next1 = if (applyPart1 && !imp1.isNullOrBlank()) { applied.add("1. База"); imp1 } else cur1
+        val next2 = if (applyPart2 && !imp2.isNullOrBlank()) { applied.add("2. Прокси"); imp2 } else cur2
+        val next3 = if (applyPart3 && !imp3.isNullOrBlank()) { applied.add("3. Группы и правила"); imp3 } else cur3
+        return mergeYaml3Parts(next1, next2, next3) to applied
+    }
+
+    fun extractProxyBlockName(rawBlock: String): String {
+        for (l in rawBlock.replace("\r\n", "\n").lines()) {
+            val clean = l.trim().removePrefix("#").trim().removePrefix("-").trim()
+            if (clean.startsWith("name:")) {
+                return clean.substringAfter("name:").trim().trim('"', '\'').substringBefore(" #").trim()
+            }
+        }
+        return ""
+    }
+
+    fun enforceProxyBlockName(rawBlock: String, targetProxyName: String): String {
+        val cleanName = targetProxyName.trim().replace("\"", "")
+        if (cleanName.isEmpty()) return rawBlock.trimEnd()
+        val lines = rawBlock.replace("\r\n", "\n").trimEnd().lines().toMutableList()
+        if (lines.isEmpty()) return rawBlock
+        val nameLineRx = Regex("^(\\s*#?\\s*-\\s+name\\s*:\\s*)(.+)$")
+        for (i in lines.indices) {
+            val m = nameLineRx.matchEntire(lines[i])
+            if (m != null) {
+                lines[i] = "${m.groupValues[1]}\"$cleanName\""
+                return lines.joinToString("\n")
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    fun replaceOrUpsertProxyBlock(yaml: String, targetProxyName: String, rawNewBlock: String): String {
+        val cleanBlock = enforceProxyBlockName(rawNewBlock, targetProxyName).trimEnd()
+        if (cleanBlock.isBlank()) return yaml
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val out = mutableListOf<String>()
+        var inProxies = false
+        var replacing = false
+        var replaced = false
+        val targetStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(targetProxyName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
+        val anyStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:")
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                inProxies = t.startsWith("proxies:")
+                replacing = false
+            } else if (inProxies) {
+                if (targetStartRx.containsMatchIn(line)) {
+                    if (!replaced) {
+                        out.addAll(cleanBlock.lines())
+                        replaced = true
+                    }
+                    replacing = true
+                    continue
+                } else if (replacing && (anyStartRx.containsMatchIn(line) || t.isEmpty())) {
+                    replacing = false
+                }
+            }
+            if (!replacing) out.add(line)
+        }
+        if (replaced) return out.joinToString("\n")
+        return ensureProxyPresent(yaml, targetProxyName, cleanBlock)
+    }
+
+    /**
+     * Обновляет блок прокси и при переименовании узла синхронно обновляет ссылки в proxy-groups: и rules:
+     */
+    fun renameProxyEverywhere(yaml: String, oldName: String, newName: String, newRawBlock: String): String {
+        val cleanNew = newName.trim().ifBlank { oldName }
+        val normalizedBlock = enforceProxyBlockName(newRawBlock, cleanNew).trimEnd()
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val out = mutableListOf<String>()
+        var section = ""
+        var replacingProxy = false
+        var replacedProxy = false
+        val targetStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(oldName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
+        val anyStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:")
+
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                section = t.substringBefore(":").trim()
+                replacingProxy = false
+                out.add(line)
+                continue
+            }
+            if (section == "proxies") {
+                if (targetStartRx.containsMatchIn(line)) {
+                    if (!replacedProxy) {
+                        out.addAll(normalizedBlock.lines())
+                        replacedProxy = true
+                    }
+                    replacingProxy = true
+                    continue
+                } else if (replacingProxy && (anyStartRx.containsMatchIn(line) || t.isEmpty())) {
+                    replacingProxy = false
+                }
+                if (!replacingProxy) out.add(line)
+            } else if (section == "proxy-groups" && !oldName.equals(cleanNew, ignoreCase = false)) {
+                val listItemRx = Regex("^(\\s*#?\\s*-\\s+)[\"']?${Regex.escape(oldName)}[\"']?(\\s*)$")
+                val m = listItemRx.matchEntire(line)
+                if (m != null) {
+                    out.add("${m.groupValues[1]}\"$cleanNew\"${m.groupValues[2]}")
+                } else {
+                    out.add(line)
+                }
+            } else if (section == "rules" && !oldName.equals(cleanNew, ignoreCase = false)) {
+                val cleanRule = t.removePrefix("#").trim()
+                if (cleanRule.startsWith("-")) {
+                    val parts = cleanRule.removePrefix("-").trim().split(",").map { it.trim() }.toMutableList()
+                    var changed = false
+                    for (idx in 1 until parts.size) {
+                        if (parts[idx].equals(oldName, ignoreCase = true)) {
+                            parts[idx] = cleanNew
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        val prefix = line.substringBefore("-") + "- "
+                        out.add(prefix + parts.joinToString(","))
+                    } else {
+                        out.add(line)
+                    }
+                } else {
+                    out.add(line)
+                }
+            } else {
+                out.add(line)
+            }
+        }
+        return out.joinToString("\n")
+    }
+
+    fun buildProxyBlockFromUri(rawUri: String, forcedName: String = ""): String? {
+        val u = rawUri.trim()
+        if (!u.contains("://")) return null
+        val scheme = u.substringBefore("://").lowercase(Locale.US)
+        return runCatching {
+            if (scheme == "vmess") {
+                val b64 = u.substringAfter("://").trim()
+                val jsonStr = String(Base64.getDecoder().decode(b64), Charsets.UTF_8)
+                val obj = JSONObject(jsonStr)
+                val host = obj.optString("add").trim().takeIf { it.isNotEmpty() } ?: return@runCatching null
+                val port = obj.optString("port").toIntOrNull() ?: obj.optInt("port", 443)
+                val uuid = obj.optString("id").trim()
+                val aid = obj.optString("aid").toIntOrNull() ?: obj.optInt("aid", 0)
+                val net = obj.optString("net", "tcp").ifBlank { "tcp" }
+                val tls = obj.optString("tls", "").equals("tls", true)
+                val sni = obj.optString("sni").ifBlank { obj.optString("host").ifBlank { host } }
+                val ps = obj.optString("ps").trim()
+                val name = forcedName.trim().ifBlank { ps.ifBlank { "VMESS-$host:$port" } }.replace("\"", "")
+                return@runCatching buildString {
+                    append("  - name: \"$name\"\n")
+                    append("    type: vmess\n")
+                    append("    server: $host\n")
+                    append("    port: $port\n")
+                    append("    uuid: $uuid\n")
+                    append("    alterId: $aid\n")
+                    append("    cipher: auto\n")
+                    append("    udp: true\n")
+                    if (tls) {
+                        append("    tls: true\n")
+                        append("    servername: $sni\n")
+                    }
+                    append("    network: $net")
+                }
+            }
+            val uri = URI(u)
+            val fragment = uri.rawFragment?.let { URLDecoder.decode(it, "UTF-8") }?.trim().orEmpty()
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val port = if (uri.port > 0) uri.port else 443
+            val userInfo = uri.rawUserInfo?.let { URLDecoder.decode(it, "UTF-8") }.orEmpty()
+            val queryMap = linkedMapOf<String, String>()
+            uri.rawQuery?.split("&")?.forEach { kv ->
+                val k = kv.substringBefore("=").trim()
+                val v = URLDecoder.decode(kv.substringAfter("=", ""), "UTF-8").trim()
+                if (k.isNotEmpty()) queryMap[k] = v
+            }
+            val name = forcedName.trim().ifBlank { fragment.ifBlank { "${scheme.uppercase()}-$host:$port" } }.replace("\"", "")
+            when (scheme) {
+                "vless" -> {
+                    val sni = queryMap["sni"] ?: queryMap["servername"] ?: host
+                    val fp = queryMap["fp"] ?: "chrome"
+                    val pbk = queryMap["pbk"].orEmpty()
+                    val sid = queryMap["sid"].orEmpty()
+                    val flow = queryMap["flow"].orEmpty()
+                    val net = queryMap["type"] ?: "tcp"
+                    buildString {
+                        append("  - name: \"$name\"\n")
+                        append("    type: vless\n")
+                        append("    server: $host\n")
+                        append("    port: $port\n")
+                        append("    uuid: $userInfo\n")
+                        append("    udp: true\n")
+                        append("    tls: true\n")
+                        if (flow.isNotEmpty()) append("    flow: $flow\n")
+                        append("    network: $net\n")
+                        append("    servername: $sni\n")
+                        append("    client-fingerprint: $fp\n")
+                        if (pbk.isNotEmpty()) {
+                            append("    reality-opts:\n")
+                            append("      public-key: $pbk\n")
+                            if (sid.isNotEmpty()) append("      short-id: $sid\n")
+                        }
+                    }.trimEnd()
+                }
+                "hy2", "hysteria2" -> {
+                    val sni = queryMap["sni"] ?: host
+                    buildString {
+                        append("  - name: \"$name\"\n")
+                        append("    type: hysteria2\n")
+                        append("    server: $host\n")
+                        append("    port: $port\n")
+                        append("    password: $userInfo\n")
+                        append("    sni: $sni\n")
+                        append("    udp: true")
+                    }
+                }
+                "tuic" -> {
+                    val sni = queryMap["sni"] ?: host
+                    val uuid = userInfo.substringBefore(":")
+                    val pass = userInfo.substringAfter(":", "")
+                    buildString {
+                        append("  - name: \"$name\"\n")
+                        append("    type: tuic\n")
+                        append("    server: $host\n")
+                        append("    port: $port\n")
+                        append("    uuid: $uuid\n")
+                        if (pass.isNotEmpty()) append("    password: \"$pass\"\n")
+                        append("    sni: $sni\n")
+                        append("    udp: true")
+                    }
+                }
+                "trojan" -> {
+                    val sni = queryMap["sni"] ?: host
+                    buildString {
+                        append("  - name: \"$name\"\n")
+                        append("    type: trojan\n")
+                        append("    server: $host\n")
+                        append("    port: $port\n")
+                        append("    password: $userInfo\n")
+                        append("    sni: $sni\n")
+                        append("    udp: true")
+                    }
+                }
+                "socks", "socks5" -> {
+                    buildString {
+                        append("  - name: \"$name\"\n")
+                        append("    type: socks5\n")
+                        append("    server: $host\n")
+                        append("    port: $port\n")
+                        if (userInfo.contains(":")) {
+                            append("    username: ${userInfo.substringBefore(":")}\n")
+                            append("    password: ${userInfo.substringAfter(":")}\n")
+                        }
+                        append("    udp: true")
+                    }
+                }
+                "http", "https" -> {
+                    buildString {
+                        append("  - name: \"$name\"\n")
+                        append("    type: http\n")
+                        append("    server: $host\n")
+                        append("    port: $port")
+                    }
+                }
+                "ss" -> {
+                    val decodedUser = if (!userInfo.contains(":")) {
+                        runCatching { String(Base64.getUrlDecoder().decode(userInfo), Charsets.UTF_8) }.getOrDefault(userInfo)
+                    } else userInfo
+                    val cipher = decodedUser.substringBefore(":").ifBlank { "aes-256-gcm" }
+                    val pass = decodedUser.substringAfter(":", "")
+                    buildString {
+                        append("  - name: \"$name\"\n")
+                        append("    type: ss\n")
+                        append("    server: $host\n")
+                        append("    port: $port\n")
+                        append("    cipher: $cipher\n")
+                        append("    password: \"$pass\"\n")
+                        append("    udp: true")
+                    }
+                }
+                "wg", "wireguard", "awg", "amneziawg" -> {
+                    val privKey = queryMap["privatekey"] ?: queryMap["pk"] ?: userInfo
+                    val pubKey = queryMap["publickey"] ?: queryMap["pubkey"].orEmpty()
+                    val ipAddr = (queryMap["address"] ?: queryMap["ip"] ?: "10.0.0.2/32").substringBefore(",").substringBefore("/")
+                    val mtu = queryMap["mtu"]?.toIntOrNull() ?: 1280
+                    buildString {
+                        append("  - name: \"$name\"\n")
+                        append("    type: wireguard\n")
+                        append("    server: $host\n")
+                        append("    port: $port\n")
+                        append("    ip: $ipAddr\n")
+                        append("    private-key: \"$privKey\"\n")
+                        append("    public-key: \"$pubKey\"\n")
+                        append("    mtu: $mtu\n")
+                        append("    udp: true")
+                    }
+                }
+                else -> null
+            }
+        }.getOrNull()
     }
 
     fun parseProxyEntries(yaml: String): List<DesktopProxyEntry> {
@@ -1567,6 +2167,194 @@ object DesktopYamlHelper {
         }
         flush()
         return result
+    }
+
+    fun parseProxyGroupEntries(yaml: String): List<DesktopProxyGroupEntry> {
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val result = mutableListOf<DesktopProxyGroupEntry>()
+        var inGroups = false
+        var currentLines = mutableListOf<String>()
+        var currentCommented = false
+
+        fun flush() {
+            if (currentLines.isEmpty()) return
+            val raw = currentLines.joinToString("\n")
+            var name = ""
+            var type = "select"
+            val members = mutableListOf<String>()
+            var inProxiesList = false
+            for (l in currentLines) {
+                val clean = l.trim().removePrefix("#").trim()
+                val noDash = clean.removePrefix("-").trim()
+                if (clean.startsWith("- name:") || clean.startsWith("name:")) {
+                    name = noDash.substringAfter("name:").trim().trim('"', '\'').substringBefore(" #").trim()
+                    inProxiesList = false
+                } else if (noDash.startsWith("type:")) {
+                    type = noDash.substringAfter("type:").trim().trim('"', '\'').substringBefore(" #").trim()
+                    inProxiesList = false
+                } else if (noDash.startsWith("proxies:")) {
+                    inProxiesList = true
+                    val inline = noDash.substringAfter("proxies:").trim()
+                    if (inline.startsWith("[") && inline.endsWith("]")) {
+                        inline.removeSurrounding("[", "]").split(",").map { it.trim().trim('"', '\'') }.filter { it.isNotEmpty() }.forEach { members.add(it) }
+                        inProxiesList = false
+                    }
+                } else if (inProxiesList && clean.startsWith("-")) {
+                    val m = clean.removePrefix("-").trim().trim('"', '\'').substringBefore(" #").trim()
+                    if (m.isNotEmpty()) members.add(m)
+                }
+            }
+            if (name.isNotBlank()) {
+                result.add(DesktopProxyGroupEntry(name, type, members, currentCommented, raw))
+            }
+            currentLines = mutableListOf()
+        }
+
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                flush()
+                inGroups = t.startsWith("proxy-groups:")
+                continue
+            }
+            if (!inGroups) continue
+            val isActiveStart = Regex("^\\s*-\\s+name\\s*:").containsMatchIn(line)
+            val isCommentStart = Regex("^\\s*#\\s*-\\s+name\\s*:").containsMatchIn(line)
+            if (isActiveStart || isCommentStart) {
+                flush()
+                currentCommented = isCommentStart
+                currentLines.add(line)
+            } else if (currentLines.isNotEmpty()) {
+                if (t.isEmpty() || (t.startsWith("#") && !currentCommented)) {
+                    flush()
+                } else {
+                    currentLines.add(line)
+                }
+            }
+        }
+        flush()
+        return result
+    }
+
+    fun upsertProxyGroupBlock(yaml: String, oldName: String?, rawBlock: String): String {
+        val cleanBlock = rawBlock.replace("\r\n", "\n").trimEnd()
+        if (cleanBlock.isBlank()) return yaml
+        val targetName = oldName?.takeIf { it.isNotBlank() } ?: extractProxyBlockName(cleanBlock)
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val out = mutableListOf<String>()
+        var inGroups = false
+        var replacing = false
+        var replaced = false
+        val targetStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(targetName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
+        val anyStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:")
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                inGroups = t.startsWith("proxy-groups:")
+                replacing = false
+            } else if (inGroups && targetName.isNotBlank()) {
+                if (targetStartRx.containsMatchIn(line)) {
+                    if (!replaced) {
+                        out.addAll(cleanBlock.lines())
+                        replaced = true
+                    }
+                    replacing = true
+                    continue
+                } else if (replacing && (anyStartRx.containsMatchIn(line) || t.isEmpty())) {
+                    replacing = false
+                }
+            }
+            if (!replacing) out.add(line)
+        }
+        if (replaced) return out.joinToString("\n")
+        val mLines = out.toMutableList()
+        val gIdx = mLines.indexOfFirst { it.isNotEmpty() && it[0] != ' ' && it[0] != '\t' && it.trim().startsWith("proxy-groups:") }
+        return if (gIdx >= 0) {
+            mLines.addAll(gIdx + 1, cleanBlock.lines())
+            mLines.joinToString("\n")
+        } else {
+            yaml.trimEnd() + "\n\nproxy-groups:\n" + cleanBlock + "\n"
+        }
+    }
+
+    fun toggleProxyGroupCommented(yaml: String, groupName: String, enabled: Boolean): String {
+        val lines = yaml.replace("\r\n", "\n").lines().toMutableList()
+        var inGroups = false
+        var insideTarget = false
+        val startActiveRx = Regex("^(\\s*)-\\s+name\\s*:\\s*[\"']?${Regex.escape(groupName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
+        val startCommentRx = Regex("^(\\s*)#\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(groupName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                inGroups = t.startsWith("proxy-groups:")
+                insideTarget = false
+                continue
+            }
+            if (!inGroups) continue
+            val isOtherStart = Regex("^\\s*#?\\s*-\\s+name\\s*:").containsMatchIn(line)
+            if (startActiveRx.containsMatchIn(line) || startCommentRx.containsMatchIn(line)) {
+                insideTarget = true
+            } else if (isOtherStart || t.isEmpty()) {
+                insideTarget = false
+            }
+            if (insideTarget) {
+                if (enabled) {
+                    lines[i] = line.replaceFirst(Regex("^(\\s*)#\\s?"), "$1")
+                } else if (!t.startsWith("#")) {
+                    val indent = line.takeWhile { it == ' ' || it == '\t' }
+                    val rest = line.drop(indent.length)
+                    lines[i] = "$indent# $rest"
+                }
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    fun deleteProxyGroupByName(yaml: String, groupName: String, redirectTarget: String? = null): String {
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val out = mutableListOf<String>()
+        var section = ""
+        var skipping = false
+        val targetStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(groupName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
+        val anyStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:")
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                section = t.substringBefore(":").trim()
+                skipping = false
+            } else if (section == "proxy-groups") {
+                if (targetStartRx.containsMatchIn(line)) {
+                    skipping = true
+                    continue
+                } else if (skipping && (anyStartRx.containsMatchIn(line) || t.isEmpty())) {
+                    skipping = false
+                }
+            } else if (section == "rules" && !redirectTarget.isNullOrBlank()) {
+                val cleanRule = t.removePrefix("#").trim()
+                if (cleanRule.startsWith("-")) {
+                    val parts = cleanRule.removePrefix("-").trim().split(",").map { it.trim() }.toMutableList()
+                    var changed = false
+                    for (idx in 1 until parts.size) {
+                        if (parts[idx].equals(groupName, ignoreCase = true)) {
+                            parts[idx] = redirectTarget
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        val prefix = line.substringBefore("-") + "- "
+                        out.add(prefix + parts.joinToString(","))
+                        continue
+                    }
+                }
+            }
+            if (!skipping) out.add(line)
+        }
+        return out.joinToString("\n")
     }
 
     fun toggleProxyCommented(yaml: String, proxyName: String, enabled: Boolean): String {
@@ -1656,118 +2444,26 @@ object DesktopYamlHelper {
             }
         }
         updated = lines.joinToString("\n")
+        val autoGroupName = "Proxy-$name"
+        val existingGroups = parseProxyGroupEntries(updated)
+        if (existingGroups.none { it.name.equals(autoGroupName, ignoreCase = true) }) {
+            val groupBlock = buildString {
+                append("  - name: \"$autoGroupName\"\n")
+                append("    type: select\n")
+                append("    proxies:\n")
+                append("      - \"$name\"\n")
+                append("      - DIRECT")
+            }
+            updated = upsertProxyGroupBlock(updated, autoGroupName, groupBlock)
+        }
         return updated
     }
 
     fun appendProxyFromUri(yaml: String, rawUri: String): Pair<String, String>? {
-        val u = rawUri.trim()
-        if (!u.contains("://")) return null
-        val scheme = u.substringBefore("://").lowercase(Locale.US)
-        return runCatching {
-            val uri = URI(u)
-            val fragment = uri.rawFragment?.let { URLDecoder.decode(it, "UTF-8") }?.trim().orEmpty()
-            val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
-            val port = if (uri.port > 0) uri.port else 443
-            val userInfo = uri.rawUserInfo?.let { URLDecoder.decode(it, "UTF-8") }.orEmpty()
-            val queryMap = linkedMapOf<String, String>()
-            uri.rawQuery?.split("&")?.forEach { kv ->
-                val k = kv.substringBefore("=").trim()
-                val v = URLDecoder.decode(kv.substringAfter("=", ""), "UTF-8").trim()
-                if (k.isNotEmpty()) queryMap[k] = v
-            }
-            val name = fragment.ifBlank { "${scheme.uppercase()}-$host:$port" }.replace("\"", "")
-            val block = when (scheme) {
-                "vless" -> {
-                    val sni = queryMap["sni"] ?: queryMap["servername"] ?: host
-                    val fp = queryMap["fp"] ?: "chrome"
-                    val pbk = queryMap["pbk"].orEmpty()
-                    val sid = queryMap["sid"].orEmpty()
-                    val flow = queryMap["flow"].orEmpty()
-                    val net = queryMap["type"] ?: "tcp"
-                    buildString {
-                        append("  - name: \"$name\"\n")
-                        append("    type: vless\n")
-                        append("    server: $host\n")
-                        append("    port: $port\n")
-                        append("    uuid: $userInfo\n")
-                        append("    udp: true\n")
-                        append("    tls: true\n")
-                        if (flow.isNotEmpty()) append("    flow: $flow\n")
-                        append("    network: $net\n")
-                        append("    servername: $sni\n")
-                        append("    client-fingerprint: $fp\n")
-                        if (pbk.isNotEmpty()) {
-                            append("    reality-opts:\n")
-                            append("      public-key: $pbk\n")
-                            if (sid.isNotEmpty()) append("      short-id: $sid\n")
-                        }
-                    }.trimEnd()
-                }
-                "hy2", "hysteria2" -> {
-                    val sni = queryMap["sni"] ?: host
-                    buildString {
-                        append("  - name: \"$name\"\n")
-                        append("    type: hysteria2\n")
-                        append("    server: $host\n")
-                        append("    port: $port\n")
-                        append("    password: $userInfo\n")
-                        append("    sni: $sni\n")
-                        append("    udp: true")
-                    }
-                }
-                "trojan" -> {
-                    val sni = queryMap["sni"] ?: host
-                    buildString {
-                        append("  - name: \"$name\"\n")
-                        append("    type: trojan\n")
-                        append("    server: $host\n")
-                        append("    port: $port\n")
-                        append("    password: $userInfo\n")
-                        append("    sni: $sni\n")
-                        append("    udp: true")
-                    }
-                }
-                "socks", "socks5" -> {
-                    buildString {
-                        append("  - name: \"$name\"\n")
-                        append("    type: socks5\n")
-                        append("    server: $host\n")
-                        append("    port: $port\n")
-                        if (userInfo.contains(":")) {
-                            append("    username: ${userInfo.substringBefore(":")}\n")
-                            append("    password: ${userInfo.substringAfter(":")}\n")
-                        }
-                        append("    udp: true")
-                    }
-                }
-                "http", "https" -> {
-                    buildString {
-                        append("  - name: \"$name\"\n")
-                        append("    type: http\n")
-                        append("    server: $host\n")
-                        append("    port: $port")
-                    }
-                }
-                "ss" -> {
-                    val decodedUser = if (!userInfo.contains(":")) {
-                        runCatching { String(Base64.getUrlDecoder().decode(userInfo), Charsets.UTF_8) }.getOrDefault(userInfo)
-                    } else userInfo
-                    val cipher = decodedUser.substringBefore(":").ifBlank { "aes-256-gcm" }
-                    val pass = decodedUser.substringAfter(":", "")
-                    buildString {
-                        append("  - name: \"$name\"\n")
-                        append("    type: ss\n")
-                        append("    server: $host\n")
-                        append("    port: $port\n")
-                        append("    cipher: $cipher\n")
-                        append("    password: \"$pass\"\n")
-                        append("    udp: true")
-                    }
-                }
-                else -> return@runCatching null
-            }
-            insertRawProxyBlock(yaml, name, block) to name
-        }.getOrNull()
+        val block = buildProxyBlockFromUri(rawUri) ?: return null
+        val name = extractProxyBlockName(block)
+        if (name.isBlank()) return null
+        return insertRawProxyBlock(yaml, name, block) to name
     }
 
     fun extractRulesForTarget(yaml: String, targetName: String): List<DesktopTargetRuleItem> {
@@ -1779,14 +2475,73 @@ object DesktopYamlHelper {
                 inRules = t.startsWith("rules:")
                 continue
             }
-            if (!inRules || !t.startsWith("-")) continue
-            val rawRule = t.removePrefix("-").trim()
+            if (!inRules) continue
+            val isCommented = t.startsWith("#")
+            val uncommented = t.removePrefix("#").trim()
+            if (!uncommented.startsWith("-")) continue
+            val rawRule = uncommented.removePrefix("-").trim()
             val parts = rawRule.split(",").map { it.trim() }
             if (parts.size >= 3 && parts.drop(2).any { it.equals(targetName, true) }) {
-                out.add(DesktopTargetRuleItem(parts[0], parts[1], parts.drop(2).joinToString(","), rawRule))
+                out.add(DesktopTargetRuleItem(parts[0], parts[1], parts.drop(2).joinToString(","), rawRule, commented = isCommented))
             }
         }
         return out
+    }
+
+    fun toggleRuleLineCommented(yaml: String, rawRule: String, enabled: Boolean): String {
+        val targetClean = rawRule.trim()
+        val lines = yaml.replace("\r\n", "\n").lines().toMutableList()
+        var inRules = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules) continue
+            val uncommented = t.removePrefix("#").trim()
+            if (!uncommented.startsWith("-")) continue
+            val body = uncommented.removePrefix("-").trim()
+            if (body.equals(targetClean, ignoreCase = true)) {
+                val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+                lines[i] = if (enabled) "$indent- $body" else "$indent# - $body"
+                break
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    fun replaceRuleLineTarget(yaml: String, rawRule: String, newTargetChain: String): String {
+        val targetClean = rawRule.trim()
+        val cleanChain = newTargetChain.trim()
+        if (cleanChain.isEmpty()) return yaml
+        val lines = yaml.replace("\r\n", "\n").lines().toMutableList()
+        var inRules = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules) continue
+            val isCommented = t.startsWith("#")
+            val uncommented = t.removePrefix("#").trim()
+            if (!uncommented.startsWith("-")) continue
+            val body = uncommented.removePrefix("-").trim()
+            if (body.equals(targetClean, ignoreCase = true)) {
+                val parts = body.split(",").map { it.trim() }
+                if (parts.size >= 3) {
+                    val modifiers = parts.drop(2).filter { it.equals("no-resolve", true) || it.equals("src", true) }
+                    val newBody = (listOf(parts[0], parts[1], cleanChain) + modifiers).joinToString(",")
+                    val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+                    lines[i] = if (isCommented) "$indent# - $newBody" else "$indent- $newBody"
+                }
+                break
+            }
+        }
+        return lines.joinToString("\n")
     }
 
     fun addRuleForTarget(yaml: String, ruleType: String, ruleValue: String, targetChain: String): String {
@@ -1829,7 +2584,9 @@ object DesktopYamlHelper {
 
     fun removeRuleLine(yaml: String, rawRule: String): String {
         val lines = yaml.replace("\r\n", "\n").lines()
-        return lines.filterNot { it.trim().removePrefix("-").trim().equals(rawRule.trim(), ignoreCase = true) }.joinToString("\n")
+        return lines.filterNot {
+            it.trim().removePrefix("#").trim().removePrefix("-").trim().equals(rawRule.trim(), ignoreCase = true)
+        }.joinToString("\n")
     }
 
     fun isProxyExplicitlyCommentedOut(yaml: String, proxyName: String): Boolean {

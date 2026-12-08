@@ -11,6 +11,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -60,17 +62,20 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import ru.mwar.extendedroutes.data.AppProfile
 import ru.mwar.extendedroutes.data.AppThemeMode
+import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.data.GeoFileInfo
 import ru.mwar.extendedroutes.data.NetworkTrigger
 import ru.mwar.extendedroutes.data.ProfileCollection
 import ru.mwar.extendedroutes.data.ProfileStore
+import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.ProxySubscription
 import ru.mwar.extendedroutes.data.SubscriptionManager
 import ru.mwar.extendedroutes.jni.CoreBridge
 import ru.mwar.extendedroutes.update.ReleaseUpdateInfo
 import ru.mwar.extendedroutes.update.UpdateManager
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 internal data class LiveProxyGroupInfo(
@@ -467,6 +472,7 @@ internal fun LiveProxyGroupsCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsTab(
     palette: MwPalette,
@@ -475,6 +481,7 @@ internal fun SettingsTab(
     scroll: ScrollState,
     collection: ProfileCollection,
     syncConfig: ru.mwar.extendedroutes.data.SyncConfig,
+    baseYaml: String,
     proxiesYaml: String,
     rulesYaml: String,
     updateInfo: ReleaseUpdateInfo?,
@@ -492,6 +499,7 @@ internal fun SettingsTab(
     onCollectionChanged: (ProfileCollection, ru.mwar.extendedroutes.data.SyncConfig) -> Unit,
     onActivateProfile: (String) -> Unit,
     onApplySubscriptionYaml: (newProxiesYaml: String, newRulesYaml: String, logNote: String) -> Unit,
+    onApplyConfigParts: (nextParts: ConfigParts, logNote: String) -> Unit,
     onAfterFullRestore: () -> Unit
 ) {
     val context = LocalContext.current
@@ -621,6 +629,151 @@ internal fun SettingsTab(
                     syncMessage = "Импортировано профилей: ${imported.importedProfilesCount} · выбран «${imported.selectedProfile.name}»"
                 }.onFailure { err ->
                     syncMessage = "Ошибка импорта: ${err.message}"
+                }
+            }
+        }
+    }
+
+    // Модульный экспорт / импорт чистого YAML (3 символические части)
+    var yamlSelPart1 by remember { mutableStateOf(true) }
+    var yamlSelPart2 by remember { mutableStateOf(true) }
+    var yamlSelPart3 by remember { mutableStateOf(true) }
+    var yamlAutoApplyPatches by remember { mutableStateOf(true) }
+    var yamlIoMessage by remember { mutableStateOf("") }
+
+    val exportModularYamlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    val text = ProfileStore.exportModularYaml(
+                        ConfigParts(baseYaml, proxiesYaml, rulesYaml),
+                        includePart1 = yamlSelPart1,
+                        includePart2 = yamlSelPart2,
+                        includePart3 = yamlSelPart3
+                    )
+                    ProfileStore.writeToTarget(context, uri.toString(), text)
+                }
+                yamlIoMessage = res.fold(
+                    onSuccess = { "YAML экспортирован (${ProfileStore.resolveDisplayName(context, uri)})" },
+                    onFailure = { "Ошибка экспорта YAML: ${it.message}" }
+                )
+            }
+        }
+    }
+
+    val importModularYamlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    ProfileStore.readFromTarget(context, uri.toString())
+                }
+                res.onSuccess { raw ->
+                    val currentParts = ConfigParts(baseYaml, proxiesYaml, rulesYaml)
+                    val (merged, appliedParts) = ProfileStore.mergeSelectiveYamlImport(
+                        currentParts, raw, yamlSelPart1, yamlSelPart2, yamlSelPart3
+                    )
+                    if (appliedParts.isEmpty()) {
+                        yamlIoMessage = "В файле не найдены выбранные части YAML"
+                    } else {
+                        val activeProf = collection.profiles.firstOrNull { it.id == syncConfig.activeProfileId }
+                        val (finalProxies, patchedNames) = if (yamlAutoApplyPatches && yamlSelPart2) {
+                            ProfileStore.applyProxyPatchesForProfile(
+                                proxiesYaml = merged.proxies,
+                                patches = collection.proxyPatches,
+                                profileId = syncConfig.activeProfileId,
+                                profileName = activeProf?.name.orEmpty(),
+                                deviceName = syncConfig.deviceName
+                            )
+                        } else merged.proxies to emptyList()
+                        val finalParts = merged.copy(proxies = finalProxies)
+                        onApplyConfigParts(finalParts, "Импорт YAML (${appliedParts.joinToString(", ")})")
+                        val pInfo = if (patchedNames.isNotEmpty()) " · патчи: ${patchedNames.joinToString(", ")}" else ""
+                        yamlIoMessage = "Импортировано: ${appliedParts.joinToString(", ")}$pInfo"
+                    }
+                }.onFailure { err ->
+                    yamlIoMessage = "Ошибка импорта YAML: ${err.message}"
+                }
+            }
+        }
+    }
+
+    // Точечный патч прокси (несколько версий одного прокси под разные профили)
+    val parsedProxiesForPatch = remember(proxiesYaml) {
+        ProxyLinkParser.extractProxiesFromYaml(proxiesYaml)
+    }
+    val allPatchProxyNames = remember(parsedProxiesForPatch, collection.proxyPatches) {
+        (parsedProxiesForPatch.map { it.name } + collection.proxyPatches.map { it.proxyName })
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.US) }
+    }
+    var patchProxyName by remember { mutableStateOf(allPatchProxyNames.firstOrNull().orEmpty()) }
+    var patchProfileKey by remember(syncConfig.activeProfileId) { mutableStateOf(syncConfig.activeProfileId) }
+    var patchYamlInput by remember { mutableStateOf("") }
+    var patchLinkInput by remember { mutableStateOf("") }
+    var patchStatusMsg by remember { mutableStateOf("") }
+
+    LaunchedEffect(patchProxyName, patchProfileKey, collection.proxyPatches, proxiesYaml) {
+        if (patchProxyName.isNotBlank() && patchProfileKey.isNotBlank()) {
+            val existing = collection.proxyPatches.firstOrNull {
+                it.proxyName.equals(patchProxyName, ignoreCase = true) &&
+                    it.profileKey.equals(patchProfileKey, ignoreCase = true)
+            }
+            patchYamlInput = existing?.proxyYamlBlock
+                ?: parsedProxiesForPatch.firstOrNull { it.name.equals(patchProxyName, ignoreCase = true) }?.uncommentedBlock
+                ?: ""
+        }
+    }
+
+    val exportProxyPatchesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    val json = ProfileStore.exportProxyPatchesJson(collection.proxyPatches)
+                    ProfileStore.writeToTarget(context, uri.toString(), json)
+                }
+                patchStatusMsg = res.fold(
+                    onSuccess = { "Патчи экспортированы (${ProfileStore.resolveDisplayName(context, uri)})" },
+                    onFailure = { "Ошибка экспорта патчей: ${it.message}" }
+                )
+            }
+        }
+    }
+
+    val importProxyPatchesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    ProfileStore.readFromTarget(context, uri.toString()).mapCatching { text ->
+                        ProfileStore.importProxyPatchesJson(context, text).getOrThrow()
+                    }
+                }
+                res.onSuccess { (nextCol, count) ->
+                    val nextSync = ProfileStore.loadSyncConfig(context)
+                    onCollectionChanged(nextCol, nextSync)
+                    val activeProf = nextCol.profiles.firstOrNull { it.id == nextSync.activeProfileId }
+                    val (patchedProxies, applied) = ProfileStore.applyProxyPatchesForProfile(
+                        proxiesYaml = proxiesYaml,
+                        patches = nextCol.proxyPatches,
+                        profileId = nextSync.activeProfileId,
+                        profileName = activeProf?.name.orEmpty(),
+                        deviceName = nextSync.deviceName
+                    )
+                    if (applied.isNotEmpty() && patchedProxies != proxiesYaml) {
+                        onApplyConfigParts(ConfigParts(baseYaml, patchedProxies, rulesYaml), "Импорт точечных патчей")
+                    }
+                    patchStatusMsg = "Импортировано патчей: $count" +
+                        if (applied.isNotEmpty()) " · применены: ${applied.joinToString(", ")}" else ""
+                }.onFailure { err ->
+                    patchStatusMsg = "Ошибка импорта патчей: ${err.message}"
                 }
             }
         }
@@ -1150,6 +1303,366 @@ internal fun SettingsTab(
 
                         if (syncMessage.isNotBlank()) {
                             Text(syncMessage, fontSize = 11.sp, color = palette.primarySoftText)
+                        }
+                    }
+
+                    // 4. Карточка «Экспорт / Импорт YAML отдельно (3 символические части)»
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.surface, RoundedCornerShape(12.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "YAML отдельно (3 символические части)",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "Экспортируйте и импортируйте чистый .yaml целиком или по отдельным частям — на разных устройствах «1. База» может отличаться, а «2. Прокси» и «3. Правила» легко переносить выборочно.",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = yamlSelPart1, onCheckedChange = { yamlSelPart1 = it })
+                                Text("1. База", fontSize = 11.sp, color = palette.textPrimary)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = yamlSelPart2, onCheckedChange = { yamlSelPart2 = it })
+                                Text("2. Прокси", fontSize = 11.sp, color = palette.textPrimary)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = yamlSelPart3, onCheckedChange = { yamlSelPart3 = it })
+                                Text("3. Группы и правила", fontSize = 11.sp, color = palette.textPrimary)
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = yamlAutoApplyPatches, onCheckedChange = { yamlAutoApplyPatches = it })
+                            Text(
+                                text = "После импорта YAML авто-применять точечные патчи активного профиля",
+                                fontSize = 10.5.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                        val anyPartChecked = yamlSelPart1 || yamlSelPart2 || yamlSelPart3
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                enabled = anyPartChecked,
+                                onClick = {
+                                    val defName = when {
+                                        yamlSelPart1 && yamlSelPart2 && yamlSelPart3 -> "mwExtendedRoutes-config.yaml"
+                                        yamlSelPart1 && !yamlSelPart2 && !yamlSelPart3 -> "1_base.yaml"
+                                        !yamlSelPart1 && yamlSelPart2 && !yamlSelPart3 -> "2_proxies.yaml"
+                                        !yamlSelPart1 && !yamlSelPart2 && yamlSelPart3 -> "3_rules.yaml"
+                                        else -> "mwExtendedRoutes-parts.yaml"
+                                    }
+                                    exportModularYamlLauncher.launch(defName)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                Text("Экспорт YAML", fontSize = 11.sp, color = Color.White, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                enabled = anyPartChecked,
+                                onClick = {
+                                    importModularYamlLauncher.launch(arrayOf("text/yaml", "application/x-yaml", "text/plain", "*/*"))
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                Text("Импорт YAML", fontSize = 11.sp, color = palette.primary, maxLines = 1)
+                            }
+                        }
+                        if (yamlIoMessage.isNotBlank()) {
+                            Text(yamlIoMessage, fontSize = 11.sp, color = palette.primarySoftText)
+                        }
+                    }
+
+                    // 5. Карточка «Точечный патч прокси (резерв версий по профилям)»
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.surface, RoundedCornerShape(12.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Точечный патч прокси (версии по профилям)",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "Если конфиг и правила одинаковые на всех устройствах, но конкретный прокси должен иметь разные ключи/IP — зарезервируйте для него отдельные версии под каждый профиль.",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary
+                        )
+
+                        Text("1. Прокси:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            allPatchProxyNames.forEach { pName ->
+                                val selected = patchProxyName.equals(pName, ignoreCase = true)
+                                val varCount = collection.proxyPatches.count { it.proxyName.equals(pName, ignoreCase = true) }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (selected) palette.primary else palette.editorBg)
+                                        .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable { patchProxyName = pName }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = if (varCount > 0) "$pName ($varCount)" else pName,
+                                        fontSize = 11.sp,
+                                        color = if (selected) Color.White else palette.textPrimary
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = patchProxyName,
+                            onValueChange = { patchProxyName = it },
+                            singleLine = true,
+                            label = { Text("Логическое имя прокси", fontSize = 10.sp) },
+                            textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Text("2. Профиль (или устройство):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            collection.profiles.forEach { prof ->
+                                val selected = patchProfileKey.equals(prof.id, ignoreCase = true)
+                                val hasVar = collection.proxyPatches.any {
+                                    it.proxyName.equals(patchProxyName, ignoreCase = true) &&
+                                        it.profileKey.equals(prof.id, ignoreCase = true)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (selected) palette.primary else if (hasVar) palette.primarySoftBg else palette.editorBg)
+                                        .border(1.dp, if (selected || hasVar) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable { patchProfileKey = prof.id }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = (if (hasVar) "★ " else "") + prof.name,
+                                        fontSize = 11.sp,
+                                        color = if (selected) Color.White else palette.textPrimary
+                                    )
+                                }
+                            }
+                            val devSel = patchProfileKey.equals(syncConfig.deviceName, ignoreCase = true)
+                            val devHas = collection.proxyPatches.any {
+                                it.proxyName.equals(patchProxyName, ignoreCase = true) &&
+                                    it.profileKey.equals(syncConfig.deviceName, ignoreCase = true)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (devSel) palette.primary else if (devHas) palette.primarySoftBg else palette.editorBg)
+                                    .border(1.dp, if (devSel || devHas) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable { patchProfileKey = syncConfig.deviceName }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = (if (devHas) "★ " else "") + "Устройство: ${syncConfig.deviceName}",
+                                    fontSize = 11.sp,
+                                    color = if (devSel) Color.White else palette.textPrimary
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = patchLinkInput,
+                                onValueChange = { patchLinkInput = it },
+                                singleLine = true,
+                                label = { Text("Ссылка (vless://, hy2://, wg://...)", fontSize = 10.sp) },
+                                textStyle = TextStyle(fontSize = 11.sp, color = palette.textPrimary),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                enabled = patchLinkInput.isNotBlank() && patchProxyName.isNotBlank(),
+                                onClick = {
+                                    ProxyLinkParser.parseProxyLink(patchLinkInput).fold(
+                                        onSuccess = { parsed ->
+                                            patchYamlInput = parsed.buildYamlForName(patchProxyName)
+                                            patchLinkInput = ""
+                                            patchStatusMsg = "YAML собран из ссылки с именем «$patchProxyName» — нажмите «Сохр. версию»"
+                                        },
+                                        onFailure = { err ->
+                                            patchStatusMsg = "Ошибка ссылки: ${err.message}"
+                                        }
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(40.dp)
+                            ) { Text("Из ссылки", fontSize = 10.5.sp, color = palette.primary) }
+                        }
+
+                        OutlinedTextField(
+                            value = patchYamlInput,
+                            onValueChange = { patchYamlInput = it },
+                            label = { Text("YAML-блок версии прокси «$patchProxyName»", fontSize = 10.sp) },
+                            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.textPrimary),
+                            minLines = 4,
+                            maxLines = 10,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        val selProfLabel = collection.profiles.firstOrNull { it.id == patchProfileKey }?.name
+                            ?: if (patchProfileKey.equals(syncConfig.deviceName, ignoreCase = true)) syncConfig.deviceName else patchProfileKey
+                        val hasSavedVar = collection.proxyPatches.any {
+                            it.proxyName.equals(patchProxyName, ignoreCase = true) &&
+                                it.profileKey.equals(patchProfileKey, ignoreCase = true)
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                enabled = patchProxyName.isNotBlank() && patchProfileKey.isNotBlank() && patchYamlInput.isNotBlank(),
+                                onClick = {
+                                    val nextCol = ProfileStore.upsertProxyPatch(
+                                        context, patchProxyName, patchProfileKey, selProfLabel, patchYamlInput
+                                    )
+                                    onCollectionChanged(nextCol, ProfileStore.loadSyncConfig(context))
+                                    if (patchProfileKey.equals(syncConfig.activeProfileId, true) ||
+                                        patchProfileKey.equals(syncConfig.deviceName, true)
+                                    ) {
+                                        val activeProf = nextCol.profiles.firstOrNull { it.id == syncConfig.activeProfileId }
+                                        val (patchedProxies, _) = ProfileStore.applyProxyPatchesForProfile(
+                                            proxiesYaml = proxiesYaml,
+                                            patches = nextCol.proxyPatches,
+                                            profileId = syncConfig.activeProfileId,
+                                            profileName = activeProf?.name.orEmpty(),
+                                            deviceName = syncConfig.deviceName
+                                        )
+                                        onApplyConfigParts(ConfigParts(baseYaml, patchedProxies, rulesYaml), "Точечный патч $patchProxyName")
+                                    }
+                                    patchStatusMsg = "Сохранена версия «$patchProxyName» для «$selProfLabel»"
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) { Text("Сохр. версию", fontSize = 11.sp, color = Color.White) }
+
+                            OutlinedButton(
+                                enabled = patchProxyName.isNotBlank(),
+                                onClick = {
+                                    val cur = parsedProxiesForPatch.firstOrNull { it.name.equals(patchProxyName, ignoreCase = true) }
+                                    if (cur != null) {
+                                        patchYamlInput = cur.uncommentedBlock
+                                        patchStatusMsg = "Загружен блок «$patchProxyName» из текущего YAML"
+                                    } else {
+                                        patchStatusMsg = "Прокси «$patchProxyName» не найден в текущем YAML"
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) { Text("Из YAML", fontSize = 11.sp, color = palette.textPrimary) }
+
+                            if (hasSavedVar) {
+                                TextButton(
+                                    onClick = {
+                                        val nextCol = ProfileStore.deleteProxyPatch(context, patchProxyName, patchProfileKey)
+                                        onCollectionChanged(nextCol, ProfileStore.loadSyncConfig(context))
+                                        patchStatusMsg = "Удалена версия «$patchProxyName» для «$selProfLabel»"
+                                    },
+                                    modifier = Modifier.height(34.dp)
+                                ) { Text("✕ Удалить", fontSize = 11.sp, color = palette.danger) }
+                            }
+
+                            OutlinedButton(
+                                enabled = collection.proxyPatches.isNotEmpty(),
+                                onClick = {
+                                    val activeProf = collection.profiles.firstOrNull { it.id == syncConfig.activeProfileId }
+                                    val (patchedProxies, applied) = ProfileStore.applyProxyPatchesForProfile(
+                                        proxiesYaml = proxiesYaml,
+                                        patches = collection.proxyPatches,
+                                        profileId = syncConfig.activeProfileId,
+                                        profileName = activeProf?.name.orEmpty(),
+                                        deviceName = syncConfig.deviceName
+                                    )
+                                    if (applied.isNotEmpty()) {
+                                        onApplyConfigParts(ConfigParts(baseYaml, patchedProxies, rulesYaml), "Ручной точечный патч")
+                                        patchStatusMsg = "Применены патчи: ${applied.joinToString(", ")}"
+                                    } else {
+                                        patchStatusMsg = "Нет подходящих патчей для активного профиля"
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) { Text("Применить", fontSize = 11.sp, color = palette.primary) }
+
+                            OutlinedButton(
+                                enabled = collection.proxyPatches.isNotEmpty(),
+                                onClick = { exportProxyPatchesLauncher.launch("mwExtendedRoutes-proxy-patches.json") },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) { Text("Экспорт", fontSize = 11.sp, color = palette.textPrimary) }
+
+                            OutlinedButton(
+                                onClick = { importProxyPatchesLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) { Text("Импорт", fontSize = 11.sp, color = palette.primary) }
+                        }
+
+                        if (collection.proxyPatches.isNotEmpty()) {
+                            HorizontalDivider(color = palette.divider)
+                            Text("Зарезервированные версии (${collection.proxyPatches.size}):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                            collection.proxyPatches.groupBy { it.proxyName }.forEach { (pName, list) ->
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text("$pName:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, modifier = Modifier.align(Alignment.CenterVertically))
+                                    list.forEach { item ->
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(palette.editorBg)
+                                                .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                                .clickable {
+                                                    patchProxyName = item.proxyName
+                                                    patchProfileKey = item.profileKey
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(item.profileLabel, fontSize = 10.sp, color = palette.textPrimary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (patchStatusMsg.isNotBlank()) {
+                            Text(patchStatusMsg, fontSize = 11.sp, color = palette.primarySoftText)
                         }
                     }
                 }

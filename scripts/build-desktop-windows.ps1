@@ -118,9 +118,16 @@ replace wg-turn-client => ../pwdtt/core
         Copy-Item -Force -Recurse (Join-Path $SrcRoot "*") $ZapretDir
         $ListsDir = Join-Path $ZapretDir "lists"
         New-Item -ItemType Directory -Force -Path $ListsDir | Out-Null
-        foreach ($uf in @("ipset-exclude-user.txt", "list-general-user.txt", "list-exclude-user.txt")) {
+        $UserListDefaults = @{
+            "ipset-exclude-user.txt" = "203.0.113.113/32`n"
+            "list-general-user.txt"  = "# Never leave this file empty`ndomain.example.abc`n"
+            "list-exclude-user.txt"  = "domain.example.abc`n"
+        }
+        foreach ($uf in $UserListDefaults.Keys) {
             $ufPath = Join-Path $ListsDir $uf
-            if (-not (Test-Path $ufPath)) { Set-Content -Path $ufPath -Value "" -NoNewline }
+            if (-not (Test-Path $ufPath) -or (Get-Item $ufPath).Length -eq 0) {
+                Set-Content -Path $ufPath -Value $UserListDefaults[$uf] -NoNewline
+            }
         }
     } catch {
         Write-Warning "Failed to pre-bundle zapret v${ZapretVer}: $($_) (user can install from app)"

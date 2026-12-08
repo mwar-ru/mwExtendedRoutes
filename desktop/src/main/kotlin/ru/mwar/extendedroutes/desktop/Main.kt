@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.awt.Image
 import java.awt.Toolkit
 import java.io.File
@@ -71,13 +72,35 @@ private fun loadWindowFallbackPainter(): Painter {
     }.getOrDefault(MwTrayIconPainter)
 }
 
-fun main() = application {
+fun main(args: Array<String>) = application {
     val controller = remember { DesktopAppController() }
     val trayIconPainter = remember { loadTrayIconPainter() }
     val windowIconPainter = remember { loadWindowFallbackPainter() }
     val multiResAwtIcons = remember { loadMultiResAwtIcons() }
-    var windowVisible by remember { mutableStateOf(true) }
+    val launchedMinimized = remember {
+        args.any { it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true) }
+    }
+    var windowVisible by remember { mutableStateOf(!(launchedMinimized && isTraySupported)) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            val s = controller.settings
+            if (s.autoStartRouter && !controller.running) {
+                controller.startAll()
+            } else {
+                if (s.tgWsEnabled && !controller.tgWsRunning) {
+                    controller.syncTgWs(s)
+                }
+                if (s.zapretEnabled && !controller.zapretRunning) {
+                    controller.syncZapret(s)
+                }
+            }
+            DesktopUpdateManager.checkLatestRelease().onSuccess { info ->
+                controller.releaseInfo = info
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         val hook = Thread { controller.shutdown() }
@@ -94,7 +117,9 @@ fun main() = application {
             tooltip = "mwExtendedRoutes — ${controller.statusText}",
             onAction = { windowVisible = true },
             menu = {
-                Item("Открыть окно") { windowVisible = true }
+                Item(if (windowVisible) "Свернуть в трей" else "Открыть окно") {
+                    windowVisible = !windowVisible
+                }
                 Separator()
                 Item(if (controller.running) "Остановить маршрутизатор" else "Запустить маршрутизатор") {
                     scope.launch(Dispatchers.IO) {

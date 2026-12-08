@@ -1580,7 +1580,7 @@ private fun CompactNavItem(
     }
 }
 
-private object UiPersistPrefs {
+internal object UiPersistPrefs {
     private const val PREFS_NAME = "mw_ui_prefs"
 
     const val KEY_GLOBAL_LIST_EXPANDED = "global_list_expanded"
@@ -3588,30 +3588,6 @@ private fun DashboardTab(
     var proxiesStandaloneExpanded by remember {
         mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_STANDALONE_EXPANDED, false))
     }
-    var byeDpiBlockExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, false))
-    }
-    var byeDpiStrategiesExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_STRATEGIES_EXPANDED, false))
-    }
-    var byeDpiSniExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_SNI_EXPANDED, false))
-    }
-    var byeDpiTesterExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_TESTER_EXPANDED, false))
-    }
-    var byeDpiTestSitesExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_SITES_EXPANDED, false))
-    }
-    var byeDpiTestResultsExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_RESULTS_EXPANDED, true))
-    }
-    var byeDpiArgsExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_ARGS_EXPANDED, false))
-    }
-    var byeDpiRoutingExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_ROUTING_EXPANDED, false))
-    }
     var expandedRulesGroupName by remember { mutableStateOf<String?>(null) }
 
     // Живые select-группы и замер пинга (delay test) через JNI mihomo
@@ -3868,511 +3844,10 @@ private fun DashboardTab(
         }
     }
 
-    // Настройки, пресеты, список SNI, синхронизация с GitHub и тестер стратегий встроенного ByeDPI (libciadpi.so :10809)
-    val initialByeDpi = remember { ByeDpiPrefs.load(context) }
-    var byeDpiEnabled by remember { mutableStateOf(initialByeDpi.enabled) }
-    var byeDpiArgs by remember { mutableStateOf(initialByeDpi.args) }
-    var byeDpiSavedArgs by remember { mutableStateOf(initialByeDpi.args) }
-    var byeDpiSni by remember { mutableStateOf(initialByeDpi.selectedSni) }
-    var byeDpiHint by remember { mutableStateOf("") }
-
-    var customPresets by remember { mutableStateOf(ByeDpiPrefs.loadCustomPresets(context)) }
-    var syncedPresets by remember { mutableStateOf(ByeDpiPrefs.loadSyncedPresets(context)) }
-    var recentPresets by remember { mutableStateOf(ByeDpiPrefs.loadRecentPresets(context)) }
-    var favoritePresetKeys by remember { mutableStateOf(ByeDpiPrefs.loadFavoritePresetKeys(context)) }
-    var showSavePresetDialog by remember { mutableStateOf(false) }
-    var newPresetTitle by remember { mutableStateOf("") }
-
-    var sniList by remember { mutableStateOf(ByeDpiPrefs.loadSniList(context)) }
-    var favoriteSniSet by remember { mutableStateOf(ByeDpiPrefs.loadFavoriteSniSet(context)) }
-    var disabledSniSet by remember { mutableStateOf(ByeDpiPrefs.loadDisabledSniSet(context)) }
-    var sniTestStatsMap by remember { mutableStateOf(ByeDpiPrefs.loadSniTestStats(context)) }
-    var newSniInput by remember { mutableStateOf("") }
-
-    var syncingGithub by remember { mutableStateOf(false) }
-
-    // Состояние единого тестера стратегий и SNI ByeDPI (4 параллельных воркера :10819..:10822 + сохранение результатов на диск)
-    val initialSavedTestCache = remember { ByeDpiPrefs.loadLastTestResults(context) }
-    var testSites by remember { mutableStateOf(ByeDpiPrefs.loadTestSites(context)) }
-    var newTestSiteInput by remember { mutableStateOf("") }
-    var testerRunning by remember { mutableStateOf(false) }
-    var testerSpeedPhase by remember { mutableStateOf(false) }
-    var testerSpeedTestingKey by remember { mutableStateOf<String?>(null) }
-    var testerScope by remember { mutableStateOf(ByeDpiTestScope.ALL) }
-    var testerSniMode by remember { mutableStateOf(ByeDpiTestSniMode.ENABLED) }
-    var testerSpeedTestEnabled by remember { mutableStateOf(ByeDpiPrefs.loadSpeedTestEnabled(context)) }
-    var testerSpeedTestTopN by remember { mutableIntStateOf(ByeDpiPrefs.loadSpeedTestTopN(context)) }
-    var testerResultTab by remember { mutableIntStateOf(0) }
-    var testerResultSort by remember { mutableStateOf(ByeDpiResultSort.SCORE) }
-    var testerRequiredSites by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var testerProgressDone by remember { mutableIntStateOf(0) }
-    var testerProgressTotal by remember { mutableIntStateOf(0) }
-    var testerCurrentLabel by remember {
-        mutableStateOf(
-            if (initialSavedTestCache.groupedResults.isNotEmpty()) {
-                val best = initialSavedTestCache.groupedResults.first()
-                "Загружены прошлые результаты (${initialSavedTestCache.groupedResults.size} стратегий · Лучшая: ${best.title} ${best.bestResult.scorePercent}%)"
-            } else {
-                "Выберите охват стратегий и режим SNI, затем нажмите «▶ Запустить»"
-            }
-        )
-    }
-    var testerGroupedResults by remember { mutableStateOf(initialSavedTestCache.groupedResults) }
-    var testerSniSummaries by remember { mutableStateOf(initialSavedTestCache.sniSummaries) }
-    var testerSavedAtMs by remember { mutableLongStateOf(initialSavedTestCache.savedAtMs) }
-    var testerExpandedKey by remember { mutableStateOf<String?>(null) }
-    var testerSelectedSniByStrategy by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var testerJob by remember { mutableStateOf<Job?>(null) }
-    val testerCancelFlag = remember { AtomicBoolean(false) }
-
-    fun persistCurrentTestCache(
-        groups: List<ByeDpiStrategyGroupResult>,
-        snis: List<ByeDpiSniSummaryItem>
-    ) {
-        if (groups.isEmpty() && snis.isEmpty()) return
-        val nowMs = System.currentTimeMillis()
-        testerSavedAtMs = nowMs
-        scope.launch(Dispatchers.IO) {
-            ByeDpiPrefs.saveLastTestResults(context, groups, snis, nowMs)
-        }
-    }
-
-    fun applyByeDpiSettings(enabled: Boolean, args: String, sni: String, message: String) {
-        val cleanSni = sni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
-        val cleanArgs = ByeDpiSettings.applySniToArgs(
-            rawArgs = args.trim().ifEmpty { ByeDpiSettings.DEFAULT_ARGS },
-            sni = cleanSni,
-            injectIfMissing = false
-        )
-        byeDpiEnabled = enabled
-        byeDpiArgs = cleanArgs
-        byeDpiSavedArgs = cleanArgs
-        byeDpiSni = cleanSni
-        ByeDpiPrefs.save(context, ByeDpiSettings(enabled = enabled, args = cleanArgs, selectedSni = cleanSni))
-        if (state.running) {
-            context.startService(
-                Intent(context, MwVpnService::class.java)
-                    .setAction(MwVpnService.ACTION_RESTART_BYEDPI)
-            )
-            byeDpiHint = "$message — перезапуск ByeDPI :10809 без разрыва VPN"
-        } else {
-            byeDpiHint = "$message — применится при запуске VPN"
-        }
-    }
-
-    fun triggerGithubSync() {
-        if (syncingGithub) return
-        syncingGithub = true
-        byeDpiHint = "Синхронизация стратегий и списков с GitHub (romanvht/ByeByeDPI)..."
-        scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                ByeDpiPrefs.syncFromGithub(context, byeDpiSni)
-            }
-            syncingGithub = false
-            syncedPresets = ByeDpiPrefs.loadSyncedPresets(context)
-            sniList = ByeDpiPrefs.loadSniList(context)
-            disabledSniSet = ByeDpiPrefs.loadDisabledSniSet(context)
-            testSites = ByeDpiPrefs.loadTestSites(context)
-            byeDpiHint = res.message
-        }
-    }
-
-    fun buildStrategyCandidates(scopeMode: ByeDpiTestScope): List<ByeDpiPreset> {
-        val currentArgs = byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS }
-        val currentPreset = ByeDpiPreset(
-            title = "★ Текущая стратегия",
-            description = "Выбранные сейчас аргументы",
-            args = currentArgs
-        )
-        return when (scopeMode) {
-            ByeDpiTestScope.CURRENT, ByeDpiTestScope.SNI_ONLY -> listOf(currentPreset)
-            ByeDpiTestScope.FAVORITES -> {
-                val pool = buildList {
-                    add(currentPreset)
-                    addAll(customPresets)
-                    addAll(ByeDpiSettings.PRESETS)
-                    addAll(syncedPresets)
-                }.distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
-                pool.filter { p ->
-                    val resolvedKey = ByeDpiSettings.normalizeStrategyTemplate(p.args)
-                    val normResolved = normalizeByeDpiArgs(ByeDpiSettings.applySniToArgs(p.args, byeDpiSni, false))
-                    resolvedKey in favoritePresetKeys ||
-                        normResolved in favoritePresetKeys ||
-                        ByeDpiSettings.normalizeStrategyTemplate(normResolved) in favoritePresetKeys
-                }
-            }
-            ByeDpiTestScope.ALL -> buildList {
-                add(currentPreset)
-                addAll(customPresets)
-                addAll(ByeDpiSettings.PRESETS)
-                addAll(syncedPresets)
-            }.distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
-        }
-    }
-
-    fun resolveTargetSnis(mode: ByeDpiTestSniMode): List<String> {
-        val currentSni = byeDpiSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
-        return when (mode) {
-            ByeDpiTestSniMode.CURRENT -> listOf(currentSni)
-            ByeDpiTestSniMode.ENABLED -> sniList
-                .filter { it.lowercase() !in disabledSniSet }
-                .ifEmpty { listOf(currentSni) }
-            ByeDpiTestSniMode.ALL -> sniList.ifEmpty { listOf(currentSni) }
-        }
-    }
-
-    fun buildTestPlan(scopeMode: ByeDpiTestScope, sniMode: ByeDpiTestSniMode): List<ByeDpiTestPlanItem> {
-        val candidates = buildStrategyCandidates(scopeMode)
-        val effectiveSniMode = if (scopeMode == ByeDpiTestScope.SNI_ONLY && sniMode == ByeDpiTestSniMode.CURRENT) {
-            ByeDpiTestSniMode.ENABLED
-        } else {
-            sniMode
-        }
-        val targetSnis = resolveTargetSnis(effectiveSniMode)
-        val currentSni = byeDpiSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
-        return buildList {
-            for (preset in candidates) {
-                val strategyKey = ByeDpiSettings.normalizeStrategyTemplate(preset.args)
-                val usesSni = scopeMode == ByeDpiTestScope.SNI_ONLY || ByeDpiSettings.usesFakeSni(preset.args)
-                if (usesSni) {
-                    for (sni in targetSnis) {
-                        val effectiveArgs = if (scopeMode == ByeDpiTestScope.SNI_ONLY && !ByeDpiSettings.usesFakeSni(preset.args)) {
-                            ByeDpiSettings.applySniToArgs(preset.args, sni, injectIfMissing = true)
-                        } else {
-                            preset.args
-                        }
-                        add(
-                            ByeDpiTestPlanItem(
-                                strategyKey = strategyKey,
-                                title = preset.title,
-                                rawArgs = effectiveArgs,
-                                sni = sni,
-                                usesSni = true
-                            )
-                        )
-                    }
-                } else {
-                    add(
-                        ByeDpiTestPlanItem(
-                            strategyKey = strategyKey,
-                            title = preset.title,
-                            rawArgs = preset.args,
-                            sni = currentSni,
-                            usesSni = false
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    fun speedRankScore(st: ByeDpiSpeedTestResult?): Int = when {
-        st == null -> 0
-        st.ok && !st.youtubeStalled && st.effectiveMbps > 0.0 -> (st.effectiveMbps * 10.0).roundToInt().coerceAtLeast(1)
-        st.youtubeStalled || st.cdnStalled -> -100
-        else -> -50
-    }
-
-    fun buildAggregatedResults(
-        entries: List<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>
-    ): Pair<List<ByeDpiStrategyGroupResult>, List<ByeDpiSniSummaryItem>> {
-        val runComparator = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
-            .thenByDescending { it.successCount }
-            .thenByDescending { speedRankScore(it.speedTest) }
-            .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
-
-        val grouped = entries
-            .groupBy { it.first.strategyKey }
-            .values
-            .map { bucket ->
-                val firstItem = bucket.first().first
-                val sortedRuns = bucket.map { it.second }.sortedWith(runComparator)
-                ByeDpiStrategyGroupResult(
-                    strategyKey = firstItem.strategyKey,
-                    title = firstItem.title,
-                    templateArgs = firstItem.rawArgs,
-                    usesSni = firstItem.usesSni,
-                    bestResult = sortedRuns.first(),
-                    sniResults = sortedRuns
-                )
-            }
-            .sortedWith(
-                compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.scorePercent }
-                    .thenByDescending { it.bestResult.successCount }
-                    .thenByDescending { speedRankScore(it.bestResult.speedTest) }
-                    .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
-            )
-
-        val sniSummaries = entries
-            .filter { it.first.usesSni && it.second.sni.isNotBlank() }
-            .groupBy { it.second.sni.lowercase() }
-            .map { (_, list) ->
-                val displaySni = list.first().second.sni
-                val scores = list.map { it.second.scorePercent }
-                val latencies = list.map { it.second.avgLatencyMs }.filter { it > 0L }
-                val speeds = list.mapNotNull { it.second.speedTest?.effectiveMbps?.takeIf { sp -> sp > 0.0 } }
-                ByeDpiSniSummaryItem(
-                    sni = displaySni,
-                    runsCount = list.size,
-                    avgScorePercent = if (scores.isNotEmpty()) scores.sum() / scores.size else 0,
-                    bestScorePercent = scores.maxOrNull() ?: 0,
-                    avgLatencyMs = if (latencies.isNotEmpty()) latencies.sum() / latencies.size else 0L,
-                    avgSpeedMbps = if (speeds.isNotEmpty()) speeds.sum() / speeds.size else 0.0
-                )
-            }
-            .sortedWith(
-                compareByDescending<ByeDpiSniSummaryItem> { it.avgScorePercent }
-                    .thenByDescending { it.bestScorePercent }
-                    .thenByDescending { (it.avgSpeedMbps * 10.0).roundToInt() }
-                    .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
-            )
-
-        return grouped to sniSummaries
-    }
-
-    fun stopStrategyTester() {
-        testerCancelFlag.set(true)
-        testerJob?.cancel()
-        testerJob = null
-        testerSpeedPhase = false
-        testerSpeedTestingKey = null
-        if (testerRunning) {
-            testerRunning = false
-            if (testerGroupedResults.isNotEmpty() || testerSniSummaries.isNotEmpty()) {
-                persistCurrentTestCache(testerGroupedResults, testerSniSummaries)
-            }
-            testerCurrentLabel = "Остановлено пользователем ($testerProgressDone/$testerProgressTotal)"
-        }
-    }
-
-    fun runSingleStrategySpeedTest(group: ByeDpiStrategyGroupResult, targetRun: ByeDpiStrategyTestResult) {
-        if (testerRunning || testerSpeedTestingKey != null) return
-        val key = group.strategyKey
-        val runSni = targetRun.sni.ifBlank { byeDpiSni }
-        val sniNote = if (group.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
-        testerCancelFlag.set(false)
-        testerSpeedTestingKey = key
-        testerCurrentLabel = "Замер скорости (YT + CDN): ${group.title}$sniNote..."
-
-        testerJob = scope.launch {
-            val speedRes = withContext(Dispatchers.IO) {
-                ByeDpiTester.testStrategySpeed(
-                    context = context,
-                    rawArgs = targetRun.resolvedArgs,
-                    sni = runSni,
-                    cancelFlag = testerCancelFlag
-                )
-            }
-            if (!testerCancelFlag.get()) {
-                val runComp = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
-                    .thenByDescending { it.successCount }
-                    .thenByDescending { speedRankScore(it.speedTest) }
-                    .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
-
-                val updatedGroups = testerGroupedResults.map { g ->
-                    if (g.strategyKey != key) {
-                        g
-                    } else {
-                        val updatedRuns = g.sniResults.map { r ->
-                            if (r.sni.equals(targetRun.sni, ignoreCase = true) && r.resolvedArgs == targetRun.resolvedArgs) {
-                                r.copy(speedTest = speedRes)
-                            } else r
-                        }.sortedWith(runComp)
-                        g.copy(bestResult = updatedRuns.first(), sniResults = updatedRuns)
-                    }
-                }.sortedWith(
-                    compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.scorePercent }
-                        .thenByDescending { it.bestResult.successCount }
-                        .thenByDescending { speedRankScore(it.bestResult.speedTest) }
-                        .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
-                )
-                testerGroupedResults = updatedGroups
-                persistCurrentTestCache(updatedGroups, testerSniSummaries)
-                testerCurrentLabel = "Скорость «${group.title}»$sniNote → ${speedRes.summaryLabel}"
-            }
-            testerSpeedTestingKey = null
-        }
-    }
-
-    fun startConfiguredStrategyTest() {
-        stopStrategyTester()
-        val plan = buildTestPlan(testerScope, testerSniMode)
-        if (plan.isEmpty()) {
-            testerCurrentLabel = if (testerScope == ByeDpiTestScope.FAVORITES) {
-                "Нет избранных стратегий — отметьте ★ в списке стратегий"
-            } else {
-                "Нет стратегий или SNI для проверки"
-            }
-            return
-        }
-
-        val scopeAtStart = testerScope
-        val speedEnabledAtStart = testerSpeedTestEnabled
-        val speedTopNAtStart = if (testerSpeedTestTopN <= 0) 0 else testerSpeedTestTopN.coerceIn(1, 100)
-
-        testerCancelFlag.set(false)
-        testerRunning = true
-        testerSpeedPhase = false
-        testerSpeedTestingKey = null
-        testerProgressDone = 0
-        testerProgressTotal = plan.size
-        testerGroupedResults = emptyList()
-        testerSniSummaries = emptyList()
-        testerRequiredSites = emptySet()
-        testerResultTab = if (scopeAtStart == ByeDpiTestScope.SNI_ONLY) 1 else 0
-        testerSelectedSniByStrategy = emptyMap()
-        testerExpandedKey = if (scopeAtStart == ByeDpiTestScope.CURRENT || scopeAtStart == ByeDpiTestScope.SNI_ONLY) {
-            plan.firstOrNull()?.strategyKey
-        } else null
-        byeDpiTesterExpanded = true
-        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TESTER_EXPANDED, true)
-        byeDpiTestResultsExpanded = true
-        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_RESULTS_EXPANDED, true)
-        val stagePrefix = if (speedEnabledAtStart) "Этап 1/2 · " else ""
-        testerCurrentLabel = "${stagePrefix}Запуск проверки: ${plan.size} тестов в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока..."
-
-        testerJob = scope.launch {
-            val targetSites = testSites.distinct().take(18).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
-            val resultLock = Any()
-            val collected = mutableListOf<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>()
-
-            withContext(Dispatchers.IO) {
-                ByeDpiTester.runParallelPlan(
-                    context = context,
-                    plan = plan,
-                    sites = targetSites,
-                    cancelFlag = testerCancelFlag,
-                    workerCount = ByeDpiSettings.TEST_PARALLEL_WORKERS
-                ) { done, total, item, res ->
-                    val snapshot = synchronized(resultLock) {
-                        collected.add(item to res)
-                        buildAggregatedResults(collected.toList())
-                    }
-                    val sniLabel = if (item.usesSni && res.sni.isNotBlank()) " · SNI: ${res.sni}" else ""
-                    scope.launch(Dispatchers.Main) {
-                        if (!testerCancelFlag.get()) {
-                            testerProgressDone = done
-                            testerProgressTotal = total
-                            testerGroupedResults = snapshot.first
-                            testerSniSummaries = snapshot.second
-                            if (snapshot.second.isNotEmpty()) {
-                                sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, snapshot.second)
-                            }
-                            testerCurrentLabel = "${stagePrefix}[$done/$total] ${item.title}$sniLabel → ${res.scorePercent}% (${res.avgLatencyMs} мс)"
-                        }
-                    }
-                }
-            }
-
-            if (!testerCancelFlag.get()) {
-                val stage1Snapshot = synchronized(resultLock) {
-                    buildAggregatedResults(collected.toList())
-                }
-                testerGroupedResults = stage1Snapshot.first
-                testerSniSummaries = stage1Snapshot.second
-                if (stage1Snapshot.second.isNotEmpty()) {
-                    sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, stage1Snapshot.second)
-                }
-
-                // Финальный последовательный этап (1 поток): тест скорости YouTube + CDN
-                if (speedEnabledAtStart && !testerCancelFlag.get()) {
-                    val isSingleStrategySniSweep = scopeAtStart == ByeDpiTestScope.CURRENT ||
-                        scopeAtStart == ByeDpiTestScope.SNI_ONLY ||
-                        stage1Snapshot.first.size == 1
-                    val speedTargets: List<Pair<ByeDpiStrategyGroupResult, ByeDpiStrategyTestResult>> = if (isSingleStrategySniSweep) {
-                        val singleGroup = stage1Snapshot.first.firstOrNull()
-                        val workingRuns = singleGroup?.sniResults?.filter { it.scorePercent > 0 }.orEmpty()
-                        val limited = if (speedTopNAtStart > 0) workingRuns.take(speedTopNAtStart) else workingRuns
-                        if (singleGroup != null) limited.map { singleGroup to it } else emptyList()
-                    } else {
-                        val workingGroups = stage1Snapshot.first.filter { it.bestResult.scorePercent > 0 }
-                        val limited = if (speedTopNAtStart > 0) workingGroups.take(speedTopNAtStart) else workingGroups
-                        limited.map { it to it.bestResult }
-                    }
-
-                    if (speedTargets.isNotEmpty()) {
-                        testerSpeedPhase = true
-                        testerProgressDone = 0
-                        testerProgressTotal = speedTargets.size
-                        val speedScopeTag = when {
-                            isSingleStrategySniSweep && speedTopNAtStart <= 0 -> "Скорость всех SNI"
-                            isSingleStrategySniSweep -> "Скорость Топ-${speedTargets.size} SNI"
-                            speedTopNAtStart <= 0 -> "Скорость всех"
-                            else -> "Скорость Топ-${speedTargets.size}"
-                        }
-
-                        for ((idx, targetPair) in speedTargets.withIndex()) {
-                            if (testerCancelFlag.get()) break
-                            val (grp, targetRun) = targetPair
-                            val runSni = targetRun.sni.ifBlank { byeDpiSni }
-                            val sniTag = if (grp.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
-                            testerSpeedTestingKey = grp.strategyKey
-                            testerCurrentLabel = "Этап 2/2 · $speedScopeTag [${idx + 1}/${speedTargets.size}]: ${grp.title}$sniTag..."
-
-                            val speedRes = withContext(Dispatchers.IO) {
-                                ByeDpiTester.testStrategySpeed(
-                                    context = context,
-                                    rawArgs = targetRun.resolvedArgs,
-                                    sni = runSni,
-                                    cancelFlag = testerCancelFlag
-                                )
-                            }
-                            if (testerCancelFlag.get()) break
-
-                            val updatedSnapshot = synchronized(resultLock) {
-                                val matchIdx = collected.indexOfFirst { (item, r) ->
-                                    item.strategyKey == grp.strategyKey &&
-                                        r.sni.equals(targetRun.sni, ignoreCase = true) &&
-                                        r.resolvedArgs == targetRun.resolvedArgs
-                                }
-                                if (matchIdx >= 0) {
-                                    val pair = collected[matchIdx]
-                                    collected[matchIdx] = pair.first to pair.second.copy(speedTest = speedRes)
-                                }
-                                buildAggregatedResults(collected.toList())
-                            }
-                            testerGroupedResults = updatedSnapshot.first
-                            testerSniSummaries = updatedSnapshot.second
-                            if (updatedSnapshot.second.isNotEmpty()) {
-                                sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, updatedSnapshot.second)
-                            }
-                            testerProgressDone = idx + 1
-                            testerCurrentLabel = "Этап 2/2 [${idx + 1}/${speedTargets.size}] ${grp.title}$sniTag → ${speedRes.summaryLabel}"
-                        }
-                        testerSpeedTestingKey = null
-                        testerSpeedPhase = false
-                    }
-                }
-
-                if (!testerCancelFlag.get()) {
-                    val finalSnapshot = synchronized(resultLock) {
-                        buildAggregatedResults(collected.toList())
-                    }
-                    testerGroupedResults = finalSnapshot.first
-                    testerSniSummaries = finalSnapshot.second
-                    if (finalSnapshot.second.isNotEmpty()) {
-                        sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, finalSnapshot.second)
-                    }
-                    persistCurrentTestCache(finalSnapshot.first, finalSnapshot.second)
-                    testerProgressDone = testerProgressTotal.coerceAtLeast(1)
-                    testerRunning = false
-                    val bestGroup = finalSnapshot.first.firstOrNull()
-                    val bestSni = finalSnapshot.second.firstOrNull()
-                    testerCurrentLabel = when {
-                        scopeAtStart == ByeDpiTestScope.SNI_ONLY && bestSni != null ->
-                            "Тест SNI завершён (${finalSnapshot.second.size} SNI) · Лучший: ${bestSni.sni} (${bestSni.avgScorePercent}% · ${bestSni.avgLatencyMs} мс)"
-                        bestGroup != null -> {
-                            val best = bestGroup.bestResult
-                            val bestSniNote = if (bestGroup.usesSni && best.sni.isNotBlank()) " · SNI: ${best.sni}" else ""
-                            val bestSpeedNote = best.speedTest?.let { " · ${it.summaryLabel}" } ?: ""
-                            "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$bestSpeedNote$bestSniNote)"
-                        }
-                        else -> "Проверка завершена без результатов"
-                    }
-                }
-            }
-        }
-    }
+    // Сводка состояния ByeDPI для заголовка «Прокси и подключения» и общего пинга (полное состояние и тестер вынесены в DashboardByeDpiSection)
+    val initialByeDpiSummary = remember { ByeDpiPrefs.load(context) }
+    var byeDpiEnabled by remember { mutableStateOf(initialByeDpiSummary.enabled) }
+    var byeDpiSni by remember { mutableStateOf(initialByeDpiSummary.selectedSni) }
 
     // Список стандартных прокси из YAML (исключая ByeDPI и прокси, управляемые через PWDTT-профили)
     val pwdttNamesLower = remember(pwdttProfiles) {
@@ -4613,18 +4088,6 @@ private fun DashboardTab(
                 nonPwdttYamlProxies.filter { it.enabled }.forEach { add("${it.name} (${it.type})") }
             }
         }
-        val allStrategyCountForInline = remember(byeDpiArgs, customPresets, syncedPresets) {
-            buildStrategyCandidates(ByeDpiTestScope.ALL).size
-        }
-        val favoriteStrategyCountForInline = remember(byeDpiArgs, byeDpiSni, customPresets, syncedPresets, favoritePresetKeys) {
-            buildStrategyCandidates(ByeDpiTestScope.FAVORITES).size
-        }
-        val enabledSniCountForInline = remember(sniList, disabledSniSet) {
-            sniList.count { it.lowercase() !in disabledSniSet }
-        }
-        val plannedRunsCountForInline = remember(testerScope, testerSniMode, byeDpiArgs, byeDpiSni, customPresets, syncedPresets, sniList, disabledSniSet, favoritePresetKeys) {
-            buildTestPlan(testerScope, testerSniMode).size
-        }
 
         Column(
             modifier = Modifier
@@ -4753,532 +4216,79 @@ private fun DashboardTab(
             if (!proxiesSectionCollapsed) {
             // Панель добавления (ссылка + вручную + менеджер групп)
             if (proxiesBlockExpanded) {
-                HorizontalDivider(color = palette.divider)
-                OutlinedTextField(
-                    value = unifiedLinkInput,
-                    onValueChange = { unifiedLinkInput = it },
-                    label = { Text("Ссылка (wdtt://, wg://, vless://, hy2://, trojan://, ss://...)", fontSize = 11.sp) },
-                    placeholder = { Text("wdtt://... / wg://... / vless://... / hy2://...", fontSize = 11.sp) },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = palette.textPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
+                DashboardAddProxyPanel(
+                    palette = palette,
+                    unifiedLinkInput = unifiedLinkInput,
+                    groupsCount = detailedProxyGroups.size,
+                    onLinkInputChange = { unifiedLinkInput = it },
+                    onPasteFromClipboard = {
+                        val clip = readClipboardText()
+                        if (clip.isNotEmpty()) {
+                            unifiedLinkInput = clip
+                            unifiedProxyHint = ""
+                        } else {
+                            unifiedProxyHint = "Буфер обмена пуст"
+                        }
+                    },
+                    onSubmitLink = { handleUnifiedLinkSubmit(unifiedLinkInput) },
+                    onAddManualProxy = {
+                        proxyEditorOldName = null
+                        proxyEditorQuickName = "MyProxy"
+                        proxyEditorQuickType = "socks5"
+                        proxyEditorQuickServer = "127.0.0.1"
+                        proxyEditorQuickPort = "1080"
+                        proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml("MyProxy", "socks5", "127.0.0.1", 1080)
+                        proxyEditorEnabled = true
+                        proxyEditorAutoGroup = true
+                        showProxyEditorModal = true
+                    },
+                    onOpenGroupsManager = { showGroupsManagerModal = true }
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            val clip = readClipboardText()
-                            if (clip.isNotEmpty()) {
-                                unifiedLinkInput = clip
-                                unifiedProxyHint = ""
-                            } else {
-                                unifiedProxyHint = "Буфер обмена пуст"
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
-                    ) {
-                        Text("Из буфера", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
-                    }
-                    Button(
-                        enabled = unifiedLinkInput.isNotBlank(),
-                        onClick = { handleUnifiedLinkSubmit(unifiedLinkInput) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.primary,
-                            contentColor = Color.White
-                        ),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
-                    ) {
-                        Text("+ По ссылке", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            proxyEditorOldName = null
-                            proxyEditorQuickName = "MyProxy"
-                            proxyEditorQuickType = "socks5"
-                            proxyEditorQuickServer = "127.0.0.1"
-                            proxyEditorQuickPort = "1080"
-                            proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml("MyProxy", "socks5", "127.0.0.1", 1080)
-                            proxyEditorEnabled = true
-                            proxyEditorAutoGroup = true
-                            showProxyEditorModal = true
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
-                    ) {
-                        Text("+ Прокси вручную", fontSize = 11.sp, color = palette.primary, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { showGroupsManagerModal = true },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
-                    ) {
-                        Text("Группы (${detailedProxyGroups.size})", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
-                    }
-                }
             }
 
             // Встроенные подключения (ByeDPI + TG-WS + PWDTT) + сворачиваемые Группы прокси и Отдельные прокси
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                // 0. Сворачиваемый блок «Группы прокси (proxy-groups)» прямо внутри «Прокси и подключения» (идентично ПК)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.editorBg, RoundedCornerShape(8.dp))
-                        .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 9.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                val next = !proxiesGroupsExpanded
-                                proxiesGroupsExpanded = next
-                                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_GROUPS_EXPANDED, next)
-                            },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "Группы прокси (${activeProxyGroupPreview.size}/${detailedProxyGroups.size})",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary
-                            )
-                            if (!proxiesGroupsExpanded) {
-                                Text(
-                                    text = if (activeProxyGroupPreview.isEmpty()) {
-                                        "Нет активных групп — раскройте для настройки"
-                                    } else {
-                                        activeProxyGroupPreview.joinToString(" · ")
-                                    },
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = palette.textSecondary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                    .clickable { openNewGroupEditorForProxy("") }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Text("+ Группа", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
-                            }
-                            Text(
-                                text = if (proxiesGroupsExpanded) "Свернуть ▴" else "Развернуть ▾",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.primary
-                            )
-                        }
-                    }
-
-                    if (proxiesGroupsExpanded) {
-                        HorizontalDivider(color = palette.divider)
-                        if (detailedProxyGroups.isEmpty()) {
-                            Text(
-                                text = "Группы (proxy-groups) не найдены в конфиге.",
-                                fontSize = 11.sp,
-                                color = palette.textMuted
-                            )
-                        } else {
-                            detailedProxyGroups.forEach { grp ->
-                                val liveGrp = liveGroupsByName[grp.name]
-                                val grpRulesCount = remember(rulesYaml, grp.name) {
-                                    ProxyLinkParser.extractRulesForConnection(rulesYaml, grp.name, emptyList()).size
-                                }
-                                val isRulesExpanded = expandedRulesGroupName == grp.name
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(palette.surface, RoundedCornerShape(7.dp))
-                                        .border(
-                                            1.dp,
-                                            if (isRulesExpanded) palette.primary.copy(alpha = 0.7f) else palette.border.copy(alpha = 0.7f),
-                                            RoundedCornerShape(7.dp)
-                                        )
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                            ) {
-                                                Text(
-                                                    text = grp.name,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = if (grp.enabled) palette.textPrimary else palette.textMuted,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = grp.type.ifBlank { "select" },
-                                                    fontSize = 9.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    color = palette.primary,
-                                                    modifier = Modifier
-                                                        .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
-                                                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                                                )
-                                            }
-                                            Text(
-                                                text = buildString {
-                                                    if (liveGrp != null && liveGrp.now.isNotBlank()) {
-                                                        append("Сейчас: ${liveGrp.now} · ")
-                                                    }
-                                                    append("Узлы (${grp.members.size}): ${grp.members.take(4).joinToString(", ")}")
-                                                    if (grp.members.size > 4) append("…")
-                                                },
-                                                fontSize = 10.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = if (liveGrp != null && liveGrp.now.isNotBlank()) palette.success else palette.textMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(if (isRulesExpanded) palette.primary else palette.editorBg)
-                                                .border(1.dp, if (isRulesExpanded) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                                .clickable {
-                                                    expandedRulesGroupName = if (isRulesExpanded) null else grp.name
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 3.dp)
-                                        ) {
-                                            Text(
-                                                text = "Правила ($grpRulesCount)",
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (isRulesExpanded) palette.primaryContent else palette.textPrimary
-                                            )
-                                        }
-                                        Box(
-                                            modifier = Modifier
-                                                .size(26.dp)
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(palette.editorBg)
-                                                .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                                .clickable { openGroupEditorFor(grp) },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text("✎", fontSize = 11.sp, color = palette.textPrimary)
-                                        }
-                                        Switch(
-                                            checked = grp.enabled,
-                                            onCheckedChange = { checked -> requestToggleProxyGroup(grp.name, checked) }
-                                        )
-                                    }
-
-                                    // Живое переключение узла внутри группы (при запущенном VPN)
-                                    if (state.running && liveGrp != null && liveGrp.selectable && liveGrp.all.size > 1) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            liveGrp.all.forEach { node ->
-                                                val isActiveNode = node == liveGrp.now
-                                                val dMs = proxyDelays[node]
-                                                Box(
-                                                    modifier = Modifier
-                                                        .clip(RoundedCornerShape(5.dp))
-                                                        .background(if (isActiveNode) palette.primary else palette.editorBg)
-                                                        .border(
-                                                            1.dp,
-                                                            if (isActiveNode) palette.primary else palette.border,
-                                                            RoundedCornerShape(5.dp)
-                                                        )
-                                                        .clickable(enabled = !isActiveNode) {
-                                                            scope.launch {
-                                                                val err = withContext(Dispatchers.IO) { CoreBridge.selectProxy(grp.name, node) }
-                                                                if (err.isBlank()) {
-                                                                    CoreState.appendLog("INFO", "Proxy", "Группа ${grp.name} → $node (без перезапуска)")
-                                                                    refreshLiveProxies()
-                                                                } else {
-                                                                    unifiedProxyHint = "Ошибка выбора ${grp.name}: $err"
-                                                                }
-                                                            }
-                                                        }
-                                                        .padding(horizontal = 7.dp, vertical = 3.dp)
-                                                ) {
-                                                    val suffix = if (dMs != null && dMs > 0) " ${dMs}ms" else ""
-                                                    Text(
-                                                        text = "$node$suffix",
-                                                        fontSize = 10.sp,
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontWeight = if (isActiveNode) FontWeight.Bold else FontWeight.Normal,
-                                                        color = if (isActiveNode) palette.primaryContent else palette.textPrimary,
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if (isRulesExpanded) {
-                                        HorizontalDivider(color = palette.divider)
-                                        ConnectionRulesPanel(
-                                            proxyName = grp.name,
-                                            detailedProxyGroups = detailedProxyGroups,
-                                            rulesYaml = rulesYaml,
-                                            palette = palette,
-                                            onMutateRulesYaml = onMutateRulesYaml
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 1. Встроенный ByeDPI (ciadpi :10809) — модульные inline-секции без внутренних скроллов (DashboardByeDpiViews.kt)
-                DashboardByeDpiConnectionCard(
+                // 0. Сворачиваемый блок «Группы прокси (proxy-groups)»
+                DashboardProxyGroupsSection(
                     state = state,
                     palette = palette,
-                    ui = DashboardByeDpiUiState(
-                        byeDpiEnabled = byeDpiEnabled,
-                        byeDpiArgs = byeDpiArgs,
-                        byeDpiSavedArgs = byeDpiSavedArgs,
-                        byeDpiSni = byeDpiSni,
-                        byeDpiHint = byeDpiHint,
-                        byeDpiBlockExpanded = byeDpiBlockExpanded,
-                        byeDpiStrategiesExpanded = byeDpiStrategiesExpanded,
-                        byeDpiSniExpanded = byeDpiSniExpanded,
-                        byeDpiTesterExpanded = byeDpiTesterExpanded,
-                        byeDpiTestSitesExpanded = byeDpiTestSitesExpanded,
-                        byeDpiTestResultsExpanded = byeDpiTestResultsExpanded,
-                        byeDpiArgsExpanded = byeDpiArgsExpanded,
-                        byeDpiRoutingExpanded = byeDpiRoutingExpanded,
-                        customPresets = customPresets,
-                        syncedPresets = syncedPresets,
-                        recentPresets = recentPresets,
-                        favoritePresetKeys = favoritePresetKeys,
-                        sniList = sniList,
-                        favoriteSniSet = favoriteSniSet,
-                        disabledSniSet = disabledSniSet,
-                        sniTestStatsMap = sniTestStatsMap,
-                        newSniInput = newSniInput,
-                        testSites = testSites,
-                        newTestSiteInput = newTestSiteInput,
-                        allStrategyCount = allStrategyCountForInline,
-                        favoriteStrategyCount = favoriteStrategyCountForInline,
-                        enabledSniCount = enabledSniCountForInline,
-                        plannedRunsCount = plannedRunsCountForInline,
-                        testerRunning = testerRunning,
-                        testerSpeedPhase = testerSpeedPhase,
-                        testerSpeedTestingKey = testerSpeedTestingKey,
-                        testerScope = testerScope,
-                        testerSniMode = testerSniMode,
-                        testerSpeedTestEnabled = testerSpeedTestEnabled,
-                        testerSpeedTestTopN = testerSpeedTestTopN,
-                        testerResultTab = testerResultTab,
-                        testerResultSort = testerResultSort,
-                        testerRequiredSites = testerRequiredSites,
-                        testerProgressDone = testerProgressDone,
-                        testerProgressTotal = testerProgressTotal,
-                        testerCurrentLabel = testerCurrentLabel,
-                        testerGroupedResults = testerGroupedResults,
-                        testerSniSummaries = testerSniSummaries,
-                        testerSavedAtMs = testerSavedAtMs,
-                        testerExpandedKey = testerExpandedKey,
-                        testerSelectedSniByStrategy = testerSelectedSniByStrategy,
-                        syncingGithub = syncingGithub,
-                        byeDpiDelayMs = proxyDelays["ByeDPI"],
-                        isPingingByeDpi = "ByeDPI" in pingingProxies,
-                        detailedProxyGroups = detailedProxyGroups,
-                        rulesYaml = rulesYaml
-                    ),
-                    actions = DashboardByeDpiActions(
-                        onToggleBlockExpanded = { next ->
-                            byeDpiBlockExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, next)
-                        },
-                        onToggleStrategiesExpanded = { next ->
-                            byeDpiStrategiesExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_STRATEGIES_EXPANDED, next)
-                        },
-                        onToggleSniExpanded = { next ->
-                            byeDpiSniExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_SNI_EXPANDED, next)
-                        },
-                        onToggleTesterExpanded = { next ->
-                            byeDpiTesterExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TESTER_EXPANDED, next)
-                        },
-                        onToggleTestSitesExpanded = { next ->
-                            byeDpiTestSitesExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_SITES_EXPANDED, next)
-                        },
-                        onToggleTestResultsExpanded = { next ->
-                            byeDpiTestResultsExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_RESULTS_EXPANDED, next)
-                        },
-                        onToggleArgsExpanded = { next ->
-                            byeDpiArgsExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_ARGS_EXPANDED, next)
-                        },
-                        onToggleRoutingExpanded = { next ->
-                            byeDpiRoutingExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_ROUTING_EXPANDED, next)
-                        },
-                        onArgsChange = { byeDpiArgs = it },
-                        onApplySettings = { en, a, s, msg ->
-                            applyByeDpiSettings(enabled = en, args = a, sni = s, message = msg)
-                        },
-                        onSelectPreset = { preset ->
-                            val resolved = ByeDpiSettings.applySniToArgs(preset.args, byeDpiSni, false)
-                            recentPresets = ByeDpiPrefs.recordRecentPreset(context, preset.title, resolved)
-                            applyByeDpiSettings(true, resolved, byeDpiSni, "Пресет «${preset.title}»")
-                        },
-                        onToggleFavoritePreset = { resolvedArgs ->
-                            favoritePresetKeys = ByeDpiPrefs.toggleFavoritePreset(context, resolvedArgs)
-                        },
-                        onDeleteCustomPreset = { title ->
-                            customPresets = ByeDpiPrefs.deleteCustomPreset(context, title)
-                        },
-                        onNewSniInputChange = { newSniInput = it },
-                        onAddCustomSni = { candidate ->
-                            sniList = ByeDpiPrefs.addCustomSni(context, candidate)
-                            disabledSniSet = ByeDpiPrefs.loadDisabledSniSet(context)
-                            val cleanAdded = candidate.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":").trim().lowercase()
-                            newSniInput = ""
-                            if (cleanAdded.isNotEmpty()) {
-                                applyByeDpiSettings(byeDpiEnabled, byeDpiArgs, cleanAdded, "SNI: $cleanAdded")
-                            }
-                        },
-                        onResetDefaultSniList = {
-                            sniList = ByeDpiPrefs.resetDefaultSniList(context)
-                        },
-                        onInjectDashN = {
-                            val withDashN = ByeDpiSettings.applySniToArgs(byeDpiArgs, byeDpiSni, injectIfMissing = true)
-                            applyByeDpiSettings(byeDpiEnabled, withDashN, byeDpiSni, "Вставлен -n $byeDpiSni")
-                        },
-                        onToggleSniEnabled = { domain ->
-                            disabledSniSet = ByeDpiPrefs.toggleSniEnabled(context, domain)
-                        },
-                        onToggleFavoriteSni = { domain ->
-                            favoriteSniSet = ByeDpiPrefs.toggleFavoriteSni(context, domain)
-                        },
-                        onDeleteCustomSni = { domain, wasSelected ->
-                            sniList = ByeDpiPrefs.removeSni(context, domain)
-                            favoriteSniSet = ByeDpiPrefs.loadFavoriteSniSet(context)
-                            disabledSniSet = ByeDpiPrefs.loadDisabledSniSet(context)
-                            if (wasSelected) {
-                                byeDpiSni = sniList.firstOrNull() ?: ByeDpiSettings.DEFAULT_FAKE_SNI
-                            }
-                        },
-                        onNewTestSiteInputChange = { newTestSiteInput = it },
-                        onAddTestSite = { raw ->
-                            val clean = raw.trim().removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":").lowercase()
-                            if (clean.contains(".")) {
-                                testSites = ByeDpiPrefs.saveTestSites(context, testSites + clean)
-                                newTestSiteInput = ""
-                            }
-                        },
-                        onRemoveTestSite = { domain ->
-                            val updated = testSites.filterNot { it.equals(domain, ignoreCase = true) }
-                            if (updated.isNotEmpty()) {
-                                testSites = ByeDpiPrefs.saveTestSites(context, updated)
-                            }
-                        },
-                        onResetTestSites = {
-                            testSites = ByeDpiPrefs.resetTestSites(context)
-                        },
-                        onChangeScope = { testerScope = it },
-                        onChangeSniMode = { testerSniMode = it },
-                        onToggleSpeedTestEnabled = { enabled ->
-                            testerSpeedTestEnabled = enabled
-                            ByeDpiPrefs.saveSpeedTestEnabled(context, enabled)
-                        },
-                        onChangeSpeedTestTopN = { topN ->
-                            testerSpeedTestTopN = topN
-                            ByeDpiPrefs.saveSpeedTestTopN(context, topN)
-                        },
-                        onChangeResultTab = { testerResultTab = it },
-                        onChangeResultSort = { testerResultSort = it },
-                        onToggleRequiredSite = { domain ->
-                            testerRequiredSites = if (domain in testerRequiredSites) testerRequiredSites - domain else testerRequiredSites + domain
-                        },
-                        onClearRequiredSites = { testerRequiredSites = emptySet() },
-                        onToggleExpandedResultKey = { key ->
-                            testerExpandedKey = if (testerExpandedKey == key) null else key
-                        },
-                        onSelectSniForStrategy = { strategyKey, sni ->
-                            testerSelectedSniByStrategy = testerSelectedSniByStrategy + (strategyKey to sni)
-                        },
-                        onRunSingleSpeedTest = { grp, run ->
-                            runSingleStrategySpeedTest(grp, run)
-                        },
-                        onStartTest = { startConfiguredStrategyTest() },
-                        onStopTest = { stopStrategyTester() },
-                        onClearTestResults = {
-                            testerGroupedResults = emptyList()
-                            testerSniSummaries = emptyList()
-                            testerSavedAtMs = 0L
-                            testerRequiredSites = emptySet()
-                            testerCurrentLabel = "Результаты очищены"
-                            ByeDpiPrefs.clearLastTestResults(context)
-                        },
-                        onApplyStrategyRun = { groupTitle, resolvedArgs, targetSni, message ->
-                            if (testerRunning || testerSpeedTestingKey != null) stopStrategyTester()
-                            recentPresets = ByeDpiPrefs.recordRecentPreset(context, groupTitle, resolvedArgs)
-                            applyByeDpiSettings(true, resolvedArgs, targetSni, message)
-                        },
-                        onPingByeDpi = { pingSingleProxy("ByeDPI") },
-                        onOpenSavePresetDialog = {
-                            newPresetTitle = ""
-                            showSavePresetDialog = true
-                        },
-                        onTriggerGithubSync = { triggerGithubSync() },
-                        onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
-                        onEditGroup = { grp -> openGroupEditorFor(grp) },
-                        onCreateGroupForByeDpi = { openNewGroupEditorForProxy("ByeDPI") },
-                        onMutateRulesYaml = onMutateRulesYaml
-                    )
+                    expanded = proxiesGroupsExpanded,
+                    detailedProxyGroups = detailedProxyGroups,
+                    activeProxyGroupPreview = activeProxyGroupPreview,
+                    liveGroupsByName = liveGroupsByName,
+                    proxyDelays = proxyDelays,
+                    rulesYaml = rulesYaml,
+                    expandedRulesGroupName = expandedRulesGroupName,
+                    onToggleExpanded = { next ->
+                        proxiesGroupsExpanded = next
+                        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_GROUPS_EXPANDED, next)
+                    },
+                    onExpandedRulesGroupChange = { expandedRulesGroupName = it },
+                    onCreateGroup = { openNewGroupEditorForProxy("") },
+                    onEditGroup = { grp -> openGroupEditorFor(grp) },
+                    onToggleGroup = { gName, checked -> requestToggleProxyGroup(gName, checked) },
+                    onRefreshLiveProxies = { refreshLiveProxies() },
+                    onHint = { unifiedProxyHint = it },
+                    onMutateRulesYaml = onMutateRulesYaml
+                )
+
+                // 1. Встроенный ByeDPI (ciadpi :10809) — автономный модульный компонент (DashboardByeDpiViews.kt)
+                DashboardByeDpiSection(
+                    state = state,
+                    palette = palette,
+                    byeDpiDelayMs = proxyDelays["ByeDPI"],
+                    isPingingByeDpi = "ByeDPI" in pingingProxies,
+                    detailedProxyGroups = detailedProxyGroups,
+                    rulesYaml = rulesYaml,
+                    onByeDpiSummaryChange = { enabled, sni ->
+                        byeDpiEnabled = enabled
+                        byeDpiSni = sni
+                    },
+                    onPingByeDpi = { pingSingleProxy("ByeDPI") },
+                    onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
+                    onEditGroup = { grp -> openGroupEditorFor(grp) },
+                    onCreateGroupForByeDpi = { openNewGroupEditorForProxy("ByeDPI") },
+                    onMutateRulesYaml = onMutateRulesYaml
                 )
 
                 // 1б. Встроенный TG-WS-Proxy (Telegram MTProto over WSS, база v1.12.0)
@@ -5379,98 +4389,46 @@ private fun DashboardTab(
 
                 // 3. Сворачиваемый блок «Отдельные прокси из конфига (proxies)»
                 if (nonPwdttYamlProxies.isNotEmpty()) {
-                    val activeStandalone = remember(nonPwdttYamlProxies) {
-                        nonPwdttYamlProxies.filter { it.enabled }
-                    }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.editorBg, RoundedCornerShape(8.dp))
-                            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 9.dp, vertical = 7.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    val next = !proxiesStandaloneExpanded
-                                    proxiesStandaloneExpanded = next
-                                    UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_STANDALONE_EXPANDED, next)
-                                },
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "Отдельные прокси (${activeStandalone.size}/${nonPwdttYamlProxies.size})",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary
-                                )
-                                if (!proxiesStandaloneExpanded) {
-                                    Text(
-                                        text = if (activeStandalone.isEmpty()) {
-                                            "Нет активных отдельных прокси"
-                                        } else {
-                                            activeStandalone.joinToString(" · ") { "${it.name} (${it.type})" }
-                                        },
-                                        fontSize = 10.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = palette.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                            Text(
-                                text = if (proxiesStandaloneExpanded) "Свернуть ▴" else "Развернуть ▾",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.primary
+                    DashboardStandaloneProxiesSection(
+                        palette = palette,
+                        expanded = proxiesStandaloneExpanded,
+                        proxiesBlockExpanded = proxiesBlockExpanded,
+                        nonPwdttYamlProxies = nonPwdttYamlProxies,
+                        proxyDelays = proxyDelays,
+                        pingingProxies = pingingProxies,
+                        onToggleExpanded = { next ->
+                            proxiesStandaloneExpanded = next
+                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_STANDALONE_EXPANDED, next)
+                        },
+                        onPingProxy = { pingSingleProxy(it) },
+                        onEditProxy = { entry ->
+                            proxyEditorOldName = entry.name
+                            proxyEditorQuickName = entry.name
+                            proxyEditorQuickType = entry.type
+                            proxyEditorQuickServer = entry.server
+                            proxyEditorQuickPort = if (entry.port > 0) entry.port.toString() else ""
+                            proxyEditorYaml = entry.uncommentedBlock
+                            proxyEditorEnabled = entry.enabled
+                            proxyEditorAutoGroup = false
+                            showProxyEditorModal = true
+                        },
+                        onDeleteProxy = { entry ->
+                            onDeleteProxyAndGroup(
+                                entry.name,
+                                "Proxy-${entry.name}",
+                                "Удалён прокси: ${entry.name}"
                             )
-                        }
-                        if (proxiesStandaloneExpanded) {
-                            HorizontalDivider(color = palette.divider)
-                            nonPwdttYamlProxies.forEach { entry ->
-                                DashboardYamlProxyRow(
-                                    entry = entry,
-                                    palette = palette,
-                                    proxiesBlockExpanded = proxiesBlockExpanded,
-                                    delayMs = proxyDelays[entry.name],
-                                    isTestingDelay = entry.name in pingingProxies,
-                                    onPing = { pingSingleProxy(entry.name) },
-                                    onEdit = {
-                                        proxyEditorOldName = entry.name
-                                        proxyEditorQuickName = entry.name
-                                        proxyEditorQuickType = entry.type
-                                        proxyEditorQuickServer = entry.server
-                                        proxyEditorQuickPort = if (entry.port > 0) entry.port.toString() else ""
-                                        proxyEditorYaml = entry.uncommentedBlock
-                                        proxyEditorEnabled = entry.enabled
-                                        proxyEditorAutoGroup = false
-                                        showProxyEditorModal = true
-                                    },
-                                    onDelete = {
-                                        onDeleteProxyAndGroup(
-                                            entry.name,
-                                            "Proxy-${entry.name}",
-                                            "Удалён прокси: ${entry.name}"
-                                        )
-                                        unifiedProxyHint = "Прокси ${entry.name} удалён из конфига"
-                                    },
-                                    onToggleEnabled = { checked ->
-                                        onToggleProxyEnabled(entry.name, checked)
-                                        unifiedProxyHint = if (checked) {
-                                            "Прокси ${entry.name} и его группа раскомментированы в конфиге"
-                                        } else {
-                                            "Прокси ${entry.name} и его группа закомментированы в конфиге"
-                                        }
-                                    }
-                                )
+                            unifiedProxyHint = "Прокси ${entry.name} удалён из конфига"
+                        },
+                        onToggleProxy = { entry, checked ->
+                            onToggleProxyEnabled(entry.name, checked)
+                            unifiedProxyHint = if (checked) {
+                                "Прокси ${entry.name} и его группа раскомментированы в конфиге"
+                            } else {
+                                "Прокси ${entry.name} и его группа закомментированы в конфиге"
                             }
                         }
-                    }
+                    )
                 }
             }
 
@@ -5480,50 +4438,6 @@ private fun DashboardTab(
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
-    }
-
-    if (showSavePresetDialog) {
-        CompactModalDialog(
-            title = "Сохранить пресет ByeDPI",
-            palette = palette,
-            onDismiss = { showSavePresetDialog = false },
-            footer = {
-                TextButton(onClick = { showSavePresetDialog = false }) { Text("Отмена") }
-                Button(
-                    enabled = newPresetTitle.isNotBlank() && byeDpiArgs.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
-                    onClick = {
-                        val title = newPresetTitle.trim()
-                        customPresets = ByeDpiPrefs.saveCustomPreset(context, title, byeDpiArgs.trim())
-                        byeDpiHint = "Пресет «$title» сохранён"
-                        showSavePresetDialog = false
-                    }
-                ) {
-                    Text("Сохранить", color = Color.White)
-                }
-            }
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    byeDpiArgs.trim(),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = palette.textMuted,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.editorBg, RoundedCornerShape(6.dp))
-                        .padding(8.dp)
-                )
-                OutlinedTextField(
-                    value = newPresetTitle,
-                    onValueChange = { newPresetTitle = it },
-                    singleLine = true,
-                    label = { Text("Название пресета", fontSize = 12.sp) },
-                    placeholder = { Text("Например: МТС YouTube 4G", fontSize = 12.sp) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
     }
 
     val wdttDialogState = pendingWdttLink
@@ -6447,7 +5361,7 @@ private fun DashboardPwdttProfileRow(
 }
 
 @Composable
-private fun DashboardYamlProxyRow(
+internal fun DashboardYamlProxyRow(
     entry: ProxyYamlEntry,
     palette: MwPalette,
     proxiesBlockExpanded: Boolean,

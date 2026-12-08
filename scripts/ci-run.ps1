@@ -44,11 +44,11 @@ $FailedTasks = @(
 $PrimaryErrors = @(
   $RawLines |
     Where-Object {
-      $_ -match '(^e:s+|(error|fatal|exception|undefined):|Execution failed for task)' -and
+      $_ -match '(^e:s+|(error|fatal|exception|undefined):|Caused by:|MethodTooLarge|ClassTooLarge|OutOfMemoryError|Execution failed for task)' -and
       $_ -notmatch '(Cannot infer type for this parameter|Not enough information to infer type argument|Run with --stacktrace|To honour the JVM settings)'
     } |
     ForEach-Object { Shorten-CiLine $_ } |
-    Select-Object -Unique -First 25
+    Select-Object -Unique -First 30
 )
 
 if ($PrimaryErrors.Count -eq 0) {

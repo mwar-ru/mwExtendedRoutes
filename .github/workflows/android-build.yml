@@ -101,7 +101,7 @@ jobs:
             export ANDROID_VERSION_NAME="$TAG_VER"
           fi
           chmod +x scripts/ci-run.sh
-          ./scripts/ci-run.sh "Assemble Android Release APK" gradle :app:assembleRelease --no-daemon --console=plain --warning-mode=none
+          ./scripts/ci-run.sh "Assemble Android Release APK" gradle :app:assembleRelease --no-daemon --console=plain --warning-mode=none -Pkotlin.incremental=false -Pkotlin.compiler.execution.strategy=in-process
 
       - name: Verify APK output
         run: |
@@ -160,7 +160,7 @@ jobs:
           } else {
             $env:DESKTOP_VERSION_NAME = "0.6.9"
           }
-          ./scripts/ci-run.ps1 -StepName "Compose Desktop (Windows x64)" -Command "gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none"
+          ./scripts/ci-run.ps1 -StepName "Compose Desktop (Windows x64)" -Command "gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none -Pkotlin.incremental=false -Pkotlin.compiler.execution.strategy=in-process"
 
       - name: Package portable Windows x64 archive
         shell: pwsh
@@ -227,7 +227,7 @@ jobs:
             export DESKTOP_VERSION_NAME="0.6.9"
           fi
           chmod +x scripts/ci-run.sh
-          ./scripts/ci-run.sh "Compose Desktop (Linux x64)" gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none
+          ./scripts/ci-run.sh "Compose Desktop (Linux x64)" gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none -Pkotlin.incremental=false -Pkotlin.compiler.execution.strategy=in-process
 
       - name: Package portable Linux x64 archive
         run: |

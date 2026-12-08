@@ -354,6 +354,7 @@ data class DesktopSettings(
     val zapretDirPath: String = "",
     val zapretStrategy: String = "general.bat",
     val zapretRecentStrategies: List<String> = emptyList(),
+    val zapretFavoriteStrategies: List<String> = emptyList(),
     val tgWsEnabled: Boolean = false,
     val tgWsPort: Int = 10810,
     val tgWsDcIps: String = "2:149.154.167.220,4:149.154.167.220",
@@ -441,6 +442,8 @@ object DesktopSettingsStore {
             val testSites = (0 until testSitesArr.length()).mapNotNull { testSitesArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             val zapRecArr = j.optJSONArray("zapretRecentStrategies") ?: JSONArray()
             val zapRecents = (0 until zapRecArr.length()).mapNotNull { zapRecArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            val zapFavArr = j.optJSONArray("zapretFavoriteStrategies") ?: JSONArray()
+            val zapFavs = (0 until zapFavArr.length()).mapNotNull { zapFavArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             val legacyZapretEnabled = j.optBoolean("zapretEnabled", false)
             val rawDpiEngine = j.optString("dpiActiveEngine", "").trim().uppercase(Locale.US)
             val resolvedDpiEngine = when {
@@ -481,6 +484,7 @@ object DesktopSettingsStore {
                 zapretDirPath = j.optString("zapretDirPath", ""),
                 zapretStrategy = j.optString("zapretStrategy", "general.bat"),
                 zapretRecentStrategies = zapRecents,
+                zapretFavoriteStrategies = zapFavs,
                 tgWsEnabled = j.optBoolean("tgWsEnabled", false),
                 tgWsPort = j.optInt("tgWsPort", 10810).coerceIn(1024, 65535),
                 tgWsDcIps = j.optString("tgWsDcIps", "2:149.154.167.220,4:149.154.167.220"),
@@ -538,6 +542,7 @@ object DesktopSettingsStore {
             put("zapretDirPath", s.zapretDirPath)
             put("zapretStrategy", s.zapretStrategy)
             put("zapretRecentStrategies", JSONArray(s.zapretRecentStrategies))
+            put("zapretFavoriteStrategies", JSONArray(s.zapretFavoriteStrategies))
             put("tgWsEnabled", s.tgWsEnabled)
             put("tgWsPort", s.tgWsPort)
             put("tgWsDcIps", s.tgWsDcIps)

@@ -1,5 +1,9 @@
 package ru.mwar.extendedroutes.desktop
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -1046,9 +1050,9 @@ class DesktopByeDpiManager {
                 val started = zapretManager.startStrategy(zapretDir, strat, onLog, skipConflictScan = true)
                 val checks = if (started) {
                     Thread.sleep(160)
-                    kotlinx.coroutines.coroutineScope {
+                    coroutineScope {
                         activeSites.map { url ->
-                            kotlinx.coroutines.async(kotlinx.coroutines.Dispatchers.IO) {
+                            async(Dispatchers.IO) {
                                 zapretManager.probeSiteDetailed(url, timeoutMs = 1700)
                             }
                         }.map { it.await() }

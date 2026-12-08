@@ -834,6 +834,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         )
                     }
                 }
+                DesktopMiddleMouseOverlay()
             }
         }
     }

@@ -1,5 +1,6 @@
 package ru.mwar.extendedroutes.desktop
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,14 +15,24 @@ import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -35,12 +46,29 @@ import androidx.compose.ui.text.platform.Font
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.awt.AWTEvent
+import java.awt.Component
+import java.awt.MouseInfo
+import java.awt.Point
+import java.awt.Toolkit
+import java.awt.Window
+import java.awt.event.AWTEventListener
+import java.awt.event.InputEvent
+import java.awt.event.KeyEvent
+import java.awt.event.MouseEvent
+import java.awt.event.MouseWheelEvent
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.swing.RootPaneContainer
+import javax.swing.SwingUtilities
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 private fun loadDesktopFontFamily(
     candidates: List<List<Pair<String, FontWeight>>>,
@@ -738,3 +766,308 @@ fun formatBytesDesktop(bytes: Long): String {
 }
 
 fun formatSpeedDesktop(bps: Long): String = "${formatBytesDesktop(bps)}/s"
+
+/**
+ * Универсальная браузерная прокрутка зажатой (или кликнутой) средней кнопкой мыши (колёсиком)
+ * во всех разделах ПК-версии (3-секционный редактор YAML, список приложений, главная панель,
+ * логи, топология, настройки и модальные окна).
+ *
+ * Поддерживает оба режима браузеров на ПК:
+ * 1) Зажатие СКМ + смещение курсора -> плавный автоскролл до отпускания СКМ;
+ * 2) Быстрый клик СКМ (< 210 мс) -> фиксация якоря автоскролла до повторного клика любой кнопкой или Esc.
+ */
+object DesktopMiddleMouseAutoScroller {
+    private val installed = AtomicBoolean(false)
+
+    @Volatile
+    private var rootWindow: Window? = null
+    @Volatile
+    private var targetComponent: Component? = null
+    @Volatile
+    private var compAnchorX: Int = 0
+    @Volatile
+    private var compAnchorY: Int = 0
+    @Volatile
+    private var anchorScreenX: Int = 0
+    @Volatile
+    private var anchorScreenY: Int = 0
+    @Volatile
+    private var currScreenX: Int = 0
+    @Volatile
+    private var currScreenY: Int = 0
+    @Volatile
+    private var pressTimeMs: Long = 0L
+    @Volatile
+    private var maxDragDistPx: Double = 0.0
+
+    var active by mutableStateOf(false)
+        private set
+    var anchorWinX by mutableFloatStateOf(0f)
+        private set
+    var anchorWinY by mutableFloatStateOf(0f)
+        private set
+    var cursorWinX by mutableFloatStateOf(0f)
+        private set
+    var cursorWinY by mutableFloatStateOf(0f)
+        private set
+
+    fun attachWindow(window: Window) {
+        rootWindow = window
+        if (!installed.compareAndSet(false, true)) return
+
+        val listener = AWTEventListener { event ->
+            when (event) {
+                is KeyEvent -> {
+                    if (active && event.id == KeyEvent.KEY_PRESSED && event.keyCode == KeyEvent.VK_ESCAPE) {
+                        stop()
+                    }
+                }
+                is MouseEvent -> {
+                    val isMiddle = event.button == MouseEvent.BUTTON2 || SwingUtilities.isMiddleMouseButton(event)
+                    when (event.id) {
+                        MouseEvent.MOUSE_PRESSED -> {
+                            if (active) {
+                                stop()
+                                event.consume()
+                            } else if (isMiddle) {
+                                val comp = event.component ?: rootWindow ?: return@AWTEventListener
+                                targetComponent = comp
+                                compAnchorX = event.x
+                                compAnchorY = event.y
+                                anchorScreenX = event.xOnScreen
+                                anchorScreenY = event.yOnScreen
+                                currScreenX = event.xOnScreen
+                                currScreenY = event.yOnScreen
+                                pressTimeMs = System.currentTimeMillis()
+                                maxDragDistPx = 0.0
+                                val winPt = toContentCoordinates(comp, Point(event.x, event.y))
+                                anchorWinX = winPt.x.toFloat()
+                                anchorWinY = winPt.y.toFloat()
+                                cursorWinX = anchorWinX
+                                cursorWinY = anchorWinY
+                                active = true
+                                event.consume()
+                            }
+                        }
+                        MouseEvent.MOUSE_MOVED, MouseEvent.MOUSE_DRAGGED -> {
+                            if (active) {
+                                currScreenX = event.xOnScreen
+                                currScreenY = event.yOnScreen
+                                val dist = hypot(
+                                    (currScreenX - anchorScreenX).toDouble(),
+                                    (currScreenY - anchorScreenY).toDouble()
+                                )
+                                if (dist > maxDragDistPx) maxDragDistPx = dist
+                                cursorWinX = anchorWinX + (currScreenX - anchorScreenX).toFloat()
+                                cursorWinY = anchorWinY + (currScreenY - anchorScreenY).toFloat()
+                            }
+                        }
+                        MouseEvent.MOUSE_RELEASED -> {
+                            if (active && isMiddle) {
+                                val heldMs = System.currentTimeMillis() - pressTimeMs
+                                if (heldMs >= 210L || maxDragDistPx >= 9.0) {
+                                    stop()
+                                }
+                                event.consume()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        runCatching {
+            Toolkit.getDefaultToolkit().addAWTEventListener(
+                listener,
+                AWTEvent.MOUSE_EVENT_MASK or AWTEvent.MOUSE_MOTION_EVENT_MASK or AWTEvent.KEY_EVENT_MASK
+            )
+        }
+
+        Thread({
+            var accumY = 0.0
+            var accumX = 0.0
+            while (true) {
+                if (!active) {
+                    accumY = 0.0
+                    accumX = 0.0
+                    Thread.sleep(24L)
+                    continue
+                }
+                runCatching {
+                    val ptr = MouseInfo.getPointerInfo()?.location
+                    if (ptr != null) {
+                        currScreenX = ptr.x
+                        currScreenY = ptr.y
+                        val dist = hypot(
+                            (currScreenX - anchorScreenX).toDouble(),
+                            (currScreenY - anchorScreenY).toDouble()
+                        )
+                        if (dist > maxDragDistPx) maxDragDistPx = dist
+                    }
+                    val dy = (currScreenY - anchorScreenY).toDouble()
+                    val dx = (currScreenX - anchorScreenX).toDouble()
+                    val deadzone = 6.0
+
+                    SwingUtilities.invokeLater {
+                        if (!active) return@invokeLater
+                        cursorWinX = anchorWinX + dx.toFloat()
+                        cursorWinY = anchorWinY + dy.toFloat()
+                        val comp = targetComponent
+                        if (comp == null || !comp.isShowing) {
+                            stop()
+                            return@invokeLater
+                        }
+
+                        if (abs(dy) > deadzone) {
+                            val effY = abs(dy) - deadzone
+                            val wheelDeltaY = sign(dy) * ((effY / 24.0).pow(1.32)).coerceIn(0.05, 6.0)
+                            accumY += wheelDeltaY
+                            val intRotY = if (abs(accumY) >= 1.0) {
+                                val r = accumY.toInt()
+                                accumY -= r
+                                r
+                            } else {
+                                if (wheelDeltaY > 0.0) 1 else -1
+                            }
+                            val evtY = MouseWheelEvent(
+                                comp,
+                                MouseEvent.MOUSE_WHEEL,
+                                System.currentTimeMillis(),
+                                0,
+                                compAnchorX,
+                                compAnchorY,
+                                anchorScreenX,
+                                anchorScreenY,
+                                0,
+                                false,
+                                MouseWheelEvent.WHEEL_UNIT_SCROLL,
+                                1,
+                                intRotY,
+                                wheelDeltaY
+                            )
+                            comp.dispatchEvent(evtY)
+                        }
+
+                        if (abs(dx) > 14.0 && abs(dx) > abs(dy) * 1.35) {
+                            val effX = abs(dx) - 14.0
+                            val wheelDeltaX = sign(dx) * ((effX / 28.0).pow(1.25)).coerceIn(0.05, 4.5)
+                            accumX += wheelDeltaX
+                            val intRotX = if (abs(accumX) >= 1.0) {
+                                val r = accumX.toInt()
+                                accumX -= r
+                                r
+                            } else {
+                                if (wheelDeltaX > 0.0) 1 else -1
+                            }
+                            val evtX = MouseWheelEvent(
+                                comp,
+                                MouseEvent.MOUSE_WHEEL,
+                                System.currentTimeMillis(),
+                                InputEvent.SHIFT_DOWN_MASK,
+                                compAnchorX,
+                                compAnchorY,
+                                anchorScreenX,
+                                anchorScreenY,
+                                0,
+                                false,
+                                MouseWheelEvent.WHEEL_UNIT_SCROLL,
+                                1,
+                                intRotX,
+                                wheelDeltaX
+                            )
+                            comp.dispatchEvent(evtX)
+                        }
+                    }
+                }
+                Thread.sleep(16L)
+            }
+        }, "mw-middle-mouse-autoscroll").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun toContentCoordinates(source: Component, pt: Point): Point {
+        return runCatching {
+            val win = SwingUtilities.getWindowAncestor(source) ?: rootWindow
+            val contentPane = (win as? RootPaneContainer)?.contentPane ?: win ?: source
+            SwingUtilities.convertPoint(source, pt, contentPane)
+        }.getOrDefault(pt)
+    }
+
+    fun stop() {
+        active = false
+        targetComponent = null
+    }
+}
+
+@Composable
+fun DesktopMiddleMouseOverlay() {
+    if (!DesktopMiddleMouseAutoScroller.active) return
+    val palette = LocalDesktopPalette.current
+    val density = LocalDensity.current.density
+    val ax = DesktopMiddleMouseAutoScroller.anchorWinX * density
+    val ay = DesktopMiddleMouseAutoScroller.anchorWinY * density
+    val cx = DesktopMiddleMouseAutoScroller.cursorWinX * density
+    val cy = DesktopMiddleMouseAutoScroller.cursorWinY * density
+
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val anchor = Offset(ax.coerceIn(0f, size.width), ay.coerceIn(0f, size.height))
+        val cursor = Offset(cx.coerceIn(0f, size.width), cy.coerceIn(0f, size.height))
+        val dist = hypot((cursor.x - anchor.x).toDouble(), (cursor.y - anchor.y).toDouble()).toFloat()
+
+        // Пунктирный вектор от якоря к текущей позиции курсора
+        if (dist > 8f * density) {
+            drawLine(
+                color = palette.primary.copy(alpha = 0.55f),
+                start = anchor,
+                end = cursor,
+                strokeWidth = 1.6f * density,
+                cap = StrokeCap.Round,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f * density, 4f * density), 0f)
+            )
+            drawCircle(
+                color = palette.primary.copy(alpha = 0.85f),
+                radius = 3.5f * density,
+                center = cursor
+            )
+        }
+
+        // Круглый браузерный якорь автоскролла (⊕ с треугольными стрелками вверх/вниз)
+        val r = 14f * density
+        drawCircle(
+            color = palette.surfaceElevated.copy(alpha = 0.92f),
+            radius = r,
+            center = anchor
+        )
+        drawCircle(
+            color = palette.primary,
+            radius = r,
+            center = anchor,
+            style = Stroke(width = 1.6f * density)
+        )
+        drawCircle(
+            color = palette.primary,
+            radius = 2.4f * density,
+            center = anchor
+        )
+
+        // Верхняя стрелка ▲
+        val upArrow = Path().apply {
+            moveTo(anchor.x, anchor.y - 9.5f * density)
+            lineTo(anchor.x - 3.6f * density, anchor.y - 5.2f * density)
+            lineTo(anchor.x + 3.6f * density, anchor.y - 5.2f * density)
+            close()
+        }
+        drawPath(path = upArrow, color = palette.textPrimary)
+
+        // Нижняя стрелка ▼
+        val downArrow = Path().apply {
+            moveTo(anchor.x, anchor.y + 9.5f * density)
+            lineTo(anchor.x - 3.6f * density, anchor.y + 5.2f * density)
+            lineTo(anchor.x + 3.6f * density, anchor.y + 5.2f * density)
+            close()
+        }
+        drawPath(path = downArrow, color = palette.textPrimary)
+    }
+}

@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.5"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.6"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -51,9 +51,13 @@ object DesktopPlatform {
             val safeWd = DesktopDirs.appDir.absolutePath.replace("'", "''")
             val p = ProcessBuilder(
                 "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-                "-Command", "Start-Process -FilePath '$safeExe' -WorkingDirectory '$safeWd' -Verb RunAs"
+                "-Command", "Start-Process -FilePath '$safeExe' -ArgumentList '--replace-instance' -WorkingDirectory '$safeWd' -Verb RunAs"
             ).redirectErrorStream(true).start()
-            p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+            val ok = p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+            if (ok) {
+                DesktopSingleInstanceGuard.release()
+            }
+            ok
         }.getOrDefault(false)
     }
 

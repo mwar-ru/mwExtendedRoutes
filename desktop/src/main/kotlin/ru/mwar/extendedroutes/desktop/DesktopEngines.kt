@@ -196,7 +196,7 @@ object DesktopUpdateManager {
                 Copy-Item -Path "${'$'}src\\*" -Destination "${'$'}dst" -Recurse -Force
                 ${'$'}exe = "${exeCandidate.absolutePath.replace("\\", "\\\\")}"
                 if (Test-Path "${'$'}exe") {
-                    Start-Process -FilePath "${'$'}exe"
+                    Start-Process -FilePath "${'$'}exe" -ArgumentList "--replace-instance"
                 }
                 """.trimIndent(),
                 Charsets.UTF_8
@@ -215,7 +215,7 @@ object DesktopUpdateManager {
                 cp -rf "${unpackedRoot.absolutePath}/." "${targetAppDir.absolutePath}/"
                 chmod +x "${binCandidate.absolutePath}" "${targetAppDir.absolutePath}/bin/"* 2>/dev/null || true
                 if [ -x "${binCandidate.absolutePath}" ]; then
-                    nohup "${binCandidate.absolutePath}" >/dev/null 2>&1 &
+                    nohup "${binCandidate.absolutePath}" --replace-instance >/dev/null 2>&1 &
                 fi
                 """.trimIndent(),
                 Charsets.UTF_8
@@ -227,6 +227,7 @@ object DesktopUpdateManager {
         onProgress(100, "Перезапуск в v${info.cleanVersion}...")
         Thread {
             Thread.sleep(500)
+            DesktopSingleInstanceGuard.release()
             kotlin.system.exitProcess(0)
         }.start()
         "Обновление v${info.cleanVersion} установлено, перезапуск приложения..."

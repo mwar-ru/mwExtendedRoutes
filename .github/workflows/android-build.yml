@@ -160,7 +160,7 @@ jobs:
           } else {
             $env:DESKTOP_VERSION_NAME = "0.6.9"
           }
-          ./scripts/ci-run.ps1 -StepName "Compose Desktop (Windows x64)" -Command "gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none -Pkotlin.incremental=false -Pkotlin.compiler.execution.strategy=in-process"
+          ./scripts/ci-run.ps1 -StepName "Compose Desktop (Windows x64)" -Command "gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none '-Pkotlin.incremental=false' '-Pkotlin.compiler.execution.strategy=in-process'"
 
       - name: Package portable Windows x64 archive
         shell: pwsh

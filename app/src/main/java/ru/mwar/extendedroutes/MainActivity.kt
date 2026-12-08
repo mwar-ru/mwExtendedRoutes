@@ -9600,6 +9600,124 @@ private fun DashboardStrategyTesterModal(
                     }
                 }
             } else {
+                var requiredFilterSites by remember { mutableStateOf(emptySet<String>()) }
+                val allTestedDomains = remember(testerGroupedResults) {
+                    testerGroupedResults
+                        .flatMap { grp -> grp.sniResults.flatMap { r -> r.siteResults.map { it.domain } } }
+                        .distinct()
+                }
+                val filteredGroupedResults = remember(testerGroupedResults, requiredFilterSites) {
+                    if (requiredFilterSites.isEmpty()) {
+                        testerGroupedResults
+                    } else {
+                        testerGroupedResults.filter { grp ->
+                            grp.sniResults.any { run ->
+                                requiredFilterSites.all { reqDomain ->
+                                    run.siteResults.any { s -> s.domain.equals(reqDomain, ignoreCase = true) && s.ok }
+                                }
+                            }
+                        }.sortedWith(
+                            compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.speedTest?.effectiveMbps ?: -1.0 }
+                                .thenByDescending { it.bestResult.scorePercent }
+                                .thenBy { grp ->
+                                    val matchingRun = grp.sniResults.firstOrNull { run ->
+                                        requiredFilterSites.all { reqDomain ->
+                                            run.siteResults.any { s -> s.domain.equals(reqDomain, ignoreCase = true) && s.ok }
+                                        }
+                                    } ?: grp.bestResult
+                                    val latencies = matchingRun.siteResults.filter { s ->
+                                        requiredFilterSites.any { req -> req.equals(s.domain, ignoreCase = true) } && s.ok
+                                    }.map { it.latencyMs }
+                                    if (latencies.isNotEmpty()) latencies.average().toInt() else matchingRun.avgLatencyMs
+                                }
+                        )
+                    }
+                }
+                if (allTestedDomains.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                            .padding(horizontal = 7.dp, vertical = 5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (requiredFilterSites.isEmpty()) {
+                                    "Фильтр по сайтам (нажмите на интересующие):"
+                                } else {
+                                    "Фильтр (${requiredFilterSites.size} сайта) · подходят ${filteredGroupedResults.size} из ${testerGroupedResults.size}:"
+                                },
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (requiredFilterSites.isNotEmpty()) {
+                                Text(
+                                    text = "Сбросить",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.primary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable { requiredFilterSites = emptySet() }
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            allTestedDomains.forEach { domain ->
+                                val isReq = domain in requiredFilterSites
+                                val passCount = testerGroupedResults.count { grp ->
+                                    grp.sniResults.any { run ->
+                                        run.siteResults.any { s -> s.domain.equals(domain, ignoreCase = true) && s.ok }
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (isReq) palette.primary else palette.surface)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (isReq) palette.primary else palette.border,
+                                            shape = RoundedCornerShape(5.dp)
+                                        )
+                                        .clickable {
+                                            requiredFilterSites = if (isReq) {
+                                                requiredFilterSites - domain
+                                            } else {
+                                                requiredFilterSites + domain
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "$domain ($passCount)",
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = if (isReq) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isReq) palette.primaryContent else if (passCount > 0) palette.textPrimary else palette.textMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 LazyColumn(
                     state = resultsListState,
                     modifier = Modifier
@@ -9628,10 +9746,20 @@ private fun DashboardStrategyTesterModal(
                                 modifier = Modifier.padding(vertical = 8.dp)
                             )
                         }
+                    } else if (filteredGroupedResults.isEmpty() && requiredFilterSites.isNotEmpty()) {
+                        item(key = "tester_filtered_empty") {
+                            Text(
+                                text = "Ни одна протестированная стратегия не прошла все выбранные сайты (${requiredFilterSites.joinToString(", ")}) одновременно. Снимите часть сайтов в фильтре выше.",
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = palette.warning,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
                     }
-                    items(testerGroupedResults, key = { it.strategyKey }) { group ->
+                    items(filteredGroupedResults, key = { it.strategyKey }) { group ->
                         val best = group.bestResult
-                        val isExpanded = testerExpandedKey == group.strategyKey || (testerScope == ByeDpiTestScope.CURRENT && testerGroupedResults.size == 1)
+                        val isExpanded = testerExpandedKey == group.strategyKey || (testerScope == ByeDpiTestScope.CURRENT && filteredGroupedResults.size == 1)
                         val inspectedSni = testerSelectedSniByStrategy[group.strategyKey]
                         val inspectedRun = group.sniResults.firstOrNull { it.sni.equals(inspectedSni, ignoreCase = true) } ?: best
                         val isSpeedTestingThis = testerSpeedTestingKey == group.strategyKey

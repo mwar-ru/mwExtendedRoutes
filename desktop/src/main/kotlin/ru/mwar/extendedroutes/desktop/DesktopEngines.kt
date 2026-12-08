@@ -265,6 +265,19 @@ object DesktopUpdateManager {
     }
 }
 
+enum class DesktopDpiEngineType(val badge: String) {
+    BYEDPI("ByeDPI"),
+    ZAPRET("Zapret")
+}
+
+enum class DesktopUnifiedTestScope(val label: String) {
+    ALL("Все (ByeDPI + Zapret)"),
+    FAVORITES("★ Избранные"),
+    BYEDPI_ONLY("Только ByeDPI"),
+    ZAPRET_ONLY("Только Zapret"),
+    CURRENT("Текущая")
+}
+
 enum class DesktopByeDpiTestScope(val label: String) {
     CURRENT("Текущая"),
     FAVORITES("Избранные"),
@@ -295,6 +308,37 @@ data class DesktopByeDpiTestResult(
     val speedMbps: Double? = null
 ) {
     val scorePercent: Int get() = if (total <= 0) 0 else ((passed * 100.0) / total).toInt().coerceIn(0, 100)
+}
+
+data class DesktopUnifiedDpiResult(
+    val engine: DesktopDpiEngineType,
+    val key: String,
+    val title: String,
+    val subtitle: String,
+    val sni: String = "",
+    val resolvedArgs: String = "",
+    val usesSni: Boolean = false,
+    val byeDpiPreset: DesktopByeDpiPreset? = null,
+    val zapretStrategy: ZapretStrategyItem? = null,
+    val passed: Int,
+    val total: Int,
+    val avgLatencyMs: Int = 9999,
+    val siteChecks: List<DesktopByeDpiSiteCheck> = emptyList(),
+    val speedMbps: Double? = null,
+    val speedTested: Boolean = false
+) {
+    val scorePercent: Int get() = if (total <= 0) 0 else ((passed * 100.0) / total).toInt().coerceIn(0, 100)
+    fun matchesRequiredSites(requiredDomains: Set<String>): Boolean {
+        if (requiredDomains.isEmpty()) return true
+        val passedSet = siteChecks.filter { it.ok }.map { it.domain.lowercase() }.toSet()
+        return requiredDomains.all { it.lowercase() in passedSet }
+    }
+    fun avgLatencyForSites(requiredDomains: Set<String>): Int {
+        if (requiredDomains.isEmpty()) return avgLatencyMs
+        val reqLow = requiredDomains.map { it.lowercase() }.toSet()
+        return siteChecks.filter { it.ok && it.domain.lowercase() in reqLow }
+            .map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: avgLatencyMs
+    }
 }
 
 class DesktopByeDpiManager {
@@ -561,8 +605,12 @@ class DesktopByeDpiManager {
     fun start(settings: DesktopSettings, onLog: (String, String) -> Unit): Boolean {
         stop()
         killStaleCiadpi(onLog)
-        if (!settings.byeDpiEnabled) {
-            statusText = "Отключён"
+        if (!settings.byeDpiEnabled || settings.isZapretActiveStrategy) {
+            statusText = if (settings.byeDpiEnabled && settings.isZapretActiveStrategy) {
+                "Неактивен (работает Zapret)"
+            } else {
+                "Отключён"
+            }
             return false
         }
         val bin = DesktopDirs.resolveBin("ciadpi")
@@ -872,6 +920,219 @@ class DesktopByeDpiManager {
             val k = r.preset.title + "|" + r.sni + "|" + r.resolvedArgs
             speedMap[k]?.let { r.copy(speedMbps = it) } ?: r
         }.sortedWith(resultComp)
+    }
+
+    /**
+     * Единый тестер стратегий ByeDPI + Zapret:
+     * - Тестирует ByeDPI (в 4 параллельных потока ciadpi) и/или Zapret (с ускоренным запуском без лишних вызовов sc.exe);
+     * - Записывает детальную статистику по каждому сайту (siteChecks) и для ByeDPI, и для Zapret;
+     * - На этапе замера скорости гарантированно проверяет скорость как у лучших Топ-N стратегий ByeDPI,
+     *   так и у лучших Топ-N стратегий Zapret (даже если один из движков занял весь общий топ по числу сайтов/пингу).
+     */
+    suspend fun runUnifiedDpiTester(
+        byeDpiPresets: List<DesktopByeDpiPreset>,
+        zapretStrategies: List<ZapretStrategyItem>,
+        zapretDir: File,
+        zapretManager: ZapretManager,
+        snis: List<String>,
+        fallbackSni: String,
+        sites: List<String>,
+        speedTopCount: Int, // -1 = выкл, 0 = все, 3/5/10 = топ-N каждого движка
+        cancelFlag: AtomicBoolean,
+        onLog: (String, String) -> Unit,
+        onUpdate: (done: Int, total: Int, status: String, results: List<DesktopUnifiedDpiResult>, sniScores: Map<String, Int>) -> Unit
+    ): List<DesktopUnifiedDpiResult> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val activeSites = sites.map { ZapretManager.normalizeTestUrl(it) }.distinct().ifEmpty { ZapretManager.DEFAULT_TEST_SITES }
+        val effectiveSnis = snis.distinct().ifEmpty { listOf(fallbackSni.ifBlank { DEFAULT_FAKE_SNI }) }
+
+        data class ByePlan(val preset: DesktopByeDpiPreset, val sni: String, val usesSni: Boolean)
+        val byePlan = buildList {
+            for (p in byeDpiPresets) {
+                val uSni = usesFakeSni(p.args)
+                if (uSni) {
+                    for (s in effectiveSnis) add(ByePlan(p, s, true))
+                } else {
+                    add(ByePlan(p, fallbackSni.ifBlank { DEFAULT_FAKE_SNI }, false))
+                }
+            }
+        }
+
+        val totalTests = byePlan.size + zapretStrategies.size
+        if (totalTests == 0) {
+            onUpdate(0, 0, "Нет выбранных стратегий для теста", emptyList(), emptyMap())
+            return@withContext emptyList()
+        }
+
+        val unifiedComp = compareByDescending<DesktopUnifiedDpiResult> { it.passed }
+            .thenByDescending { it.speedMbps ?: -1.0 }
+            .thenBy { it.avgLatencyMs }
+
+        val collected = mutableListOf<DesktopUnifiedDpiResult>()
+        val sniPassAcc = linkedMapOf<String, MutableList<Int>>()
+        val lock = Any()
+        var doneCount = 0
+
+        // 1. Этап 1A: параллельный прогон ByeDPI (не трогает глобальный стек ОС)
+        if (byePlan.isNotEmpty() && !cancelFlag.get()) {
+            val bin = DesktopDirs.resolveBin("ciadpi")
+            if (bin.exists()) {
+                if (!DesktopPlatform.isWindows) bin.setExecutable(true)
+                val queue = ConcurrentLinkedQueue<ByePlan>(byePlan)
+                val workers = minOf(TEST_PARALLEL_WORKERS, byePlan.size.coerceAtLeast(1))
+                onUpdate(0, totalTests, "Этап 1/2 · ByeDPI: параллельная проверка ${byePlan.size} стратегий (${activeSites.size} сайтов)...", emptyList(), emptyMap())
+                val threads = (0 until workers).map { wi ->
+                    val port = TEST_PORT_BASE + wi
+                    Thread({
+                        while (!cancelFlag.get()) {
+                            val item = queue.poll() ?: break
+                            val resolved = ensureTtlGuard(applySniToArgs(item.preset.args, item.sni, injectIfMissing = false))
+                            val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                            val p = runCatching {
+                                ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", port.toString()) + tokens)
+                                    .redirectErrorStream(true).start()
+                            }.getOrNull()
+                            val checks = if (p != null) {
+                                Thread { runCatching { p.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
+                                Thread.sleep(160)
+                                val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+                                val c = if (p.isAlive && !cancelFlag.get()) probeSitesDetailed(activeSites, proxy, 2600, cancelFlag) else emptyList()
+                                runCatching { p.destroyForcibly() }
+                                c
+                            } else {
+                                activeSites.map { DesktopByeDpiSiteCheck(ZapretManager.displaySiteName(it), false, 9999) }
+                            }
+                            if (cancelFlag.get()) break
+                            val passed = checks.count { it.ok }
+                            val avgMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+                            val sniVal = if (item.usesSni) item.sni else ""
+                            val key = "BYEDPI|${item.preset.title}|$sniVal|$resolved"
+                            val uRes = DesktopUnifiedDpiResult(
+                                engine = DesktopDpiEngineType.BYEDPI,
+                                key = key,
+                                title = item.preset.title,
+                                subtitle = resolved,
+                                sni = sniVal,
+                                resolvedArgs = resolved,
+                                usesSni = item.usesSni,
+                                byeDpiPreset = item.preset,
+                                passed = passed,
+                                total = activeSites.size,
+                                avgLatencyMs = avgMs,
+                                siteChecks = checks
+                            )
+                            val (dNow, sortedSnap, sniSnap) = synchronized(lock) {
+                                doneCount++
+                                collected.add(uRes)
+                                if (item.usesSni && item.sni.isNotBlank()) {
+                                    sniPassAcc.getOrPut(item.sni) { mutableListOf() }.add(passed)
+                                }
+                                val sniBest = sniPassAcc.mapValues { (_, list) -> list.maxOrNull() ?: 0 }
+                                Triple(doneCount, collected.sortedWith(unifiedComp), sniBest)
+                            }
+                            val sniTag = if (item.usesSni) " · ${item.sni}" else ""
+                            onUpdate(dNow, totalTests, "Этап 1/2 [$dNow/$totalTests] [ByeDPI] ${item.preset.title}$sniTag → $passed/${activeSites.size} (${avgMs}ms)", sortedSnap, sniSnap)
+                        }
+                    }, "unified-byedpi-$wi").apply { isDaemon = true; start() }
+                }
+                threads.forEach { runCatching { it.join() } }
+            }
+        }
+
+        // 2. Этап 1B: быстрый прогон стратегий Zapret с поштучной статистикой сайтов
+        if (zapretStrategies.isNotEmpty() && !cancelFlag.get()) {
+            zapretManager.stopConflictingZapretInstances(onLog, allowElevation = DesktopPlatform.isAdmin)
+            for (strat in zapretStrategies) {
+                if (cancelFlag.get()) break
+                val started = zapretManager.startStrategy(zapretDir, strat, onLog, skipConflictScan = true)
+                val checks = if (started) {
+                    Thread.sleep(160)
+                    kotlinx.coroutines.coroutineScope {
+                        activeSites.map { url ->
+                            kotlinx.coroutines.async(kotlinx.coroutines.Dispatchers.IO) {
+                                zapretManager.probeSiteDetailed(url, timeoutMs = 1700)
+                            }
+                        }.map { it.await() }
+                    }
+                } else {
+                    activeSites.map { DesktopByeDpiSiteCheck(ZapretManager.displaySiteName(it), false, 9999) }
+                }
+                zapretManager.stop(silent = true)
+                if (cancelFlag.get()) break
+                val passed = checks.count { it.ok }
+                val avgMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+                val key = "ZAPRET|${strat.fileName}"
+                val uRes = DesktopUnifiedDpiResult(
+                    engine = DesktopDpiEngineType.ZAPRET,
+                    key = key,
+                    title = strat.displayName,
+                    subtitle = "${strat.fileName} (${strat.winwsArgs.size} арг.)",
+                    zapretStrategy = strat,
+                    passed = passed,
+                    total = activeSites.size,
+                    avgLatencyMs = avgMs,
+                    siteChecks = checks
+                )
+                val (dNow, sortedSnap, sniSnap) = synchronized(lock) {
+                    doneCount++
+                    collected.add(uRes)
+                    val sniBest = sniPassAcc.mapValues { (_, list) -> list.maxOrNull() ?: 0 }
+                    Triple(doneCount, collected.sortedWith(unifiedComp), sniBest)
+                }
+                onUpdate(dNow, totalTests, "Этап 1/2 [$dNow/$totalTests] [Zapret] ${strat.displayName} → $passed/${activeSites.size} (${avgMs}ms)", sortedSnap, sniSnap)
+            }
+        }
+
+        val ranked = synchronized(lock) { collected.sortedWith(unifiedComp) }
+        val finalSniMap = synchronized(lock) { sniPassAcc.mapValues { (_, list) -> list.maxOrNull() ?: 0 } }
+        if (cancelFlag.get() || speedTopCount < 0) return@withContext ranked
+
+        // 3. Этап 2: Сбалансированный замер скорости для Топ-N лучших стратегий ByeDPI И Топ-N лучших стратегий Zapret!
+        val workingBye = ranked.filter { it.engine == DesktopDpiEngineType.BYEDPI && it.passed > 0 }
+        val workingZap = ranked.filter { it.engine == DesktopDpiEngineType.ZAPRET && it.passed > 0 }
+        val topBye = if (speedTopCount == 0) workingBye else workingBye.take(speedTopCount)
+        val topZap = if (speedTopCount == 0) workingZap else workingZap.take(speedTopCount)
+        val speedTargets = (topBye + topZap).distinctBy { it.key }
+        if (speedTargets.isEmpty()) return@withContext ranked
+
+        val speedMap = mutableMapOf<String, Double>()
+        for ((idx, target) in speedTargets.withIndex()) {
+            if (cancelFlag.get()) break
+            val sniTag = if (target.usesSni && target.sni.isNotBlank()) " · ${target.sni}" else ""
+            onUpdate(
+                idx,
+                speedTargets.size,
+                "Этап 2/2 · Скорость [${idx + 1}/${speedTargets.size}] [${target.engine.badge}] ${target.title}$sniTag...",
+                ranked.map { r -> speedMap[r.key]?.let { r.copy(speedMbps = it, speedTested = true) } ?: r }.sortedWith(unifiedComp),
+                finalSniMap
+            )
+            val mbps = when (target.engine) {
+                DesktopDpiEngineType.BYEDPI -> testSingleStrategySpeed(
+                    target.resolvedArgs,
+                    target.sni.ifBlank { fallbackSni },
+                    cancelFlag
+                )
+                DesktopDpiEngineType.ZAPRET -> {
+                    val zs = target.zapretStrategy
+                    if (zs != null) zapretManager.testSingleStrategySpeed(zapretDir, zs, onLog) else 0.0
+                }
+            }
+            if (cancelFlag.get()) break
+            speedMap[target.key] = mbps
+            val updated = ranked.map { r ->
+                speedMap[r.key]?.let { r.copy(speedMbps = it, speedTested = true) } ?: r
+            }.sortedWith(unifiedComp)
+            onUpdate(
+                idx + 1,
+                speedTargets.size,
+                "Этап 2/2 [${idx + 1}/${speedTargets.size}] [${target.engine.badge}] ${target.title}$sniTag → ${String.format(Locale.US, "%.1f Mbps", mbps)}",
+                updated,
+                finalSniMap
+            )
+        }
+
+        ranked.map { r ->
+            speedMap[r.key]?.let { r.copy(speedMbps = it, speedTested = true) } ?: r
+        }.sortedWith(unifiedComp)
     }
 }
 
@@ -2793,9 +3054,21 @@ object DesktopYamlHelper {
         // 2. Управляем блоком tun: в зависимости от режима трафика (Системный прокси vs TUN)
         yaml = upsertDesktopTunBlock(yaml, enabled = settings.trafficMode == DesktopTrafficMode.TUN)
 
-        // 3. Автодобавление встроенных ByeDPI, TG-WS-Proxy, PWDTT и Zapret в runtime-конфиг при явном включении
-        if (settings.byeDpiEnabled) {
+        // 3. Единый блок ByeDPI + Zapret на уровне конфига всегда представлен как прокси "ByeDPI":
+        //    - если выбрана стратегия Zapret (Desktop): прокси "ByeDPI" переключается в type: direct,
+        //      чтобы трафик правил ByeDPI / Proxy-ByeDPI шёл напрямую через стек ОС и обрабатывался WinDivert (winws2.exe);
+        //    - если выбрана стратегия ByeDPI: прокси "ByeDPI" работает как socks5 (127.0.0.1:byeDpiPort).
+        if (settings.isZapretActiveStrategy) {
+            yaml = upsertProxyDefinition(
+                yaml, "ByeDPI",
+                "  - name: \"ByeDPI\"\n    type: direct"
+            )
             yaml = ensureProxyPresent(
+                yaml, ZapretManager.PROXY_NAME,
+                "  - name: \"${ZapretManager.PROXY_NAME}\"\n    type: direct"
+            )
+        } else {
+            yaml = upsertProxyDefinition(
                 yaml, "ByeDPI",
                 "  - name: \"ByeDPI\"\n    type: socks5\n    server: 127.0.0.1\n    port: ${settings.byeDpiPort}\n    udp: false"
             )
@@ -2810,12 +3083,6 @@ object DesktopYamlHelper {
             yaml = ensureProxyPresent(
                 yaml, DesktopPwdttManager.PROXY_NAME,
                 "  - name: \"${DesktopPwdttManager.PROXY_NAME}\"\n    type: socks5\n    server: 127.0.0.1\n    port: ${settings.pwdttPort}\n    udp: true"
-            )
-        }
-        if (settings.zapretEnabled) {
-            yaml = ensureProxyPresent(
-                yaml, ZapretManager.PROXY_NAME,
-                "  - name: \"${ZapretManager.PROXY_NAME}\"\n    type: direct"
             )
         }
 
@@ -2931,6 +3198,41 @@ object DesktopYamlHelper {
             "\ntun:\n  enable: false\n"
         }
         return out.joinToString("\n") + tunYaml
+    }
+
+    private fun upsertProxyDefinition(yaml: String, name: String, block: String): String {
+        val activeRx = Regex("^\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(name)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
+        val lines = yaml.split("\n")
+        val matchIdx = lines.indexOfFirst { activeRx.containsMatchIn(it) }
+        if (matchIdx < 0) {
+            return ensureProxyPresent(yaml, name, block)
+        }
+        val out = mutableListOf<String>()
+        var i = 0
+        val itemIndent = lines[matchIdx].takeWhile { it == ' ' || it == '\t' }.length
+        while (i < lines.size) {
+            if (i == matchIdx) {
+                out.addAll(block.split("\n"))
+                i++
+                while (i < lines.size) {
+                    val l = lines[i]
+                    val t = l.trim()
+                    if (t.isEmpty() || t.startsWith("#")) {
+                        i++
+                        continue
+                    }
+                    val curIndent = l.takeWhile { it == ' ' || it == '\t' }.length
+                    if (curIndent <= itemIndent || (curIndent == itemIndent && t.startsWith("-"))) {
+                        break
+                    }
+                    i++
+                }
+            } else {
+                out.add(lines[i])
+                i++
+            }
+        }
+        return out.joinToString("\n")
     }
 
     private fun ensureProxyPresent(yaml: String, name: String, block: String): String {

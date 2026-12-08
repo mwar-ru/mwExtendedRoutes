@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.4"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.5"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -349,9 +349,11 @@ data class DesktopSettings(
     val byeDpiRecentPresets: List<DesktopByeDpiPreset> = emptyList(),
     val byeDpiFavoritePresetKeys: List<String> = emptyList(),
     val dpiTestSites: List<String> = emptyList(),
+    val dpiActiveEngine: String = "BYEDPI", // "BYEDPI" | "ZAPRET" — единый блок обхода DPI под именем прокси ByeDPI
     val zapretEnabled: Boolean = false,
     val zapretDirPath: String = "",
     val zapretStrategy: String = "general.bat",
+    val zapretRecentStrategies: List<String> = emptyList(),
     val tgWsEnabled: Boolean = false,
     val tgWsPort: Int = 10810,
     val tgWsDcIps: String = "2:149.154.167.220,4:149.154.167.220",
@@ -373,6 +375,9 @@ data class DesktopSettings(
     val activeProfileId: String = "desktop-default",
     val logMaxLines: Int = 500
 ) {
+    val isZapretActiveStrategy: Boolean
+        get() = dpiActiveEngine.equals("ZAPRET", ignoreCase = true)
+
     fun resolvedZapretDir(): File =
         if (zapretDirPath.isNotBlank()) File(zapretDirPath) else DesktopDirs.defaultZapretDir
 
@@ -434,6 +439,16 @@ object DesktopSettingsStore {
             val favPresetKeys = (0 until favPresetArr.length()).mapNotNull { favPresetArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             val testSitesArr = j.optJSONArray("dpiTestSites") ?: JSONArray()
             val testSites = (0 until testSitesArr.length()).mapNotNull { testSitesArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            val zapRecArr = j.optJSONArray("zapretRecentStrategies") ?: JSONArray()
+            val zapRecents = (0 until zapRecArr.length()).mapNotNull { zapRecArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            val legacyZapretEnabled = j.optBoolean("zapretEnabled", false)
+            val rawDpiEngine = j.optString("dpiActiveEngine", "").trim().uppercase(Locale.US)
+            val resolvedDpiEngine = when {
+                rawDpiEngine == "ZAPRET" || rawDpiEngine == "BYEDPI" -> rawDpiEngine
+                legacyZapretEnabled -> "ZAPRET"
+                else -> "BYEDPI"
+            }
+            val resolvedDpiEnabled = j.optBoolean("byeDpiEnabled", true) || legacyZapretEnabled
             DesktopSettings(
                 routingMode = DesktopRoutingMode.fromKey(j.optString("routingMode")),
                 dnsEnhancedMode = DesktopDnsEnhancedMode.fromKey(j.optString("dnsEnhancedMode", "fake-ip")),
@@ -450,7 +465,7 @@ object DesktopSettingsStore {
                 accentColorHex = j.optString("accentColorHex", "#2563EB"),
                 accentButtonsStrength = j.optInt("accentButtonsStrength", 85).coerceIn(0, 100),
                 accentSurfacesStrength = j.optInt("accentSurfacesStrength", 55).coerceIn(0, 100),
-                byeDpiEnabled = j.optBoolean("byeDpiEnabled", true),
+                byeDpiEnabled = resolvedDpiEnabled,
                 byeDpiPort = j.optInt("byeDpiPort", 10809).coerceIn(1024, 65535),
                 byeDpiArgs = j.optString("byeDpiArgs", "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}"),
                 byeDpiSni = j.optString("byeDpiSni", "gosuslugi.ru"),
@@ -461,9 +476,11 @@ object DesktopSettingsStore {
                 byeDpiRecentPresets = parsePresetsArray(j.optJSONArray("byeDpiRecentPresets")),
                 byeDpiFavoritePresetKeys = favPresetKeys,
                 dpiTestSites = testSites,
-                zapretEnabled = j.optBoolean("zapretEnabled", false),
+                dpiActiveEngine = resolvedDpiEngine,
+                zapretEnabled = resolvedDpiEnabled && resolvedDpiEngine == "ZAPRET",
                 zapretDirPath = j.optString("zapretDirPath", ""),
                 zapretStrategy = j.optString("zapretStrategy", "general.bat"),
+                zapretRecentStrategies = zapRecents,
                 tgWsEnabled = j.optBoolean("tgWsEnabled", false),
                 tgWsPort = j.optInt("tgWsPort", 10810).coerceIn(1024, 65535),
                 tgWsDcIps = j.optString("tgWsDcIps", "2:149.154.167.220,4:149.154.167.220"),
@@ -516,9 +533,11 @@ object DesktopSettingsStore {
             put("byeDpiRecentPresets", serializePresetsArray(s.byeDpiRecentPresets))
             put("byeDpiFavoritePresetKeys", JSONArray(s.byeDpiFavoritePresetKeys))
             put("dpiTestSites", JSONArray(s.dpiTestSites))
-            put("zapretEnabled", s.zapretEnabled)
+            put("dpiActiveEngine", s.dpiActiveEngine)
+            put("zapretEnabled", s.byeDpiEnabled && s.isZapretActiveStrategy)
             put("zapretDirPath", s.zapretDirPath)
             put("zapretStrategy", s.zapretStrategy)
+            put("zapretRecentStrategies", JSONArray(s.zapretRecentStrategies))
             put("tgWsEnabled", s.tgWsEnabled)
             put("tgWsPort", s.tgWsPort)
             put("tgWsDcIps", s.tgWsDcIps)
@@ -610,9 +629,11 @@ object DesktopSettingsStore {
                     put("verbose", settings.tgWsVerbose)
                 })
                 put("zapretSettings", JSONObject().apply {
-                    put("enabled", settings.zapretEnabled)
+                    put("enabled", settings.byeDpiEnabled && settings.isZapretActiveStrategy)
+                    put("dpiActiveEngine", settings.dpiActiveEngine)
                     put("dirPath", settings.zapretDirPath)
                     put("strategy", settings.zapretStrategy)
+                    put("favoriteKeys", JSONArray(settings.byeDpiFavoritePresetKeys))
                 })
             })
         }
@@ -651,12 +672,18 @@ object DesktopSettingsStore {
         val blProcs = sys?.optJSONArray("appsOnlyBlacklistPackages")?.let { arr ->
             (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
         } ?: current.appsOnlyBlacklistProcesses
+        val importedFavKeys = zap?.optJSONArray("favoriteKeys")?.let { arr ->
+            (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+        }
+        val mergedFavKeys = if (importedFavKeys != null) (current.byeDpiFavoritePresetKeys + importedFavKeys).distinct() else current.byeDpiFavoritePresetKeys
+        val importedDpiEngine = zap?.optString("dpiActiveEngine", current.dpiActiveEngine)?.ifBlank { current.dpiActiveEngine } ?: current.dpiActiveEngine
 
         val next = current.copy(
             routingMode = DesktopRoutingMode.fromKey(chosenProfile?.optString("routingMode", current.routingMode.key)),
             byeDpiEnabled = chosenProfile?.optBoolean("byeDpiEnabled", current.byeDpiEnabled) ?: current.byeDpiEnabled,
             byeDpiArgs = chosenProfile?.optString("byeDpiArgs", current.byeDpiArgs)?.ifBlank { current.byeDpiArgs } ?: current.byeDpiArgs,
             byeDpiSni = chosenProfile?.optString("byeDpiSni", current.byeDpiSni)?.ifBlank { current.byeDpiSni } ?: current.byeDpiSni,
+            byeDpiFavoritePresetKeys = mergedFavKeys,
             lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", current.lanBypassEnabled) ?: current.lanBypassEnabled,
             themeMode = DesktopThemeMode.fromKey(sys?.optString("themeMode", current.themeMode.key)),
             accentColorHex = sys?.optString("accentColorHex", current.accentColorHex) ?: current.accentColorHex,
@@ -669,6 +696,7 @@ object DesktopSettingsStore {
             tgWsPort = tg?.optInt("port", current.tgWsPort)?.coerceIn(1024, 65535) ?: current.tgWsPort,
             tgWsDcIps = tg?.optString("dcIps", current.tgWsDcIps)?.ifBlank { current.tgWsDcIps } ?: current.tgWsDcIps,
             tgWsVerbose = tg?.optBoolean("verbose", current.tgWsVerbose) ?: current.tgWsVerbose,
+            dpiActiveEngine = importedDpiEngine,
             zapretEnabled = zap?.optBoolean("enabled", current.zapretEnabled) ?: current.zapretEnabled,
             zapretDirPath = zap?.optString("dirPath", current.zapretDirPath) ?: current.zapretDirPath,
             zapretStrategy = zap?.optString("strategy", current.zapretStrategy)?.ifBlank { current.zapretStrategy } ?: current.zapretStrategy
@@ -733,7 +761,9 @@ sniffer:
 # Прокси (подключения)
 # ----------------
 proxies:
-  # Встроенный ByeDPI (локальный SOCKS5 обход DPI)
+  # Единый встроенный обход DPI: ByeDPI + Zapret (в конфиге всегда используется прокси "ByeDPI")
+  # Если выбрана стратегия ByeDPI — работает локальный SOCKS5 (127.0.0.1:10809), а Zapret остановлен.
+  # Если выбрана стратегия Zapret — runtime-конфиг автоматически переключает узел "ByeDPI" в direct под фильтр WinDivert/nfqws, а ciadpi остановлен.
   - name: "ByeDPI"
     type: socks5
     server: 127.0.0.1
@@ -743,11 +773,6 @@ proxies:
   # Встроенный TG-WS-Proxy (v1.12.0 — Telegram MTProto over WSS) управляется напрямую с Главной
   # через кнопку «Подключить в Telegram» (tg://socks?server=127.0.0.1&port=10810) и не требует прописывания в YAML.
   # Если вы также используете его в правилах mihomo (режим TUN), узел подставляется в runtime-конфиг автоматически.
-
-  # Встроенный Zapret (Desktop-only, рекомендуемая v2.0.0; выключен по умолчанию)
-  # Маршрут Zapret направляет трафик напрямую под пакетный фильтр zapret (winws/nfqws)
-  # - name: "Zapret"
-  #   type: direct
 
   # Встроенный PWDTT (VK Calls TURN)
   # - name: "PWDTT"

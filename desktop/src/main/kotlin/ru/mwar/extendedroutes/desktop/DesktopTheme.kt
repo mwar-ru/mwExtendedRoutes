@@ -22,9 +22,15 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.platform.Font
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -504,7 +510,8 @@ fun OutlinedTextField(
     placeholder: @Composable (() -> Unit)? = null,
     singleLine: Boolean = false,
     maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
-    minLines: Int = 1
+    minLines: Int = 1,
+    visualTransformation: VisualTransformation = VisualTransformation.None
 ) {
     val palette = LocalDesktopPalette.current
     val resolvedStyle = textStyle.merge(
@@ -524,6 +531,7 @@ fun OutlinedTextField(
         singleLine = singleLine,
         maxLines = maxLines,
         minLines = minLines,
+        visualTransformation = visualTransformation,
         cursorBrush = SolidColor(palette.primary),
         decorationBox = { innerTextField ->
             Box(
@@ -565,6 +573,130 @@ fun OutlinedTextField(
             }
         }
     )
+}
+
+class DesktopYamlVisualTransformation(
+    private val palette: DesktopPalette,
+    private val searchQuery: String = ""
+) : VisualTransformation {
+    private val topSectionKeys = setOf(
+        "proxies", "proxy-groups", "rules", "dns", "tun", "sniffer",
+        "mixed-port", "port", "socks-port", "mode", "log-level", "ipv6",
+        "allow-lan", "bind-address", "external-controller", "unified-delay", "tcp-concurrent"
+    )
+    private val ruleKeywords = listOf(
+        "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN", "PROCESS-NAME", "PROCESS-PATH",
+        "IP-CIDR", "IP-CIDR6", "GEOIP", "GEOSITE", "DST-PORT", "SRC-PORT", "MATCH"
+    )
+    private val targetKeywords = setOf(
+        "DIRECT", "REJECT", "GLOBAL", "PROXY", "ByeDPI", "Proxy-ByeDPI", "TG-WS-Proxy", "PWDTT", "Zapret"
+    )
+    private val numberRx = Regex("(?<![A-Za-z0-9_.-])-?[0-9]+(?:\\.[0-9]+)?(?![A-Za-z0-9_.-])")
+    private val boolRx = Regex("\\b(true|false|yes|no|null)\\b", RegexOption.IGNORE_CASE)
+    private val quotedRx = Regex("\"[^\"\\n]*\"|'[^'\\n]*'")
+
+    override fun filter(text: AnnotatedString): TransformedText {
+        val raw = text.text
+        if (raw.isEmpty()) return TransformedText(text, OffsetMapping.Identity)
+        val styled = buildAnnotatedString {
+            append(raw)
+            var offset = 0
+            val lines = raw.split("\n")
+            for (line in lines) {
+                val lineLen = line.length
+                val trimmed = line.trimStart()
+                val leadingSpaces = lineLen - trimmed.length
+                if (trimmed.startsWith("#")) {
+                    addStyle(SpanStyle(color = palette.textMuted), offset, offset + lineLen)
+                } else {
+                    // Комментарий в конце строки (после пробела)
+                    val hashIdx = findInlineCommentIndex(line)
+                    val codeEnd = if (hashIdx >= 0) hashIdx else lineLen
+                    if (hashIdx >= 0) {
+                        addStyle(SpanStyle(color = palette.textMuted), offset + hashIdx, offset + lineLen)
+                    }
+                    val codePart = line.substring(0, codeEnd)
+                    val colonIdx = codePart.indexOf(':')
+                    if (colonIdx > 0 && !trimmed.startsWith("- DOMAIN") && !trimmed.startsWith("- PROCESS") && !trimmed.startsWith("- IP-") && !trimmed.startsWith("- GEO") && !trimmed.startsWith("- MATCH")) {
+                        val keyStart = offset + leadingSpaces
+                        val keyEnd = offset + colonIdx + 1
+                        val rawKey = codePart.substring(leadingSpaces, colonIdx).removePrefix("-").trim()
+                        if (leadingSpaces == 0 && rawKey in topSectionKeys) {
+                            addStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.Bold), keyStart, keyEnd)
+                        } else {
+                            addStyle(SpanStyle(color = palette.primary), keyStart, keyEnd)
+                        }
+                        val valueRegion = codePart.substring(colonIdx + 1)
+                        val valBase = offset + colonIdx + 1
+                        boolRx.findAll(valueRegion).forEach { m ->
+                            addStyle(SpanStyle(color = palette.warning, fontWeight = FontWeight.SemiBold), valBase + m.range.first, valBase + m.range.last + 1)
+                        }
+                        numberRx.findAll(valueRegion).forEach { m ->
+                            addStyle(SpanStyle(color = palette.warning), valBase + m.range.first, valBase + m.range.last + 1)
+                        }
+                        quotedRx.findAll(valueRegion).forEach { m ->
+                            addStyle(SpanStyle(color = palette.success), valBase + m.range.first, valBase + m.range.last + 1)
+                        }
+                    } else if (trimmed.startsWith("-")) {
+                        val dashPos = offset + leadingSpaces
+                        addStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.Bold), dashPos, dashPos + 1)
+                        for (rk in ruleKeywords) {
+                            val idx = codePart.indexOf(rk)
+                            if (idx >= 0) {
+                                addStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.SemiBold), offset + idx, offset + idx + rk.length)
+                                break
+                            }
+                        }
+                        for (tk in targetKeywords) {
+                            val idx = codePart.lastIndexOf(tk)
+                            if (idx >= 0) {
+                                val c = when (tk) {
+                                    "DIRECT" -> palette.success
+                                    "REJECT" -> palette.danger
+                                    else -> palette.warning
+                                }
+                                addStyle(SpanStyle(color = c, fontWeight = FontWeight.SemiBold), offset + idx, offset + idx + tk.length)
+                            }
+                        }
+                        quotedRx.findAll(codePart).forEach { m ->
+                            addStyle(SpanStyle(color = palette.success), offset + m.range.first, offset + m.range.last + 1)
+                        }
+                    }
+                }
+                offset += lineLen + 1
+            }
+            if (searchQuery.isNotBlank()) {
+                var pos = raw.indexOf(searchQuery, ignoreCase = true)
+                while (pos >= 0) {
+                    addStyle(
+                        SpanStyle(
+                            background = palette.warning.copy(alpha = 0.35f),
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        pos,
+                        (pos + searchQuery.length).coerceAtMost(raw.length)
+                    )
+                    pos = raw.indexOf(searchQuery, startIndex = pos + searchQuery.length, ignoreCase = true)
+                }
+            }
+        }
+        return TransformedText(styled, OffsetMapping.Identity)
+    }
+
+    private fun findInlineCommentIndex(line: String): Int {
+        var inSingle = false
+        var inDouble = false
+        for (i in line.indices) {
+            val ch = line[i]
+            if (ch == '\'' && !inDouble) inSingle = !inSingle
+            else if (ch == '"' && !inSingle) inDouble = !inDouble
+            else if (ch == '#' && !inSingle && !inDouble && (i == 0 || line[i - 1].isWhitespace())) {
+                return i
+            }
+        }
+        return -1
+    }
 }
 
 @Composable

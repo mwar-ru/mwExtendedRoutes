@@ -32,7 +32,11 @@ data class DesktopConnectionItem(
     val rule: String,
     val chains: List<String>,
     val upload: Long,
-    val download: Long
+    val download: Long,
+    val upSpeed: Long = 0L,
+    val downSpeed: Long = 0L,
+    val isActive: Boolean = true,
+    val closedAtMs: Long = 0L
 ) {
     val displayHost: String get() = host.ifBlank { dstIp }.ifBlank { "unknown" }
     val chainPath: String get() = chains.reversed().joinToString(" → ").ifBlank { "DIRECT" }
@@ -45,13 +49,17 @@ data class DesktopConnectionsSnapshot(
     val downloadTotal: Long = 0L,
     val uploadTotal: Long = 0L,
     val memoryBytes: Long = 0L,
-    val connections: List<DesktopConnectionItem> = emptyList()
+    val connections: List<DesktopConnectionItem> = emptyList(),
+    val closedConnections: List<DesktopConnectionItem> = emptyList()
 )
 
 class DesktopCoreClient {
     private var process: Process? = null
     private var apiPort: Int = 19099
     private val token: String = UUID.randomUUID().toString().replace("-", "")
+    private var prevConnSampleMs: Long = 0L
+    private var prevConnMap: Map<String, DesktopConnectionItem> = emptyMap()
+    private val recentClosedBuffer = java.util.LinkedList<DesktopConnectionItem>()
 
     private fun baseUrl(path: String): String = "http://127.0.0.1:$apiPort$path"
 
@@ -343,38 +351,76 @@ class DesktopCoreClient {
 
     fun getConnectionsSnapshot(): DesktopConnectionsSnapshot {
         return runCatching {
+            val nowMs = System.currentTimeMillis()
+            val dtSec = if (prevConnSampleMs > 0L) ((nowMs - prevConnSampleMs) / 1000.0).coerceAtLeast(0.25) else 1.0
             val j = JSONObject(request("GET", "/api/connections", null))
             val arr = j.optJSONArray("connections") ?: JSONArray()
             val list = ArrayList<DesktopConnectionItem>(arr.length())
+            val currentMap = LinkedHashMap<String, DesktopConnectionItem>(arr.length())
             for (i in 0 until arr.length()) {
                 val c = arr.optJSONObject(i) ?: continue
+                val id = c.optString("id")
                 val meta = c.optJSONObject("metadata") ?: JSONObject()
                 val chainsArr = c.optJSONArray("chains") ?: JSONArray()
                 val chains = (0 until chainsArr.length()).mapNotNull { chainsArr.optString(it).takeIf(String::isNotBlank) }
                 val ruleBase = c.optString("rule", "")
                 val rulePayload = c.optString("rulePayload", "")
                 val ruleFull = if (rulePayload.isNotBlank()) "$ruleBase($rulePayload)" else ruleBase
-                list.add(
-                    DesktopConnectionItem(
-                        id = c.optString("id"),
-                        host = meta.optString("host", ""),
-                        dstIp = meta.optString("destinationIP", ""),
-                        dstPort = meta.optString("destinationPort", ""),
-                        process = meta.optString("process", ""),
-                        rule = ruleFull,
-                        chains = chains,
-                        upload = c.optLong("upload", 0L),
-                        download = c.optLong("download", 0L)
-                    )
+                val upBytes = c.optLong("upload", 0L)
+                val downBytes = c.optLong("download", 0L)
+                val prev = prevConnMap[id]
+                val itemUpSpeed = if (prev != null && upBytes >= prev.upload) ((upBytes - prev.upload) / dtSec).toLong() else 0L
+                val itemDownSpeed = if (prev != null && downBytes >= prev.download) ((downBytes - prev.download) / dtSec).toLong() else 0L
+                val item = DesktopConnectionItem(
+                    id = id,
+                    host = meta.optString("host", ""),
+                    dstIp = meta.optString("destinationIP", ""),
+                    dstPort = meta.optString("destinationPort", ""),
+                    process = meta.optString("process", ""),
+                    rule = ruleFull,
+                    chains = chains,
+                    upload = upBytes,
+                    download = downBytes,
+                    upSpeed = itemUpSpeed,
+                    downSpeed = itemDownSpeed,
+                    isActive = true,
+                    closedAtMs = 0L
                 )
+                list.add(item)
+                if (id.isNotBlank()) {
+                    currentMap[id] = item
+                }
             }
+            val closedSnap: List<DesktopConnectionItem>
+            synchronized(recentClosedBuffer) {
+                for ((oldId, oldItem) in prevConnMap) {
+                    if (oldId !in currentMap) {
+                        recentClosedBuffer.removeAll { it.id == oldId }
+                        recentClosedBuffer.addFirst(
+                            oldItem.copy(
+                                upSpeed = 0L,
+                                downSpeed = 0L,
+                                isActive = false,
+                                closedAtMs = nowMs
+                            )
+                        )
+                    }
+                }
+                while (recentClosedBuffer.size > 200) {
+                    recentClosedBuffer.removeLast()
+                }
+                closedSnap = recentClosedBuffer.toList()
+            }
+            prevConnMap = currentMap
+            prevConnSampleMs = nowMs
             DesktopConnectionsSnapshot(
                 upSpeed = j.optLong("upSpeed", 0L),
                 downSpeed = j.optLong("downSpeed", 0L),
                 downloadTotal = j.optLong("downloadTotal", 0L),
                 uploadTotal = j.optLong("uploadTotal", 0L),
                 memoryBytes = j.optLong("memory", 0L),
-                connections = list
+                connections = list,
+                closedConnections = closedSnap
             )
         }.getOrDefault(DesktopConnectionsSnapshot())
     }

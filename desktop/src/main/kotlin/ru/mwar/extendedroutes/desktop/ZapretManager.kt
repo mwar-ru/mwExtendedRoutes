@@ -32,6 +32,7 @@ data class ZapretTestResult(
     val passedSites: Int,
     val totalSites: Int,
     val avgLatencyMs: Int,
+    val siteDetails: List<DesktopByeDpiSiteCheck> = emptyList(),
     val speedMbps: Double? = null,
     val speedTested: Boolean = false
 )
@@ -351,13 +352,15 @@ class ZapretManager {
         return out
     }
 
-    fun shouldRun(settings: DesktopSettings, rawYaml: String = ""): Boolean = settings.zapretEnabled
+    fun shouldRun(settings: DesktopSettings, rawYaml: String = ""): Boolean =
+        settings.byeDpiEnabled && settings.isZapretActiveStrategy
 
     fun syncRuleHosts(dir: File, rawYaml: String) {
         val eff = resolveEffectiveDir(dir)
         val listsDir = File(eff, "lists")
         if (!listsDir.exists()) return
-        val hosts = DesktopYamlHelper.extractDomainsRoutedTo(rawYaml, PROXY_NAME)
+        val hosts = (DesktopYamlHelper.extractDomainsRoutedTo(rawYaml, "ByeDPI") +
+            DesktopYamlHelper.extractDomainsRoutedTo(rawYaml, PROXY_NAME)).distinct()
         if (hosts.isEmpty()) return
         runCatching {
             File(listsDir, "mw-rules-hosts.txt").writeText(hosts.joinToString("\n") + "\n", Charsets.UTF_8)
@@ -367,9 +370,13 @@ class ZapretManager {
     @Synchronized
     fun startIfActive(settings: DesktopSettings, rawYaml: String, onLog: (String, String) -> Unit): Boolean {
         val eff = resolveEffectiveDir(settings.resolvedZapretDir())
-        if (!settings.zapretEnabled) {
+        if (!settings.byeDpiEnabled || !settings.isZapretActiveStrategy) {
             stop(silent = true)
-            statusText = "Отключён (v${readInstalledVersion(eff)})"
+            statusText = if (settings.byeDpiEnabled) {
+                "Неактивен (выбрана стратегия ByeDPI)"
+            } else {
+                "Отключён (v${readInstalledVersion(eff)})"
+            }
             return false
         }
         val strategies = listStrategies(eff)
@@ -603,7 +610,12 @@ class ZapretManager {
     }
 
     @Synchronized
-    fun startStrategy(dir: File, strategy: ZapretStrategyItem, onLog: (String, String) -> Unit): Boolean {
+    fun startStrategy(
+        dir: File,
+        strategy: ZapretStrategyItem,
+        onLog: (String, String) -> Unit,
+        skipConflictScan: Boolean = false
+    ): Boolean {
         stop(silent = true)
         val effDir = resolveEffectiveDir(dir)
         ensureReferencedListFiles(effDir, strategy.winwsArgs)
@@ -621,11 +633,17 @@ class ZapretManager {
                     }
                 }
                 if (!DesktopPlatform.isAdmin) {
-                    val (stubbornPids, runningServices) = stopConflictingZapretInstances(onLog, allowElevation = false)
+                    val (stubbornPids, runningServices) = if (skipConflictScan) {
+                        emptyList<Long>() to emptyList()
+                    } else {
+                        stopConflictingZapretInstances(onLog, allowElevation = false)
+                    }
                     return startElevatedWindows(exe, effDir, strategy, stubbornPids, runningServices, onLog)
                 }
-                stopConflictingZapretInstances(onLog, allowElevation = true)
-            } else {
+                if (!skipConflictScan) {
+                    stopConflictingZapretInstances(onLog, allowElevation = true)
+                }
+            } else if (!skipConflictScan) {
                 stopConflictingZapretInstances(onLog, allowElevation = true)
             }
             val cmd = buildLaunchCommand(effDir, strategy)
@@ -642,7 +660,10 @@ class ZapretManager {
             pb.environment()["EXEDIR"] = File(effDir, "bin").absolutePath
             pb.redirectErrorStream(true)
             val proc = pb.start()
-            Thread.sleep(350)
+            for (step in 0 until 4) {
+                Thread.sleep(40)
+                if (!proc.isAlive) break
+            }
             if (!proc.isAlive) {
                 val errOut = runCatching { proc.inputStream.bufferedReader().readText().take(420) }.getOrDefault("")
                 statusText = "Ошибка запуска Zapret"
@@ -831,45 +852,64 @@ class ZapretManager {
         }
     }
 
+    fun testSingleStrategySpeed(
+        dir: File,
+        strategy: ZapretStrategyItem,
+        onLog: (String, String) -> Unit = { _, _ -> }
+    ): Double {
+        if (!startStrategy(dir, strategy, onLog, skipConflictScan = true)) return 0.0
+        return try {
+            Thread.sleep(160)
+            measureDownloadMbps()
+        } finally {
+            stop(silent = true)
+        }
+    }
+
     /**
-     * Полный прогон всех стратегий Zapret + тест скорости для Топ-N (или всех) лучших стратегий,
-     * аналогично тестеру ByeDPI.
+     * Полный прогон стратегий Zapret с подробной разбивкой по сайтам (siteDetails),
+     * ускоренным запуском без повторного сканирования служб на каждом шаге и тестом скорости Топ-N.
      */
     suspend fun testAllStrategies(
         dir: File,
         speedTopCount: Int, // 3, 5, 10, 0 (= все), или -1 (= выкл)
         testSites: List<String> = DEFAULT_TEST_SITES,
+        onlyStrategies: List<ZapretStrategyItem>? = null,
         cancelFlag: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
         onProgress: (String) -> Unit,
         onPartialResults: (List<ZapretTestResult>) -> Unit = {},
         onLog: (String, String) -> Unit
     ): List<ZapretTestResult> = withContext(Dispatchers.IO) {
-        val strategies = listStrategies(dir)
+        val strategies = onlyStrategies ?: listStrategies(dir)
         if (strategies.isEmpty()) {
-            onProgress("Стратегии не найдены в ${dir.absolutePath}")
+            onProgress("Стратегии Zapret не найдены в ${dir.absolutePath}")
             return@withContext emptyList()
         }
         val activeSites = testSites.map { normalizeTestUrl(it) }.distinct().ifEmpty { DEFAULT_TEST_SITES }
 
+        // Очищаем конфликтующие процессы/службы один раз перед циклом, чтобы не вызывать sc.exe 4 раза на каждой стратегии
+        stopConflictingZapretInstances(onLog, allowElevation = DesktopPlatform.isAdmin)
+
         val initialResults = mutableListOf<ZapretTestResult>()
         for ((idx, strat) in strategies.withIndex()) {
             if (cancelFlag.get()) break
-            onProgress("Этап 1/2 · Тест ${idx + 1}/${strategies.size}: ${strat.displayName} (${activeSites.size} сайтов)...")
-            val started = startStrategy(dir, strat, onLog)
+            onProgress("Zapret · Тест ${idx + 1}/${strategies.size}: ${strat.displayName} (${activeSites.size} сайтов)...")
+            val started = startStrategy(dir, strat, onLog, skipConflictScan = true)
             if (!started) {
-                initialResults.add(ZapretTestResult(strat, 0, activeSites.size, 9999))
+                val failedChecks = activeSites.map { DesktopByeDpiSiteCheck(displaySiteName(it), false, 9999) }
+                initialResults.add(ZapretTestResult(strat, 0, activeSites.size, 9999, siteDetails = failedChecks))
                 onPartialResults(initialResults.sortedWith(compareByDescending<ZapretTestResult> { it.passedSites }.thenBy { it.avgLatencyMs }))
                 continue
             }
-            Thread.sleep(450)
+            Thread.sleep(160)
             val siteChecks = coroutineScope {
                 activeSites.map { url ->
-                    async(Dispatchers.IO) { probeSite(url) }
+                    async(Dispatchers.IO) { probeSiteDetailed(url) }
                 }.awaitAll()
             }
-            val passed = siteChecks.count { it.first }
-            val avgMs = siteChecks.filter { it.first }.map { it.second }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
-            initialResults.add(ZapretTestResult(strat, passed, activeSites.size, avgMs))
+            val passed = siteChecks.count { it.ok }
+            val avgMs = siteChecks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+            initialResults.add(ZapretTestResult(strat, passed, activeSites.size, avgMs, siteDetails = siteChecks))
             stop(silent = true)
             onPartialResults(initialResults.sortedWith(compareByDescending<ZapretTestResult> { it.passedSites }.thenBy { it.avgLatencyMs }))
         }
@@ -889,9 +929,9 @@ class ZapretManager {
         val speedByFile = mutableMapOf<String, Double>()
         for ((idx, item) in candidatesForSpeed.withIndex()) {
             if (cancelFlag.get()) break
-            onProgress("Этап 2/2 · Скорость ${idx + 1}/${candidatesForSpeed.size}: ${item.strategy.displayName}...")
-            if (startStrategy(dir, item.strategy, onLog)) {
-                Thread.sleep(450)
+            onProgress("Zapret · Скорость ${idx + 1}/${candidatesForSpeed.size}: ${item.strategy.displayName}...")
+            if (startStrategy(dir, item.strategy, onLog, skipConflictScan = true)) {
+                Thread.sleep(160)
                 val mbps = measureDownloadMbps()
                 speedByFile[item.strategy.fileName] = mbps
                 stop(silent = true)
@@ -917,14 +957,15 @@ class ZapretManager {
         )
     }
 
-    private fun probeSite(urlStr: String): Pair<Boolean, Int> {
+    fun probeSiteDetailed(urlStr: String, timeoutMs: Int = 1700): DesktopByeDpiSiteCheck {
+        val domain = displaySiteName(urlStr)
         val t0 = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 3500
-                readTimeout = 3500
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 instanceFollowRedirects = false
                 useCaches = false
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
@@ -932,9 +973,10 @@ class ZapretManager {
             }
             val code = conn.responseCode
             val ms = (System.currentTimeMillis() - t0).toInt().coerceAtLeast(1)
-            (code in 200..499) to ms
+            val ok = code in 200..499
+            DesktopByeDpiSiteCheck(domain, ok, if (ok) ms else 9999)
         } catch (_: Throwable) {
-            false to 9999
+            DesktopByeDpiSiteCheck(domain, false, 9999)
         } finally {
             runCatching { conn?.disconnect() }
         }

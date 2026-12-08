@@ -1,4 +1,5 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.Color
 import java.awt.GradientPaint
@@ -12,9 +13,13 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.imageio.ImageIO
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 plugins {
     id("org.jetbrains.kotlin.jvm")
@@ -22,7 +27,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.6.6"
+val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.6.7"
 val jpackageVersion = run {
     val parts = appVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
     val maj = (parts.getOrNull(0) ?: 1).coerceAtLeast(1)
@@ -42,44 +47,42 @@ fun ensureCompositeDesktopIcons() {
     fun applyQualityHints(g: Graphics2D) {
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
         g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
-        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
         g.setRenderingHint(RenderingHints.KEY_ALPHA_INTERPOLATION, RenderingHints.VALUE_ALPHA_INTERPOLATION_QUALITY)
         g.setRenderingHint(RenderingHints.KEY_COLOR_RENDERING, RenderingHints.VALUE_COLOR_RENDER_QUALITY)
         g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
     }
 
-    // sRGB <-> Linear LUT для физически корректного сглаживания без тёмных ореолов и артефактов резкости
+    // sRGB <-> Linear LUT для физически точного ресемплинга без тёмных ореолов и замыливания
     val srgbToLin = DoubleArray(256) { i ->
         val c = i / 255.0
-        if (c <= 0.04045) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+        if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
     }
     fun linToSrgbByte(lin: Double): Int {
         val clamped = lin.coerceIn(0.0, 1.0)
-        val s = if (clamped <= 0.0031308) clamped * 12.92 else 1.055 * Math.pow(clamped, 1.0 / 2.4) - 0.055
+        val s = if (clamped <= 0.0031308) clamped * 12.92 else 1.055 * clamped.pow(1.0 / 2.4) - 0.055
         return (s * 255.0 + 0.5).toInt().coerceIn(0, 255)
     }
 
-    // Ядро Mitchell-Netravali (B=1/3, C=1/3): устраняет и алиасинг, и перешарп/звон краёв Java Bicubic
-    fun mitchellWeight(xIn: Double): Double {
-        val x = abs(xIn)
-        val b = 1.0 / 3.0
-        val c = 1.0 / 3.0
-        return when {
-            x < 1.0 -> ((12.0 - 9.0 * b - 6.0 * c) * x * x * x +
-                (-18.0 + 12.0 * b + 6.0 * c) * x * x +
-                (6.0 - 2.0 * b)) / 6.0
-            x < 2.0 -> ((-b - 6.0 * c) * x * x * x +
-                (6.0 * b + 30.0 * c) * x * x +
-                (-12.0 * b - 48.0 * c) * x +
-                (8.0 * b + 24.0 * c)) / 6.0
-            else -> 0.0
-        }
+    fun sinc(x: Double): Double {
+        if (abs(x) < 1e-8) return 1.0
+        val px = PI * x
+        return sin(px) / px
     }
 
-    // Сепарабельный 2-проходный ресемплер в линейном premultiplied-alpha пространстве
-    fun resampleMitchellLinear(src: BufferedImage, targetSize: Int): BufferedImage {
+    // Ядро Lanczos (a=3 для чёткого RGB без замыливания, a=2 для чистой альфы без ореолов)
+    fun lanczosWeight(xIn: Double, a: Double): Double {
+        val x = abs(xIn)
+        if (x >= a) return 0.0
+        return sinc(x) * sinc(x / a)
+    }
+
+    // Сепарабельный 2-проходный Lanczos-3 ресемплер в линейном premultiplied-alpha пространстве
+    fun resampleLanczosLinear(src: BufferedImage, targetSize: Int): BufferedImage {
         val sw = src.width
         val sh = src.height
+        if (sw == targetSize && sh == targetSize) return src
+
         val srcPixels = IntArray(sw * sh)
         src.getRGB(0, 0, sw, sh, srcPixels, 0, sw)
 
@@ -96,10 +99,13 @@ fun ensureCompositeDesktopIcons() {
             srcB[i] = srgbToLin[argb and 0xFF] * a
         }
 
+        val rgbA = 3.0
+        val alphaA = 2.0
+
         // Проход 1: горизонтальный (sw -> targetSize)
         val scaleX = sw.toDouble() / targetSize.toDouble()
         val filterScaleX = maxOf(1.0, scaleX)
-        val radiusX = 2.0 * filterScaleX
+        val radiusX = rgbA * filterScaleX
         val tmpA = DoubleArray(targetSize * sh)
         val tmpR = DoubleArray(targetSize * sh)
         val tmpG = DoubleArray(targetSize * sh)
@@ -109,73 +115,95 @@ fun ensureCompositeDesktopIcons() {
             val center = (dx + 0.5) * scaleX - 0.5
             val left = floor(center - radiusX).toInt().coerceAtLeast(0)
             val right = ceil(center + radiusX).toInt().coerceAtMost(sw - 1)
-            val weights = DoubleArray(right - left + 1)
-            var wSum = 0.0
+            val count = right - left + 1
+            val wRgb = DoubleArray(count)
+            val wAlp = DoubleArray(count)
+            var sumRgb = 0.0
+            var sumAlp = 0.0
             for (sx in left..right) {
-                val w = mitchellWeight((sx - center) / filterScaleX)
-                weights[sx - left] = w
-                wSum += w
+                val u = (sx - center) / filterScaleX
+                val wr = lanczosWeight(u, rgbA)
+                val wa = lanczosWeight(u, alphaA)
+                wRgb[sx - left] = wr
+                wAlp[sx - left] = wa
+                sumRgb += wr
+                sumAlp += wa
             }
-            if (wSum == 0.0) wSum = 1.0
+            if (abs(sumRgb) < 1e-9) sumRgb = 1.0
+            if (abs(sumAlp) < 1e-9) sumAlp = 1.0
             for (y in 0 until sh) {
                 var a = 0.0; var r = 0.0; var g = 0.0; var b = 0.0
                 val rowOff = y * sw
                 for (sx in left..right) {
-                    val w = weights[sx - left]
-                    if (w == 0.0) continue
+                    val iW = sx - left
+                    val wr = wRgb[iW]
+                    val wa = wAlp[iW]
                     val idx = rowOff + sx
-                    a += srcA[idx] * w
-                    r += srcR[idx] * w
-                    g += srcG[idx] * w
-                    b += srcB[idx] * w
+                    if (wa != 0.0) a += srcA[idx] * wa
+                    if (wr != 0.0) {
+                        r += srcR[idx] * wr
+                        g += srcG[idx] * wr
+                        b += srcB[idx] * wr
+                    }
                 }
                 val dstIdx = y * targetSize + dx
-                tmpA[dstIdx] = a / wSum
-                tmpR[dstIdx] = r / wSum
-                tmpG[dstIdx] = g / wSum
-                tmpB[dstIdx] = b / wSum
+                tmpA[dstIdx] = (a / sumAlp).coerceIn(0.0, 1.0)
+                tmpR[dstIdx] = (r / sumRgb).coerceIn(0.0, 1.0)
+                tmpG[dstIdx] = (g / sumRgb).coerceIn(0.0, 1.0)
+                tmpB[dstIdx] = (b / sumRgb).coerceIn(0.0, 1.0)
             }
         }
 
         // Проход 2: вертикальный (sh -> targetSize)
         val scaleY = sh.toDouble() / targetSize.toDouble()
         val filterScaleY = maxOf(1.0, scaleY)
-        val radiusY = 2.0 * filterScaleY
+        val radiusY = rgbA * filterScaleY
         val dstPixels = IntArray(targetSize * targetSize)
 
         for (dy in 0 until targetSize) {
             val center = (dy + 0.5) * scaleY - 0.5
             val top = floor(center - radiusY).toInt().coerceAtLeast(0)
             val bottom = ceil(center + radiusY).toInt().coerceAtMost(sh - 1)
-            val weights = DoubleArray(bottom - top + 1)
-            var wSum = 0.0
+            val count = bottom - top + 1
+            val wRgb = DoubleArray(count)
+            val wAlp = DoubleArray(count)
+            var sumRgb = 0.0
+            var sumAlp = 0.0
             for (sy in top..bottom) {
-                val w = mitchellWeight((sy - center) / filterScaleY)
-                weights[sy - top] = w
-                wSum += w
+                val u = (sy - center) / filterScaleY
+                val wr = lanczosWeight(u, rgbA)
+                val wa = lanczosWeight(u, alphaA)
+                wRgb[sy - top] = wr
+                wAlp[sy - top] = wa
+                sumRgb += wr
+                sumAlp += wa
             }
-            if (wSum == 0.0) wSum = 1.0
+            if (abs(sumRgb) < 1e-9) sumRgb = 1.0
+            if (abs(sumAlp) < 1e-9) sumAlp = 1.0
             val dstRowOff = dy * targetSize
             for (dx in 0 until targetSize) {
                 var a = 0.0; var r = 0.0; var g = 0.0; var b = 0.0
                 for (sy in top..bottom) {
-                    val w = weights[sy - top]
-                    if (w == 0.0) continue
+                    val iW = sy - top
+                    val wr = wRgb[iW]
+                    val wa = wAlp[iW]
                     val idx = sy * targetSize + dx
-                    a += tmpA[idx] * w
-                    r += tmpR[idx] * w
-                    g += tmpG[idx] * w
-                    b += tmpB[idx] * w
+                    if (wa != 0.0) a += tmpA[idx] * wa
+                    if (wr != 0.0) {
+                        r += tmpR[idx] * wr
+                        g += tmpG[idx] * wr
+                        b += tmpB[idx] * wr
+                    }
                 }
-                val outA = (a / wSum).coerceIn(0.0, 1.0)
+                val outA = (a / sumAlp).coerceIn(0.0, 1.0)
                 val aByte = (outA * 255.0 + 0.5).toInt().coerceIn(0, 255)
                 if (aByte <= 0) {
                     dstPixels[dstRowOff + dx] = 0
                 } else {
                     val invA = 1.0 / outA
-                    val rByte = linToSrgbByte((r / wSum) * invA)
-                    val gByte = linToSrgbByte((g / wSum) * invA)
-                    val bByte = linToSrgbByte((b / wSum) * invA)
+                    val rByte = linToSrgbByte((r / sumRgb).coerceIn(0.0, outA) * invA)
+                    val gByte = linToSrgbByte((g / sumRgb).coerceIn(0.0, outA) * invA)
+                    val bByte = linToSrgbByte((b / sumRgb).coerceIn(0.0, outA) * invA)
                     dstPixels[dstRowOff + dx] = (aByte shl 24) or (rByte shl 16) or (gByte shl 8) or bByte
                 }
             }
@@ -185,7 +213,98 @@ fun ensureCompositeDesktopIcons() {
         return out
     }
 
-    // Стандартный 32-битный BGRA DIB-фрейм для Windows ICO (идеальное отображение в Explorer/Taskbar/Alt-Tab на любых DPI)
+    // Деликатная микро-резкость по яркости для мелких размеров (16..64px), без ореолов на альфе
+    fun applySubtleCrispness(img: BufferedImage, strength: Double): BufferedImage {
+        if (strength <= 0.0) return img
+        val w = img.width
+        val h = img.height
+        val src = IntArray(w * h)
+        img.getRGB(0, 0, w, h, src, 0, w)
+        val dst = src.copyOf()
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val idx = y * w + x
+                val argb = src[idx]
+                val a = (argb ushr 24) and 0xFF
+                if (a < 24) continue
+                val r = (argb ushr 16) and 0xFF
+                val g = (argb ushr 8) and 0xFF
+                val b = argb and 0xFF
+                var nR = 0.0; var nG = 0.0; var nB = 0.0; var wSum = 0.0
+                for (ky in -1..1) {
+                    for (kx in -1..1) {
+                        if (kx == 0 && ky == 0) continue
+                        val nArgb = src[(y + ky) * w + (x + kx)]
+                        val na = (nArgb ushr 24) and 0xFF
+                        if (na < 16) continue
+                        val kw = if (kx == 0 || ky == 0) 2.0 else 1.0
+                        val wt = kw * (na / 255.0)
+                        nR += ((nArgb ushr 16) and 0xFF) * wt
+                        nG += ((nArgb ushr 8) and 0xFF) * wt
+                        nB += (nArgb and 0xFF) * wt
+                        wSum += wt
+                    }
+                }
+                if (wSum <= 0.0) continue
+                val avgR = nR / wSum
+                val avgG = nG / wSum
+                val avgB = nB / wSum
+                val dLum = 0.299 * (r - avgR) + 0.587 * (g - avgG) + 0.114 * (b - avgB)
+                val boost = (dLum * strength).coerceIn(-22.0, 22.0)
+                val outR = (r + boost).roundToInt().coerceIn(0, 255)
+                val outG = (g + boost).roundToInt().coerceIn(0, 255)
+                val outB = (b + boost).roundToInt().coerceIn(0, 255)
+                dst[idx] = (a shl 24) or (outR shl 16) or (outG shl 8) or outB
+            }
+        }
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        out.setRGB(0, 0, w, h, dst, 0, w)
+        return out
+    }
+
+    // Точное 4x4 (или 2x2) линейное усреднение SSAA-слоя векторного шилдика в целевой размер
+    fun downsampleBoxLinear(src: BufferedImage, factor: Int): BufferedImage {
+        val dstW = src.width / factor
+        val dstH = src.height / factor
+        val srcPixels = IntArray(src.width * src.height)
+        src.getRGB(0, 0, src.width, src.height, srcPixels, 0, src.width)
+        val dstPixels = IntArray(dstW * dstH)
+        val area = (factor * factor).toDouble()
+        for (dy in 0 until dstH) {
+            for (dx in 0 until dstW) {
+                var sumA = 0.0; var sumR = 0.0; var sumG = 0.0; var sumB = 0.0
+                for (oy in 0 until factor) {
+                    val rowOff = (dy * factor + oy) * src.width + dx * factor
+                    for (ox in 0 until factor) {
+                        val argb = srcPixels[rowOff + ox]
+                        val a = ((argb ushr 24) and 0xFF) / 255.0
+                        if (a > 0.0) {
+                            sumA += a
+                            sumR += srgbToLin[(argb ushr 16) and 0xFF] * a
+                            sumG += srgbToLin[(argb ushr 8) and 0xFF] * a
+                            sumB += srgbToLin[argb and 0xFF] * a
+                        }
+                    }
+                }
+                val outA = (sumA / area).coerceIn(0.0, 1.0)
+                val aByte = (outA * 255.0 + 0.5).toInt().coerceIn(0, 255)
+                if (aByte <= 0) {
+                    dstPixels[dy * dstW + dx] = 0
+                } else {
+                    val invA = 1.0 / outA
+                    val rByte = linToSrgbByte((sumR / area) * invA)
+                    val gByte = linToSrgbByte((sumG / area) * invA)
+                    val bByte = linToSrgbByte((sumB / area) * invA)
+                    dstPixels[dy * dstW + dx] = (aByte shl 24) or (rByte shl 16) or (gByte shl 8) or bByte
+                }
+            }
+        }
+        val out = BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_ARGB)
+        out.setRGB(0, 0, dstW, dstH, dstPixels, 0, dstW)
+        return out
+    }
+
+    // Стандартный 32-битный BGRA DIB-фрейм для Windows ICO (без искажений на любых DPI и в проводнике)
     fun encodeIcoBmpFrame(img: BufferedImage): ByteArray {
         val w = img.width
         val h = img.height
@@ -193,19 +312,17 @@ fun ensureCompositeDesktopIcons() {
         val pixelBytesSize = w * h * 4
         val maskBytesSize = maskStride * h
         val buf = ByteBuffer.allocate(40 + pixelBytesSize + maskBytesSize).order(ByteOrder.LITTLE_ENDIAN)
-        // BITMAPINFOHEADER (40 bytes)
         buf.putInt(40)
         buf.putInt(w)
         buf.putInt(h * 2) // XOR + AND mask height
         buf.putShort(1)   // planes
         buf.putShort(32)  // bpp
         buf.putInt(0)     // BI_RGB
-        buf.putInt(pixelBytesSize + maskBytesSize)
+        buf.putInt(0)     // biSizeImage = 0 для несжатого BI_RGB по спецификации Win32
         buf.putInt(0)
         buf.putInt(0)
         buf.putInt(0)
         buf.putInt(0)
-        // Bottom-up BGRA pixels
         val pixels = IntArray(w * h)
         img.getRGB(0, 0, w, h, pixels, 0, w)
         for (y in h - 1 downTo 0) {
@@ -218,7 +335,6 @@ fun ensureCompositeDesktopIcons() {
                 buf.put(((argb ushr 24) and 0xFF).toByte())
             }
         }
-        // Bottom-up 1bpp AND mask (transparent where alpha == 0)
         val maskRow = ByteArray(maskStride)
         for (y in h - 1 downTo 0) {
             maskRow.fill(0)
@@ -238,73 +354,108 @@ fun ensureCompositeDesktopIcons() {
         .map { rootProject.file(it) }
         .firstOrNull { it.exists() && it.isFile }
 
-    val baseImg = BufferedImage(1024, 1024, BufferedImage.TYPE_INT_ARGB)
-    run {
-        val g = baseImg.createGraphics()
-        applyQualityHints(g)
-        val loaded = rootIconFile?.let { runCatching { ImageIO.read(it) }.getOrNull() }
-        if (loaded != null) {
-            val resampledBase = if (loaded.width == 1024 && loaded.height == 1024) loaded else resampleMitchellLinear(loaded, 1024)
-            g.drawImage(resampledBase, 0, 0, 1024, 1024, null)
+    // Сохраняем оригинальное разрешение и точные пропорции Icon.png (без двойного ресемплинга и растягивания)
+    val loadedRoot = rootIconFile?.let { runCatching { ImageIO.read(it) }.getOrNull() }
+    val baseSource: BufferedImage = if (loadedRoot != null) {
+        if (loadedRoot.width == loadedRoot.height) {
+            loadedRoot
         } else {
+            val side = maxOf(loadedRoot.width, loadedRoot.height)
+            val sq = BufferedImage(side, side, BufferedImage.TYPE_INT_ARGB)
+            val g = sq.createGraphics()
+            applyQualityHints(g)
+            val ox = (side - loadedRoot.width) / 2
+            val oy = (side - loadedRoot.height) / 2
+            g.drawImage(loadedRoot, ox, oy, loadedRoot.width, loadedRoot.height, null)
+            g.dispose()
+            sq
+        }
+    } else {
+        BufferedImage(1024, 1024, BufferedImage.TYPE_INT_ARGB).also { fb ->
+            val g = fb.createGraphics()
+            applyQualityHints(g)
             g.paint = GradientPaint(0f, 0f, Color(0x0B, 0x12, 0x20), 1024f, 1024f, Color(0x17, 0x25, 0x54))
             g.fill(RoundRectangle2D.Double(64.0, 64.0, 896.0, 896.0, 210.0, 210.0))
+            g.dispose()
         }
-        g.dispose()
     }
 
-    fun qx(vx: Double): Double = 256.0 + (vx - 54.0) * 6.55
-    fun qy(vy: Double): Double = 520.0 + (vy - 18.0) * 6.55
+    // Рендерим целевой размер одним точным проходом Lanczos-3 + векторный шилдик #8924C4 в 4x SSAA
+    fun renderCompositeAtSize(targetSize: Int): BufferedImage {
+        val scaledBase = resampleLanczosLinear(baseSource, targetSize)
+        val crispStrength = when {
+            targetSize <= 24 -> 0.28
+            targetSize <= 40 -> 0.22
+            targetSize <= 64 -> 0.14
+            else -> 0.0
+        }
+        val crispBase = applySubtleCrispness(scaledBase, crispStrength)
 
-    val shieldPath = GeneralPath().apply {
-        moveTo(qx(54.0), qy(18.0))
-        lineTo(qx(84.0), qy(30.0))
-        lineTo(qx(84.0), qy(54.0))
-        curveTo(qx(84.0), qy(73.0), qx(71.0), qy(87.0), qx(54.0), qy(93.0))
-        curveTo(qx(37.0), qy(87.0), qx(24.0), qy(73.0), qx(24.0), qy(54.0))
-        lineTo(qx(24.0), qy(30.0))
-        closePath()
-    }
-    val checkPath = GeneralPath().apply {
-        moveTo(qx(40.0), qy(56.0))
-        lineTo(qx(50.0), qy(66.0))
-        lineTo(qx(70.0), qy(44.0))
-        lineTo(qx(65.5), qy(39.5))
-        lineTo(qx(50.0), qy(57.0))
-        lineTo(qx(44.5), qy(51.5))
-        closePath()
+        val ssFactor = if (targetSize <= 128) 4 else 2
+        val ssSize = targetSize * ssFactor
+        val k = ssSize / 1024.0
+        fun qx(vx: Double): Double = (256.0 + (vx - 54.0) * 6.55) * k
+        fun qy(vy: Double): Double = (520.0 + (vy - 18.0) * 6.55) * k
+
+        val shieldPath = GeneralPath().apply {
+            moveTo(qx(54.0), qy(18.0))
+            lineTo(qx(84.0), qy(30.0))
+            lineTo(qx(84.0), qy(54.0))
+            curveTo(qx(84.0), qy(73.0), qx(71.0), qy(87.0), qx(54.0), qy(93.0))
+            curveTo(qx(37.0), qy(87.0), qx(24.0), qy(73.0), qx(24.0), qy(54.0))
+            lineTo(qx(24.0), qy(30.0))
+            closePath()
+        }
+        val checkPath = GeneralPath().apply {
+            moveTo(qx(40.0), qy(56.0))
+            lineTo(qx(50.0), qy(66.0))
+            lineTo(qx(70.0), qy(44.0))
+            lineTo(qx(65.5), qy(39.5))
+            lineTo(qx(50.0), qy(57.0))
+            lineTo(qx(44.5), qy(51.5))
+            closePath()
+        }
+
+        val badgeHighRes = BufferedImage(ssSize, ssSize, BufferedImage.TYPE_INT_ARGB)
+        run {
+            val g = badgeHighRes.createGraphics()
+            applyQualityHints(g)
+            // Чёткий тёмный контур отделения от подложки (читаемость и на светлой, и на тёмной панели задач)
+            g.color = Color(0x00, 0x00, 0x00, 88)
+            g.stroke = BasicStroke((20.0 * k).toFloat().coerceAtLeast(1.5f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.draw(shieldPath)
+            // Фиолетовый шилдик #8924C4 в левой нижней четверти
+            val badgeViolet = Color(0x89, 0x24, 0xC4)
+            g.color = badgeViolet
+            g.fill(shieldPath)
+            g.stroke = BasicStroke((7.0 * k).toFloat().coerceAtLeast(1.0f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.draw(shieldPath)
+            // Белая галочка (слегка усиленный контур на сверхмалых размерах 16..24px для кристальной читаемости)
+            val checkBoost = if (targetSize <= 24) 11.0 else if (targetSize <= 40) 7.5 else 4.5
+            g.color = Color.WHITE
+            g.fill(checkPath)
+            g.stroke = BasicStroke((checkBoost * k).toFloat().coerceAtLeast(1.0f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g.draw(checkPath)
+            g.dispose()
+        }
+
+        val badgeScaled = downsampleBoxLinear(badgeHighRes, ssFactor)
+        val composed = BufferedImage(targetSize, targetSize, BufferedImage.TYPE_INT_ARGB)
+        val gOut = composed.createGraphics()
+        gOut.composite = AlphaComposite.SrcOver
+        gOut.drawImage(crispBase, 0, 0, null)
+        gOut.drawImage(badgeScaled, 0, 0, null)
+        gOut.dispose()
+        return composed
     }
 
-    val colorComposite = BufferedImage(1024, 1024, BufferedImage.TYPE_INT_ARGB)
-    run {
-        val g = colorComposite.createGraphics()
-        applyQualityHints(g)
-        g.drawImage(baseImg, 0, 0, 1024, 1024, null)
-        g.color = Color(0x00, 0x00, 0x00, 38)
-        g.stroke = BasicStroke(18f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-        g.draw(shieldPath)
-        g.color = Color(0x25, 0x63, 0xEB, 120)
-        g.stroke = BasicStroke(10f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-        g.draw(shieldPath)
-        g.color = Color(0x25, 0x63, 0xEB)
-        g.fill(shieldPath)
-        g.stroke = BasicStroke(6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-        g.draw(shieldPath)
-        g.color = Color.WHITE
-        g.fill(checkPath)
-        g.stroke = BasicStroke(4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-        g.draw(checkPath)
-        g.dispose()
-    }
-
-    val png512 = resampleMitchellLinear(colorComposite, 512)
+    val png512 = renderCompositeAtSize(512)
     ImageIO.write(png512, "PNG", generatedIconPng)
 
-    // Полный набор DPI-размеров Windows (100%, 125%, 150%, 175%, 200%): 256, 128, 96, 64, 48, 40, 32, 24, 20, 16
-    val icoSizes = listOf(256, 128, 96, 64, 48, 40, 32, 24, 20, 16)
+    // Полный набор точных DPI-размеров Windows 10/11 и Linux (100%..300% включая 28/30/36/72px для панели задач и трея)
+    val icoSizes = listOf(256, 128, 96, 72, 64, 48, 40, 36, 32, 30, 28, 24, 20, 16)
     val frames = icoSizes.map { sz ->
-        val img = resampleMitchellLinear(colorComposite, sz)
-        // Сохраняем отдельные мипмапы в resources для window.iconImages и трея без runtime-сжатия
+        val img = renderCompositeAtSize(sz)
         ImageIO.write(img, "PNG", File(generatedIconDir, "icon-$sz.png"))
         val bytes = if (sz >= 256) {
             val baos = ByteArrayOutputStream()

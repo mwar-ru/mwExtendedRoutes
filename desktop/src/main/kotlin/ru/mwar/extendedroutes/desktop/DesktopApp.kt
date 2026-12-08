@@ -3,6 +3,7 @@
 package ru.mwar.extendedroutes.desktop
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,27 +15,41 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,6 +60,53 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JFileChooser
 import javax.swing.filechooser.FileNameExtensionFilter
+
+/**
+ * Реестр горячих клавиш на уровне окна Compose Desktop (Window.onPreviewKeyEvent).
+ * Гарантирует работу Ctrl+F / Ctrl+H / Ctrl+S / Ctrl+Z / Ctrl+Y / Esc даже когда ни одно
+ * поле ввода не держит фокус (например, сразу после закрытия панели поиска клавишей Esc).
+ */
+object DesktopShortcutRegistry {
+    @Volatile
+    var onWindowPreviewKeyEvent: ((KeyEvent) -> Boolean)? = null
+}
+
+data class DesktopYamlMatch(
+    val section: Int,
+    val range: IntRange
+)
+
+/**
+ * Сохраняет состояние редактора YAML (черновик 3 блоков, undo/redo, панель поиска и индекс совпадения)
+ * при переключении между вкладками Desktop-приложения.
+ */
+class DesktopYamlUiState(initialYaml: String) {
+    private val initialSplit = DesktopYamlHelper.splitYamlInto3Parts(initialYaml)
+    var lastSyncedConfig by mutableStateOf(initialYaml)
+    var part1 by mutableStateOf(initialSplit.first)
+    var part2 by mutableStateOf(initialSplit.second)
+    var part3 by mutableStateOf(initialSplit.third)
+    var showSearchBar by mutableStateOf(false)
+    var findFieldValue by mutableStateOf(TextFieldValue(""))
+    var replaceQuery by mutableStateOf("")
+    var activeMatchIndex by mutableIntStateOf(0)
+    var undoStack by mutableStateOf<List<Triple<String, String, String>>>(emptyList())
+    var redoStack by mutableStateOf<List<Triple<String, String, String>>>(emptyList())
+
+    fun syncFromExternalConfig(configYaml: String) {
+        if (configYaml != lastSyncedConfig) {
+            val split = DesktopYamlHelper.splitYamlInto3Parts(configYaml)
+            part1 = split.first
+            part2 = split.second
+            part3 = split.third
+            lastSyncedConfig = configYaml
+        }
+    }
+
+    fun markSaved(mergedYaml: String) {
+        lastSyncedConfig = mergedYaml
+    }
+}
 
 class DesktopAppController {
     val coreClient = DesktopCoreClient()
@@ -96,10 +158,12 @@ class DesktopAppController {
 
     /**
      * Единый контроллер движка обхода DPI (прокси "ByeDPI" в config.yaml):
-     * - Если выбрана стратегия ByeDPI: работает только ciadpi, а Zapret (winws2.exe) полностью остановлен и не нагружает ОС;
-     * - Если выбрана стратегия Zapret: работает только Zapret, а ciadpi полностью остановлен и не нагружает ОС.
+     * - Если обход DPI выключен: останавливаются и ciadpi (включая зависшие процессы), и Zapret;
+     * - Если выбрана стратегия Zapret: работает только Zapret (WinDivert/nfqws), а ciadpi полностью остановлен;
+     * - Если выбрана стратегия ByeDPI: Zapret остановлен, а ciadpi запускается ТОЛЬКО когда запущен маршрутизатор
+     *   (forceStartByeDpi = true), чтобы ciadpi.exe не висел постоянно в фоне на Windows при остановленном маршрутизаторе.
      */
-    fun syncDpiEngine(targetSettings: DesktopSettings = settings): Boolean {
+    fun syncDpiEngine(targetSettings: DesktopSettings = settings, forceStartByeDpi: Boolean = running): Boolean {
         if (!targetSettings.byeDpiEnabled) {
             byeDpiManager.stop()
             byeDpiRunning = false
@@ -121,10 +185,43 @@ class DesktopAppController {
             zapretManager.stop(silent = true)
             zapretRunning = false
             zapretStatus = "Неактивен (выбрана стратегия ByeDPI)"
+            if (!forceStartByeDpi) {
+                byeDpiManager.stop()
+                byeDpiRunning = false
+                byeDpiStatus = "Готов (запустится с маршрутизатором · :${targetSettings.byeDpiPort})"
+                return false
+            }
             val ok = byeDpiManager.start(targetSettings) { lvl, m -> addLog(lvl, "ByeDPI", m) }
             byeDpiRunning = byeDpiManager.isRunning
             byeDpiStatus = byeDpiManager.statusText
             ok
+        }
+    }
+
+    fun refreshEngineStates() {
+        val byeAlive = byeDpiManager.isProcessAlive()
+        if (byeDpiRunning != byeAlive) {
+            byeDpiRunning = byeAlive
+            byeDpiStatus = if (byeAlive) {
+                byeDpiManager.statusText
+            } else if (!settings.byeDpiEnabled) {
+                "Отключён"
+            } else if (settings.isZapretActiveStrategy) {
+                "Неактивен (выбрана стратегия Zapret)"
+            } else if (!running) {
+                "Готов (запустится с маршрутизатором · :${settings.byeDpiPort})"
+            } else {
+                "Остановлен"
+            }
+        }
+        val zapAlive = zapretManager.isProcessAlive()
+        if (zapretRunning != zapAlive) {
+            zapretRunning = zapAlive
+            zapretStatus = if (zapAlive) zapretManager.statusText else "Остановлен"
+        }
+        if (tgWsRunning != tgWsManager.isRunning) {
+            tgWsRunning = tgWsManager.isRunning
+            tgWsStatus = tgWsManager.statusText
         }
     }
 
@@ -228,12 +325,23 @@ class DesktopAppController {
         // 1. В первую очередь находим и принудительно останавливаем конфликтующие процессы/службы mihomo/clash
         coreClient.stopConflictingMihomoProcesses { lvl, m -> addLog(lvl, "Router", m) }
 
+        val desiredDnsPort = DesktopYamlHelper.extractDnsListenPort(configYaml)
+        // Если порты всё ещё удерживает наш собственный демон (например, после аварийной остановки),
+        // мягко сбрасываем ядро и при необходимости перезапускаем mwcore-desktop до смены порта.
+        if (coreClient.checkHealth() && (!coreClient.isTcpPortAvailable(s.mixedPort) || !coreClient.isTcpPortAvailable(desiredDnsPort) || !coreClient.isUdpPortAvailable(desiredDnsPort))) {
+            coreClient.stopCore()
+            if (!coreClient.waitPortsReleased(s.mixedPort, desiredDnsPort, timeoutMs = 1000L)) {
+                addLog("WARN", "Router", "Перезапуск локального демона mwcore-desktop для гарантированного освобождения портов ${s.mixedPort}/$desiredDnsPort...")
+                coreClient.restartDaemon()
+                coreClient.waitPortsReleased(s.mixedPort, desiredDnsPort, timeoutMs = 1200L)
+            }
+        }
+
         // 2. Смена порта — только крайняя мера, если после очистки mihomo порт всё ещё занят сторонней программой
         val effMixedPort = coreClient.findFreePort(s.mixedPort, requireUdp = false)
         if (effMixedPort != s.mixedPort) {
             addLog("WARN", "Router", "Порт ${s.mixedPort} занят сторонним процессом (не mihomo) — резервный переход на свободный порт $effMixedPort")
         }
-        val desiredDnsPort = DesktopYamlHelper.extractDnsListenPort(configYaml)
         val effDnsPort = coreClient.findFreePort(desiredDnsPort, requireUdp = true)
         if (effDnsPort != desiredDnsPort) {
             addLog("WARN", "Router", "DNS-порт $desiredDnsPort занят сторонним процессом (не mihomo) — резервный переход на свободный порт $effDnsPort")
@@ -249,7 +357,7 @@ class DesktopAppController {
         )
 
         // Запускаем вспомогательные движки ТОЛЬКО если явно включены (взаимоисключающий запуск ByeDPI vs Zapret)
-        syncDpiEngine(s)
+        syncDpiEngine(s, forceStartByeDpi = true)
         pwdttManager.startIfActive(s) { lvl, m -> addLog(lvl, "PWDTT", m) }
 
         val res = coreClient.startCore(runtimeYaml)
@@ -259,14 +367,22 @@ class DesktopAppController {
                 syncTgWs(s)
                 if (s.trafficMode == DesktopTrafficMode.SYSTEM_PROXY) {
                     SystemProxyHelper.enable(effMixedPort)
+                } else if (s.trafficMode == DesktopTrafficMode.TUN) {
+                    coreClient.flushWindowsDnsCacheAsync()
                 }
                 Thread.sleep(250)
                 val coreLogs = coreClient.fetchLogs()
                 if (coreLogs.isNotEmpty()) {
                     logs = (coreLogs.reversed() + logs).distinctBy { it.time + it.tag + it.message }.take(s.logMaxLines)
                 }
-                val tunErr = coreLogs.takeLast(15).firstOrNull {
-                    it.level == "ERROR" && (it.message.contains("Start TUN", true) || it.message.contains("Start Mixed", true))
+                val tunErr = coreLogs.takeLast(20).firstOrNull {
+                    (it.level == "ERROR" || it.level == "WARNING") && (
+                        it.message.contains("Start TUN", true) ||
+                            it.message.contains("create tun", true) ||
+                            it.message.contains("wintun", true) ||
+                            it.message.contains("Start Mixed", true) ||
+                            it.message.contains("Start DNS", true)
+                        )
                 }
                 if (tunErr != null) {
                     bannerText = "Ошибка ядра mihomo: ${tunErr.message}"
@@ -274,11 +390,21 @@ class DesktopAppController {
                 liveProxyGroups = coreClient.getProxyGroupsLive()
                 running = true
                 val portNote = if (effMixedPort != s.mixedPort) " (порт $effMixedPort)" else ""
+                val dpiSummary = when {
+                    !s.byeDpiEnabled -> "DPI: Выкл"
+                    s.isZapretActiveStrategy && zapretRunning -> "DPI: Zapret (${s.zapretStrategy.removeSuffix(".bat")})"
+                    !s.isZapretActiveStrategy && byeDpiRunning -> "DPI: ByeDPI (:${s.byeDpiPort})"
+                    else -> "DPI: Ошибка запуска"
+                }
+                val tgSummary = if (s.tgWsEnabled && tgWsRunning) "TG-WS: :${s.tgWsPort}" else "TG-WS: Выкл"
                 statusText = "Активен · ${s.routingMode.label} · ${s.trafficMode.label}$portNote"
-                addLog("INFO", "Router", "Запущен ($statusText)")
+                addLog("INFO", "Router", "Запущен ($statusText · DNS:$effDnsPort · $dpiSummary · $tgSummary)")
                 true
             },
             onFailure = { err ->
+                byeDpiManager.stop()
+                byeDpiRunning = false
+                byeDpiStatus = "Остановлен"
                 running = false
                 statusText = "Ошибка запуска"
                 bannerText = err.message ?: "Не удалось запустить ядро"
@@ -298,7 +424,7 @@ class DesktopAppController {
             effectiveMixedPort = activeMixedPort,
             effectiveDnsPort = if (activeDnsPort != desiredDnsPort) activeDnsPort else null
         )
-        syncDpiEngine(s)
+        syncDpiEngine(s, forceStartByeDpi = true)
         pwdttManager.startIfActive(s) { lvl, m -> addLog(lvl, "PWDTT", m) }
         syncTgWs(s)
         coreClient.reloadCore(runtimeYaml).onSuccess {
@@ -310,6 +436,7 @@ class DesktopAppController {
     }
 
     fun stopAll() {
+        val wasTun = settings.trafficMode == DesktopTrafficMode.TUN
         SystemProxyHelper.disable()
         if (!settings.tgWsEnabled) {
             stopTgWsNow()
@@ -320,8 +447,16 @@ class DesktopAppController {
         pwdttManager.stop()
         byeDpiManager.stop()
         byeDpiRunning = false
-        byeDpiStatus = byeDpiManager.statusText
+        byeDpiStatus = if (settings.byeDpiEnabled && !settings.isZapretActiveStrategy) {
+            "Готов (запустится с маршрутизатором · :${settings.byeDpiPort})"
+        } else {
+            byeDpiManager.statusText
+        }
         coreClient.stopCore()
+        coreClient.waitPortsReleased(activeMixedPort, activeDnsPort, timeoutMs = 1200L)
+        if (wasTun) {
+            coreClient.flushWindowsDnsCacheAsync()
+        }
         running = false
         statusText = "Остановлен"
         snapshot = DesktopConnectionsSnapshot()
@@ -357,6 +492,19 @@ fun DesktopAppRoot(controller: DesktopAppController) {
 
     var tab by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
+    val yamlScrollState = rememberScrollState()
+    val yamlState = remember { DesktopYamlUiState(controller.configYaml) }
+
+    LaunchedEffect(controller.configYaml) {
+        yamlState.syncFromExternalConfig(controller.configYaml)
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            controller.refreshEngineStates()
+            delay(2000)
+        }
+    }
 
     LaunchedEffect(controller.running) {
         var tick = 0
@@ -508,7 +656,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         when (tab) {
                             0 -> DesktopDashboardTab(controller, palette, targetCandidates)
                             1 -> DesktopProcessesTab(controller, palette, targetCandidates)
-                            2 -> DesktopYamlTab(controller, palette, targetCandidates)
+                            2 -> DesktopYamlTab(controller, palette, targetCandidates, yamlScrollState, yamlState)
                             3 -> DesktopLogAndTopologyTab(controller, palette)
                             4 -> DesktopSettingsTab(controller, palette)
                         }
@@ -3180,14 +3328,14 @@ private fun DesktopDashboardByeDpiCard(
                                     zapretStrategies.filter { it.fileName.equals(s.zapretStrategy, ignoreCase = true) }.ifEmpty { zapretStrategies.take(1) }
                                 } else emptyList()
                             }
-                            if (targetZapret.isNotEmpty() && DesktopPlatform.isWindows && !controller.isAdmin && targetByePresets.isEmpty()) {
+                            if (targetZapret.isNotEmpty() && DesktopPlatform.isWindows && !controller.isAdmin) {
                                 scope.launch(Dispatchers.IO) {
-                                    byeDpiBusyMsg = "Запрос прав администратора (UAC) для пакетного теста Zapret..."
+                                    byeDpiBusyMsg = "Для пакетного теста Zapret на Windows нужны права администратора (UAC) — перезапуск..."
                                     if (DesktopPlatform.relaunchAsAdmin()) {
                                         controller.shutdown()
                                         kotlin.system.exitProcess(0)
                                     } else {
-                                        byeDpiBusyMsg = "Запрос UAC отклонён — для теста Zapret нужны права администратора"
+                                        byeDpiBusyMsg = "Запрос UAC отклонён — без прав администратора выберите охват «Только ByeDPI» или перезапустите от администратора"
                                     }
                                 }
                                 return@Button
@@ -3229,9 +3377,8 @@ private fun DesktopDashboardByeDpiCard(
                                     }
                                 }
                                 unifiedTestResults = finalRes
-                                if (s.byeDpiEnabled) {
-                                    controller.syncDpiEngine(s)
-                                }
+                                val freshSettings = controller.settings
+                                controller.syncDpiEngine(freshSettings)
                                 byeDpiTesting = false
                                 if (flag.get()) {
                                     byeDpiBusyMsg = "Тест остановлен пользователем"
@@ -3497,9 +3644,8 @@ private fun DesktopDashboardByeDpiCard(
                                                             controller.zapretManager.testSingleStrategySpeed(s.resolvedZapretDir(), it)
                                                         } ?: 0.0
                                                     }
-                                                    if (s.byeDpiEnabled) {
-                                                        controller.syncDpiEngine(s)
-                                                    }
+                                                    val freshSettings = controller.settings
+                                                    controller.syncDpiEngine(freshSettings)
                                                     unifiedTestResults = unifiedTestResults.map { item ->
                                                         if (item.key == rowKey) item.copy(speedMbps = spd, speedTested = true) else item
                                                     }
@@ -4259,29 +4405,122 @@ private fun DesktopProcessesTab(
     }
 }
 
+private fun findAllDesktopYamlMatches(text: String, query: String): List<IntRange> {
+    if (query.isEmpty() || text.isEmpty()) return emptyList()
+    val out = mutableListOf<IntRange>()
+    var idx = text.indexOf(query, ignoreCase = true)
+    while (idx >= 0) {
+        out.add(idx until (idx + query.length))
+        idx = text.indexOf(query, startIndex = idx + query.length.coerceAtLeast(1), ignoreCase = true)
+    }
+    return out
+}
+
+@Composable
+private fun DesktopYamlCodeBlock(
+    value: String,
+    onValueChange: (String) -> Unit,
+    fontSizeSp: Int,
+    palette: DesktopPalette,
+    visualTransformation: VisualTransformation,
+    onTextLayout: (TextLayoutResult) -> Unit,
+    onFieldPositioned: (LayoutCoordinates) -> Unit
+) {
+    val lineCount = remember(value) { (value.count { it == '\n' } + 1).coerceAtLeast(1) }
+    val lineNumbersText = remember(lineCount) { (1..lineCount).joinToString("\n") }
+    val lineHeightSp = remember(fontSizeSp) { (fontSizeSp * 1.45f).sp }
+    val minHeightDp = remember(fontSizeSp) { (fontSizeSp * 1.45f * 4f + 16f).dp }
+    val hScroll = rememberScrollState()
+    val density = LocalDensity.current
+    var codeViewportWidthDp by remember { mutableStateOf(480.dp) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(palette.editorBg)
+            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+    ) {
+        // Колонка номеров строк (всегда синхронна по высоте со строками кода)
+        Box(
+            modifier = Modifier
+                .defaultMinSize(minWidth = 40.dp, minHeight = minHeightDp)
+                .background(palette.surface.copy(alpha = 0.65f))
+                .drawBehind {
+                    drawLine(
+                        color = palette.divider,
+                        start = Offset(size.width - 0.5f, 0f),
+                        end = Offset(size.width - 0.5f, size.height),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+                .padding(horizontal = 7.dp, vertical = 8.dp),
+            contentAlignment = Alignment.TopEnd
+        ) {
+            Text(
+                text = lineNumbersText,
+                style = TextStyle(
+                    fontFamily = DesktopMonoFont,
+                    fontSize = fontSizeSp.sp,
+                    lineHeight = lineHeightSp,
+                    color = palette.textMuted,
+                    textAlign = TextAlign.End
+                )
+            )
+        }
+        // Поле кода на полную высоту блока (без внутреннего вертикального скролла — единый скролл окна!)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .onSizeChanged { sz ->
+                    val w = with(density) { sz.width.toDp() }
+                    if (w > 40.dp) codeViewportWidthDp = w
+                }
+                .horizontalScroll(hScroll)
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                textStyle = TextStyle(
+                    fontFamily = DesktopMonoFont,
+                    fontSize = fontSizeSp.sp,
+                    lineHeight = lineHeightSp,
+                    color = palette.textPrimary
+                ),
+                visualTransformation = visualTransformation,
+                cursorBrush = SolidColor(palette.primary),
+                onTextLayout = onTextLayout,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = (codeViewportWidthDp - 20.dp).coerceAtLeast(240.dp), minHeight = (minHeightDp - 16.dp).coerceAtLeast(64.dp))
+                    .onGloballyPositioned(onFieldPositioned)
+            )
+        }
+    }
+}
+
 @Composable
 private fun DesktopYamlTab(
     controller: DesktopAppController,
     palette: DesktopPalette,
-    targetCandidates: List<String>
+    targetCandidates: List<String>,
+    yamlScrollState: ScrollState,
+    yamlState: DesktopYamlUiState
 ) {
     val isCompact = LocalCompactMode.current
     val scope = rememberCoroutineScope()
-    val initialParts = remember(controller.configYaml) { DesktopYamlHelper.splitYamlInto3Parts(controller.configYaml) }
-    var part1 by remember(controller.configYaml) { mutableStateOf(initialParts.first) }
-    var part2 by remember(controller.configYaml) { mutableStateOf(initialParts.second) }
-    var part3 by remember(controller.configYaml) { mutableStateOf(initialParts.third) }
+    val focusManager = LocalFocusManager.current
+    val s = controller.settings
 
-    var expand1 by remember { mutableStateOf(true) }
-    var expand2 by remember { mutableStateOf(true) }
-    var expand3 by remember { mutableStateOf(true) }
+    val expand1 = s.yamlExpanded0
+    val expand2 = s.yamlExpanded1
+    val expand3 = s.yamlExpanded2
+    val searchExpandedOnly = s.yamlSearchExpandedOnly
+    val fontSizeSp = s.yamlFontSizeSp
 
-    var fontSizeSp by remember { mutableIntStateOf(12) }
-    var showSearchBar by remember { mutableStateOf(false) }
-    var findQuery by remember { mutableStateOf("") }
-    var replaceQuery by remember { mutableStateOf("") }
-    var undoStack by remember { mutableStateOf<List<Triple<String, String, String>>>(emptyList()) }
-    var redoStack by remember { mutableStateOf<List<Triple<String, String, String>>>(emptyList()) }
+    val findQuery = yamlState.findFieldValue.text
+    val findFocusRequester = remember { FocusRequester() }
+    var findFocusSeq by remember { mutableIntStateOf(0) }
     var showChainInsert by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
     var showDefaultRefDialog by remember { mutableStateOf(false) }
@@ -4289,74 +4528,296 @@ private fun DesktopYamlTab(
     var namedSnapshotInput by remember { mutableStateOf("") }
     var yamlFeedbackMsg by remember { mutableStateOf("") }
 
+    var viewportCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var viewportHeightPx by remember { mutableStateOf(420f) }
+    val blockFieldCoords = remember { Array<LayoutCoordinates?>(3) { null } }
+    val blockLayouts = remember { Array<TextLayoutResult?>(3) { null } }
+    var activeScrollJob by remember { mutableStateOf<Job?>(null) }
+
+    fun setSectionExpanded(secIdx: Int, expanded: Boolean) {
+        val cur = controller.settings
+        val next = when (secIdx) {
+            0 -> cur.copy(yamlExpanded0 = expanded)
+            1 -> cur.copy(yamlExpanded1 = expanded)
+            else -> cur.copy(yamlExpanded2 = expanded)
+        }
+        if (next != cur) controller.updateSettings(next)
+    }
+
+    fun isSectionExpanded(secIdx: Int): Boolean = when (secIdx) {
+        0 -> controller.settings.yamlExpanded0
+        1 -> controller.settings.yamlExpanded1
+        else -> controller.settings.yamlExpanded2
+    }
+
+    fun isSectionSearchable(secIdx: Int, expOnly: Boolean = controller.settings.yamlSearchExpandedOnly): Boolean =
+        !expOnly || isSectionExpanded(secIdx)
+
+    fun computeMatches(q: String, expOnly: Boolean = searchExpandedOnly, e0: Boolean = expand1, e1: Boolean = expand2, e2: Boolean = expand3): List<DesktopYamlMatch> {
+        if (q.isEmpty()) return emptyList()
+        return buildList {
+            if (!expOnly || e0) findAllDesktopYamlMatches(yamlState.part1, q).forEach { add(DesktopYamlMatch(0, it)) }
+            if (!expOnly || e1) findAllDesktopYamlMatches(yamlState.part2, q).forEach { add(DesktopYamlMatch(1, it)) }
+            if (!expOnly || e2) findAllDesktopYamlMatches(yamlState.part3, q).forEach { add(DesktopYamlMatch(2, it)) }
+        }
+    }
+
+    val globalMatches = remember(
+        yamlState.part1,
+        yamlState.part2,
+        yamlState.part3,
+        findQuery,
+        searchExpandedOnly,
+        expand1,
+        expand2,
+        expand3
+    ) {
+        computeMatches(findQuery, searchExpandedOnly, expand1, expand2, expand3)
+    }
+
+    val safeMatchIndex = if (globalMatches.isEmpty()) 0 else yamlState.activeMatchIndex.coerceIn(0, globalMatches.lastIndex)
+    val activeMatch = if (yamlState.showSearchBar) globalMatches.getOrNull(safeMatchIndex) else null
+
+    suspend fun scrollToOffsetInSection(section: Int, charOffset: Int) {
+        if (!isSectionExpanded(section)) {
+            setSectionExpanded(section, true)
+        }
+        for (attempt in 0 until 16) {
+            delay(25)
+            val vp = viewportCoords ?: continue
+            val fc = blockFieldCoords[section] ?: continue
+            if (!vp.isAttached || !fc.isAttached) continue
+            val layout = blockLayouts[section] ?: continue
+            val text = when (section) {
+                0 -> yamlState.part1
+                1 -> yamlState.part2
+                else -> yamlState.part3
+            }
+            val fieldTopInViewport = vp.localPositionOf(fc, Offset.Zero).y
+            val desiredYInViewport = (viewportHeightPx * 0.30f).coerceAtLeast(24f)
+            if (text.isEmpty()) {
+                val target = (yamlScrollState.value + (fieldTopInViewport - desiredYInViewport))
+                    .toInt().coerceIn(0, yamlScrollState.maxValue)
+                yamlScrollState.animateScrollTo(target)
+                return
+            }
+            if (layout.layoutInput.text.length != text.length) continue
+            val safePos = charOffset.coerceIn(0, (text.length - 1).coerceAtLeast(0))
+            val line = layout.getLineForOffset(safePos)
+            val lineTop = layout.getLineTop(line)
+            val matchYInViewport = fieldTopInViewport + lineTop
+            val delta = matchYInViewport - desiredYInViewport
+            val target = (yamlScrollState.value + delta).toInt().coerceIn(0, yamlScrollState.maxValue)
+            yamlScrollState.animateScrollTo(target)
+            return
+        }
+    }
+
+    fun scrollToMatch(match: DesktopYamlMatch) {
+        activeScrollJob?.cancel()
+        activeScrollJob = scope.launch {
+            scrollToOffsetInSection(match.section, match.range.first)
+        }
+    }
+
+    fun navigateMatch(delta: Int) {
+        if (globalMatches.isEmpty()) return
+        val nextIdx = ((safeMatchIndex + delta) % globalMatches.size + globalMatches.size) % globalMatches.size
+        yamlState.activeMatchIndex = nextIdx
+        scrollToMatch(globalMatches[nextIdx])
+    }
+
+    fun openSearchBarAndSelectAll() {
+        yamlState.showSearchBar = true
+        findFocusSeq++
+        if (findQuery.isNotEmpty() && globalMatches.isNotEmpty()) {
+            scrollToMatch(globalMatches[safeMatchIndex])
+        }
+    }
+
+    fun closeSearchBar() {
+        yamlState.showSearchBar = false
+        focusManager.clearFocus(force = true)
+    }
+
+    // При открытии панели поиска или повторном Ctrl+F / Ctrl+H сразу ставим фокус
+    // в поле поиска и выделяем весь предыдущий запрос (не очищая его автоматически).
+    LaunchedEffect(yamlState.showSearchBar, findFocusSeq) {
+        if (yamlState.showSearchBar && findFocusSeq > 0) {
+            val textAtOpen = yamlState.findFieldValue.text
+            withFrameNanos { }
+            if (yamlState.findFieldValue.text == textAtOpen) {
+                yamlState.findFieldValue = yamlState.findFieldValue.copy(selection = TextRange(0, textAtOpen.length))
+            }
+            runCatching { findFocusRequester.requestFocus() }
+            withFrameNanos { }
+            if (yamlState.findFieldValue.text == textAtOpen) {
+                yamlState.findFieldValue = yamlState.findFieldValue.copy(selection = TextRange(0, textAtOpen.length))
+            }
+            runCatching { findFocusRequester.requestFocus() }
+        }
+    }
+
     fun pushUndo() {
-        undoStack = (undoStack + Triple(part1, part2, part3)).takeLast(30)
-        redoStack = emptyList()
+        yamlState.undoStack = (yamlState.undoStack + Triple(yamlState.part1, yamlState.part2, yamlState.part3)).takeLast(30)
+        yamlState.redoStack = emptyList()
     }
 
     val performUndo = {
-        if (undoStack.isNotEmpty()) {
-            val last = undoStack.last()
-            redoStack = (redoStack + Triple(part1, part2, part3)).takeLast(30)
-            undoStack = undoStack.dropLast(1)
-            part1 = last.first; part2 = last.second; part3 = last.third
+        if (yamlState.undoStack.isNotEmpty()) {
+            val last = yamlState.undoStack.last()
+            yamlState.redoStack = (yamlState.redoStack + Triple(yamlState.part1, yamlState.part2, yamlState.part3)).takeLast(30)
+            yamlState.undoStack = yamlState.undoStack.dropLast(1)
+            yamlState.part1 = last.first
+            yamlState.part2 = last.second
+            yamlState.part3 = last.third
         }
     }
 
     val performRedo = {
-        if (redoStack.isNotEmpty()) {
-            val last = redoStack.last()
-            undoStack = (undoStack + Triple(part1, part2, part3)).takeLast(30)
-            redoStack = redoStack.dropLast(1)
-            part1 = last.first; part2 = last.second; part3 = last.third
+        if (yamlState.redoStack.isNotEmpty()) {
+            val last = yamlState.redoStack.last()
+            yamlState.undoStack = (yamlState.undoStack + Triple(yamlState.part1, yamlState.part2, yamlState.part3)).takeLast(30)
+            yamlState.redoStack = yamlState.redoStack.dropLast(1)
+            yamlState.part1 = last.first
+            yamlState.part2 = last.second
+            yamlState.part3 = last.third
         }
     }
 
     val performSaveYaml = {
-        val merged = DesktopYamlHelper.mergeYaml3Parts(part1, part2, part3)
+        val merged = DesktopYamlHelper.mergeYaml3Parts(yamlState.part1, yamlState.part2, yamlState.part3)
+        yamlState.markSaved(merged)
         controller.saveConfigYaml(merged, "Ручное сохранение YAML")
         yamlFeedbackMsg = "Сохранено в config.yaml"
         scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
     }
 
-    val yamlHighlighter = remember(palette, showSearchBar, findQuery) {
-        DesktopYamlVisualTransformation(palette, if (showSearchBar) findQuery else "")
+    fun replaceCurrentMatch() {
+        val m = activeMatch ?: return
+        val src = when (m.section) {
+            0 -> yamlState.part1
+            1 -> yamlState.part2
+            else -> yamlState.part3
+        }
+        val start = m.range.first
+        val endExclusive = m.range.last + 1
+        if (start < 0 || endExclusive > src.length) return
+        pushUndo()
+        val replaced = src.substring(0, start) + yamlState.replaceQuery + src.substring(endExclusive)
+        when (m.section) {
+            0 -> yamlState.part1 = replaced
+            1 -> yamlState.part2 = replaced
+            else -> yamlState.part3 = replaced
+        }
+        val afterMatches = computeMatches(findQuery)
+        if (afterMatches.isNotEmpty()) {
+            val cursorAfter = start + yamlState.replaceQuery.length
+            val nextIdx = afterMatches.indexOfFirst { nm ->
+                nm.section > m.section || (nm.section == m.section && nm.range.first >= cursorAfter)
+            }.let { if (it >= 0) it else 0 }
+            yamlState.activeMatchIndex = nextIdx
+            scrollToMatch(afterMatches[nextIdx])
+        } else {
+            yamlState.activeMatchIndex = 0
+        }
+        yamlFeedbackMsg = "Заменено текущее совпадение (осталось: ${afterMatches.size})"
+    }
+
+    fun replaceAllMatches() {
+        if (findQuery.isEmpty() || globalMatches.isEmpty()) return
+        val totalReplaced = globalMatches.size
+        pushUndo()
+        if (isSectionSearchable(0)) {
+            yamlState.part1 = yamlState.part1.replace(findQuery, yamlState.replaceQuery, ignoreCase = true)
+        }
+        if (isSectionSearchable(1)) {
+            yamlState.part2 = yamlState.part2.replace(findQuery, yamlState.replaceQuery, ignoreCase = true)
+        }
+        if (isSectionSearchable(2)) {
+            yamlState.part3 = yamlState.part3.replace(findQuery, yamlState.replaceQuery, ignoreCase = true)
+        }
+        yamlState.activeMatchIndex = 0
+        yamlFeedbackMsg = "Заменено совпадений: $totalReplaced" + if (searchExpandedOnly) " (только в развёрнутых блоках)" else ""
+    }
+
+    val yamlHighlighter = remember(palette) { DesktopYamlVisualTransformation(palette) }
+    val vt0 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand1, activeMatch) {
+        val enabled = yamlState.showSearchBar && (!searchExpandedOnly || expand1)
+        DesktopYamlVisualTransformation(
+            palette = palette,
+            searchQuery = if (enabled) findQuery else "",
+            activeMatchRange = if (enabled && activeMatch?.section == 0) activeMatch.range else null
+        )
+    }
+    val vt1 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand2, activeMatch) {
+        val enabled = yamlState.showSearchBar && (!searchExpandedOnly || expand2)
+        DesktopYamlVisualTransformation(
+            palette = palette,
+            searchQuery = if (enabled) findQuery else "",
+            activeMatchRange = if (enabled && activeMatch?.section == 1) activeMatch.range else null
+        )
+    }
+    val vt2 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand3, activeMatch) {
+        val enabled = yamlState.showSearchBar && (!searchExpandedOnly || expand3)
+        DesktopYamlVisualTransformation(
+            palette = palette,
+            searchQuery = if (enabled) findQuery else "",
+            activeMatchRange = if (enabled && activeMatch?.section == 2) activeMatch.range else null
+        )
+    }
+
+    val windowKeyHandler by rememberUpdatedState<(KeyEvent) -> Boolean> { ev ->
+        if (ev.type != KeyEventType.KeyDown) return@rememberUpdatedState false
+        if (showChainInsert || showHistoryDialog || showDefaultRefDialog || showSaveNamedDialog) {
+            return@rememberUpdatedState false
+        }
+        val ctrl = ev.isCtrlPressed || ev.isMetaPressed
+        when {
+            ctrl && ev.key == Key.F -> {
+                openSearchBarAndSelectAll()
+                true
+            }
+            ctrl && ev.key == Key.H -> {
+                openSearchBarAndSelectAll()
+                true
+            }
+            ctrl && ev.key == Key.S -> {
+                performSaveYaml()
+                true
+            }
+            ctrl && !ev.isShiftPressed && ev.key == Key.Z -> {
+                performUndo()
+                true
+            }
+            ctrl && (ev.key == Key.Y || (ev.isShiftPressed && ev.key == Key.Z)) -> {
+                performRedo()
+                true
+            }
+            ev.key == Key.Escape && yamlState.showSearchBar -> {
+                closeSearchBar()
+                true
+            }
+            else -> false
+        }
+    }
+
+    DisposableEffect(Unit) {
+        val dispatch: (KeyEvent) -> Boolean = { ev -> windowKeyHandler(ev) }
+        DesktopShortcutRegistry.onWindowPreviewKeyEvent = dispatch
+        onDispose {
+            if (DesktopShortcutRegistry.onWindowPreviewKeyEvent === dispatch) {
+                DesktopShortcutRegistry.onWindowPreviewKeyEvent = null
+            }
+        }
+    }
+
+    val isDirty = remember(yamlState.part1, yamlState.part2, yamlState.part3, controller.configYaml) {
+        DesktopYamlHelper.mergeYaml3Parts(yamlState.part1, yamlState.part2, yamlState.part3) != controller.configYaml
     }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .onPreviewKeyEvent { ev ->
-                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                val ctrl = ev.isCtrlPressed || ev.isMetaPressed
-                when {
-                    ctrl && ev.key == Key.F -> {
-                        showSearchBar = true
-                        true
-                    }
-                    ctrl && ev.key == Key.H -> {
-                        showSearchBar = true
-                        true
-                    }
-                    ctrl && ev.key == Key.S -> {
-                        performSaveYaml()
-                        true
-                    }
-                    ctrl && !ev.isShiftPressed && ev.key == Key.Z -> {
-                        performUndo()
-                        true
-                    }
-                    ctrl && (ev.key == Key.Y || (ev.isShiftPressed && ev.key == Key.Z)) -> {
-                        performRedo()
-                        true
-                    }
-                    ev.key == Key.Escape && showSearchBar -> {
-                        showSearchBar = false
-                        true
-                    }
-                    else -> false
-                }
-            },
+        modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // Верхняя панель инструментов редактора YAML (с подсветкой синтаксиса и хоткеями Ctrl+F / Ctrl+H / Ctrl+S / Ctrl+Z / Ctrl+Y)
@@ -4366,25 +4827,31 @@ private fun DesktopYamlTab(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                "config.yaml",
+                if (isDirty) "config.yaml ●" else "config.yaml",
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
-                color = palette.textPrimary,
+                color = if (isDirty) palette.warning else palette.textPrimary,
                 modifier = Modifier.align(Alignment.CenterVertically)
             )
             OutlinedButton(
-                enabled = undoStack.isNotEmpty(),
+                enabled = yamlState.undoStack.isNotEmpty(),
                 onClick = { performUndo() }
             ) { Text("↶ Ctrl+Z", fontSize = 11.sp) }
             OutlinedButton(
-                enabled = redoStack.isNotEmpty(),
+                enabled = yamlState.redoStack.isNotEmpty(),
                 onClick = { performRedo() }
             ) { Text("↷ Ctrl+Y", fontSize = 11.sp) }
-            OutlinedButton(onClick = { showSearchBar = !showSearchBar }) {
+            OutlinedButton(onClick = {
+                if (yamlState.showSearchBar) closeSearchBar() else openSearchBarAndSelectAll()
+            }) {
                 Text(if (isCompact) "🔍 Ctrl+F" else "🔍 Поиск / Замена (Ctrl+F / Ctrl+H)", fontSize = 11.sp)
             }
-            OutlinedButton(onClick = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(9) }) { Text("A-", fontSize = 11.sp) }
-            OutlinedButton(onClick = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(20) }) { Text("A+", fontSize = 11.sp) }
+            OutlinedButton(onClick = {
+                controller.updateSettings(s.copy(yamlFontSizeSp = (fontSizeSp - 1).coerceAtLeast(9)))
+            }) { Text("A-", fontSize = 11.sp) }
+            OutlinedButton(onClick = {
+                controller.updateSettings(s.copy(yamlFontSizeSp = (fontSizeSp + 1).coerceAtMost(20)))
+            }) { Text("A+", fontSize = 11.sp) }
             OutlinedButton(onClick = {
                 namedSnapshotInput = "Версия " + SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date())
                 showSaveNamedDialog = true
@@ -4400,108 +4867,218 @@ private fun DesktopYamlTab(
             Text(yamlFeedbackMsg, fontSize = 11.sp, color = palette.primary)
         }
 
-        if (showSearchBar) {
-            val matchesCount = remember(part1, part2, part3, findQuery) {
-                if (findQuery.isEmpty()) 0 else {
-                    val all = "$part1\n$part2\n$part3"
-                    Regex(Regex.escape(findQuery), RegexOption.IGNORE_CASE).findAll(all).count()
+        if (yamlState.showSearchBar) {
+            val counterText = if (globalMatches.isEmpty()) "0/0" else "${safeMatchIndex + 1}/${globalMatches.size}"
+            val findInputKeyModifier = Modifier.onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when {
+                    ev.key == Key.Enter || ev.key == Key.NumPadEnter -> {
+                        if (ev.isShiftPressed) navigateMatch(-1) else navigateMatch(1)
+                        true
+                    }
+                    ev.key == Key.Escape -> {
+                        closeSearchBar()
+                        true
+                    }
+                    else -> false
                 }
             }
-            if (isCompact) {
-                Column(
+            val onFindChanged: (TextFieldValue) -> Unit = { nextVal ->
+                val textChanged = nextVal.text != yamlState.findFieldValue.text
+                yamlState.findFieldValue = nextVal
+                if (textChanged) {
+                    val nextMatches = computeMatches(nextVal.text)
+                    yamlState.activeMatchIndex = 0
+                    if (nextMatches.isNotEmpty()) {
+                        scrollToMatch(nextMatches[0])
+                    }
+                }
+            }
+            val toggleExpandedOnlyChip: @Composable () -> Unit = {
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(8.dp))
-                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                        .padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (searchExpandedOnly) palette.primarySoftBg else palette.editorBg)
+                        .border(
+                            1.dp,
+                            if (searchExpandedOnly) palette.primary else palette.border,
+                            RoundedCornerShape(6.dp)
+                        )
+                        .clickable {
+                            val nextFlag = !searchExpandedOnly
+                            controller.updateSettings(s.copy(yamlSearchExpandedOnly = nextFlag))
+                            val nextMatches = computeMatches(findQuery, expOnly = nextFlag)
+                            yamlState.activeMatchIndex = 0
+                            if (nextMatches.isNotEmpty()) scrollToMatch(nextMatches[0])
+                        }
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
                 ) {
-                    OutlinedTextField(
-                        value = findQuery,
-                        onValueChange = { findQuery = it },
-                        label = { Text("Найти текст", fontSize = 10.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                    Text(
+                        text = if (searchExpandedOnly) "✓ Только развёрн." else "Все блоки",
+                        fontSize = 10.5.sp,
+                        fontWeight = if (searchExpandedOnly) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (searchExpandedOnly) palette.primary else palette.textSecondary
                     )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surface, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (isCompact) {
                     OutlinedTextField(
-                        value = replaceQuery,
-                        onValueChange = { replaceQuery = it },
+                        value = yamlState.findFieldValue,
+                        onValueChange = onFindChanged,
+                        label = { Text("Найти (Enter / Shift+Enter)", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(findFocusRequester)
+                            .then(findInputKeyModifier)
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            counterText,
+                            fontSize = 11.5.sp,
+                            fontFamily = DesktopMonoFont,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (globalMatches.isNotEmpty()) palette.primary else palette.textMuted,
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                        )
+                        OutlinedButton(
+                            enabled = globalMatches.isNotEmpty(),
+                            onClick = { navigateMatch(-1) }
+                        ) { Text("▲", fontSize = 11.sp) }
+                        OutlinedButton(
+                            enabled = globalMatches.isNotEmpty(),
+                            onClick = { navigateMatch(1) }
+                        ) { Text("▼", fontSize = 11.sp) }
+                        toggleExpandedOnlyChip()
+                        OutlinedButton(onClick = { closeSearchBar() }) { Text("✕", fontSize = 11.sp) }
+                    }
+                    OutlinedTextField(
+                        value = yamlState.replaceQuery,
+                        onValueChange = { yamlState.replaceQuery = it },
                         label = { Text("Заменить на", fontSize = 10.sp) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            enabled = activeMatch != null,
+                            onClick = { replaceCurrentMatch() },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Заменить", fontSize = 11.sp) }
+                        Button(
+                            enabled = findQuery.isNotEmpty() && globalMatches.isNotEmpty(),
+                            onClick = { replaceAllMatches() },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Заменить все", fontSize = 11.sp) }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Совпадений: $matchesCount", fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.primary)
+                        OutlinedTextField(
+                            value = yamlState.findFieldValue,
+                            onValueChange = onFindChanged,
+                            label = { Text("Найти (Enter / Shift+Enter)", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(findFocusRequester)
+                                .then(findInputKeyModifier)
+                        )
+                        Text(
+                            counterText,
+                            fontSize = 11.5.sp,
+                            fontFamily = DesktopMonoFont,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (globalMatches.isNotEmpty()) palette.primary else palette.textMuted
+                        )
+                        OutlinedButton(
+                            enabled = globalMatches.isNotEmpty(),
+                            onClick = { navigateMatch(-1) }
+                        ) { Text("▲", fontSize = 11.sp) }
+                        OutlinedButton(
+                            enabled = globalMatches.isNotEmpty(),
+                            onClick = { navigateMatch(1) }
+                        ) { Text("▼", fontSize = 11.sp) }
+                        toggleExpandedOnlyChip()
+                        OutlinedButton(onClick = { closeSearchBar() }) {
+                            Text("✕", fontSize = 11.sp)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = yamlState.replaceQuery,
+                            onValueChange = { yamlState.replaceQuery = it },
+                            label = { Text("Заменить на", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            enabled = activeMatch != null,
+                            onClick = { replaceCurrentMatch() }
+                        ) {
+                            Text("Заменить", fontSize = 11.sp)
+                        }
                         Button(
-                            enabled = findQuery.isNotEmpty() && matchesCount > 0,
-                            onClick = {
-                                pushUndo()
-                                part1 = part1.replace(findQuery, replaceQuery, ignoreCase = true)
-                                part2 = part2.replace(findQuery, replaceQuery, ignoreCase = true)
-                                part3 = part3.replace(findQuery, replaceQuery, ignoreCase = true)
-                            }
+                            enabled = findQuery.isNotEmpty() && globalMatches.isNotEmpty(),
+                            onClick = { replaceAllMatches() }
                         ) {
                             Text("Заменить все", fontSize = 11.sp)
                         }
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(8.dp))
-                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                        .padding(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = findQuery,
-                        onValueChange = { findQuery = it },
-                        label = { Text("Найти текст", fontSize = 10.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = replaceQuery,
-                        onValueChange = { replaceQuery = it },
-                        label = { Text("Заменить на", fontSize = 10.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text("Совпадений: $matchesCount", fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.primary)
-                    Button(
-                        enabled = findQuery.isNotEmpty() && matchesCount > 0,
-                        onClick = {
-                            pushUndo()
-                            part1 = part1.replace(findQuery, replaceQuery, ignoreCase = true)
-                            part2 = part2.replace(findQuery, replaceQuery, ignoreCase = true)
-                            part3 = part3.replace(findQuery, replaceQuery, ignoreCase = true)
-                        }
-                    ) {
-                        Text("Заменить все", fontSize = 11.sp)
                     }
                 }
             }
         }
 
         // 3 секции-аккордеона: 1. Основной (DNS/TUN/Порты), 2. Прокси (proxies), 3. Группы и правила (proxy-groups & rules)
+        // Единый вертикальный скролл окна (yamlScrollState сохраняется при переходах между вкладками),
+        // каждый блок автоматически принимает высоту своего кода без вложенного скролла!
         val defaultParts = remember { DesktopYamlHelper.splitYamlInto3Parts(DefaultDesktopConfig.defaultYaml) }
         Column(
-            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .onGloballyPositioned { coords ->
+                    viewportCoords = coords
+                    viewportHeightPx = coords.size.height.toFloat()
+                }
+                .verticalScroll(yamlScrollState),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             val sections = listOf(
-                Triple(1, "1. Основной конфиг (порты, DNS, sniffer, TUN)", expand1),
-                Triple(2, "2. Прокси и подключения (proxies)", expand2),
-                Triple(3, "3. Группы и правила маршрутизации (proxy-groups и rules)", expand3)
+                Triple(0, "1. Основной конфиг (порты, DNS, sniffer, TUN)", expand1),
+                Triple(1, "2. Прокси и подключения (proxies)", expand2),
+                Triple(2, "3. Группы и правила маршрутизации (proxy-groups и rules)", expand3)
             )
-            sections.forEach { (idx, title, isExpanded) ->
-                val secValue = when (idx) { 1 -> part1; 2 -> part2; else -> part3 }
+            sections.forEach { (secIdx, title, isExpanded) ->
+                val secNum = secIdx + 1
+                val secValue = when (secIdx) { 0 -> yamlState.part1; 1 -> yamlState.part2; else -> yamlState.part3 }
+                val secLines = remember(secValue) { (secValue.count { it == '\n' } + 1).coerceAtLeast(1) }
+                val secMatchesCount = remember(globalMatches, secIdx) { globalMatches.count { it.section == secIdx } }
+                val secVt = when (secIdx) { 0 -> vt0; 1 -> vt1; else -> vt2 }
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4515,61 +5092,84 @@ private fun DesktopYamlTab(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = title,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.primary,
+                        Row(
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable {
-                                    when (idx) {
-                                        1 -> expand1 = !expand1
-                                        2 -> expand2 = !expand2
-                                        3 -> expand3 = !expand3
-                                    }
+                                .clickable { setSectionExpanded(secIdx, !isExpanded) },
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = title,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Text(
+                                text = "$secLines стр.",
+                                fontSize = 10.sp,
+                                fontFamily = DesktopMonoFont,
+                                color = palette.textMuted
+                            )
+                            if (yamlState.showSearchBar && findQuery.isNotEmpty()) {
+                                val badgeText = if (!isExpanded && searchExpandedOnly) {
+                                    "свёрнут"
+                                } else {
+                                    "$secMatchesCount совп."
                                 }
-                        )
+                                Text(
+                                    text = badgeText,
+                                    fontSize = 10.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = if (secMatchesCount > 0) palette.warning else palette.textMuted,
+                                    modifier = Modifier
+                                        .background(
+                                            if (secMatchesCount > 0) palette.warning.copy(alpha = 0.14f) else palette.editorBg,
+                                            RoundedCornerShape(4.dp)
+                                        )
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                         OutlinedButton(onClick = {
                             runCatching {
                                 val sel = java.awt.datatransfer.StringSelection(secValue)
                                 java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
-                                yamlFeedbackMsg = "Часть $idx скопирована в буфер обмена"
+                                yamlFeedbackMsg = "Часть $secNum скопирована в буфер обмена"
                             }
                         }) { Text("Копировать", fontSize = 10.sp) }
                         OutlinedButton(onClick = {
                             pushUndo()
-                            when (idx) {
-                                1 -> part1 = defaultParts.first
-                                2 -> part2 = defaultParts.second
-                                3 -> part3 = defaultParts.third
+                            when (secIdx) {
+                                0 -> yamlState.part1 = defaultParts.first
+                                1 -> yamlState.part2 = defaultParts.second
+                                else -> yamlState.part3 = defaultParts.third
                             }
-                            yamlFeedbackMsg = "Часть $idx сброшена к эталону"
-                        }) { Text("Сброс ч.$idx", fontSize = 10.sp) }
-                        TextButton(onClick = {
-                            when (idx) {
-                                1 -> expand1 = !expand1
-                                2 -> expand2 = !expand2
-                                3 -> expand3 = !expand3
-                            }
-                        }) {
+                            yamlFeedbackMsg = "Часть $secNum сброшена к эталону"
+                        }) { Text("Сброс ч.$secNum", fontSize = 10.sp) }
+                        TextButton(onClick = { setSectionExpanded(secIdx, !isExpanded) }) {
                             Text(if (isExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.5.sp, color = palette.textSecondary)
                         }
                     }
                     if (isExpanded) {
-                        OutlinedTextField(
+                        DesktopYamlCodeBlock(
                             value = secValue,
                             onValueChange = { nextVal: String ->
                                 pushUndo()
-                                when (idx) {
-                                    1 -> part1 = nextVal
-                                    2 -> part2 = nextVal
-                                    3 -> part3 = nextVal
+                                when (secIdx) {
+                                    0 -> yamlState.part1 = nextVal
+                                    1 -> yamlState.part2 = nextVal
+                                    else -> yamlState.part3 = nextVal
                                 }
                             },
-                            textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = fontSizeSp.sp, color = palette.textPrimary),
-                            visualTransformation = yamlHighlighter,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 440.dp)
+                            fontSizeSp = fontSizeSp,
+                            palette = palette,
+                            visualTransformation = secVt,
+                            onTextLayout = { layout -> blockLayouts[secIdx] = layout },
+                            onFieldPositioned = { coords -> blockFieldCoords[secIdx] = coords }
                         )
                     }
                 }
@@ -4603,7 +5203,7 @@ private fun DesktopYamlTab(
                     Button(
                         enabled = namedSnapshotInput.isNotBlank(),
                         onClick = {
-                            val merged = DesktopYamlHelper.mergeYaml3Parts(part1, part2, part3)
+                            val merged = DesktopYamlHelper.mergeYaml3Parts(yamlState.part1, yamlState.part2, yamlState.part3)
                             DesktopStoreManager.recordYamlSnapshot(merged, namedSnapshotInput.trim(), isNamed = true)
                             yamlFeedbackMsg = "Сохранена именованная версия «${namedSnapshotInput.trim()}»"
                             showSaveNamedDialog = false
@@ -4625,7 +5225,7 @@ private fun DesktopYamlTab(
                 showChainInsert = false
                 if (hops.isNotEmpty()) {
                     pushUndo()
-                    part3 = part3.trimEnd() + "\n  - DOMAIN-SUFFIX,example.com,${hops.joinToString(",")}"
+                    yamlState.part3 = yamlState.part3.trimEnd() + "\n  - DOMAIN-SUFFIX,example.com,${hops.joinToString(",")}"
                 }
             }
         )
@@ -4698,7 +5298,10 @@ private fun DesktopYamlTab(
                                         Button(onClick = {
                                             pushUndo()
                                             val split = DesktopYamlHelper.splitYamlInto3Parts(snap.yaml)
-                                            part1 = split.first; part2 = split.second; part3 = split.third
+                                            yamlState.part1 = split.first
+                                            yamlState.part2 = split.second
+                                            yamlState.part3 = split.third
+                                            yamlState.markSaved(snap.yaml)
                                             controller.saveConfigYaml(snap.yaml, "Восстановлено: ${snap.label}")
                                             showHistoryDialog = false
                                         }) {
@@ -4756,7 +5359,9 @@ private fun DesktopYamlTab(
                     OutlinedButton(onClick = {
                         pushUndo()
                         val split = DesktopYamlHelper.splitYamlInto3Parts(DefaultDesktopConfig.defaultYaml)
-                        part1 = split.first; part2 = split.second; part3 = split.third
+                        yamlState.part1 = split.first
+                        yamlState.part2 = split.second
+                        yamlState.part3 = split.third
                         showDefaultRefDialog = false
                     }) {
                         Text("Загрузить в редактор")

@@ -48,10 +48,25 @@ func VersionString() string {
 	return fmt.Sprintf("mihomo %s (gvisor)", constant.Version)
 }
 
+const desktopStopConfigYaml = "mode: direct\nmixed-port: 0\nport: 0\nsocks-port: 0\nredir-port: 0\ntproxy-port: 0\ndns:\n  enable: false\ntun:\n  enable: false\nsniffer:\n  enable: false\n"
+
 func stopLocked() {
+	wasDesktop := desktopActive
+	wasAndroid := activeTunFd > 0
 	activeTunFd = 0
 	desktopActive = false
-	// ВАЖНО: executor.Shutdown() сам закрывает tunFd внутри sing-tun.
+	if wasDesktop && !wasAndroid {
+		// На Desktop применяем минимальный конфиг отключения через executor.ApplyConfig:
+		// это штатно закрывает Mixed/HTTP/SOCKS, DNS (TCP+UDP) и WinTUN, а также сбрасывает lastTunConf.
+		// Прямой вызов executor.Shutdown() на Desktop оставлял порты 7897/1053 открытыми и блокировал повторный старт WinTUN.
+		CloseAllConnections()
+		if stopCfg, err := executor.ParseWithBytes([]byte(desktopStopConfigYaml)); err == nil {
+			executor.ApplyConfig(stopCfg, true)
+		}
+		time.Sleep(200 * time.Millisecond)
+		return
+	}
+	// ВАЖНО: на Android executor.Shutdown() сам закрывает tunFd внутри sing-tun.
 	// Повторный syscall.Close(oldFd) на Android 10+ вызывает краш fdsan (SIGABRT) при переиспользовании fd!
 	executor.Shutdown()
 	time.Sleep(250 * time.Millisecond)
@@ -129,6 +144,14 @@ func Stop() {
 	mu.Lock()
 	defer mu.Unlock()
 	stopLocked()
+}
+
+// ShutdownFinal вызывается только перед окончательным завершением процесса mwcore-desktop.
+func ShutdownFinal() {
+	mu.Lock()
+	defer mu.Unlock()
+	stopLocked()
+	executor.Shutdown()
 }
 
 // GetConnectionsSnapshotJSON возвращает живой снимок соединений, скорости ↓/↑ и памяти ядра в формате JSON.

@@ -4,15 +4,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import java.awt.Frame
 import java.awt.Image
 import java.awt.Toolkit
@@ -196,10 +199,12 @@ private fun forceWindowToForeground(w: Window) {
     }
 }
 
+private val DESKTOP_ICON_MIPMAP_SIZES = listOf(16, 20, 24, 28, 30, 32, 36, 40, 48, 64, 72, 96, 128, 256)
+
 private object MwTrayIconPainter : Painter() {
     override val intrinsicSize = Size(32f, 32f)
     override fun DrawScope.onDraw() {
-        drawCircle(color = Color(0xFF2563EB))
+        drawCircle(color = Color(0xFF8924C4))
         drawCircle(color = Color.White, radius = size.minDimension * 0.24f)
     }
 }
@@ -209,43 +214,66 @@ private fun loadResourceImage(name: String): java.awt.image.BufferedImage? = run
 }.getOrNull()
 
 /**
- * Загружает полный стек пред-отфильтрованных мипмапов (16..256px), созданных через Mitchell-Netravali
- * в линейном sRGB пространстве. Windows/Linux подбирает точный размер под текущий DPI (100%..200%)
- * без грубого даунскейла на лету.
+ * Загружает полный стек из 14 пред-отфильтрованных мипмапов (16..256px), созданных через Lanczos-3
+ * + 4x SSAA векторный шилдик #8924C4. Windows/Linux подбирает точный размер под текущий DPI (100%..300%)
+ * для панели задач, заголовка окна и Alt-Tab без замыливания и искажений.
  */
 private fun loadMultiResAwtIcons(): List<Image> {
-    val sizes = listOf(16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
-    val imgs = sizes.mapNotNull { sz -> loadResourceImage("icon-$sz.png") }
+    val imgs = DESKTOP_ICON_MIPMAP_SIZES.mapNotNull { sz -> loadResourceImage("icon-$sz.png") }
     if (imgs.isNotEmpty()) return imgs
     val fallback = loadResourceImage("icon.png")
         ?: runCatching { File(DesktopDirs.appDir, "Icon.png").takeIf { it.exists() }?.let { ImageIO.read(it) } }.getOrNull()
     return if (fallback != null) listOf(fallback) else emptyList()
 }
 
-private fun loadTrayIconPainter(): Painter {
-    return runCatching {
-        val dpi = runCatching { Toolkit.getDefaultToolkit().screenResolution }.getOrDefault(96)
-        val trayTarget = when {
-            dpi >= 180 -> 32
-            dpi >= 136 -> 24
-            dpi >= 112 -> 20
-            else -> 16
+/**
+ * Адаптивный Painter для системного трея: в момент отрисовки выбирает точный пред-рендеренный мипмап
+ * под реальный физический размер холста (16/20/24/28/30/32/36/40/48/64/72/96/128/256px) и при
+ * совпадении 1:1 рисует побитово без ресемплинга (FilterQuality.None), полностью исключая мыло.
+ */
+private class MultiResIconPainter(
+    private val bitmapsBySize: Map<Int, ImageBitmap>
+) : Painter() {
+    private val sortedSizes = bitmapsBySize.keys.sorted()
+    override val intrinsicSize: Size = Size(
+        (sortedSizes.lastOrNull() ?: 32).toFloat(),
+        (sortedSizes.lastOrNull() ?: 32).toFloat()
+    )
+
+    override fun DrawScope.onDraw() {
+        val dw = size.width.roundToInt().coerceAtLeast(1)
+        val dh = size.height.roundToInt().coerceAtLeast(1)
+        val targetPx = maxOf(dw, dh)
+        val bestSize = sortedSizes.firstOrNull { it >= targetPx } ?: sortedSizes.lastOrNull()
+        val bmp = bestSize?.let { bitmapsBySize[it] }
+        if (bmp != null) {
+            val exactMatch = bmp.width == dw && bmp.height == dh
+            drawImage(
+                image = bmp,
+                dstOffset = IntOffset.Zero,
+                dstSize = IntSize(dw, dh),
+                filterQuality = if (exactMatch) FilterQuality.None else FilterQuality.High
+            )
+        } else {
+            drawCircle(color = Color(0xFF8924C4))
+            drawCircle(color = Color.White, radius = size.minDimension * 0.24f)
         }
-        val img = loadResourceImage("icon-$trayTarget.png")
-            ?: loadResourceImage("icon-32.png")
-            ?: loadResourceImage("icon.png")
-            ?: File(DesktopDirs.appDir, "Icon.png").takeIf { it.exists() }?.let { ImageIO.read(it) }
-        if (img != null) return BitmapPainter(img.toComposeImageBitmap(), filterQuality = FilterQuality.High)
-        MwTrayIconPainter
-    }.getOrDefault(MwTrayIconPainter)
+    }
 }
 
-private fun loadWindowFallbackPainter(): Painter {
+private fun loadTrayIconPainter(): Painter {
     return runCatching {
-        val img = loadResourceImage("icon-64.png")
-            ?: loadResourceImage("icon-48.png")
-            ?: loadResourceImage("icon.png")
-        if (img != null) return BitmapPainter(img.toComposeImageBitmap(), filterQuality = FilterQuality.High)
+        val map = LinkedHashMap<Int, ImageBitmap>()
+        for (sz in DESKTOP_ICON_MIPMAP_SIZES) {
+            val img = loadResourceImage("icon-$sz.png")
+            if (img != null) {
+                map[sz] = img.toComposeImageBitmap()
+            }
+        }
+        if (map.isNotEmpty()) return MultiResIconPainter(map)
+        val fallback = loadResourceImage("icon.png")
+            ?: File(DesktopDirs.appDir, "Icon.png").takeIf { it.exists() }?.let { ImageIO.read(it) }
+        if (fallback != null) return MultiResIconPainter(mapOf(fallback.width to fallback.toComposeImageBitmap()))
         MwTrayIconPainter
     }.getOrDefault(MwTrayIconPainter)
 }
@@ -258,7 +286,6 @@ fun main(args: Array<String>) {
     application {
         val controller = remember { DesktopAppController() }
         val trayIconPainter = remember { loadTrayIconPainter() }
-        val windowIconPainter = remember { loadWindowFallbackPainter() }
         val multiResAwtIcons = remember { loadMultiResAwtIcons() }
         val launchedMinimized = remember {
             args.any { it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true) }
@@ -309,10 +336,18 @@ fun main(args: Array<String>) {
                 if (s.autoStartRouter && !controller.running) {
                     controller.startAll()
                 } else {
+                    // Убираем возможные осиротевшие ciadpi.exe с прошлого запуска, если маршрутизатор не запущен
+                    controller.byeDpiManager.stop()
+                    controller.byeDpiRunning = false
+                    controller.byeDpiStatus = when {
+                        !s.byeDpiEnabled -> "Отключён"
+                        s.isZapretActiveStrategy -> "Неактивен (выбрана стратегия Zapret)"
+                        else -> "Готов (запустится с маршрутизатором · :${s.byeDpiPort})"
+                    }
                     if (s.tgWsEnabled && !controller.tgWsRunning) {
                         controller.syncTgWs(s)
                     }
-                    if (s.zapretEnabled && !controller.zapretRunning) {
+                    if (s.byeDpiEnabled && s.isZapretActiveStrategy && !controller.zapretRunning) {
                         controller.syncZapret(s)
                     }
                 }
@@ -362,10 +397,17 @@ fun main(args: Array<String>) {
                         exitApplication()
                     }
                 },
-                icon = windowIconPainter,
+                // Передаём icon = null, чтобы Compose Desktop не затирал window.iconImages одиночным 32x32 битмапом
+                icon = null,
                 title = "mwExtendedRoutes v${DesktopPlatform.appVersion}",
-                state = windowState
+                state = windowState,
+                onPreviewKeyEvent = { ev -> DesktopShortcutRegistry.onWindowPreviewKeyEvent?.invoke(ev) == true }
             ) {
+                SideEffect {
+                    if (multiResAwtIcons.isNotEmpty() && window.iconImages.size != multiResAwtIcons.size) {
+                        window.iconImages = multiResAwtIcons
+                    }
+                }
                 LaunchedEffect(window, activationSeq) {
                     awtWindowRef = window
                     DesktopMiddleMouseAutoScroller.attachWindow(window)

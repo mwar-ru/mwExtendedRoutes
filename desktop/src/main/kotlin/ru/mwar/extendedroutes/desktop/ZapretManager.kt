@@ -82,12 +82,28 @@ class ZapretManager {
 
     private var activeProcess: Process? = null
     private var elevatedPid: Long? = null
+    private var activeSignature: String = ""
     @Volatile
     var isRunning: Boolean = false
         private set
     @Volatile
     var statusText: String = "Отключён (рек. v$RECOMMENDED_VERSION)"
         private set
+
+    fun isProcessAlive(): Boolean {
+        val directAlive = activeProcess?.isAlive == true
+        val elevAlive = elevatedPid?.let { pid ->
+            runCatching { ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }.getOrDefault(false)
+        } == true
+        val alive = directAlive || elevAlive
+        if (!alive && isRunning) {
+            activeProcess = null
+            elevatedPid = null
+            isRunning = false
+            statusText = "Остановлен"
+        }
+        return alive
+    }
 
     /**
      * Если пользователь указал родительскую папку (или архив v0.6.1 распаковался в zapret/zapret-discord-youtube-2.0.0),
@@ -389,6 +405,10 @@ class ZapretManager {
             return false
         }
         syncRuleHosts(eff, rawYaml)
+        val sig = "${eff.absolutePath}|${chosen.fileName}"
+        if (isProcessAlive() && activeSignature == sig) {
+            return true
+        }
         return startStrategy(eff, chosen, onLog)
     }
 
@@ -602,6 +622,7 @@ class ZapretManager {
             return false
         }
         elevatedPid = pid
+        activeSignature = "${effDir.absolutePath}|${strategy.fileName}"
         isRunning = true
         val ver = readInstalledVersion(effDir)
         statusText = "Активен (UAC) · ${strategy.displayName} (v$ver)"
@@ -674,6 +695,7 @@ class ZapretManager {
                 runCatching { proc.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
             }.apply { isDaemon = true; name = "zapret-stdout-drain" }.start()
             activeProcess = proc
+            activeSignature = "${effDir.absolutePath}|${strategy.fileName}"
             isRunning = true
             val ver = readInstalledVersion(effDir)
             statusText = "Активен · ${strategy.displayName} (v$ver)"
@@ -716,6 +738,7 @@ class ZapretManager {
         activeProcess = null
         val ep = elevatedPid
         elevatedPid = null
+        activeSignature = ""
         isRunning = false
         if (p != null) {
             runCatching { p.destroy() }

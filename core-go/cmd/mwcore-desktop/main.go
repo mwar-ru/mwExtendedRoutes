@@ -223,7 +223,7 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		go func() {
 			tgws_embed.Stop()
-			mihomo_embed.Stop()
+			mihomo_embed.ShutdownFinal()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = srv.Shutdown(ctx)
@@ -235,7 +235,7 @@ func main() {
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		<-sigCh
 		tgws_embed.Stop()
-		mihomo_embed.Stop()
+		mihomo_embed.ShutdownFinal()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)

@@ -89,6 +89,7 @@ var (
 	listener       net.Listener
 	running        atomic.Bool
 	activeAddr     string
+	activeDcIpsRaw string
 	activeDcIps    map[int]string
 	verboseFlag    atomic.Bool
 	logFn          atomic.Value
@@ -323,6 +324,16 @@ func Start(listenAddr string, dcIpsCsv string, verbose bool) error {
 	mu.Lock()
 	defer mu.Unlock()
 
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		addr = "127.0.0.1:10810"
+	}
+	normDc := strings.TrimSpace(dcIpsCsv)
+	if running.Load() && listener != nil && activeAddr == addr && activeDcIpsRaw == normDc {
+		verboseFlag.Store(verbose)
+		return nil
+	}
+
 	if listener != nil {
 		_ = listener.Close()
 		listener = nil
@@ -330,10 +341,6 @@ func Start(listenAddr string, dcIpsCsv string, verbose bool) error {
 	}
 	gen := globalPool.reset()
 
-	addr := strings.TrimSpace(listenAddr)
-	if addr == "" {
-		addr = "127.0.0.1:10810"
-	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("tg-ws-proxy listen %s: %w", addr, err)
@@ -341,7 +348,8 @@ func Start(listenAddr string, dcIpsCsv string, verbose bool) error {
 
 	listener = ln
 	activeAddr = addr
-	activeDcIps = parseDcIpOverrides(dcIpsCsv)
+	activeDcIpsRaw = normDc
+	activeDcIps = parseDcIpOverrides(normDc)
 	verboseFlag.Store(verbose)
 	running.Store(true)
 	wsConns.Store(0)
@@ -367,6 +375,7 @@ func Stop() {
 	mu.Lock()
 	ln := listener
 	listener = nil
+	activeDcIpsRaw = ""
 	running.Store(false)
 	mu.Unlock()
 

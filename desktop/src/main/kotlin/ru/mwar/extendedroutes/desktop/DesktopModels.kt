@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.6"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.7"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -378,7 +378,12 @@ data class DesktopSettings(
     val autoStartRouter: Boolean = false,
     val autoSyncFilePath: String = "",
     val activeProfileId: String = "desktop-default",
-    val logMaxLines: Int = 500
+    val logMaxLines: Int = 500,
+    val yamlExpanded0: Boolean = true,
+    val yamlExpanded1: Boolean = true,
+    val yamlExpanded2: Boolean = true,
+    val yamlSearchExpandedOnly: Boolean = true,
+    val yamlFontSizeSp: Int = 12
 ) {
     val isZapretActiveStrategy: Boolean
         get() = dpiActiveEngine.equals("ZAPRET", ignoreCase = true)
@@ -508,7 +513,12 @@ object DesktopSettingsStore {
                 autoStartRouter = j.optBoolean("autoStartRouter", false),
                 autoSyncFilePath = j.optString("autoSyncFilePath", ""),
                 activeProfileId = j.optString("activeProfileId", "desktop-default").ifBlank { "desktop-default" },
-                logMaxLines = j.optInt("logMaxLines", 500).coerceIn(100, 5000)
+                logMaxLines = j.optInt("logMaxLines", 500).coerceIn(100, 5000),
+                yamlExpanded0 = j.optBoolean("yamlExpanded0", true),
+                yamlExpanded1 = j.optBoolean("yamlExpanded1", true),
+                yamlExpanded2 = j.optBoolean("yamlExpanded2", true),
+                yamlSearchExpandedOnly = j.optBoolean("yamlSearchExpandedOnly", true),
+                yamlFontSizeSp = j.optInt("yamlFontSizeSp", 12).coerceIn(9, 20)
             )
         }.getOrDefault(DesktopSettings())
     }
@@ -567,6 +577,11 @@ object DesktopSettingsStore {
             put("autoSyncFilePath", s.autoSyncFilePath)
             put("activeProfileId", s.activeProfileId)
             put("logMaxLines", s.logMaxLines)
+            put("yamlExpanded0", s.yamlExpanded0)
+            put("yamlExpanded1", s.yamlExpanded1)
+            put("yamlExpanded2", s.yamlExpanded2)
+            put("yamlSearchExpandedOnly", s.yamlSearchExpandedOnly)
+            put("yamlFontSizeSp", s.yamlFontSizeSp)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
     }
@@ -765,6 +780,11 @@ sniffer:
       ports: [443, 8443]
     QUIC:
       ports: [443, 8443]
+  skip-domain:
+    - "+.lan"
+    - "+.local"
+    - "+.web.telegram.org"
+    - "kws*.web.telegram.org"
 
 # ----------------
 # Прокси (подключения)

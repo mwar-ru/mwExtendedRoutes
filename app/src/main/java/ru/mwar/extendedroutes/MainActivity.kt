@@ -97,6 +97,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -117,6 +118,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -12763,6 +12771,88 @@ private fun ConfigTab(
     }
 
     val focusRequesters = remember { List(3) { FocusRequester() } }
+    val searchFocusRequester = remember { FocusRequester() }
+    val replaceFocusRequester = remember { FocusRequester() }
+    var searchFieldValue by remember { mutableStateOf(TextFieldValue(searchQuery, TextRange(searchQuery.length))) }
+    var replaceFieldValue by remember { mutableStateOf(TextFieldValue(replaceQuery, TextRange(replaceQuery.length))) }
+    var searchFocusSeq by remember { mutableIntStateOf(0) }
+    var replaceFocusSeq by remember { mutableIntStateOf(0) }
+    var prevSearchVisible by remember { mutableStateOf(searchVisible) }
+    var prevReplaceVisible by remember { mutableStateOf(replaceVisible) }
+    var isSearchOrReplaceFocused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(searchQuery) {
+        if (searchFieldValue.text != searchQuery) {
+            searchFieldValue = TextFieldValue(searchQuery, TextRange(searchQuery.length))
+        }
+    }
+    LaunchedEffect(replaceQuery) {
+        if (replaceFieldValue.text != replaceQuery) {
+            replaceFieldValue = TextFieldValue(replaceQuery, TextRange(replaceQuery.length))
+        }
+    }
+
+    // При открытии панели поиска сразу переводим фокус в поле поиска, выделяем прошлый запрос (без очистки) и открываем клавиатуру
+    LaunchedEffect(searchVisible, isLandscape) {
+        if (!isLandscape && searchVisible && !prevSearchVisible) {
+            searchFocusSeq++
+        }
+        prevSearchVisible = searchVisible
+    }
+
+    // При включении панели замены (в ландшафте или при уже открытом поиске в портрете) фокусируем поле замены и открываем клавиатуру
+    LaunchedEffect(replaceVisible, searchVisible, isLandscape) {
+        val searchWasAlreadyOpen = isLandscape || (searchVisible && prevSearchVisible)
+        if (!isViewingDefault && replaceVisible && !prevReplaceVisible && searchWasAlreadyOpen) {
+            replaceFocusSeq++
+        }
+        prevReplaceVisible = replaceVisible
+    }
+
+    LaunchedEffect(searchFocusSeq) {
+        if (searchFocusSeq > 0) {
+            val textAtOpen = searchFieldValue.text
+            withFrameNanos { }
+            delay(35)
+            if (searchFieldValue.text == textAtOpen) {
+                searchFieldValue = searchFieldValue.copy(selection = TextRange(0, textAtOpen.length))
+            }
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboardController?.show()
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            @Suppress("DEPRECATION")
+            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+            withFrameNanos { }
+            delay(25)
+            if (searchFieldValue.text == textAtOpen) {
+                searchFieldValue = searchFieldValue.copy(selection = TextRange(0, textAtOpen.length))
+            }
+            keyboardController?.show()
+        }
+    }
+
+    LaunchedEffect(replaceFocusSeq) {
+        if (replaceFocusSeq > 0) {
+            val textAtOpen = replaceFieldValue.text
+            withFrameNanos { }
+            delay(35)
+            if (replaceFieldValue.text == textAtOpen) {
+                replaceFieldValue = replaceFieldValue.copy(selection = TextRange(0, textAtOpen.length))
+            }
+            runCatching { replaceFocusRequester.requestFocus() }
+            keyboardController?.show()
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            @Suppress("DEPRECATION")
+            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+            withFrameNanos { }
+            delay(25)
+            if (replaceFieldValue.text == textAtOpen) {
+                replaceFieldValue = replaceFieldValue.copy(selection = TextRange(0, textAtOpen.length))
+            }
+            keyboardController?.show()
+        }
+    }
+
     var viewportCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val blockFieldCoords = remember { mutableListOf<LayoutCoordinates?>(null, null, null) }
     val blockLayouts = remember { mutableListOf<TextLayoutResult?>(null, null, null) }
@@ -12810,7 +12900,7 @@ private fun ConfigTab(
     var wasImeOpen by remember { mutableStateOf(false) }
     var allowKeyboardUncoverScroll by remember { mutableStateOf(false) }
 
-    LaunchedEffect(imeBottomPx, editorViewportHeightPx, isViewingDefault) {
+    LaunchedEffect(imeBottomPx, editorViewportHeightPx, isViewingDefault, isSearchOrReplaceFocused) {
         if (imeBottomPx <= 0) {
             wasImeOpen = false
             allowKeyboardUncoverScroll = false
@@ -12822,8 +12912,9 @@ private fun ConfigTab(
                 wasImeOpen = true
                 val bounds = getCurrentCursorViewportBoundsY()
                 val fullHeight = if (preImeViewportHeightPx > 0) preImeViewportHeightPx else editorViewportHeightPx
-                // Если курсор был вне экрана изначально — вообще ничего не сдвигаем
+                // Если открыта клавиатура для поля поиска/замены или курсор был вне экрана — редактор не сдвигаем
                 allowKeyboardUncoverScroll = !isViewingDefault &&
+                    !isSearchOrReplaceFocused &&
                     bounds != null &&
                     bounds.second >= 0f &&
                     bounds.first <= fullHeight.toFloat()
@@ -13104,6 +13195,42 @@ private fun ConfigTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val ctrl = ev.isCtrlPressed || ev.isMetaPressed
+                when {
+                    ctrl && ev.key == Key.F -> {
+                        if (!isLandscape && !searchVisible) {
+                            onSearchVisibleChange(true)
+                        } else {
+                            searchFocusSeq++
+                        }
+                        true
+                    }
+                    ctrl && ev.key == Key.H && !isViewingDefault -> {
+                        if (!isLandscape && !searchVisible) {
+                            onSearchVisibleChange(true)
+                        }
+                        if (!replaceVisible) {
+                            onReplaceVisibleChange(true)
+                        }
+                        if (searchQuery.isEmpty()) {
+                            searchFocusSeq++
+                        } else {
+                            replaceFocusSeq++
+                        }
+                        true
+                    }
+                    ev.key == Key.Escape && (searchVisible || replaceVisible) -> {
+                        onSearchVisibleChange(false)
+                        onReplaceVisibleChange(false)
+                        focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
+                        true
+                    }
+                    else -> false
+                }
+            }
             .onGloballyPositioned { coords -> configRootCoords = coords }
             .pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -13204,12 +13331,21 @@ private fun ConfigTab(
                             Text("Найти...", fontSize = 11.sp, color = palette.textMuted, maxLines = 1)
                         }
                         BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { handleSearchQueryTyped(it) },
+                            value = searchFieldValue,
+                            onValueChange = { nextVal ->
+                                val textChanged = nextVal.text != searchFieldValue.text
+                                searchFieldValue = nextVal
+                                if (textChanged) {
+                                    handleSearchQueryTyped(nextVal.text)
+                                }
+                            },
                             singleLine = true,
                             textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
                             cursorBrush = SolidColor(palette.primary),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(searchFocusRequester)
+                                .onFocusChanged { isSearchOrReplaceFocused = it.isFocused }
                         )
                     }
                     if (searchQuery.isNotEmpty()) {
@@ -13218,7 +13354,10 @@ private fun ConfigTab(
                             fontSize = 11.sp,
                             color = palette.textMuted,
                             modifier = Modifier
-                                .clickable { handleSearchQueryTyped("") }
+                                .clickable {
+                                    searchFieldValue = TextFieldValue("")
+                                    handleSearchQueryTyped("")
+                                }
                                 .padding(start = 4.dp)
                         )
                     }
@@ -13797,12 +13936,21 @@ private fun ConfigTab(
                                 Text("Заменить на...", fontSize = 11.sp, color = palette.textMuted)
                             }
                             BasicTextField(
-                                value = replaceQuery,
-                                onValueChange = { onReplaceQueryChange(it) },
+                                value = replaceFieldValue,
+                                onValueChange = { nextVal ->
+                                    val textChanged = nextVal.text != replaceFieldValue.text
+                                    replaceFieldValue = nextVal
+                                    if (textChanged) {
+                                        onReplaceQueryChange(nextVal.text)
+                                    }
+                                },
                                 singleLine = true,
                                 textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
                                 cursorBrush = SolidColor(palette.primary),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(replaceFocusRequester)
+                                    .onFocusChanged { isSearchOrReplaceFocused = it.isFocused }
                             )
                         }
 
@@ -13834,7 +13982,13 @@ private fun ConfigTab(
                         CompactToolButton(
                             heightDp = 30,
                             horizontalPadDp = 0,
-                            onClick = { onReplaceVisibleChange(false) },
+                            onClick = {
+                                onReplaceVisibleChange(false)
+                                if (isSearchOrReplaceFocused) {
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
+                                }
+                            },
                             palette = palette,
                             modifier = Modifier.width(26.dp)
                         ) { Text("✕", fontSize = 10.sp, color = palette.textPrimary) }
@@ -13868,12 +14022,21 @@ private fun ConfigTab(
                                 Text("Найти в конфиге...", fontSize = 11.sp, color = palette.textMuted)
                             }
                             BasicTextField(
-                                value = searchQuery,
-                                onValueChange = { handleSearchQueryTyped(it) },
+                                value = searchFieldValue,
+                                onValueChange = { nextVal ->
+                                    val textChanged = nextVal.text != searchFieldValue.text
+                                    searchFieldValue = nextVal
+                                    if (textChanged) {
+                                        handleSearchQueryTyped(nextVal.text)
+                                    }
+                                },
                                 singleLine = true,
                                 textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
                                 cursorBrush = SolidColor(palette.primary),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(searchFocusRequester)
+                                    .onFocusChanged { isSearchOrReplaceFocused = it.isFocused }
                             )
                         }
 
@@ -13915,6 +14078,10 @@ private fun ConfigTab(
                             onClick = {
                                 onSearchVisibleChange(false)
                                 onReplaceVisibleChange(false)
+                                if (isSearchOrReplaceFocused) {
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
+                                }
                             },
                             palette = palette,
                             modifier = Modifier.width(28.dp)
@@ -14016,12 +14183,21 @@ private fun ConfigTab(
                                     Text("Заменить на...", fontSize = 11.sp, color = palette.textMuted)
                                 }
                                 BasicTextField(
-                                    value = replaceQuery,
-                                    onValueChange = { onReplaceQueryChange(it) },
+                                    value = replaceFieldValue,
+                                    onValueChange = { nextVal ->
+                                        val textChanged = nextVal.text != replaceFieldValue.text
+                                        replaceFieldValue = nextVal
+                                        if (textChanged) {
+                                            onReplaceQueryChange(nextVal.text)
+                                        }
+                                    },
                                     singleLine = true,
                                     textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
                                     cursorBrush = SolidColor(palette.primary),
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(replaceFocusRequester)
+                                        .onFocusChanged { isSearchOrReplaceFocused = it.isFocused }
                                 )
                             }
 

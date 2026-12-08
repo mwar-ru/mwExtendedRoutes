@@ -605,7 +605,8 @@ fun OutlinedTextField(
 
 class DesktopYamlVisualTransformation(
     private val palette: DesktopPalette,
-    private val searchQuery: String = ""
+    private val searchQuery: String = "",
+    private val activeMatchRange: IntRange? = null
 ) : VisualTransformation {
     private val topSectionKeys = setOf(
         "proxies", "proxy-groups", "rules", "dns", "tun", "sniffer",
@@ -696,17 +697,29 @@ class DesktopYamlVisualTransformation(
             if (searchQuery.isNotBlank()) {
                 var pos = raw.indexOf(searchQuery, ignoreCase = true)
                 while (pos >= 0) {
+                    val end = (pos + searchQuery.length).coerceAtMost(raw.length)
                     addStyle(
                         SpanStyle(
-                            background = palette.warning.copy(alpha = 0.35f),
+                            background = palette.warning.copy(alpha = 0.30f),
                             color = palette.textPrimary,
                             fontWeight = FontWeight.Bold
                         ),
                         pos,
-                        (pos + searchQuery.length).coerceAtMost(raw.length)
+                        end
                     )
                     pos = raw.indexOf(searchQuery, startIndex = pos + searchQuery.length, ignoreCase = true)
                 }
+            }
+            if (activeMatchRange != null && activeMatchRange.first >= 0 && activeMatchRange.first <= activeMatchRange.last && activeMatchRange.first < raw.length) {
+                addStyle(
+                    SpanStyle(
+                        background = Color(0xFFFF6D00),
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    activeMatchRange.first,
+                    (activeMatchRange.last + 1).coerceAtMost(raw.length)
+                )
             }
         }
         return TransformedText(styled, OffsetMapping.Identity)

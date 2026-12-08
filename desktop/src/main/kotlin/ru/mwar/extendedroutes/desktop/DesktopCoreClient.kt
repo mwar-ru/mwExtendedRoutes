@@ -329,6 +329,35 @@ class DesktopCoreClient {
         runCatching { request("POST", "/api/stop", "{}") }
     }
 
+    fun waitPortsReleased(mixedPort: Int, dnsPort: Int, timeoutMs: Long = 1200L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isTcpPortAvailable(mixedPort) && isTcpPortAvailable(dnsPort) && isUdpPortAvailable(dnsPort)) {
+                return true
+            }
+            Thread.sleep(80)
+        }
+        return isTcpPortAvailable(mixedPort) && isTcpPortAvailable(dnsPort) && isUdpPortAvailable(dnsPort)
+    }
+
+    fun restartDaemon(): Result<Unit> {
+        shutdown()
+        Thread.sleep(150)
+        return ensureDaemonRunning()
+    }
+
+    fun flushWindowsDnsCacheAsync() {
+        if (!DesktopPlatform.isWindows) return
+        Thread {
+            runCatching {
+                ProcessBuilder("ipconfig.exe", "/flushdns")
+                    .redirectErrorStream(true)
+                    .start()
+                    .waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }.apply { isDaemon = true; name = "win-flushdns" }.start()
+    }
+
     fun startEmbeddedTgWs(listenAddr: String, dcIps: String, verbose: Boolean): Result<String> {
         ensureDaemonRunning().onFailure { return Result.failure(it) }
         val payload = JSONObject().apply {
@@ -531,6 +560,7 @@ object SystemProxyHelper {
                 runCmd("reg", "add", WIN_REG_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f")
                 runCmd("reg", "add", WIN_REG_KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", "127.0.0.1:$port", "/f")
                 runCmd("reg", "add", WIN_REG_KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "localhost;127.*;10.*;192.168.*;<local>", "/f")
+                notifyWinInetRefresh()
             }
             DesktopOs.LINUX -> {
                 runCmd("gsettings", "set", "org.gnome.system.proxy", "mode", "manual")
@@ -549,11 +579,26 @@ object SystemProxyHelper {
         when (DesktopPlatform.os) {
             DesktopOs.WINDOWS -> {
                 runCmd("reg", "add", WIN_REG_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f")
+                notifyWinInetRefresh()
             }
             DesktopOs.LINUX -> {
                 runCmd("gsettings", "set", "org.gnome.system.proxy", "mode", "none")
             }
             DesktopOs.MAC -> Unit
+        }
+    }
+
+    /**
+     * Уведомляет Windows WinINet (INTERNET_OPTION_SETTINGS_CHANGED=39 / INTERNET_OPTION_REFRESH=37),
+     * чтобы браузеры и системные приложения мгновенно подхватили включение или отключение прокси.
+     */
+    private fun notifyWinInetRefresh() {
+        runCatching {
+            val ps = "Add-Type -MemberDefinition '[DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);' -Name WinInetRef -Namespace MwProxy -PassThru | Out-Null; [MwProxy.WinInetRef]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [MwProxy.WinInetRef]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null"
+            ProcessBuilder(
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-Command", ps
+            ).redirectErrorStream(true).start().waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
         }
     }
 

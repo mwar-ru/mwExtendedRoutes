@@ -570,6 +570,7 @@ class DesktopByeDpiManager {
     }
 
     private var proc: Process? = null
+    private var activeSignature: String = ""
     private val pidFile: File get() = File(DesktopDirs.dataDir, "ciadpi.pid")
     @Volatile var isRunning: Boolean = false
         private set
@@ -608,9 +609,8 @@ class DesktopByeDpiManager {
 
     @Synchronized
     fun start(settings: DesktopSettings, onLog: (String, String) -> Unit): Boolean {
-        stop()
-        killStaleCiadpi(onLog)
         if (!settings.byeDpiEnabled || settings.isZapretActiveStrategy) {
+            stop()
             statusText = if (settings.byeDpiEnabled && settings.isZapretActiveStrategy) {
                 "Неактивен (работает Zapret)"
             } else {
@@ -618,6 +618,13 @@ class DesktopByeDpiManager {
             }
             return false
         }
+        val rawArgs = ensureTtlGuard(applySniToArgs(settings.byeDpiArgs, settings.byeDpiSni, injectIfMissing = false))
+        val sig = "${settings.byeDpiPort}|$rawArgs"
+        if (isProcessAlive() && activeSignature == sig) {
+            return true
+        }
+        stop()
+        killStaleCiadpi(onLog)
         val bin = DesktopDirs.resolveBin("ciadpi")
         if (!bin.exists()) {
             statusText = "ciadpi не найден"
@@ -625,12 +632,22 @@ class DesktopByeDpiManager {
             return false
         }
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
-        val rawArgs = ensureTtlGuard(applySniToArgs(settings.byeDpiArgs, settings.byeDpiSni, injectIfMissing = false))
         val tokens = rawArgs.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         return try {
             val cmd = listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", settings.byeDpiPort.toString()) + tokens
             val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            Thread.sleep(220)
+            var portReady = false
+            for (step in 0 until 30) {
+                if (!p.isAlive) break
+                portReady = runCatching {
+                    java.net.Socket().use { s ->
+                        s.connect(InetSocketAddress("127.0.0.1", settings.byeDpiPort), 120)
+                        true
+                    }
+                }.getOrDefault(false)
+                if (portReady) break
+                Thread.sleep(50)
+            }
             if (!p.isAlive) {
                 val errOut = runCatching { p.inputStream.bufferedReader().readText().take(260) }.getOrDefault("")
                 statusText = "Ошибка запуска ciadpi"
@@ -642,9 +659,11 @@ class DesktopByeDpiManager {
                 runCatching { p.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
             }.apply { isDaemon = true; name = "ciadpi-stdout-drain" }.start()
             proc = p
+            activeSignature = sig
             isRunning = true
             statusText = "Активен :${settings.byeDpiPort} (SNI: ${settings.byeDpiSni})"
-            onLog("INFO", "ByeDPI запущен на 127.0.0.1:${settings.byeDpiPort} (SNI: ${settings.byeDpiSni})")
+            val readyNote = if (portReady) "" else " [ожидание порта]"
+            onLog("INFO", "ByeDPI запущен на 127.0.0.1:${settings.byeDpiPort} (SNI: ${settings.byeDpiSni})$readyNote")
             true
         } catch (t: Throwable) {
             statusText = "Ошибка: ${t.message}"
@@ -653,15 +672,30 @@ class DesktopByeDpiManager {
         }
     }
 
+    fun isProcessAlive(): Boolean {
+        val p = proc
+        val alive = p != null && p.isAlive
+        if (!alive && isRunning) {
+            proc = null
+            activeSignature = ""
+            isRunning = false
+            statusText = "Остановлен"
+        }
+        return alive
+    }
+
     @Synchronized
     fun stop() {
         val p = proc
         proc = null
+        activeSignature = ""
         isRunning = false
         if (p != null) {
             runCatching { p.destroy() }
             runCatching { if (p.isAlive) p.destroyForcibly() }
         }
+        // Гарантированно вычищаем зависшие/осиротевшие ciadpi.exe на Windows, чтобы ByeDPI не оставался висеть в фоне
+        killStaleCiadpi()
         runCatching { pidFile.delete() }
         statusText = "Остановлен"
     }
@@ -1147,6 +1181,7 @@ class DesktopPwdttManager {
     }
 
     private var proc: Process? = null
+    private var activeSignature: String = ""
     @Volatile var isRunning: Boolean = false
         private set
     @Volatile var statusText: String = "Отключён"
@@ -1154,11 +1189,16 @@ class DesktopPwdttManager {
 
     @Synchronized
     fun startIfActive(settings: DesktopSettings, onLog: (String, String) -> Unit = { _, _ -> }): Boolean {
-        stop()
         if (!settings.pwdttEnabled || settings.pwdttLink.isBlank()) {
+            stop()
             statusText = "Отключён"
             return false
         }
+        val sig = "${settings.pwdttPort}|${settings.pwdttLink.trim()}|${settings.pwdttWorkers}|${settings.pwdttObfsMode}|${settings.pwdttTurnTcp}"
+        if (proc?.isAlive == true && activeSignature == sig) {
+            return true
+        }
+        stop()
         val bin = DesktopDirs.resolveBin("pwdtt")
         if (!bin.exists()) {
             statusText = "pwdtt не найден"
@@ -1187,6 +1227,7 @@ class DesktopPwdttManager {
                 runCatching { p.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
             }.apply { isDaemon = true; name = "pwdtt-stdout-drain" }.start()
             proc = p
+            activeSignature = sig
             isRunning = true
             val tcpTag = if (settings.pwdttTurnTcp) ", TCP" else ""
             statusText = "Активен 127.0.0.1:${settings.pwdttPort} (w:${settings.pwdttWorkers}, ${settings.pwdttObfsMode}$tcpTag)"
@@ -1202,6 +1243,7 @@ class DesktopPwdttManager {
     fun stop() {
         val p = proc
         proc = null
+        activeSignature = ""
         isRunning = false
         if (p != null) {
             runCatching { p.destroy() }
@@ -3056,22 +3098,35 @@ object DesktopYamlHelper {
         }
         yaml = applyDesktopDnsEnhancedMode(yaml, settings.dnsEnhancedMode)
 
-        // 2. Управляем блоком tun: в зависимости от режима трафика (Системный прокси vs TUN)
-        yaml = upsertDesktopTunBlock(yaml, enabled = settings.trafficMode == DesktopTrafficMode.TUN)
+        // 2. Управляем блоком tun: в зависимости от режима трафика (Системный прокси vs TUN).
+        //    Когда включён TG-WS-Proxy, исключаем целевые DC IP (по умолчанию 149.154.167.220/32) из маршрута TUN
+        //    и добавляем skip-domain/skip-dst-address в sniffer, чтобы mihomo не подменял 149.154.167.220 на
+        //    SNI kws*.web.telegram.org (который резолвится в заблокированный 149.154.167.99 и рвёт WSS по таймауту).
+        val tgWsExcludeIps = if (settings.tgWsEnabled) extractTgWsTargetIps(settings.tgWsDcIps) else emptyList()
+        yaml = upsertDesktopTunBlock(
+            yaml = yaml,
+            enabled = settings.trafficMode == DesktopTrafficMode.TUN,
+            excludeIps = tgWsExcludeIps
+        )
+        if (settings.tgWsEnabled) {
+            yaml = ensureSnifferSkipsTelegramWss(yaml, tgWsExcludeIps)
+        }
 
         // 3. Единый блок ByeDPI + Zapret на уровне конфига всегда представлен как прокси "ByeDPI":
-        //    - если выбрана стратегия Zapret (Desktop): прокси "ByeDPI" переключается в type: direct,
-        //      чтобы трафик правил ByeDPI / Proxy-ByeDPI шёл напрямую через стек ОС и обрабатывался WinDivert (winws2.exe);
-        //    - если выбрана стратегия ByeDPI: прокси "ByeDPI" работает как socks5 (127.0.0.1:byeDpiPort).
-        if (settings.isZapretActiveStrategy) {
+        //    - если обход DPI выключен ИЛИ выбрана стратегия Zapret: прокси "ByeDPI" переключается в type: direct,
+        //      чтобы трафик правил ByeDPI / Proxy-ByeDPI шёл напрямую через стек ОС (под WinDivert / напрямую) и НЕ упирался в 127.0.0.1:10809;
+        //    - если обход DPI включён и выбрана стратегия ByeDPI: прокси "ByeDPI" работает как socks5 (127.0.0.1:byeDpiPort).
+        if (!settings.byeDpiEnabled || settings.isZapretActiveStrategy) {
             yaml = upsertProxyDefinition(
                 yaml, "ByeDPI",
                 "  - name: \"ByeDPI\"\n    type: direct"
             )
-            yaml = ensureProxyPresent(
-                yaml, ZapretManager.PROXY_NAME,
-                "  - name: \"${ZapretManager.PROXY_NAME}\"\n    type: direct"
-            )
+            if (settings.byeDpiEnabled && settings.isZapretActiveStrategy) {
+                yaml = ensureProxyPresent(
+                    yaml, ZapretManager.PROXY_NAME,
+                    "  - name: \"${ZapretManager.PROXY_NAME}\"\n    type: direct"
+                )
+            }
         } else {
             yaml = upsertProxyDefinition(
                 yaml, "ByeDPI",
@@ -3181,7 +3236,86 @@ object DesktopYamlHelper {
         return out
     }
 
-    private fun upsertDesktopTunBlock(yaml: String, enabled: Boolean): String {
+    private fun extractTgWsTargetIps(dcIpsCsv: String): List<String> {
+        val ipv4Rx = Regex("^(\\d{1,3}\\.){3}\\d{1,3}$")
+        val out = LinkedHashSet<String>()
+        out.add("149.154.167.220")
+        for (token in dcIpsCsv.split(',', ';', ' ', '\n', '\r')) {
+            val part = token.trim()
+            if (part.isEmpty()) continue
+            val candidate = if (part.contains(':')) part.substringAfter(':').trim() else part
+            if (ipv4Rx.matches(candidate)) {
+                out.add(candidate)
+            }
+        }
+        return out.toList()
+    }
+
+    private fun ensureSnifferSkipsTelegramWss(yaml: String, dcIps: List<String>): String {
+        val lines = yaml.split("\n").toMutableList()
+        val snifferStart = lines.indexOfFirst {
+            it.isNotEmpty() && it[0] != ' ' && it[0] != '\t' && !it.trim().startsWith("#") && it.trim().startsWith("sniffer:")
+        }
+        if (snifferStart < 0) return yaml
+        var snifferEnd = lines.size
+        for (i in (snifferStart + 1) until lines.size) {
+            val l = lines[i]
+            val t = l.trim()
+            if (l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                snifferEnd = i
+                break
+            }
+        }
+        val reqDomains = listOf("+.web.telegram.org", "kws*.web.telegram.org")
+        val reqCidrs = dcIps.map { "$it/32" }
+
+        fun injectListKey(keyName: String, requiredItems: List<String>) {
+            if (requiredItems.isEmpty()) return
+            var keyIdx = -1
+            for (i in (snifferStart + 1) until snifferEnd) {
+                val t = lines[i].trim()
+                if (!t.startsWith("#") && t.startsWith("$keyName:")) {
+                    keyIdx = i
+                    break
+                }
+            }
+            if (keyIdx >= 0) {
+                val keyIndent = lines[keyIdx].takeWhile { it == ' ' || it == '\t' }
+                val existing = mutableSetOf<String>()
+                var j = keyIdx + 1
+                while (j < snifferEnd) {
+                    val l = lines[j]
+                    val t = l.trim()
+                    if (t.isEmpty() || t.startsWith("#")) {
+                        j++
+                        continue
+                    }
+                    val ind = l.takeWhile { it == ' ' || it == '\t' }.length
+                    if (ind <= keyIndent.length && !t.startsWith("-")) break
+                    if (t.startsWith("-")) {
+                        existing.add(t.removePrefix("-").trim().trim('"', '\'').lowercase(Locale.US))
+                    }
+                    j++
+                }
+                val missing = requiredItems.filter { it.lowercase(Locale.US) !in existing }
+                if (missing.isNotEmpty()) {
+                    val toAdd = missing.map { "${keyIndent}  - \"$it\"" }
+                    lines.addAll(keyIdx + 1, toAdd)
+                    snifferEnd += toAdd.size
+                }
+            } else {
+                val toAdd = listOf("  $keyName:") + requiredItems.map { "    - \"$it\"" }
+                lines.addAll(snifferEnd, toAdd)
+                snifferEnd += toAdd.size
+            }
+        }
+
+        injectListKey("skip-domain", reqDomains)
+        injectListKey("skip-dst-address", reqCidrs)
+        return lines.joinToString("\n")
+    }
+
+    private fun upsertDesktopTunBlock(yaml: String, enabled: Boolean, excludeIps: List<String> = emptyList()): String {
         val lines = yaml.split("\n")
         val out = mutableListOf<String>()
         var skipping = false
@@ -3198,17 +3332,41 @@ object DesktopYamlHelper {
             if (!skipping) out.add(line)
         }
         val tunYaml = if (enabled) {
-            "\ntun:\n  enable: true\n  device: mwExtendedRoutes\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n"
+            val excl = if (excludeIps.isNotEmpty()) {
+                "  route-exclude-address:\n" + excludeIps.distinct().joinToString("\n") { "    - $it/32" } + "\n"
+            } else {
+                ""
+            }
+            "\ntun:\n  enable: true\n  device: mwExtendedRoutes\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n$excl"
         } else {
             "\ntun:\n  enable: false\n"
         }
         return out.joinToString("\n") + tunYaml
     }
 
+    private fun findProxyEntryInProxiesSection(lines: List<String>, name: String): Pair<Int, Boolean> {
+        val esc = Regex.escape(name)
+        val blockRx = Regex("^\\s*-\\s+name\\s*:\\s*[\"']?$esc[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
+        val flowRx = Regex("^\\s*-\\s*\\{[^}]*\\bname\\s*:\\s*[\"']?$esc[\"']?(\\s*,|\\s*\\})", RegexOption.IGNORE_CASE)
+        var inProxies = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                inProxies = t.startsWith("proxies:")
+                continue
+            }
+            if (!inProxies) continue
+            if (flowRx.containsMatchIn(line)) return i to true
+            if (blockRx.containsMatchIn(line)) return i to false
+        }
+        return -1 to false
+    }
+
     private fun upsertProxyDefinition(yaml: String, name: String, block: String): String {
-        val activeRx = Regex("^\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(name)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
         val lines = yaml.split("\n")
-        val matchIdx = lines.indexOfFirst { activeRx.containsMatchIn(it) }
+        val (matchIdx, isFlowInline) = findProxyEntryInProxiesSection(lines, name)
         if (matchIdx < 0) {
             return ensureProxyPresent(yaml, name, block)
         }
@@ -3219,18 +3377,20 @@ object DesktopYamlHelper {
             if (i == matchIdx) {
                 out.addAll(block.split("\n"))
                 i++
-                while (i < lines.size) {
-                    val l = lines[i]
-                    val t = l.trim()
-                    if (t.isEmpty() || t.startsWith("#")) {
+                if (!isFlowInline) {
+                    while (i < lines.size) {
+                        val l = lines[i]
+                        val t = l.trim()
+                        if (t.isEmpty() || t.startsWith("#")) {
+                            i++
+                            continue
+                        }
+                        val curIndent = l.takeWhile { it == ' ' || it == '\t' }.length
+                        if (curIndent <= itemIndent || (curIndent == itemIndent && t.startsWith("-"))) {
+                            break
+                        }
                         i++
-                        continue
                     }
-                    val curIndent = l.takeWhile { it == ' ' || it == '\t' }.length
-                    if (curIndent <= itemIndent || (curIndent == itemIndent && t.startsWith("-"))) {
-                        break
-                    }
-                    i++
                 }
             } else {
                 out.add(lines[i])
@@ -3241,9 +3401,8 @@ object DesktopYamlHelper {
     }
 
     private fun ensureProxyPresent(yaml: String, name: String, block: String): String {
-        val activeRx = Regex("^\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(name)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
-        if (yaml.lines().any { activeRx.containsMatchIn(it) }) return yaml
         val lines = yaml.split("\n").toMutableList()
+        if (findProxyEntryInProxiesSection(lines, name).first >= 0) return yaml
         val idx = lines.indexOfFirst { it.isNotEmpty() && it[0] != ' ' && it[0] != '\t' && it.trim().startsWith("proxies:") }
         return if (idx >= 0) {
             lines.add(idx + 1, block)
@@ -3284,7 +3443,9 @@ object DesktopYamlHelper {
             }
             if (!inRules || !t.startsWith("-")) continue
             val parts = t.removePrefix("-").trim().split(",").map { it.trim() }
-            val isMatch = parts.firstOrNull().equals("MATCH", true)
+            val ruleType = parts.firstOrNull().orEmpty().uppercase(Locale.US)
+            if (ruleType == "AND" || ruleType == "OR" || ruleType == "NOT" || ruleType == "SUB-RULE") continue
+            val isMatch = ruleType == "MATCH"
             val targetStart = if (isMatch) 1 else 2
             val tail = parts.drop(targetStart)
             val modifiers = tail.filter { it.equals("no-resolve", true) || it.equals("src", true) }

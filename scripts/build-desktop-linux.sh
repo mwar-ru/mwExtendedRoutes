@@ -29,9 +29,11 @@ git clone --depth 1 https://github.com/hufrea/byedpi.git "$BUILD_DIR/byedpi"
   cp -f ciadpi "$OUT_DIR/bin/ciadpi"
   chmod +x "$OUT_DIR/bin/ciadpi"
 )
+BYEDPI_VER=$(git -C "$BUILD_DIR/byedpi" describe --tags --abbrev=0 2>/dev/null || echo "0.17.3")
 
 echo "[3/4] Сборка pwdtt (luminescq/PWDTT + wireguard-go netstack) для linux/amd64..."
 git clone --depth 1 https://github.com/luminescq/PWDTT.git "$BUILD_DIR/pwdtt"
+PWDTT_VER=$(git -C "$BUILD_DIR/pwdtt" describe --tags --abbrev=0 2>/dev/null || echo "1.1.4")
 WG_VER="$(grep -E 'golang\.zx2c4\.com/wireguard ' "$BUILD_DIR/pwdtt/go.mod" | awk '{print $2}' | head -n 1 || true)"
 if [[ -z "$WG_VER" ]]; then
   WG_VER="latest"
@@ -79,6 +81,17 @@ else
   echo "::warning::Не удалось скачать архив zapret v${ZAPRET_VER} на этапе CI — пользователь сможет скачать его из приложения."
 fi
 printf "%s\n" "$ZAPRET_VER" > "$OUT_DIR/zapret/zapret.version"
+
+MIHOMO_BUILT_VER=$(cd "$ROOT_DIR/core-go" && go list -m -f '{{.Version}}' github.com/metacubex/mihomo 2>/dev/null || echo "v1.19.21")
+cat > "$OUT_DIR/bin/modules.version.json" <<EOF
+{
+  "mihomo": "${MIHOMO_BUILT_VER#v}",
+  "tgws": "1.12.0",
+  "byedpi": "${BYEDPI_VER#v}",
+  "zapret": "${ZAPRET_VER#v}",
+  "pwdtt": "${PWDTT_VER#v}"
+}
+EOF
 
 ls -lh "$OUT_DIR/bin"
 echo "Готово: desktop runtime-bin для linux-x64 собран."

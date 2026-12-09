@@ -218,6 +218,41 @@ object DesktopUpdateManager {
 
         onProgress(95, "Подготовка автообновления и перезапуска...")
         val targetAppDir = DesktopDirs.appDir
+        // Обновляем папку zapret при обновлении приложения ТОЛЬКО если версия zapret в обновлении
+        // выше установленной у пользователя (при этом сохраняем пользовательские списки lists/*-user.txt).
+        // Если установленная версия равна или новее — удаляем zapret из распакованного обновления, чтобы не перезаписывать её.
+        val existingZapretDir = File(targetAppDir, "zapret")
+        val stagedZapretDir = File(unpackedRoot, "zapret")
+        fun readZapretVersionFromDir(dir: File): String {
+            val vf = File(dir, ZapretManager.VERSION_FILE_NAME)
+            if (vf.exists()) {
+                val txt = runCatching { vf.readText(Charsets.UTF_8).trim().removePrefix("v").removePrefix("V") }.getOrDefault("")
+                if (txt.isNotEmpty() && txt.first().isDigit()) return txt
+            }
+            val serviceBat = File(dir, "service.bat")
+            if (serviceBat.exists()) {
+                val batTxt = runCatching { serviceBat.readText(Charsets.UTF_8) }.getOrDefault("")
+                val m = Regex("""LOCAL_VERSIONs*=s*["']?v?([0-9]+.[0-9]+(?:.[0-9]+)?)""", RegexOption.IGNORE_CASE).find(batTxt)
+                if (m != null) return m.groupValues[1]
+            }
+            return ""
+        }
+        val hasExistingZapret = existingZapretDir.exists() && existingZapretDir.isDirectory && (existingZapretDir.listFiles()?.isNotEmpty() == true)
+        if (hasExistingZapret && stagedZapretDir.exists()) {
+            val installedZapretVer = readZapretVersionFromDir(existingZapretDir)
+            val stagedZapretVer = readZapretVersionFromDir(stagedZapretDir)
+            val shouldUpdateZapret = stagedZapretVer.isNotBlank() && installedZapretVer.isNotBlank() && isSemverNewer(stagedZapretVer, installedZapretVer)
+            if (shouldUpdateZapret) {
+                // Переносим пользовательские списки *-user.txt в обновляемый zapret
+                val existingLists = File(existingZapretDir, "lists")
+                val stagedLists = File(stagedZapretDir, "lists").apply { mkdirs() }
+                existingLists.listFiles { f -> f.isFile && f.name.endsWith("-user.txt", ignoreCase = true) }?.forEach { uf ->
+                    runCatching { uf.copyTo(File(stagedLists, uf.name), overwrite = true) }
+                }
+            } else {
+                runCatching { stagedZapretDir.deleteRecursively() }
+            }
+        }
         if (DesktopPlatform.isWindows) {
             val psScript = File(updatesDir, "apply-update.ps1")
             val exeCandidate = File(targetAppDir, "mwExtendedRoutes.exe")
@@ -1733,6 +1768,134 @@ class DesktopTgWsManager(private val coreClient: DesktopCoreClient) {
             if (da != db) return da.compareTo(db)
         }
         return 0
+    }
+}
+
+data class DesktopModuleVersionItem(
+    val id: String,
+    val title: String,
+    val currentVersion: String,
+    val latestVersion: String = "",
+    val hasUpdate: Boolean = false,
+    val canSelfUpdate: Boolean = false,
+    val checked: Boolean = false
+)
+
+object DesktopModuleVersionChecker {
+    const val DEFAULT_MIHOMO_VERSION = "1.19.21"
+    const val DEFAULT_TGWS_VERSION = DesktopTgWsManager.RECOMMENDED_VERSION
+    const val DEFAULT_BYEDPI_VERSION = "0.17.3"
+    const val DEFAULT_ZAPRET_VERSION = ZapretManager.RECOMMENDED_VERSION
+    const val DEFAULT_PWDTT_VERSION = "1.1.4"
+
+    private fun readBundledManifest(): Map<String, String> {
+        val candidates = listOf(
+            File(DesktopDirs.appDir, "bin/modules.version.json"),
+            File(DesktopDirs.appDir, "modules.version.json")
+        )
+        val file = candidates.firstOrNull { it.exists() && it.isFile } ?: return emptyMap()
+        return runCatching {
+            val j = JSONObject(file.readText(Charsets.UTF_8))
+            buildMap {
+                j.keys().forEach { k ->
+                    val v = j.optString(k, "").trim().removePrefix("v").removePrefix("V")
+                    if (v.isNotBlank()) put(k, v)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun cleanVer(raw: String, fallback: String): String {
+        val s = raw.trim().removePrefix("v").removePrefix("V")
+        val m = Regex("""(d+.d+(?:.d+)?)""").find(s)
+        return m?.groupValues?.getOrNull(1) ?: s.ifBlank { fallback }
+    }
+
+    fun initialModules(zapretManager: ZapretManager, zapretDir: File, coreInfo: String = ""): List<DesktopModuleVersionItem> {
+        val manifest = readBundledManifest()
+        val mihomoFromCore = Regex("""v?(d+.d+.d+)""").find(coreInfo)?.groupValues?.getOrNull(1).orEmpty()
+        val mihomoCur = cleanVer(mihomoFromCore.ifBlank { manifest["mihomo"].orEmpty() }, DEFAULT_MIHOMO_VERSION)
+        val tgwsCur = cleanVer(manifest["tgws"].orEmpty(), DEFAULT_TGWS_VERSION)
+        val byedpiCur = cleanVer(manifest["byedpi"].orEmpty(), DEFAULT_BYEDPI_VERSION)
+        val zapretRaw = zapretManager.readInstalledVersion(zapretDir)
+        val zapretCur = if (zapretRaw.firstOrNull()?.isDigit() == true) cleanVer(zapretRaw, DEFAULT_ZAPRET_VERSION) else DEFAULT_ZAPRET_VERSION
+        val pwdttCur = cleanVer(manifest["pwdtt"].orEmpty(), DEFAULT_PWDTT_VERSION)
+
+        return listOf(
+            DesktopModuleVersionItem(id = "mihomo", title = "mihomo", currentVersion = mihomoCur),
+            DesktopModuleVersionItem(id = "tgws", title = "tg-ws", currentVersion = tgwsCur),
+            DesktopModuleVersionItem(id = "byedpi", title = "byedpi", currentVersion = byedpiCur),
+            DesktopModuleVersionItem(id = "zapret", title = "zapret", currentVersion = zapretCur, canSelfUpdate = true),
+            DesktopModuleVersionItem(id = "pwdtt", title = "pwdtt", currentVersion = pwdttCur)
+        )
+    }
+
+    private fun fetchLatestReleaseTag(repoPath: String): String {
+        return try {
+            val conn = (URL("https://api.github.com/repos/$repoPath/releases/latest").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+                setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
+                setRequestProperty("Accept", "application/vnd.github+json")
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+            if (code in 200..299) {
+                JSONObject(body).optString("tag_name", "").trim().removePrefix("v").removePrefix("V")
+            } else ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun compareSemver(a: String, b: String): Int {
+        val pa = a.removePrefix("v").removePrefix("V").split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+        val pb = b.removePrefix("v").removePrefix("V").split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val da = pa.getOrElse(i) { 0 }
+            val db = pb.getOrElse(i) { 0 }
+            if (da != db) return da.compareTo(db)
+        }
+        return 0
+    }
+
+    fun checkAllModules(zapretManager: ZapretManager, zapretDir: File, coreInfo: String = ""): List<DesktopModuleVersionItem> {
+        val base = initialModules(zapretManager, zapretDir, coreInfo)
+        val repoById = mapOf(
+            "mihomo" to "MetaCubeX/mihomo",
+            "tgws" to "Flowseal/tg-ws-proxy",
+            "byedpi" to "hufrea/byedpi",
+            "pwdtt" to "luminescq/PWDTT"
+        )
+        return base.map { item ->
+            if (item.id == "zapret") {
+                val zInfo = zapretManager.checkLatestVersion(zapretDir)
+                val instClean = if (zInfo.installedVersion.firstOrNull()?.isDigit() == true) {
+                    cleanVer(zInfo.installedVersion, item.currentVersion)
+                } else item.currentVersion
+                val latestClean = zInfo.latestVersion.removePrefix("v").removePrefix("V").ifBlank { instClean }
+                item.copy(
+                    currentVersion = instClean,
+                    latestVersion = latestClean,
+                    hasUpdate = zInfo.hasUpdate && latestClean.isNotBlank() && latestClean != instClean,
+                    canSelfUpdate = true,
+                    checked = true
+                )
+            } else {
+                val repo = repoById[item.id].orEmpty()
+                val tag = if (repo.isNotBlank()) fetchLatestReleaseTag(repo) else ""
+                val latestClean = if (tag.isNotBlank()) cleanVer(tag, item.currentVersion) else item.currentVersion
+                val newer = tag.isNotBlank() && compareSemver(latestClean, item.currentVersion) > 0
+                item.copy(
+                    latestVersion = latestClean,
+                    hasUpdate = newer,
+                    checked = true
+                )
+            }
+        }
     }
 }
 

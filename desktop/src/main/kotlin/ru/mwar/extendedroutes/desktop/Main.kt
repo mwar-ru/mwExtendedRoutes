@@ -594,6 +594,7 @@ fun main(args: Array<String>) {
                 DesktopUpdateManager.checkLatestRelease().onSuccess { info ->
                     controller.releaseInfo = info
                 }
+                controller.refreshModuleVersions()
             }
         }
 

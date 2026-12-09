@@ -64,11 +64,32 @@ try {
 }
 
 Write-Host "Распаковка в $InstallDir..." -ForegroundColor Cyan
+$BackupZapret = Join-Path $env:TEMP ("mw_zapret_bak_" + [guid]::NewGuid().ToString("N"))
+$ExistingZapret = Get-ChildItem -Path $InstallDir -Directory -Filter "zapret" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($ExistingZapret -and (Get-ChildItem -Path $ExistingZapret.FullName -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+    Copy-Item -Path $ExistingZapret.FullName -Destination $BackupZapret -Recurse -Force
+}
 Expand-Archive -Path $TmpZip -DestinationPath $InstallDir -Force
 Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
 
 $Exe = Get-ChildItem -Path $InstallDir -Filter 'mwExtendedRoutes.exe' -Recurse | Select-Object -First 1
 $AppDir = if ($Exe) { $Exe.DirectoryName } else { $InstallDir }
+if (Test-Path $BackupZapret) {
+    $TargetZapret = Join-Path $AppDir "zapret"
+    $OldVerTxt = if (Test-Path (Join-Path $BackupZapret "zapret.version")) { (Get-Content (Join-Path $BackupZapret "zapret.version") -Raw).Trim().TrimStart('v','V') } else { "" }
+    $NewVerTxt = if (Test-Path (Join-Path $TargetZapret "zapret.version")) { (Get-Content (Join-Path $TargetZapret "zapret.version") -Raw).Trim().TrimStart('v','V') } else { "" }
+    $OldVerObj = $null; $NewVerObj = $null
+    $ShouldUpdateZapret = ([version]::TryParse($NewVerTxt, [ref]$NewVerObj) -and [version]::TryParse($OldVerTxt, [ref]$OldVerObj) -and ($NewVerObj -gt $OldVerObj))
+    if ($ShouldUpdateZapret) {
+        Get-ChildItem -Path (Join-Path $BackupZapret "lists") -Filter "*-user.txt" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination (Join-Path $TargetZapret "lists\$($_.Name)") -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Remove-Item -Path $TargetZapret -Recurse -Force -ErrorAction SilentlyContinue
+        Copy-Item -Path $BackupZapret -Destination $TargetZapret -Recurse -Force
+    }
+    Remove-Item -Path $BackupZapret -Recurse -Force -ErrorAction SilentlyContinue
+}
 Write-Host "Готово! Открываем папку дистрибутива и запускаем mwExtendedRoutes $($Rel.tag_name)..." -ForegroundColor Green
 Start-Process explorer.exe -ArgumentList $AppDir
 if ($Exe) { Start-Process -FilePath $Exe.FullName -WorkingDirectory $AppDir }
@@ -133,7 +154,24 @@ else
 fi
 
 echo "Распаковка в $INSTALL_DIR..."
+BAK_ZAPRET=""
+if [[ -d "$INSTALL_DIR/zapret" && -n "$(ls -A "$INSTALL_DIR/zapret" 2>/dev/null)" ]]; then
+  BAK_ZAPRET="$(mktemp -d)"
+  cp -af "$INSTALL_DIR/zapret/." "$BAK_ZAPRET/"
+fi
 tar -xzf "$TMP_ARC" -C "$INSTALL_DIR" --strip-components=1 2>/dev/null || tar -xzf "$TMP_ARC" -C "$INSTALL_DIR"
+if [[ -n "$BAK_ZAPRET" && -d "$BAK_ZAPRET" ]]; then
+  OLD_ZVER="$(cat "$BAK_ZAPRET/zapret.version" 2>/dev/null | tr -d 'vV[:space:]' || true)"
+  NEW_ZVER="$(cat "$INSTALL_DIR/zapret/zapret.version" 2>/dev/null | tr -d 'vV[:space:]' || true)"
+  if [[ -n "$OLD_ZVER" && -n "$NEW_ZVER" && "$OLD_ZVER" != "$NEW_ZVER" && "$(printf '%s\n%s\n' "$OLD_ZVER" "$NEW_ZVER" | sort -V | tail -n1)" == "$NEW_ZVER" ]]; then
+    cp -af "$BAK_ZAPRET/lists/"*-user.txt "$INSTALL_DIR/zapret/lists/" 2>/dev/null || true
+  else
+    rm -rf "$INSTALL_DIR/zapret"
+    mkdir -p "$INSTALL_DIR/zapret"
+    cp -af "$BAK_ZAPRET/." "$INSTALL_DIR/zapret/"
+  fi
+  rm -rf "$BAK_ZAPRET"
+fi
 find "$INSTALL_DIR" -type f \( -name "mwExtendedRoutes" -o -name "mwcore-desktop" -o -name "ciadpi" -o -name "pwdtt" \) -exec chmod +x {} + 2>/dev/null || true
 
 EXE_PATH="$(find "$INSTALL_DIR" -type f -name "mwExtendedRoutes" | head -n1 || true)"

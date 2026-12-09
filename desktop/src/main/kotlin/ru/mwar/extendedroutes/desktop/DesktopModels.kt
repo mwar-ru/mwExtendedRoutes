@@ -614,7 +614,7 @@ object DesktopSettingsStore {
         if (existing != null) return existing
         val fallback = File(home, "Downloads")
         runCatching { fallback.mkdirs() }
-        return if (fallback.exists()) fallback else DesktopDirs.baseDir
+        return if (fallback.exists()) fallback else DesktopDirs.dataDir
     }
 
     fun exportJsonToDownloads(jsonText: String): File {

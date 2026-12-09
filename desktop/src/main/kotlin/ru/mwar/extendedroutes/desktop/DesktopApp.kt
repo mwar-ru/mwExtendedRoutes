@@ -306,6 +306,8 @@ class DesktopYamlUiState(initialYaml: String) {
     fun markSaved(mergedYaml: String) {
         lastSyncedConfig = mergedYaml
     }
+
+    fun composeFullYaml(): String = DesktopYamlHelper.joinYaml3Parts(part1, part2, part3)
 }
 
 data class DesktopSyncConflict(
@@ -362,7 +364,61 @@ class DesktopAppController {
     var activeDnsPort by mutableIntStateOf(1053)
     val isAdmin: Boolean = DesktopPlatform.isAdmin
 
+    var moduleVersions by mutableStateOf(
+        DesktopModuleVersionChecker.initialModules(
+            zapretManager = zapretManager,
+            zapretDir = zapretManager.resolveEffectiveDir(settings.resolvedZapretDir()),
+            coreInfo = coreInfo
+        )
+    )
+    var moduleVersionsChecking by mutableStateOf(false)
+    var zapretUpdatingInline by mutableStateOf(false)
+    var zapretUpdateInlineMsg by mutableStateOf("")
+
     val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun refreshModuleVersions() {
+        if (moduleVersionsChecking) return
+        moduleVersionsChecking = true
+        controllerScope.launch {
+            try {
+                val effDir = zapretManager.resolveEffectiveDir(settings.resolvedZapretDir())
+                val checked = DesktopModuleVersionChecker.checkAllModules(
+                    zapretManager = zapretManager,
+                    zapretDir = effDir,
+                    coreInfo = coreInfo
+                )
+                moduleVersions = checked
+            } finally {
+                moduleVersionsChecking = false
+            }
+        }
+    }
+
+    fun updateZapretFromSidebar() {
+        if (zapretUpdatingInline || dpiTesting) return
+        zapretUpdatingInline = true
+        zapretUpdateInlineMsg = "Обновление..."
+        controllerScope.launch {
+            try {
+                val effDir = zapretManager.resolveEffectiveDir(settings.resolvedZapretDir())
+                zapretManager.installOrUpdate(effDir, "latest") { msg ->
+                    zapretUpdateInlineMsg = msg
+                }
+                val checked = DesktopModuleVersionChecker.checkAllModules(
+                    zapretManager = zapretManager,
+                    zapretDir = effDir,
+                    coreInfo = coreInfo
+                )
+                moduleVersions = checked
+                zapretUpdateInlineMsg = ""
+            } catch (t: Throwable) {
+                zapretUpdateInlineMsg = "Ошибка: ${t.message}"
+            } finally {
+                zapretUpdatingInline = false
+            }
+        }
+    }
 
     private val initialDpiTestCache = DesktopDpiTestCacheStore.load()
     var lastDpiTestResults by mutableStateOf(initialDpiTestCache.results)
@@ -1525,6 +1581,130 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                                 tab = 0
                                             }
                                             .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                            // Компактный блок версий всех модулей (mihomo, tg-ws, byedpi, zapret, pwdtt) с подсветкой обновлений и кнопкой Обновить для Zapret
+                            val anyModuleUpdate = controller.moduleVersions.any { it.hasUpdate }
+                            val allModulesChecked = controller.moduleVersions.all { it.checked }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.editorBg)
+                                    .border(
+                                        1.dp,
+                                        if (anyModuleUpdate) palette.warning.copy(alpha = 0.6f) else palette.border,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .padding(horizontal = 7.dp, vertical = 5.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Модули",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textSecondary
+                                    )
+                                    Text(
+                                        text = when {
+                                            controller.moduleVersionsChecking -> "проверка…"
+                                            anyModuleUpdate -> "↑ есть обновл."
+                                            allModulesChecked -> "✓ актуальные"
+                                            else -> "встроенные"
+                                        },
+                                        fontSize = 9.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        fontWeight = if (anyModuleUpdate) FontWeight.Bold else FontWeight.Medium,
+                                        color = when {
+                                            controller.moduleVersionsChecking -> palette.textMuted
+                                            anyModuleUpdate -> palette.warning
+                                            allModulesChecked -> palette.success
+                                            else -> palette.textMuted
+                                        },
+                                        modifier = Modifier.clickable(enabled = !controller.moduleVersionsChecking) {
+                                            controller.refreshModuleVersions()
+                                        }
+                                    )
+                                }
+                                controller.moduleVersions.forEach { mod ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${mod.title} v${mod.currentVersion}",
+                                            fontSize = 9.5.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            fontWeight = if (mod.hasUpdate) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (mod.hasUpdate) palette.warning else palette.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (mod.id == "zapret" && controller.zapretUpdatingInline) {
+                                            Text(
+                                                text = "обновл…",
+                                                fontSize = 9.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                color = palette.primary
+                                            )
+                                        } else if (mod.hasUpdate) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "↑v${mod.latestVersion}",
+                                                    fontSize = 9.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = palette.warning
+                                                )
+                                                if (mod.canSelfUpdate) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(palette.warning.copy(alpha = 0.18f))
+                                                            .border(1.dp, palette.warning, RoundedCornerShape(4.dp))
+                                                            .clickable(enabled = !controller.zapretUpdatingInline && !controller.dpiTesting) {
+                                                                controller.updateZapretFromSidebar()
+                                                            }
+                                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "Обновить",
+                                                            fontSize = 8.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = palette.warning
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        } else if (mod.checked) {
+                                            Text(
+                                                text = "✓",
+                                                fontSize = 9.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                color = palette.success
+                                            )
+                                        }
+                                    }
+                                }
+                                if (controller.zapretUpdateInlineMsg.isNotBlank()) {
+                                    Text(
+                                        text = controller.zapretUpdateInlineMsg,
+                                        fontSize = 8.5.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = palette.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -3622,8 +3802,6 @@ private fun DesktopDashboardTgWsCard(
     var tgWsExpanded by remember { mutableStateOf(false) }
     var tgWsPortInput by remember(s.tgWsPort) { mutableStateOf(s.tgWsPort.toString()) }
     var tgWsDcInput by remember(s.tgWsDcIps) { mutableStateOf(s.tgWsDcIps) }
-    var tgWsCheck by remember { mutableStateOf<DesktopTgWsVersionCheck?>(null) }
-    var tgWsChecking by remember { mutableStateOf(false) }
     var showTgWsHowToDialog by remember { mutableStateOf(false) }
     var tgWsLinkFeedback by remember { mutableStateOf("") }
 
@@ -3797,26 +3975,11 @@ private fun DesktopDashboardTgWsCard(
                             Button(onClick = { saveTgWsAction() }) { Text("Сохранить", fontSize = 11.sp) }
                         }
                     }
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text("База: Flowseal/tg-ws-proxy v${DesktopTgWsManager.RECOMMENDED_VERSION}", fontSize = 11.sp, color = palette.textMuted, modifier = Modifier.align(Alignment.CenterVertically))
-                        OutlinedButton(
-                            enabled = !tgWsChecking,
-                            onClick = {
-                                scope.launch(Dispatchers.IO) {
-                                    tgWsChecking = true
-                                    tgWsCheck = controller.tgWsManager.checkLatestRelease()
-                                    tgWsChecking = false
-                                }
-                            }
-                        ) { Text(if (tgWsChecking) "Проверка..." else "Проверить новые версии", fontSize = 11.sp) }
-                    }
-                    tgWsCheck?.let { chk ->
-                        Text(chk.message, fontSize = 11.sp, color = if (chk.hasUpdate) palette.warning else palette.textSecondary)
-                    }
+                    Text(
+                        text = "База: Flowseal/tg-ws-proxy v${DesktopTgWsManager.RECOMMENDED_VERSION}",
+                        fontSize = 11.sp,
+                        color = palette.textMuted
+                    )
                 }
             }
 
@@ -4369,6 +4532,7 @@ private fun DesktopDashboardByeDpiCard(
                                 scope.launch(Dispatchers.IO) {
                                     localActionMsg = "Проверка обновлений Zapret..."
                                     zapretVersionInfo = controller.zapretManager.checkLatestVersion(s.resolvedZapretDir())
+                                    controller.refreshModuleVersions()
                                     localActionMsg = ""
                                 }
                             }
@@ -4380,6 +4544,7 @@ private fun DesktopDashboardByeDpiCard(
                                     controller.zapretManager.installOrUpdate(s.resolvedZapretDir(), "latest") { msg -> localActionMsg = msg }
                                     zapretVersionInfo = controller.zapretManager.checkLatestVersion(s.resolvedZapretDir())
                                     zapretStrategies = controller.zapretManager.listStrategies(s.resolvedZapretDir())
+                                    controller.refreshModuleVersions()
                                     localActionMsg = ""
                                 }
                             }
@@ -4395,6 +4560,7 @@ private fun DesktopDashboardByeDpiCard(
                                         message = "Установлена рекомендуемая v${ZapretManager.RECOMMENDED_VERSION}"
                                     )
                                     zapretStrategies = controller.zapretManager.listStrategies(s.resolvedZapretDir())
+                                    controller.refreshModuleVersions()
                                     localActionMsg = ""
                                 }
                             }
@@ -6529,7 +6695,8 @@ private fun DesktopDashboardUpdateCard(
 @Composable
 private fun DesktopConfigDiffView(
     diff: DesktopConfigDiffResult,
-    palette: DesktopPalette
+    palette: DesktopPalette,
+    maxHeightDp: Int = 360
 ) {
     val addBg = if (palette.isDark) Color(0xFF14532D).copy(alpha = 0.55f) else Color(0xFFDCFCE7)
     val addFg = if (palette.isDark) Color(0xFF86EFAC) else Color(0xFF166534)
@@ -6538,7 +6705,7 @@ private fun DesktopConfigDiffView(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 360.dp)
+            .heightIn(max = maxHeightDp.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(palette.editorBg)
             .border(1.dp, palette.border, RoundedCornerShape(8.dp))

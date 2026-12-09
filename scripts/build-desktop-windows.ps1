@@ -17,6 +17,8 @@ $env:GOARCH = "amd64"
 go build -tags "with_gvisor" -trimpath -ldflags "-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=$MihomoVer" -o (Join-Path $BinDir "mwcore-desktop.exe") ./cmd/mwcore-desktop
 Pop-Location
 
+$ByedpiVer = "0.17.3"
+$PwdttVer = "1.1.4"
 $TmpDir = Join-Path $env:TEMP ("mw_build_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
@@ -25,6 +27,8 @@ try {
     try {
         git clone --depth 1 https://github.com/hufrea/byedpi.git (Join-Path $TmpDir "byedpi")
         Push-Location (Join-Path $TmpDir "byedpi")
+        $TagOut = (git describe --tags --abbrev=0 2>$null)
+        if ($TagOut) { $ByedpiVer = $TagOut.Trim().TrimStart('v', 'V') }
         $Gcc = Get-Command gcc -ErrorAction SilentlyContinue
         if ($Gcc) {
             $SrcFiles = Get-ChildItem -Filter "*.c" | Where-Object { $_.Name -notmatch "test" } | ForEach-Object { $_.Name }
@@ -38,6 +42,7 @@ try {
     if (-not (Test-Path $CiadpiOut)) {
         try {
             $Rel = Invoke-RestMethod -Uri "https://api.github.com/repos/hufrea/byedpi/releases/latest" -UseBasicParsing
+            if ($Rel.tag_name) { $ByedpiVer = $Rel.tag_name.ToString().Trim().TrimStart('v', 'V') }
             $Asset = $Rel.assets | Where-Object { $_.name -match "x86_64.*w64.*\.zip$" } | Select-Object -First 1
             if ($Asset) {
                 $ByeZip = Join-Path $TmpDir "byedpi-win64.zip"
@@ -57,6 +62,8 @@ try {
     $PwdttDir = Join-Path $TmpDir "pwdtt"
     $PwdttCliDir = Join-Path $TmpDir "pwdtt-cli"
     git clone --depth 1 https://github.com/luminescq/PWDTT.git $PwdttDir
+    $PwdttTagOut = (git -C $PwdttDir describe --tags --abbrev=0 2>$null)
+    if ($PwdttTagOut) { $PwdttVer = $PwdttTagOut.Trim().TrimStart('v', 'V') }
     New-Item -ItemType Directory -Force -Path $PwdttCliDir | Out-Null
     Copy-Item -Force (Join-Path $RootDir "pwdtt-android\main.go") (Join-Path $PwdttCliDir "main.go")
 
@@ -95,6 +102,18 @@ replace wg-turn-client => ../pwdtt/core
     $env:GOARCH = "amd64"
     go build -trimpath -ldflags "-checklinkname=0 -s -w -buildid=" -o (Join-Path $BinDir "pwdtt.exe") .
     Pop-Location
+
+    $CleanMihomoVer = $MihomoVer.TrimStart('v', 'V')
+    $ModulesJson = @"
+{
+  "mihomo": "$CleanMihomoVer",
+  "tgws": "1.12.0",
+  "byedpi": "$ByedpiVer",
+  "zapret": "2.0.0",
+  "pwdtt": "$PwdttVer"
+}
+"@
+    Set-Content -Path (Join-Path $BinDir "modules.version.json") -Value $ModulesJson -Encoding UTF8
 
     Write-Host "[4/5] Downloading wintun.dll (amd64) for Windows TUN mode..."
     $WintunZip = Join-Path $TmpDir "wintun.zip"

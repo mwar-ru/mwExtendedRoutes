@@ -613,7 +613,9 @@ data class DesktopConfigDiffResult(
     val lines: List<DesktopConfigDiffLine>,
     val addedCount: Int,
     val removedCount: Int
-)
+) {
+    val hasChanges: Boolean get() = addedCount > 0 || removedCount > 0
+}
 
 fun computeDesktopConfigDiff(oldText: String, newText: String, contextLines: Int = 2): DesktopConfigDiffResult {
     val a = oldText.replace("\r\n", "\n").split('\n')

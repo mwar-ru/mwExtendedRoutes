@@ -21,8 +21,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class ByeDpiTestScope(val label: String) {
-    ALL("Все стратегии"),
-    FAVORITES("★ Избранные"),
+    ALL("Все"),
+    FAVORITES("Включённые"),
     CURRENT("Текущая"),
     SNI_ONLY("Только SNI")
 }
@@ -34,9 +34,9 @@ enum class ByeDpiResultSort(val label: String) {
 }
 
 enum class ByeDpiTestSniMode(val label: String) {
-    CURRENT("Текущий SNI"),
+    CURRENT("Текущий"),
     ENABLED("Включённые"),
-    ALL("Вообще все")
+    ALL("Все")
 }
 
 data class ByeDpiPreset(
@@ -213,7 +213,7 @@ data class ByeDpiSettings(
                 args = "--auto=torst --disorder 1 --tlsrec 1+s --oob 1"
             ),
             ByeDpiPreset(
-                title = "ByeByeDPI #9 ★ (Каскад Split + Disorder + OOB)",
+                title = "ByeByeDPI #9 (Каскад Split + Disorder + OOB)",
                 description = "Рекомендуемая стратегия #L9 из romanvht/ByeByeDPI (d1 + q2 + каскад 3..35+s)",
                 args = "-d1 -q2 -a1 -At,r,s,c -s5 -o1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1"
             )
@@ -464,6 +464,16 @@ object ByeDpiPrefs {
         return current
     }
 
+    fun saveDisabledSniSet(context: Context, disabled: Collection<String>): Set<String> {
+        val normalized = LinkedHashSet<String>()
+        disabled.forEach { raw ->
+            val clean = raw.trim().lowercase()
+            if (clean.isNotEmpty()) normalized.add(clean)
+        }
+        persistStringList(context, KEY_DISABLED_SNI, normalized.toList())
+        return normalized
+    }
+
     fun loadEnabledSniList(context: Context): List<String> {
         val disabled = loadDisabledSniSet(context)
         return loadSniList(context).filter { it.lowercase() !in disabled }
@@ -668,6 +678,16 @@ object ByeDpiPrefs {
         }
         persistStringList(context, KEY_FAVORITE_PRESETS, current.toList())
         return current
+    }
+
+    fun saveFavoritePresetKeys(context: Context, keys: Collection<String>): Set<String> {
+        val normalized = LinkedHashSet<String>()
+        keys.forEach { raw ->
+            val clean = ByeDpiSettings.normalizeStrategyTemplate(raw)
+            if (clean.isNotEmpty()) normalized.add(clean)
+        }
+        persistStringList(context, KEY_FAVORITE_PRESETS, normalized.toList())
+        return normalized
     }
 
     fun loadTestSites(context: Context): List<String> {

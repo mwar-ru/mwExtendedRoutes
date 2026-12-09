@@ -45,6 +45,16 @@ enum class DnsEnhancedMode(val key: String, val label: String) {
     }
 }
 
+enum class MultiProxyMode(val key: String, val label: String) {
+    CHAIN("chain", "Цепочка"),
+    PRIORITY("priority", "Приоритет");
+
+    companion object {
+        fun fromKey(key: String?): MultiProxyMode =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: CHAIN
+    }
+}
+
 enum class AppThemeMode(val key: String, val label: String) {
     SYSTEM("system", "Системная"),
     LIGHT("light", "Светлая"),
@@ -75,6 +85,7 @@ data class CoreUiState(
     val activeNetworkLabel: String = "",
     val routingMode: RoutingMode = RoutingMode.RULE,
     val dnsEnhancedMode: DnsEnhancedMode = DnsEnhancedMode.FAKE_IP,
+    val multiProxyMode: MultiProxyMode = MultiProxyMode.CHAIN,
     val globalProxyGroup: String = "",
     val globalProxyChain: List<String> = emptyList(),
     val globalSelectedAppsOnly: Boolean = false,
@@ -88,6 +99,7 @@ data class CoreUiState(
     val accentApplyToSurfaces: Boolean = true,
     val accentButtonsStrength: Int = 85,
     val accentSurfacesStrength: Int = 55,
+    val uiScalePercent: Int = 100,
     val autoCheckUpdates: Boolean = true,
     val maxLogs: Int = 300,
     val errorBanner: CoreErrorBannerEvent? = null,
@@ -100,6 +112,7 @@ object CoreState {
     private const val KEY_EDITOR_FONT_SIZE = "editor_font_size_sp"
     private const val KEY_ROUTING_MODE = "routing_mode"
     private const val KEY_DNS_ENHANCED_MODE = "dns_enhanced_mode"
+    private const val KEY_MULTI_PROXY_MODE = "multi_proxy_mode"
     private const val KEY_GLOBAL_PROXY_GROUP = "global_proxy_group"
     private const val KEY_GLOBAL_PROXY_CHAIN = "global_proxy_chain"
     private const val KEY_GLOBAL_SELECTED_APPS_ONLY = "global_selected_apps_only"
@@ -116,11 +129,13 @@ object CoreState {
     private const val KEY_ACCENT_APPLY_SURFACES = "accent_apply_surfaces"
     private const val KEY_ACCENT_BUTTONS_STRENGTH = "accent_buttons_strength"
     private const val KEY_ACCENT_SURFACES_STRENGTH = "accent_surfaces_strength"
+    private const val KEY_UI_SCALE_PERCENT = "ui_scale_percent"
     private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
     const val DEFAULT_ACCENT_BUTTONS_STRENGTH = 85
     const val DEFAULT_ACCENT_SURFACES_STRENGTH = 55
+    const val DEFAULT_UI_SCALE_PERCENT = 100
 
     private val _state = MutableStateFlow(CoreUiState())
     val state: StateFlow<CoreUiState> = _state.asStateFlow()
@@ -136,6 +151,7 @@ object CoreState {
         val savedLogs = prefs.getInt(KEY_MAX_LOGS, DEFAULT_MAX_LOGS).coerceIn(50, 20000)
         val savedMode = RoutingMode.fromKey(prefs.getString(KEY_ROUTING_MODE, RoutingMode.RULE.key))
         val savedDnsMode = DnsEnhancedMode.fromKey(prefs.getString(KEY_DNS_ENHANCED_MODE, DnsEnhancedMode.FAKE_IP.key))
+        val savedMultiProxyMode = MultiProxyMode.fromKey(prefs.getString(KEY_MULTI_PROXY_MODE, MultiProxyMode.CHAIN.key))
         val savedGlobalGroup = prefs.getString(KEY_GLOBAL_PROXY_GROUP, "").orEmpty()
         val savedGlobalChain = prefs.getString(KEY_GLOBAL_PROXY_CHAIN, "").orEmpty()
             .split("|")
@@ -171,6 +187,7 @@ object CoreState {
         } else {
             if (savedAccentSurfacesBool) DEFAULT_ACCENT_SURFACES_STRENGTH else 0
         }
+        val savedUiScale = prefs.getInt(KEY_UI_SCALE_PERCENT, DEFAULT_UI_SCALE_PERCENT).coerceIn(65, 150)
         val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
         _state.update {
             it.copy(
@@ -178,6 +195,7 @@ object CoreState {
                 logs = it.logs.take(savedLogs),
                 routingMode = savedMode,
                 dnsEnhancedMode = savedDnsMode,
+                multiProxyMode = savedMultiProxyMode,
                 globalProxyGroup = savedGlobalGroup,
                 globalProxyChain = savedGlobalChain,
                 globalSelectedAppsOnly = savedGlobalSelectedApps,
@@ -194,6 +212,7 @@ object CoreState {
                 accentApplyToSurfaces = savedSurfacesStrength > 0,
                 accentButtonsStrength = savedButtonsStrength,
                 accentSurfacesStrength = savedSurfacesStrength,
+                uiScalePercent = savedUiScale,
                 autoCheckUpdates = savedAutoCheckUpdates
             )
         }
@@ -268,6 +287,14 @@ object CoreState {
             .putString(KEY_DNS_ENHANCED_MODE, mode.key)
             .apply()
         _state.update { it.copy(dnsEnhancedMode = mode) }
+    }
+
+    fun setMultiProxyMode(context: Context, mode: MultiProxyMode) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_MULTI_PROXY_MODE, mode.key)
+            .apply()
+        _state.update { it.copy(multiProxyMode = mode) }
     }
 
     fun setGlobalProxyGroup(context: Context, groupName: String) {
@@ -396,6 +423,15 @@ object CoreState {
                 accentApplyToSurfaces = clamped > 0
             )
         }
+    }
+
+    fun setUiScalePercent(context: Context, percent: Int) {
+        val clamped = percent.coerceIn(65, 150)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_UI_SCALE_PERCENT, clamped)
+            .apply()
+        _state.update { it.copy(uiScalePercent = clamped) }
     }
 
     fun setAutoCheckUpdates(context: Context, enabled: Boolean) {

@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.6.9"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.7.0"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -300,6 +300,15 @@ enum class DesktopDnsEnhancedMode(val key: String, val label: String) {
     }
 }
 
+enum class DesktopMultiProxyMode(val key: String, val label: String) {
+    CHAIN("chain", "Цепочка"),
+    PRIORITY("priority", "Приоритет");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key.equals(k?.trim(), ignoreCase = true) } ?: CHAIN
+    }
+}
+
 enum class DesktopTrafficMode(val key: String, val label: String) {
     SYSTEM_PROXY("system_proxy", "Системный прокси"),
     TUN("tun", "TUN (весь трафик)");
@@ -329,6 +338,7 @@ data class DesktopByeDpiPreset(
 data class DesktopSettings(
     val routingMode: DesktopRoutingMode = DesktopRoutingMode.RULE,
     val dnsEnhancedMode: DesktopDnsEnhancedMode = DesktopDnsEnhancedMode.FAKE_IP,
+    val multiProxyMode: DesktopMultiProxyMode = DesktopMultiProxyMode.CHAIN,
     val trafficMode: DesktopTrafficMode = DesktopTrafficMode.SYSTEM_PROXY,
     val mixedPort: Int = 7897,
     val globalSelectedGroup: String = "PROXY",
@@ -342,6 +352,7 @@ data class DesktopSettings(
     val accentColorHex: String = "#2563EB",
     val accentButtonsStrength: Int = 85,
     val accentSurfacesStrength: Int = 55,
+    val uiScalePercent: Int = 100,
     val byeDpiEnabled: Boolean = true,
     val byeDpiPort: Int = 10809,
     val byeDpiArgs: String = "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}",
@@ -377,6 +388,7 @@ data class DesktopSettings(
     val startMinimizedToTray: Boolean = true,
     val autoStartRouter: Boolean = false,
     val autoSyncFilePath: String = "",
+    val syncAutoOverwriteConflicts: Boolean = false,
     val activeProfileId: String = "desktop-default",
     val logMaxLines: Int = 500,
     val yamlExpanded0: Boolean = true,
@@ -464,6 +476,7 @@ object DesktopSettingsStore {
             DesktopSettings(
                 routingMode = DesktopRoutingMode.fromKey(j.optString("routingMode")),
                 dnsEnhancedMode = DesktopDnsEnhancedMode.fromKey(j.optString("dnsEnhancedMode", "fake-ip")),
+                multiProxyMode = DesktopMultiProxyMode.fromKey(j.optString("multiProxyMode", "chain")),
                 trafficMode = DesktopTrafficMode.fromKey(j.optString("trafficMode")),
                 mixedPort = j.optInt("mixedPort", 7897).coerceIn(1024, 65535),
                 globalSelectedGroup = j.optString("globalSelectedGroup", "PROXY").ifBlank { "PROXY" },
@@ -477,6 +490,7 @@ object DesktopSettingsStore {
                 accentColorHex = j.optString("accentColorHex", "#2563EB"),
                 accentButtonsStrength = j.optInt("accentButtonsStrength", 85).coerceIn(0, 100),
                 accentSurfacesStrength = j.optInt("accentSurfacesStrength", 55).coerceIn(0, 100),
+                uiScalePercent = j.optInt("uiScalePercent", 100).coerceIn(65, 150),
                 byeDpiEnabled = resolvedDpiEnabled,
                 byeDpiPort = j.optInt("byeDpiPort", 10809).coerceIn(1024, 65535),
                 byeDpiArgs = j.optString("byeDpiArgs", "-s1+s --tlsrec 1+s -At -f-1 --ttl 8 -n {sni}"),
@@ -512,6 +526,7 @@ object DesktopSettingsStore {
                 startMinimizedToTray = j.optBoolean("startMinimizedToTray", true),
                 autoStartRouter = j.optBoolean("autoStartRouter", false),
                 autoSyncFilePath = j.optString("autoSyncFilePath", ""),
+                syncAutoOverwriteConflicts = j.optBoolean("syncAutoOverwriteConflicts", false),
                 activeProfileId = j.optString("activeProfileId", "desktop-default").ifBlank { "desktop-default" },
                 logMaxLines = j.optInt("logMaxLines", 500).coerceIn(100, 5000),
                 yamlExpanded0 = j.optBoolean("yamlExpanded0", true),
@@ -527,6 +542,7 @@ object DesktopSettingsStore {
         val j = JSONObject().apply {
             put("routingMode", s.routingMode.key)
             put("dnsEnhancedMode", s.dnsEnhancedMode.key)
+            put("multiProxyMode", s.multiProxyMode.key)
             put("trafficMode", s.trafficMode.key)
             put("mixedPort", s.mixedPort)
             put("globalSelectedGroup", s.globalSelectedGroup)
@@ -540,6 +556,7 @@ object DesktopSettingsStore {
             put("accentColorHex", s.accentColorHex)
             put("accentButtonsStrength", s.accentButtonsStrength)
             put("accentSurfacesStrength", s.accentSurfacesStrength)
+            put("uiScalePercent", s.uiScalePercent)
             put("byeDpiEnabled", s.byeDpiEnabled)
             put("byeDpiPort", s.byeDpiPort)
             put("byeDpiArgs", s.byeDpiArgs)
@@ -575,6 +592,7 @@ object DesktopSettingsStore {
             put("startMinimizedToTray", s.startMinimizedToTray)
             put("autoStartRouter", s.autoStartRouter)
             put("autoSyncFilePath", s.autoSyncFilePath)
+            put("syncAutoOverwriteConflicts", s.syncAutoOverwriteConflicts)
             put("activeProfileId", s.activeProfileId)
             put("logMaxLines", s.logMaxLines)
             put("yamlExpanded0", s.yamlExpanded0)
@@ -584,6 +602,27 @@ object DesktopSettingsStore {
             put("yamlFontSizeSp", s.yamlFontSizeSp)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
+    }
+
+    fun resolveDownloadsDir(): File {
+        val home = System.getProperty("user.home").orEmpty()
+        val candidates = listOf(
+            File(home, "Downloads"),
+            File(home, "Загрузки")
+        )
+        val existing = candidates.firstOrNull { it.exists() && it.isDirectory }
+        if (existing != null) return existing
+        val fallback = File(home, "Downloads")
+        runCatching { fallback.mkdirs() }
+        return if (fallback.exists()) fallback else DesktopDirs.baseDir
+    }
+
+    fun exportJsonToDownloads(jsonText: String): File {
+        val dir = resolveDownloadsDir()
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(java.util.Date())
+        val outFile = File(dir, "mwExtendedRoutes-$stamp.json")
+        outFile.writeText(jsonText, Charsets.UTF_8)
+        return outFile
     }
 
     fun exportSharedJsonV1(

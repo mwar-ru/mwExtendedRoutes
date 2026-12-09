@@ -1,5 +1,6 @@
 package ru.mwar.extendedroutes
 
+import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,8 +48,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.mwar.extendedroutes.data.CoreState
@@ -70,11 +73,379 @@ import ru.mwar.extendedroutes.service.ByeDpiTestScope
 import ru.mwar.extendedroutes.service.ByeDpiTestSniMode
 import ru.mwar.extendedroutes.service.ByeDpiTester
 import ru.mwar.extendedroutes.service.MwVpnService
+import ru.mwar.extendedroutes.ui.ProxyColorPalette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
+
+internal object ByeDpiLiveTesterState {
+    private val testerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var testerJob: Job? = null
+    private val cancelFlag = AtomicBoolean(false)
+    private var initialized = false
+
+    var running by mutableStateOf(false)
+    var speedPhase by mutableStateOf(false)
+    var speedTestingKey by mutableStateOf<String?>(null)
+    var scopeMode by mutableStateOf(ByeDpiTestScope.ALL)
+    var sniMode by mutableStateOf(ByeDpiTestSniMode.ENABLED)
+    var speedTestEnabled by mutableStateOf(true)
+    var speedTestTopN by mutableIntStateOf(5)
+    var resultTab by mutableIntStateOf(0)
+    var resultSort by mutableStateOf(ByeDpiResultSort.SCORE)
+    var requiredSites by mutableStateOf<Set<String>>(emptySet())
+    var progressDone by mutableIntStateOf(0)
+    var progressTotal by mutableIntStateOf(0)
+    var currentLabel by mutableStateOf("Выберите охват стратегий и режим SNI, затем нажмите «▶ Запустить»")
+    var groupedResults by mutableStateOf<List<ByeDpiStrategyGroupResult>>(emptyList())
+    var sniSummaries by mutableStateOf<List<ByeDpiSniSummaryItem>>(emptyList())
+    var savedAtMs by mutableLongStateOf(0L)
+    var expandedKey by mutableStateOf<String?>(null)
+    var expandedSniKey by mutableStateOf<String?>(null)
+    var selectedSniByStrategy by mutableStateOf<Map<String, String>>(emptyMap())
+    var sniTestStatsMap by mutableStateOf<Map<String, ByeDpiSniSummaryItem>>(emptyMap())
+
+    val isBusy: Boolean
+        get() = running || speedTestingKey != null
+
+    val shortStatusBadge: String
+        get() = when {
+            speedTestingKey != null && !running -> "⚡ Скорость…"
+            speedPhase && progressTotal > 0 -> "⚡ Скорость $progressDone/$progressTotal"
+            running && progressTotal > 0 -> "⚡ Тест $progressDone/$progressTotal"
+            running -> "⚡ Тест…"
+            else -> ""
+        }
+
+    fun ensureLoaded(context: Context) {
+        if (initialized) return
+        initialized = true
+        val appCtx = context.applicationContext
+        speedTestEnabled = ByeDpiPrefs.loadSpeedTestEnabled(appCtx)
+        speedTestTopN = ByeDpiPrefs.loadSpeedTestTopN(appCtx)
+        sniTestStatsMap = ByeDpiPrefs.loadSniTestStats(appCtx)
+        val cached = ByeDpiPrefs.loadLastTestResults(appCtx)
+        groupedResults = cached.groupedResults
+        sniSummaries = cached.sniSummaries
+        savedAtMs = cached.savedAtMs
+        if (cached.groupedResults.isNotEmpty()) {
+            val best = cached.groupedResults.first()
+            currentLabel = "Загружены прошлые результаты (${cached.groupedResults.size} стратегий · Лучшая: ${best.title} ${best.bestResult.scorePercent}%)"
+        }
+    }
+
+    private fun persistCache(
+        context: Context,
+        groups: List<ByeDpiStrategyGroupResult>,
+        snis: List<ByeDpiSniSummaryItem>
+    ) {
+        if (groups.isEmpty() && snis.isEmpty()) return
+        val appCtx = context.applicationContext
+        val nowMs = System.currentTimeMillis()
+        savedAtMs = nowMs
+        testerScope.launch(Dispatchers.IO) {
+            ByeDpiPrefs.saveLastTestResults(appCtx, groups, snis, nowMs)
+        }
+    }
+
+    private fun rebuildSniSummariesFromGroups(groups: List<ByeDpiStrategyGroupResult>): List<ByeDpiSniSummaryItem> {
+        val runs = groups.flatMap { grp ->
+            if (!grp.usesSni) emptyList()
+            else grp.sniResults.filter { it.sni.isNotBlank() }
+        }
+        return runs
+            .groupBy { it.sni.lowercase() }
+            .map { (_, list) ->
+                val displaySni = list.first().sni
+                val scores = list.map { it.scorePercent }
+                val latencies = list.map { it.avgLatencyMs }.filter { it > 0L }
+                val speeds = list.mapNotNull { it.speedTest?.effectiveMbps?.takeIf { sp -> sp > 0.0 } }
+                ByeDpiSniSummaryItem(
+                    sni = displaySni,
+                    runsCount = list.size,
+                    avgScorePercent = if (scores.isNotEmpty()) scores.sum() / scores.size else 0,
+                    bestScorePercent = scores.maxOrNull() ?: 0,
+                    avgLatencyMs = if (latencies.isNotEmpty()) latencies.sum() / latencies.size else 0L,
+                    avgSpeedMbps = if (speeds.isNotEmpty()) speeds.sum() / speeds.size else 0.0
+                )
+            }
+            .sortedWith(
+                compareByDescending<ByeDpiSniSummaryItem> { it.avgScorePercent }
+                    .thenByDescending { it.bestScorePercent }
+                    .thenByDescending { (it.avgSpeedMbps * 10.0).roundToInt() }
+                    .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
+            )
+    }
+
+    fun stop(context: Context) {
+        cancelFlag.set(true)
+        testerJob?.cancel()
+        testerJob = null
+        speedPhase = false
+        speedTestingKey = null
+        if (running) {
+            running = false
+            if (groupedResults.isNotEmpty() || sniSummaries.isNotEmpty()) {
+                persistCache(context, groupedResults, sniSummaries)
+            }
+            currentLabel = "Остановлено пользователем ($progressDone/$progressTotal)"
+        }
+    }
+
+    fun clearResults(context: Context) {
+        groupedResults = emptyList()
+        sniSummaries = emptyList()
+        savedAtMs = 0L
+        requiredSites = emptySet()
+        expandedKey = null
+        expandedSniKey = null
+        currentLabel = "Результаты очищены"
+        ByeDpiPrefs.clearLastTestResults(context.applicationContext)
+    }
+
+    fun runSingleSpeedTest(
+        context: Context,
+        group: ByeDpiStrategyGroupResult,
+        targetRun: ByeDpiStrategyTestResult,
+        fallbackSni: String
+    ) {
+        if (running || speedTestingKey != null) return
+        val appCtx = context.applicationContext
+        val key = group.strategyKey
+        val runSni = targetRun.sni.ifBlank { fallbackSni }
+        val sniNote = if (group.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
+        cancelFlag.set(false)
+        speedTestingKey = "$key::${targetRun.sni.lowercase()}"
+        currentLabel = "Замер скорости (YT + CDN): ${group.title}$sniNote..."
+
+        testerJob = testerScope.launch {
+            val speedRes = withContext(Dispatchers.IO) {
+                ByeDpiTester.testStrategySpeed(
+                    context = appCtx,
+                    rawArgs = targetRun.resolvedArgs,
+                    sni = runSni,
+                    cancelFlag = cancelFlag
+                )
+            }
+            if (!cancelFlag.get()) {
+                val runComp = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
+                    .thenByDescending { it.successCount }
+                    .thenByDescending { speedRankScoreForByeDpi(it.speedTest) }
+                    .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
+
+                val updatedGroups = groupedResults.map { g ->
+                    if (g.strategyKey != key) {
+                        g
+                    } else {
+                        val updatedRuns = g.sniResults.map { r ->
+                            if (r.sni.equals(targetRun.sni, ignoreCase = true) && r.resolvedArgs == targetRun.resolvedArgs) {
+                                r.copy(speedTest = speedRes)
+                            } else r
+                        }.sortedWith(runComp)
+                        g.copy(bestResult = updatedRuns.first(), sniResults = updatedRuns)
+                    }
+                }.sortedWith(
+                    compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.scorePercent }
+                        .thenByDescending { it.bestResult.successCount }
+                        .thenByDescending { speedRankScoreForByeDpi(it.bestResult.speedTest) }
+                        .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
+                )
+                val updatedSnis = rebuildSniSummariesFromGroups(updatedGroups).ifEmpty { sniSummaries }
+                groupedResults = updatedGroups
+                sniSummaries = updatedSnis
+                if (updatedSnis.isNotEmpty()) {
+                    sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(appCtx, updatedSnis)
+                }
+                persistCache(appCtx, updatedGroups, updatedSnis)
+                currentLabel = "Скорость «${group.title}»$sniNote → ${speedRes.summaryLabel}"
+            }
+            speedTestingKey = null
+        }
+    }
+
+    fun startConfiguredTest(
+        context: Context,
+        plan: List<ByeDpiTestPlanItem>,
+        sites: List<String>,
+        fallbackSni: String
+    ) {
+        val appCtx = context.applicationContext
+        stop(appCtx)
+        if (plan.isEmpty()) {
+            currentLabel = if (scopeMode == ByeDpiTestScope.FAVORITES) {
+                "Нет включённых стратегий — включите нужные в списке стратегий"
+            } else {
+                "Нет стратегий или SNI для проверки"
+            }
+            return
+        }
+
+        val scopeAtStart = scopeMode
+        val speedEnabledAtStart = speedTestEnabled
+        val speedTopNAtStart = if (speedTestTopN <= 0) 0 else speedTestTopN.coerceIn(1, 100)
+
+        cancelFlag.set(false)
+        running = true
+        speedPhase = false
+        speedTestingKey = null
+        progressDone = 0
+        progressTotal = plan.size
+        groupedResults = emptyList()
+        sniSummaries = emptyList()
+        requiredSites = emptySet()
+        resultTab = if (scopeAtStart == ByeDpiTestScope.SNI_ONLY) 1 else 0
+        selectedSniByStrategy = emptyMap()
+        expandedKey = if (scopeAtStart == ByeDpiTestScope.CURRENT || scopeAtStart == ByeDpiTestScope.SNI_ONLY) {
+            plan.firstOrNull()?.strategyKey
+        } else null
+        expandedSniKey = null
+        val stagePrefix = if (speedEnabledAtStart) "Этап 1/2 · " else ""
+        currentLabel = "${stagePrefix}Запуск проверки: ${plan.size} тестов в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока..."
+
+        testerJob = testerScope.launch {
+            val targetSites = sites.distinct().take(18).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
+            val resultLock = Any()
+            val collected = mutableListOf<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>()
+
+            withContext(Dispatchers.IO) {
+                ByeDpiTester.runParallelPlan(
+                    context = appCtx,
+                    plan = plan,
+                    sites = targetSites,
+                    cancelFlag = cancelFlag,
+                    workerCount = ByeDpiSettings.TEST_PARALLEL_WORKERS
+                ) { done, total, item, res ->
+                    val snapshot = synchronized(resultLock) {
+                        collected.add(item to res)
+                        buildByeDpiAggregatedResults(collected.toList())
+                    }
+                    val sniLabel = if (item.usesSni && res.sni.isNotBlank()) " · SNI: ${res.sni}" else ""
+                    testerScope.launch {
+                        if (!cancelFlag.get()) {
+                            progressDone = done
+                            progressTotal = total
+                            groupedResults = snapshot.first
+                            sniSummaries = snapshot.second
+                            if (snapshot.second.isNotEmpty()) {
+                                sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(appCtx, snapshot.second)
+                            }
+                            currentLabel = "${stagePrefix}[$done/$total] ${item.title}$sniLabel → ${res.scorePercent}% (${res.avgLatencyMs} мс)"
+                        }
+                    }
+                }
+            }
+
+            if (!cancelFlag.get()) {
+                val stage1Snapshot = synchronized(resultLock) {
+                    buildByeDpiAggregatedResults(collected.toList())
+                }
+                groupedResults = stage1Snapshot.first
+                sniSummaries = stage1Snapshot.second
+                if (stage1Snapshot.second.isNotEmpty()) {
+                    sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(appCtx, stage1Snapshot.second)
+                }
+
+                if (speedEnabledAtStart && !cancelFlag.get()) {
+                    val isSingleStrategySniSweep = scopeAtStart == ByeDpiTestScope.CURRENT ||
+                        scopeAtStart == ByeDpiTestScope.SNI_ONLY ||
+                        stage1Snapshot.first.size == 1
+                    val speedTargets: List<Pair<ByeDpiStrategyGroupResult, ByeDpiStrategyTestResult>> = if (isSingleStrategySniSweep) {
+                        val singleGroup = stage1Snapshot.first.firstOrNull()
+                        val workingRuns = singleGroup?.sniResults?.filter { it.scorePercent > 0 }.orEmpty()
+                        val limited = if (speedTopNAtStart > 0) workingRuns.take(speedTopNAtStart) else workingRuns
+                        if (singleGroup != null) limited.map { singleGroup to it } else emptyList()
+                    } else {
+                        val workingGroups = stage1Snapshot.first.filter { it.bestResult.scorePercent > 0 }
+                        val limited = if (speedTopNAtStart > 0) workingGroups.take(speedTopNAtStart) else workingGroups
+                        limited.map { it to it.bestResult }
+                    }
+
+                    if (speedTargets.isNotEmpty()) {
+                        speedPhase = true
+                        progressDone = 0
+                        progressTotal = speedTargets.size
+                        val speedScopeTag = when {
+                            isSingleStrategySniSweep && speedTopNAtStart <= 0 -> "Скорость всех SNI"
+                            isSingleStrategySniSweep -> "Скорость Топ-${speedTargets.size} SNI"
+                            speedTopNAtStart <= 0 -> "Скорость всех"
+                            else -> "Скорость Топ-${speedTargets.size}"
+                        }
+
+                        for ((idx, targetPair) in speedTargets.withIndex()) {
+                            if (cancelFlag.get()) break
+                            val (grp, targetRun) = targetPair
+                            val runSni = targetRun.sni.ifBlank { fallbackSni }
+                            val sniTag = if (grp.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
+                            speedTestingKey = "${grp.strategyKey}::${targetRun.sni.lowercase()}"
+                            currentLabel = "Этап 2/2 · $speedScopeTag [${idx + 1}/${speedTargets.size}]: ${grp.title}$sniTag..."
+
+                            val speedRes = withContext(Dispatchers.IO) {
+                                ByeDpiTester.testStrategySpeed(
+                                    context = appCtx,
+                                    rawArgs = targetRun.resolvedArgs,
+                                    sni = runSni,
+                                    cancelFlag = cancelFlag
+                                )
+                            }
+                            if (cancelFlag.get()) break
+
+                            val updatedSnapshot = synchronized(resultLock) {
+                                val matchIdx = collected.indexOfFirst { (item, r) ->
+                                    item.strategyKey == grp.strategyKey &&
+                                        r.sni.equals(targetRun.sni, ignoreCase = true) &&
+                                        r.resolvedArgs == targetRun.resolvedArgs
+                                }
+                                if (matchIdx >= 0) {
+                                    val pair = collected[matchIdx]
+                                    collected[matchIdx] = pair.first to pair.second.copy(speedTest = speedRes)
+                                }
+                                buildByeDpiAggregatedResults(collected.toList())
+                            }
+                            groupedResults = updatedSnapshot.first
+                            sniSummaries = updatedSnapshot.second
+                            if (updatedSnapshot.second.isNotEmpty()) {
+                                sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(appCtx, updatedSnapshot.second)
+                            }
+                            progressDone = idx + 1
+                            currentLabel = "Этап 2/2 [${idx + 1}/${speedTargets.size}] ${grp.title}$sniTag → ${speedRes.summaryLabel}"
+                        }
+                        speedTestingKey = null
+                        speedPhase = false
+                    }
+                }
+
+                if (!cancelFlag.get()) {
+                    val finalSnapshot = synchronized(resultLock) {
+                        buildByeDpiAggregatedResults(collected.toList())
+                    }
+                    groupedResults = finalSnapshot.first
+                    sniSummaries = finalSnapshot.second
+                    if (finalSnapshot.second.isNotEmpty()) {
+                        sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(appCtx, finalSnapshot.second)
+                    }
+                    persistCache(appCtx, finalSnapshot.first, finalSnapshot.second)
+                    progressDone = progressTotal.coerceAtLeast(1)
+                    running = false
+                    val bestGroup = finalSnapshot.first.firstOrNull()
+                    val bestSni = finalSnapshot.second.firstOrNull()
+                    currentLabel = when {
+                        scopeAtStart == ByeDpiTestScope.SNI_ONLY && bestSni != null ->
+                            "Тест SNI завершён (${finalSnapshot.second.size} SNI) · Лучший: ${bestSni.sni} (${bestSni.avgScorePercent}% · ${bestSni.avgLatencyMs} мс)"
+                        bestGroup != null -> {
+                            val best = bestGroup.bestResult
+                            val bestSniNote = if (bestGroup.usesSni && best.sni.isNotBlank()) " · SNI: ${best.sni}" else ""
+                            val bestSpeedNote = best.speedTest?.let { " · ${it.summaryLabel}" } ?: ""
+                            "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$bestSpeedNote$bestSniNote)"
+                        }
+                        else -> "Проверка завершена без результатов"
+                    }
+                }
+            }
+        }
+    }
+}
 
 internal data class DashboardByeDpiUiState(
     val byeDpiEnabled: Boolean,
@@ -93,16 +464,15 @@ internal data class DashboardByeDpiUiState(
     val customPresets: List<ByeDpiPreset>,
     val syncedPresets: List<ByeDpiPreset>,
     val recentPresets: List<ByeDpiPreset>,
-    val favoritePresetKeys: Set<String>,
+    val enabledPresetKeys: Set<String>,
     val sniList: List<String>,
-    val favoriteSniSet: Set<String>,
     val disabledSniSet: Set<String>,
     val sniTestStatsMap: Map<String, ByeDpiSniSummaryItem>,
     val newSniInput: String,
     val testSites: List<String>,
     val newTestSiteInput: String,
     val allStrategyCount: Int,
-    val favoriteStrategyCount: Int,
+    val enabledStrategyCount: Int,
     val enabledSniCount: Int,
     val plannedRunsCount: Int,
     val testerRunning: Boolean,
@@ -122,6 +492,7 @@ internal data class DashboardByeDpiUiState(
     val testerSniSummaries: List<ByeDpiSniSummaryItem>,
     val testerSavedAtMs: Long,
     val testerExpandedKey: String?,
+    val testerExpandedSniKey: String?,
     val testerSelectedSniByStrategy: Map<String, String>,
     val syncingGithub: Boolean,
     val byeDpiDelayMs: Int?,
@@ -142,14 +513,15 @@ internal class DashboardByeDpiActions(
     val onArgsChange: (String) -> Unit,
     val onApplySettings: (enabled: Boolean, args: String, sni: String, message: String) -> Unit,
     val onSelectPreset: (ByeDpiPreset) -> Unit,
-    val onToggleFavoritePreset: (resolvedArgs: String) -> Unit,
+    val onTogglePresetEnabled: (resolvedArgs: String) -> Unit,
+    val onSetAllStrategiesEnabled: (Boolean) -> Unit,
     val onDeleteCustomPreset: (title: String) -> Unit,
     val onNewSniInputChange: (String) -> Unit,
     val onAddCustomSni: (String) -> Unit,
     val onResetDefaultSniList: () -> Unit,
     val onInjectDashN: () -> Unit,
     val onToggleSniEnabled: (String) -> Unit,
-    val onToggleFavoriteSni: (String) -> Unit,
+    val onSetAllSniEnabled: (Boolean) -> Unit,
     val onDeleteCustomSni: (domain: String, wasSelected: Boolean) -> Unit,
     val onNewTestSiteInputChange: (String) -> Unit,
     val onAddTestSite: (String) -> Unit,
@@ -164,6 +536,7 @@ internal class DashboardByeDpiActions(
     val onToggleRequiredSite: (String) -> Unit,
     val onClearRequiredSites: () -> Unit,
     val onToggleExpandedResultKey: (String) -> Unit,
+    val onToggleExpandedSniKey: (String) -> Unit,
     val onSelectSniForStrategy: (strategyKey: String, sni: String) -> Unit,
     val onRunSingleSpeedTest: (ByeDpiStrategyGroupResult, ByeDpiStrategyTestResult) -> Unit,
     val onStartTest: () -> Unit,
@@ -252,20 +625,21 @@ internal fun DashboardByeDpiConnectionCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    val byeColor = ProxyColorPalette.colorFor("ByeDPI", LocalProxyColors.current, palette.isDark)
                     Text(
                         text = "ByeDPI",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (ui.byeDpiEnabled) palette.textPrimary else palette.textMuted,
+                        color = if (ui.byeDpiEnabled) byeColor else palette.textMuted,
                         maxLines = 1
                     )
                     Text(
                         text = "DPI :10809",
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = if (state.byeDpiRunning) palette.success else palette.primary,
+                        color = if (state.byeDpiRunning) byeColor else palette.textMuted,
                         modifier = Modifier
-                            .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                            .background(if (ui.byeDpiEnabled) byeColor.copy(alpha = 0.14f) else palette.surface, RoundedCornerShape(4.dp))
                             .padding(horizontal = 5.dp, vertical = 1.dp)
                     )
                     if (ui.byeDpiEnabled) {
@@ -427,7 +801,7 @@ private fun ByeDpiStrategiesSection(
                 )
                 if (!ui.byeDpiStrategiesExpanded) {
                     Text(
-                        text = "Активна: $activePresetTitle · ★ Избранных: ${ui.favoriteStrategyCount} · Своих: ${ui.customPresets.size}",
+                        text = "Активна: $activePresetTitle · Включено: ${ui.enabledStrategyCount} · Своих: ${ui.customPresets.size}",
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
                         color = palette.textSecondary,
@@ -474,6 +848,27 @@ private fun ByeDpiStrategiesSection(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = { actions.onSetAllStrategiesEnabled(true) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(28.dp)
+                ) {
+                    Text("Вкл все", fontSize = 10.sp, color = palette.success, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { actions.onSetAllStrategiesEnabled(false) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(28.dp)
+                ) {
+                    Text("Выкл все", fontSize = 10.sp, color = palette.textMuted, maxLines = 1)
+                }
+            }
+
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -481,7 +876,7 @@ private fun ByeDpiStrategiesSection(
             ) {
                 listOf(
                     0 to "Все (${totalPresetsList.size})",
-                    1 to "★ Избранные (${ui.favoriteStrategyCount})",
+                    1 to "Включённые (${ui.enabledStrategyCount})",
                     2 to "Недавние (${ui.recentPresets.size})",
                     3 to "Свои (${ui.customPresets.size})"
                 ).forEach { (tabIdx, label) ->
@@ -513,12 +908,12 @@ private fun ByeDpiStrategiesSection(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            val visiblePresets = remember(strategyFilterTab, strategySearchQuery, totalPresetsList, ui.recentPresets, ui.customPresets, ui.favoritePresetKeys, ui.byeDpiSni) {
+            val visiblePresets = remember(strategyFilterTab, strategySearchQuery, totalPresetsList, ui.recentPresets, ui.customPresets, ui.enabledPresetKeys, ui.byeDpiSni) {
                 val base = when (strategyFilterTab) {
                     1 -> totalPresetsList.filter { p ->
                         val k = ByeDpiSettings.normalizeStrategyTemplate(p.args)
                         val r = normalizeByeDpiArgs(ByeDpiSettings.applySniToArgs(p.args, ui.byeDpiSni, false))
-                        k in ui.favoritePresetKeys || r in ui.favoritePresetKeys || ByeDpiSettings.normalizeStrategyTemplate(r) in ui.favoritePresetKeys
+                        k in ui.enabledPresetKeys || r in ui.enabledPresetKeys || ByeDpiSettings.normalizeStrategyTemplate(r) in ui.enabledPresetKeys
                     }
                     2 -> ui.recentPresets
                     3 -> ui.customPresets
@@ -538,9 +933,9 @@ private fun ByeDpiStrategiesSection(
                     val resolved = ByeDpiSettings.applySniToArgs(preset.args, ui.byeDpiSni, false)
                     val tplKey = ByeDpiSettings.normalizeStrategyTemplate(preset.args)
                     val isSelected = normalizeByeDpiArgs(resolved) == normCurrent || tplKey == normCurrentTpl
-                    val isFav = tplKey in ui.favoritePresetKeys ||
-                        normalizeByeDpiArgs(resolved) in ui.favoritePresetKeys ||
-                        ByeDpiSettings.normalizeStrategyTemplate(resolved) in ui.favoritePresetKeys
+                    val isEnabledInPool = tplKey in ui.enabledPresetKeys ||
+                        normalizeByeDpiArgs(resolved) in ui.enabledPresetKeys ||
+                        ByeDpiSettings.normalizeStrategyTemplate(resolved) in ui.enabledPresetKeys
                     val isCustom = preset.title in customPresetTitles
                     Row(
                         modifier = Modifier
@@ -569,15 +964,21 @@ private fun ByeDpiStrategiesSection(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Text(
-                            text = if (isFav) "★" else "☆",
-                            fontSize = 15.sp,
-                            color = if (isFav) palette.warning else palette.textMuted,
+                        Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(5.dp))
-                                .clickable { actions.onToggleFavoritePreset(tplKey) }
-                                .padding(horizontal = 4.dp, vertical = 2.dp)
-                        )
+                                .background(if (isEnabledInPool) palette.success.copy(alpha = 0.14f) else palette.surface)
+                                .border(1.dp, if (isEnabledInPool) palette.success.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(5.dp))
+                                .clickable { actions.onTogglePresetEnabled(tplKey) }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (isEnabledInPool) "Вкл" else "Выкл",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isEnabledInPool) palette.success else palette.textMuted
+                            )
+                        }
                         if (isCustom) {
                             Text(
                                 text = "✕",
@@ -596,26 +997,23 @@ private fun ByeDpiStrategiesSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ByeDpiSniSection(
     palette: MwPalette,
     ui: DashboardByeDpiUiState,
     actions: DashboardByeDpiActions
 ) {
-    val sortedSniList = remember(ui.sniList, ui.favoriteSniSet, ui.disabledSniSet, ui.sniTestStatsMap) {
-        val fav = sortSniDomainsByTestsOrAlphabet(
-            ui.sniList.filter { it.lowercase() in ui.favoriteSniSet },
-            ui.sniTestStatsMap
-        )
+    val sortedSniList = remember(ui.sniList, ui.disabledSniSet, ui.sniTestStatsMap) {
         val enabledRest = sortSniDomainsByTestsOrAlphabet(
-            ui.sniList.filter { it.lowercase() !in ui.favoriteSniSet && it.lowercase() !in ui.disabledSniSet },
+            ui.sniList.filter { it.lowercase() !in ui.disabledSniSet },
             ui.sniTestStatsMap
         )
         val disabledRest = sortSniDomainsByTestsOrAlphabet(
-            ui.sniList.filter { it.lowercase() !in ui.favoriteSniSet && it.lowercase() in ui.disabledSniSet },
+            ui.sniList.filter { it.lowercase() in ui.disabledSniSet },
             ui.sniTestStatsMap
         )
-        fav + enabledRest + disabledRest
+        enabledRest + disabledRest
     }
     val bestTestedSni = remember(ui.sniTestStatsMap) {
         ui.sniTestStatsMap.values
@@ -700,11 +1098,25 @@ private fun ByeDpiSniSection(
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                OutlinedButton(
+                    onClick = { actions.onSetAllSniEnabled(true) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("Вкл все", fontSize = 10.sp, color = palette.success)
+                }
+                OutlinedButton(
+                    onClick = { actions.onSetAllSniEnabled(false) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("Выкл все", fontSize = 10.sp, color = palette.textMuted)
+                }
                 OutlinedButton(
                     onClick = actions.onResetDefaultSniList,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
@@ -728,7 +1140,6 @@ private fun ByeDpiSniSection(
                 val lower = domain.lowercase()
                 val isSelected = domain.equals(ui.byeDpiSni, ignoreCase = true)
                 val isEnabled = lower !in ui.disabledSniSet
-                val isFav = lower in ui.favoriteSniSet
                 val stat = ui.sniTestStatsMap[lower]
                 val isCustomSni = lower !in defaultSnisLower
                 Row(
@@ -783,14 +1194,6 @@ private fun ByeDpiSniSection(
                             color = if (isEnabled) palette.success else palette.textMuted
                         )
                     }
-                    Text(
-                        text = if (isFav) "★" else "☆",
-                        fontSize = 14.sp,
-                        color = if (isFav) palette.warning else palette.textMuted,
-                        modifier = Modifier
-                            .clickable { actions.onToggleFavoriteSni(domain) }
-                            .padding(horizontal = 3.dp, vertical = 1.dp)
-                    )
                     if (isCustomSni) {
                         Text(
                             text = "✕",
@@ -887,7 +1290,7 @@ private fun ByeDpiUnifiedTesterSection(
             ) {
                 listOf(
                     ByeDpiTestScope.ALL to "Все (${ui.allStrategyCount})",
-                    ByeDpiTestScope.FAVORITES to "★ Избранные (${ui.favoriteStrategyCount})",
+                    ByeDpiTestScope.FAVORITES to "Включённые (${ui.enabledStrategyCount})",
                     ByeDpiTestScope.CURRENT to "Текущая",
                     ByeDpiTestScope.SNI_ONLY to "Только SNI (${ui.sniList.size})"
                 ).forEach { (mode, label) ->
@@ -1391,7 +1794,9 @@ private fun ByeDpiTestResultsSubSection(
                                 run.scorePercent >= 40 -> palette.warning
                                 else -> palette.danger
                             }
-                            val isSpeedBusy = ui.testerSpeedTestingKey == group.strategyKey
+                            val isSpeedBusy = ui.testerSpeedTestingKey == "${group.strategyKey}::${run.sni.lowercase()}" ||
+                                ui.testerSpeedTestingKey == group.strategyKey
+                            val hasSpeed = run.speedTest != null && run.speedTest.ok && !run.speedTest.youtubeStalled
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1437,12 +1842,20 @@ private fun ByeDpiTestResultsSubSection(
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(5.dp))
-                                            .background(palette.editorBg)
-                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                            .background(if (hasSpeed) palette.success.copy(alpha = 0.14f) else palette.editorBg)
+                                            .border(
+                                                1.dp,
+                                                if (hasSpeed) palette.success.copy(alpha = 0.55f) else palette.border,
+                                                RoundedCornerShape(5.dp)
+                                            )
                                             .clickable(enabled = !isAnyTesterBusy) { actions.onRunSingleSpeedTest(group, run) }
                                             .padding(horizontal = 6.dp, vertical = 3.dp)
                                     ) {
-                                        Text(if (isSpeedBusy) "…" else "⚡", fontSize = 10.sp, color = palette.primary)
+                                        Text(
+                                            text = if (isSpeedBusy) "…" else "⚡",
+                                            fontSize = 10.sp,
+                                            color = if (hasSpeed) palette.success else palette.primary
+                                        )
                                     }
                                     Box(
                                         modifier = Modifier
@@ -1533,57 +1946,228 @@ private fun ByeDpiTestResultsSubSection(
                         )
                     } else {
                         ui.testerSniSummaries.forEachIndexed { idx, item ->
-                            val isSelectedSni = item.sni.equals(ui.byeDpiSni, ignoreCase = true)
-                            val isEnabledSni = item.sni.lowercase() !in ui.disabledSniSet
-                            Row(
+                            ByeDpiSniRatingCard(
+                                index = idx,
+                                item = item,
+                                palette = palette,
+                                ui = ui,
+                                isAnyTesterBusy = isAnyTesterBusy,
+                                actions = actions
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ByeDpiSniRatingCard(
+    index: Int,
+    item: ByeDpiSniSummaryItem,
+    palette: MwPalette,
+    ui: DashboardByeDpiUiState,
+    isAnyTesterBusy: Boolean,
+    actions: DashboardByeDpiActions
+) {
+    val isSelectedSni = item.sni.equals(ui.byeDpiSni, ignoreCase = true)
+    val isEnabledSni = item.sni.lowercase() !in ui.disabledSniSet
+    val isExpanded = ui.testerExpandedSniKey?.equals(item.sni, ignoreCase = true) == true
+    val sniRuns = remember(ui.testerGroupedResults, item.sni) {
+        ui.testerGroupedResults
+            .flatMap { grp ->
+                grp.sniResults
+                    .filter { it.sni.equals(item.sni, ignoreCase = true) }
+                    .map { run -> grp to run }
+            }
+            .sortedWith(
+                compareByDescending<Pair<ByeDpiStrategyGroupResult, ByeDpiStrategyTestResult>> { it.second.scorePercent }
+                    .thenByDescending { speedRankScoreForByeDpi(it.second.speedTest) }
+                    .thenBy { val l = it.second.avgLatencyMs; if (l <= 0L) Long.MAX_VALUE else l }
+            )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (isSelectedSni) palette.primarySoftBg else palette.surface, RoundedCornerShape(6.dp))
+            .border(
+                1.dp,
+                when {
+                    isSelectedSni -> palette.primary
+                    isExpanded -> palette.primary.copy(alpha = 0.65f)
+                    else -> palette.border.copy(alpha = 0.7f)
+                },
+                RoundedCornerShape(6.dp)
+            )
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { actions.onToggleExpandedSniKey(item.sni) },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "#${index + 1} ${item.sni} ${if (isExpanded) "▴" else "▾"}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = if (isSelectedSni) FontWeight.Bold else FontWeight.SemiBold,
+                    color = if (isSelectedSni) palette.primary else palette.textPrimary
+                )
+                val spStr = if (item.avgSpeedMbps > 0.0) " · ${String.format(Locale.US, "%.1f", item.avgSpeedMbps)} Мбит/с" else ""
+                Text(
+                    text = "Среднее: ${item.avgScorePercent}% (макс ${item.bestScorePercent}%) · ${item.avgLatencyMs} мс · ${item.runsCount} тест.$spStr",
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (item.avgScorePercent >= 60) palette.success else palette.textMuted
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(if (isEnabledSni) palette.success.copy(alpha = 0.14f) else palette.editorBg)
+                    .border(
+                        1.dp,
+                        if (isEnabledSni) palette.success.copy(alpha = 0.55f) else palette.border,
+                        RoundedCornerShape(5.dp)
+                    )
+                    .clickable { actions.onToggleSniEnabled(item.sni) }
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = if (isEnabledSni) "Вкл" else "Выкл",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isEnabledSni) palette.success else palette.textMuted
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(palette.primary)
+                    .clickable {
+                        actions.onApplySettings(ui.byeDpiEnabled, ui.byeDpiArgs, item.sni, "Выбран SNI: ${item.sni}")
+                    }
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text("Выбрать", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryContent)
+            }
+        }
+
+        if (isExpanded) {
+            HorizontalDivider(color = palette.divider)
+            if (sniRuns.isEmpty()) {
+                Text(
+                    text = "Детали по запускам для этого SNI отсутствуют — запустите новый тест.",
+                    fontSize = 9.sp,
+                    color = palette.textMuted
+                )
+            } else {
+                sniRuns.forEach { (grp, run) ->
+                    val runBusyKey = "${grp.strategyKey}::${run.sni.lowercase()}"
+                    val isRunSpeedBusy = ui.testerSpeedTestingKey == runBusyKey || ui.testerSpeedTestingKey == grp.strategyKey
+                    val hasRunSpeed = run.speedTest != null && run.speedTest.ok && !run.speedTest.youtubeStalled
+                    val runScoreColor = when {
+                        run.scorePercent >= 75 -> palette.success
+                        run.scorePercent >= 40 -> palette.warning
+                        else -> palette.danger
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(5.dp))
+                            .border(0.75.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(5.dp))
+                            .padding(horizontal = 7.dp, vertical = 5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(
+                                    text = grp.title,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = buildString {
+                                        append("${run.scorePercent}% (${run.successCount}/${run.totalCount})")
+                                        if (run.avgLatencyMs > 0L) append(" · ${run.avgLatencyMs} мс")
+                                        run.speedTest?.let { append(" · ${it.summaryLabel}") }
+                                    },
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = runScoreColor,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (isSelectedSni) palette.primarySoftBg else palette.surface, RoundedCornerShape(6.dp))
-                                    .border(1.dp, if (isSelectedSni) palette.primary else palette.border.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
-                                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(if (hasRunSpeed) palette.success.copy(alpha = 0.14f) else palette.surface)
+                                    .border(
+                                        1.dp,
+                                        if (hasRunSpeed) palette.success.copy(alpha = 0.55f) else palette.border,
+                                        RoundedCornerShape(4.dp)
+                                    )
+                                    .clickable(enabled = !isAnyTesterBusy) { actions.onRunSingleSpeedTest(grp, run) }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "#${idx + 1} ${item.sni}",
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = if (isSelectedSni) FontWeight.Bold else FontWeight.SemiBold,
-                                        color = if (isSelectedSni) palette.primary else palette.textPrimary
-                                    )
-                                    val spStr = if (item.avgSpeedMbps > 0.0) " · ${String.format(Locale.US, "%.1f", item.avgSpeedMbps)} Мбит/с" else ""
-                                    Text(
-                                        text = "Среднее: ${item.avgScorePercent}% (макс ${item.bestScorePercent}%) · ${item.avgLatencyMs} мс · ${item.runsCount} тест.$spStr",
-                                        fontSize = 9.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = if (item.avgScorePercent >= 60) palette.success else palette.textMuted
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(palette.editorBg)
-                                        .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                        .clickable { actions.onToggleSniEnabled(item.sni) }
-                                        .padding(horizontal = 6.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = if (isEnabledSni) "Вкл" else "Выкл",
-                                        fontSize = 9.sp,
-                                        color = if (isEnabledSni) palette.success else palette.textMuted
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(palette.primary)
-                                        .clickable {
-                                            actions.onApplySettings(ui.byeDpiEnabled, ui.byeDpiArgs, item.sni, "Выбран SNI: ${item.sni}")
-                                        }
-                                        .padding(horizontal = 7.dp, vertical = 3.dp)
-                                ) {
-                                    Text("Выбрать", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryContent)
+                                Text(
+                                    text = if (isRunSpeedBusy) "…" else "⚡",
+                                    fontSize = 9.sp,
+                                    color = if (hasRunSpeed) palette.success else palette.primary
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(palette.primarySoftBg)
+                                    .border(1.dp, palette.primary.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                    .clickable {
+                                        actions.onApplyStrategyRun(grp.title, run.resolvedArgs, item.sni, "Выбрана «${grp.title}» + SNI ${item.sni}")
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text("Применить", fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+                            }
+                        }
+                        if (run.siteResults.isNotEmpty()) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                run.siteResults.forEach { site ->
+                                    val bg = if (site.ok) palette.success.copy(alpha = 0.14f) else palette.danger.copy(alpha = 0.12f)
+                                    val fg = if (site.ok) palette.success else palette.danger
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(bg)
+                                            .border(0.75.dp, fg.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    ) {
+                                        val lat = if (site.ok && site.latencyMs > 0L) " ${site.latencyMs}ms" else ""
+                                        Text(
+                                            text = "${if (site.ok) "✓" else "✕"} ${site.domain}$lat",
+                                            fontSize = 8.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = fg
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1883,65 +2467,27 @@ internal fun DashboardByeDpiSection(
     var byeDpiSni by remember { mutableStateOf(initialByeDpi.selectedSni) }
     var byeDpiHint by remember { mutableStateOf("") }
 
+    val testerState = ByeDpiLiveTesterState
+    remember {
+        testerState.ensureLoaded(context)
+        true
+    }
+
     var customPresets by remember { mutableStateOf(ByeDpiPrefs.loadCustomPresets(context)) }
     var syncedPresets by remember { mutableStateOf(ByeDpiPrefs.loadSyncedPresets(context)) }
     var recentPresets by remember { mutableStateOf(ByeDpiPrefs.loadRecentPresets(context)) }
-    var favoritePresetKeys by remember { mutableStateOf(ByeDpiPrefs.loadFavoritePresetKeys(context)) }
+    var enabledPresetKeys by remember { mutableStateOf(ByeDpiPrefs.loadFavoritePresetKeys(context)) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var newPresetTitle by remember { mutableStateOf("") }
 
     var sniList by remember { mutableStateOf(ByeDpiPrefs.loadSniList(context)) }
-    var favoriteSniSet by remember { mutableStateOf(ByeDpiPrefs.loadFavoriteSniSet(context)) }
     var disabledSniSet by remember { mutableStateOf(ByeDpiPrefs.loadDisabledSniSet(context)) }
-    var sniTestStatsMap by remember { mutableStateOf(ByeDpiPrefs.loadSniTestStats(context)) }
     var newSniInput by remember { mutableStateOf("") }
 
     var syncingGithub by remember { mutableStateOf(false) }
 
-    val initialSavedTestCache = remember { ByeDpiPrefs.loadLastTestResults(context) }
     var testSites by remember { mutableStateOf(ByeDpiPrefs.loadTestSites(context)) }
     var newTestSiteInput by remember { mutableStateOf("") }
-    var testerRunning by remember { mutableStateOf(false) }
-    var testerSpeedPhase by remember { mutableStateOf(false) }
-    var testerSpeedTestingKey by remember { mutableStateOf<String?>(null) }
-    var testerScope by remember { mutableStateOf(ByeDpiTestScope.ALL) }
-    var testerSniMode by remember { mutableStateOf(ByeDpiTestSniMode.ENABLED) }
-    var testerSpeedTestEnabled by remember { mutableStateOf(ByeDpiPrefs.loadSpeedTestEnabled(context)) }
-    var testerSpeedTestTopN by remember { mutableIntStateOf(ByeDpiPrefs.loadSpeedTestTopN(context)) }
-    var testerResultTab by remember { mutableIntStateOf(0) }
-    var testerResultSort by remember { mutableStateOf(ByeDpiResultSort.SCORE) }
-    var testerRequiredSites by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var testerProgressDone by remember { mutableIntStateOf(0) }
-    var testerProgressTotal by remember { mutableIntStateOf(0) }
-    var testerCurrentLabel by remember {
-        mutableStateOf(
-            if (initialSavedTestCache.groupedResults.isNotEmpty()) {
-                val best = initialSavedTestCache.groupedResults.first()
-                "Загружены прошлые результаты (${initialSavedTestCache.groupedResults.size} стратегий · Лучшая: ${best.title} ${best.bestResult.scorePercent}%)"
-            } else {
-                "Выберите охват стратегий и режим SNI, затем нажмите «▶ Запустить»"
-            }
-        )
-    }
-    var testerGroupedResults by remember { mutableStateOf(initialSavedTestCache.groupedResults) }
-    var testerSniSummaries by remember { mutableStateOf(initialSavedTestCache.sniSummaries) }
-    var testerSavedAtMs by remember { mutableLongStateOf(initialSavedTestCache.savedAtMs) }
-    var testerExpandedKey by remember { mutableStateOf<String?>(null) }
-    var testerSelectedSniByStrategy by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var testerJob by remember { mutableStateOf<Job?>(null) }
-    val testerCancelFlag = remember { AtomicBoolean(false) }
-
-    fun persistCurrentTestCache(
-        groups: List<ByeDpiStrategyGroupResult>,
-        snis: List<ByeDpiSniSummaryItem>
-    ) {
-        if (groups.isEmpty() && snis.isEmpty()) return
-        val nowMs = System.currentTimeMillis()
-        testerSavedAtMs = nowMs
-        scope.launch(Dispatchers.IO) {
-            ByeDpiPrefs.saveLastTestResults(context, groups, snis, nowMs)
-        }
-    }
 
     fun applyByeDpiSettings(enabled: Boolean, args: String, sni: String, message: String) {
         val cleanSni = sni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
@@ -1987,7 +2533,7 @@ internal fun DashboardByeDpiSection(
     fun buildStrategyCandidates(scopeMode: ByeDpiTestScope): List<ByeDpiPreset> {
         val currentArgs = byeDpiArgs.ifBlank { ByeDpiSettings.DEFAULT_ARGS }
         val currentPreset = ByeDpiPreset(
-            title = "★ Текущая стратегия",
+            title = "Текущая стратегия",
             description = "Выбранные сейчас аргументы",
             args = currentArgs
         )
@@ -2003,9 +2549,9 @@ internal fun DashboardByeDpiSection(
                 pool.filter { p ->
                     val resolvedKey = ByeDpiSettings.normalizeStrategyTemplate(p.args)
                     val normResolved = normalizeByeDpiArgs(ByeDpiSettings.applySniToArgs(p.args, byeDpiSni, false))
-                    resolvedKey in favoritePresetKeys ||
-                        normResolved in favoritePresetKeys ||
-                        ByeDpiSettings.normalizeStrategyTemplate(normResolved) in favoritePresetKeys
+                    resolvedKey in enabledPresetKeys ||
+                        normResolved in enabledPresetKeys ||
+                        ByeDpiSettings.normalizeStrategyTemplate(normResolved) in enabledPresetKeys
                 }
             }
             ByeDpiTestScope.ALL -> buildList {
@@ -2073,260 +2619,27 @@ internal fun DashboardByeDpiSection(
         }
     }
 
-    fun stopStrategyTester() {
-        testerCancelFlag.set(true)
-        testerJob?.cancel()
-        testerJob = null
-        testerSpeedPhase = false
-        testerSpeedTestingKey = null
-        if (testerRunning) {
-            testerRunning = false
-            if (testerGroupedResults.isNotEmpty() || testerSniSummaries.isNotEmpty()) {
-                persistCurrentTestCache(testerGroupedResults, testerSniSummaries)
-            }
-            testerCurrentLabel = "Остановлено пользователем ($testerProgressDone/$testerProgressTotal)"
-        }
-    }
-
-    fun runSingleStrategySpeedTest(group: ByeDpiStrategyGroupResult, targetRun: ByeDpiStrategyTestResult) {
-        if (testerRunning || testerSpeedTestingKey != null) return
-        val key = group.strategyKey
-        val runSni = targetRun.sni.ifBlank { byeDpiSni }
-        val sniNote = if (group.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
-        testerCancelFlag.set(false)
-        testerSpeedTestingKey = key
-        testerCurrentLabel = "Замер скорости (YT + CDN): ${group.title}$sniNote..."
-
-        testerJob = scope.launch {
-            val speedRes = withContext(Dispatchers.IO) {
-                ByeDpiTester.testStrategySpeed(
-                    context = context,
-                    rawArgs = targetRun.resolvedArgs,
-                    sni = runSni,
-                    cancelFlag = testerCancelFlag
-                )
-            }
-            if (!testerCancelFlag.get()) {
-                val runComp = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
-                    .thenByDescending { it.successCount }
-                    .thenByDescending { speedRankScoreForByeDpi(it.speedTest) }
-                    .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
-
-                val updatedGroups = testerGroupedResults.map { g ->
-                    if (g.strategyKey != key) {
-                        g
-                    } else {
-                        val updatedRuns = g.sniResults.map { r ->
-                            if (r.sni.equals(targetRun.sni, ignoreCase = true) && r.resolvedArgs == targetRun.resolvedArgs) {
-                                r.copy(speedTest = speedRes)
-                            } else r
-                        }.sortedWith(runComp)
-                        g.copy(bestResult = updatedRuns.first(), sniResults = updatedRuns)
-                    }
-                }.sortedWith(
-                    compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.scorePercent }
-                        .thenByDescending { it.bestResult.successCount }
-                        .thenByDescending { speedRankScoreForByeDpi(it.bestResult.speedTest) }
-                        .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
-                )
-                testerGroupedResults = updatedGroups
-                persistCurrentTestCache(updatedGroups, testerSniSummaries)
-                testerCurrentLabel = "Скорость «${group.title}»$sniNote → ${speedRes.summaryLabel}"
-            }
-            testerSpeedTestingKey = null
-        }
-    }
-
-    fun startConfiguredStrategyTest() {
-        stopStrategyTester()
-        val plan = buildTestPlan(testerScope, testerSniMode)
-        if (plan.isEmpty()) {
-            testerCurrentLabel = if (testerScope == ByeDpiTestScope.FAVORITES) {
-                "Нет избранных стратегий — отметьте ★ в списке стратегий"
-            } else {
-                "Нет стратегий или SNI для проверки"
-            }
-            return
-        }
-
-        val scopeAtStart = testerScope
-        val speedEnabledAtStart = testerSpeedTestEnabled
-        val speedTopNAtStart = if (testerSpeedTestTopN <= 0) 0 else testerSpeedTestTopN.coerceIn(1, 100)
-
-        testerCancelFlag.set(false)
-        testerRunning = true
-        testerSpeedPhase = false
-        testerSpeedTestingKey = null
-        testerProgressDone = 0
-        testerProgressTotal = plan.size
-        testerGroupedResults = emptyList()
-        testerSniSummaries = emptyList()
-        testerRequiredSites = emptySet()
-        testerResultTab = if (scopeAtStart == ByeDpiTestScope.SNI_ONLY) 1 else 0
-        testerSelectedSniByStrategy = emptyMap()
-        testerExpandedKey = if (scopeAtStart == ByeDpiTestScope.CURRENT || scopeAtStart == ByeDpiTestScope.SNI_ONLY) {
-            plan.firstOrNull()?.strategyKey
-        } else null
-        byeDpiTesterExpanded = true
-        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TESTER_EXPANDED, true)
-        byeDpiTestResultsExpanded = true
-        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_RESULTS_EXPANDED, true)
-        val stagePrefix = if (speedEnabledAtStart) "Этап 1/2 · " else ""
-        testerCurrentLabel = "${stagePrefix}Запуск проверки: ${plan.size} тестов в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока..."
-
-        testerJob = scope.launch {
-            val targetSites = testSites.distinct().take(18).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
-            val resultLock = Any()
-            val collected = mutableListOf<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>()
-
-            withContext(Dispatchers.IO) {
-                ByeDpiTester.runParallelPlan(
-                    context = context,
-                    plan = plan,
-                    sites = targetSites,
-                    cancelFlag = testerCancelFlag,
-                    workerCount = ByeDpiSettings.TEST_PARALLEL_WORKERS
-                ) { done, total, item, res ->
-                    val snapshot = synchronized(resultLock) {
-                        collected.add(item to res)
-                        buildByeDpiAggregatedResults(collected.toList())
-                    }
-                    val sniLabel = if (item.usesSni && res.sni.isNotBlank()) " · SNI: ${res.sni}" else ""
-                    scope.launch(Dispatchers.Main) {
-                        if (!testerCancelFlag.get()) {
-                            testerProgressDone = done
-                            testerProgressTotal = total
-                            testerGroupedResults = snapshot.first
-                            testerSniSummaries = snapshot.second
-                            if (snapshot.second.isNotEmpty()) {
-                                sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, snapshot.second)
-                            }
-                            testerCurrentLabel = "${stagePrefix}[$done/$total] ${item.title}$sniLabel → ${res.scorePercent}% (${res.avgLatencyMs} мс)"
-                        }
-                    }
-                }
-            }
-
-            if (!testerCancelFlag.get()) {
-                val stage1Snapshot = synchronized(resultLock) {
-                    buildByeDpiAggregatedResults(collected.toList())
-                }
-                testerGroupedResults = stage1Snapshot.first
-                testerSniSummaries = stage1Snapshot.second
-                if (stage1Snapshot.second.isNotEmpty()) {
-                    sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, stage1Snapshot.second)
-                }
-
-                if (speedEnabledAtStart && !testerCancelFlag.get()) {
-                    val isSingleStrategySniSweep = scopeAtStart == ByeDpiTestScope.CURRENT ||
-                        scopeAtStart == ByeDpiTestScope.SNI_ONLY ||
-                        stage1Snapshot.first.size == 1
-                    val speedTargets: List<Pair<ByeDpiStrategyGroupResult, ByeDpiStrategyTestResult>> = if (isSingleStrategySniSweep) {
-                        val singleGroup = stage1Snapshot.first.firstOrNull()
-                        val workingRuns = singleGroup?.sniResults?.filter { it.scorePercent > 0 }.orEmpty()
-                        val limited = if (speedTopNAtStart > 0) workingRuns.take(speedTopNAtStart) else workingRuns
-                        if (singleGroup != null) limited.map { singleGroup to it } else emptyList()
-                    } else {
-                        val workingGroups = stage1Snapshot.first.filter { it.bestResult.scorePercent > 0 }
-                        val limited = if (speedTopNAtStart > 0) workingGroups.take(speedTopNAtStart) else workingGroups
-                        limited.map { it to it.bestResult }
-                    }
-
-                    if (speedTargets.isNotEmpty()) {
-                        testerSpeedPhase = true
-                        testerProgressDone = 0
-                        testerProgressTotal = speedTargets.size
-                        val speedScopeTag = when {
-                            isSingleStrategySniSweep && speedTopNAtStart <= 0 -> "Скорость всех SNI"
-                            isSingleStrategySniSweep -> "Скорость Топ-${speedTargets.size} SNI"
-                            speedTopNAtStart <= 0 -> "Скорость всех"
-                            else -> "Скорость Топ-${speedTargets.size}"
-                        }
-
-                        for ((idx, targetPair) in speedTargets.withIndex()) {
-                            if (testerCancelFlag.get()) break
-                            val (grp, targetRun) = targetPair
-                            val runSni = targetRun.sni.ifBlank { byeDpiSni }
-                            val sniTag = if (grp.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
-                            testerSpeedTestingKey = grp.strategyKey
-                            testerCurrentLabel = "Этап 2/2 · $speedScopeTag [${idx + 1}/${speedTargets.size}]: ${grp.title}$sniTag..."
-
-                            val speedRes = withContext(Dispatchers.IO) {
-                                ByeDpiTester.testStrategySpeed(
-                                    context = context,
-                                    rawArgs = targetRun.resolvedArgs,
-                                    sni = runSni,
-                                    cancelFlag = testerCancelFlag
-                                )
-                            }
-                            if (testerCancelFlag.get()) break
-
-                            val updatedSnapshot = synchronized(resultLock) {
-                                val matchIdx = collected.indexOfFirst { (item, r) ->
-                                    item.strategyKey == grp.strategyKey &&
-                                        r.sni.equals(targetRun.sni, ignoreCase = true) &&
-                                        r.resolvedArgs == targetRun.resolvedArgs
-                                }
-                                if (matchIdx >= 0) {
-                                    val pair = collected[matchIdx]
-                                    collected[matchIdx] = pair.first to pair.second.copy(speedTest = speedRes)
-                                }
-                                buildByeDpiAggregatedResults(collected.toList())
-                            }
-                            testerGroupedResults = updatedSnapshot.first
-                            testerSniSummaries = updatedSnapshot.second
-                            if (updatedSnapshot.second.isNotEmpty()) {
-                                sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, updatedSnapshot.second)
-                            }
-                            testerProgressDone = idx + 1
-                            testerCurrentLabel = "Этап 2/2 [${idx + 1}/${speedTargets.size}] ${grp.title}$sniTag → ${speedRes.summaryLabel}"
-                        }
-                        testerSpeedTestingKey = null
-                        testerSpeedPhase = false
-                    }
-                }
-
-                if (!testerCancelFlag.get()) {
-                    val finalSnapshot = synchronized(resultLock) {
-                        buildByeDpiAggregatedResults(collected.toList())
-                    }
-                    testerGroupedResults = finalSnapshot.first
-                    testerSniSummaries = finalSnapshot.second
-                    if (finalSnapshot.second.isNotEmpty()) {
-                        sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(context, finalSnapshot.second)
-                    }
-                    persistCurrentTestCache(finalSnapshot.first, finalSnapshot.second)
-                    testerProgressDone = testerProgressTotal.coerceAtLeast(1)
-                    testerRunning = false
-                    val bestGroup = finalSnapshot.first.firstOrNull()
-                    val bestSni = finalSnapshot.second.firstOrNull()
-                    testerCurrentLabel = when {
-                        scopeAtStart == ByeDpiTestScope.SNI_ONLY && bestSni != null ->
-                            "Тест SNI завершён (${finalSnapshot.second.size} SNI) · Лучший: ${bestSni.sni} (${bestSni.avgScorePercent}% · ${bestSni.avgLatencyMs} мс)"
-                        bestGroup != null -> {
-                            val best = bestGroup.bestResult
-                            val bestSniNote = if (bestGroup.usesSni && best.sni.isNotBlank()) " · SNI: ${best.sni}" else ""
-                            val bestSpeedNote = best.speedTest?.let { " · ${it.summaryLabel}" } ?: ""
-                            "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$bestSpeedNote$bestSniNote)"
-                        }
-                        else -> "Проверка завершена без результатов"
-                    }
-                }
-            }
-        }
-    }
-
     val allStrategyCount = remember(byeDpiArgs, customPresets, syncedPresets) {
         buildStrategyCandidates(ByeDpiTestScope.ALL).size
     }
-    val favoriteStrategyCount = remember(byeDpiArgs, byeDpiSni, customPresets, syncedPresets, favoritePresetKeys) {
+    val enabledStrategyCount = remember(byeDpiArgs, byeDpiSni, customPresets, syncedPresets, enabledPresetKeys) {
         buildStrategyCandidates(ByeDpiTestScope.FAVORITES).size
     }
     val enabledSniCount = remember(sniList, disabledSniSet) {
         sniList.count { it.lowercase() !in disabledSniSet }
     }
-    val plannedRunsCount = remember(testerScope, testerSniMode, byeDpiArgs, byeDpiSni, customPresets, syncedPresets, sniList, disabledSniSet, favoritePresetKeys) {
-        buildTestPlan(testerScope, testerSniMode).size
+    val plannedRunsCount = remember(
+        testerState.scopeMode,
+        testerState.sniMode,
+        byeDpiArgs,
+        byeDpiSni,
+        customPresets,
+        syncedPresets,
+        sniList,
+        disabledSniSet,
+        enabledPresetKeys
+    ) {
+        buildTestPlan(testerState.scopeMode, testerState.sniMode).size
     }
 
     DashboardByeDpiConnectionCard(
@@ -2349,36 +2662,36 @@ internal fun DashboardByeDpiSection(
             customPresets = customPresets,
             syncedPresets = syncedPresets,
             recentPresets = recentPresets,
-            favoritePresetKeys = favoritePresetKeys,
+            enabledPresetKeys = enabledPresetKeys,
             sniList = sniList,
-            favoriteSniSet = favoriteSniSet,
             disabledSniSet = disabledSniSet,
-            sniTestStatsMap = sniTestStatsMap,
+            sniTestStatsMap = testerState.sniTestStatsMap,
             newSniInput = newSniInput,
             testSites = testSites,
             newTestSiteInput = newTestSiteInput,
             allStrategyCount = allStrategyCount,
-            favoriteStrategyCount = favoriteStrategyCount,
+            enabledStrategyCount = enabledStrategyCount,
             enabledSniCount = enabledSniCount,
             plannedRunsCount = plannedRunsCount,
-            testerRunning = testerRunning,
-            testerSpeedPhase = testerSpeedPhase,
-            testerSpeedTestingKey = testerSpeedTestingKey,
-            testerScope = testerScope,
-            testerSniMode = testerSniMode,
-            testerSpeedTestEnabled = testerSpeedTestEnabled,
-            testerSpeedTestTopN = testerSpeedTestTopN,
-            testerResultTab = testerResultTab,
-            testerResultSort = testerResultSort,
-            testerRequiredSites = testerRequiredSites,
-            testerProgressDone = testerProgressDone,
-            testerProgressTotal = testerProgressTotal,
-            testerCurrentLabel = testerCurrentLabel,
-            testerGroupedResults = testerGroupedResults,
-            testerSniSummaries = testerSniSummaries,
-            testerSavedAtMs = testerSavedAtMs,
-            testerExpandedKey = testerExpandedKey,
-            testerSelectedSniByStrategy = testerSelectedSniByStrategy,
+            testerRunning = testerState.running,
+            testerSpeedPhase = testerState.speedPhase,
+            testerSpeedTestingKey = testerState.speedTestingKey,
+            testerScope = testerState.scopeMode,
+            testerSniMode = testerState.sniMode,
+            testerSpeedTestEnabled = testerState.speedTestEnabled,
+            testerSpeedTestTopN = testerState.speedTestTopN,
+            testerResultTab = testerState.resultTab,
+            testerResultSort = testerState.resultSort,
+            testerRequiredSites = testerState.requiredSites,
+            testerProgressDone = testerState.progressDone,
+            testerProgressTotal = testerState.progressTotal,
+            testerCurrentLabel = testerState.currentLabel,
+            testerGroupedResults = testerState.groupedResults,
+            testerSniSummaries = testerState.sniSummaries,
+            testerSavedAtMs = testerState.savedAtMs,
+            testerExpandedKey = testerState.expandedKey,
+            testerExpandedSniKey = testerState.expandedSniKey,
+            testerSelectedSniByStrategy = testerState.selectedSniByStrategy,
             syncingGithub = syncingGithub,
             byeDpiDelayMs = byeDpiDelayMs,
             isPingingByeDpi = isPingingByeDpi,
@@ -2427,8 +2740,18 @@ internal fun DashboardByeDpiSection(
                 recentPresets = ByeDpiPrefs.recordRecentPreset(context, preset.title, resolved)
                 applyByeDpiSettings(true, resolved, byeDpiSni, "Пресет «${preset.title}»")
             },
-            onToggleFavoritePreset = { resolvedArgs ->
-                favoritePresetKeys = ByeDpiPrefs.toggleFavoritePreset(context, resolvedArgs)
+            onTogglePresetEnabled = { resolvedArgs ->
+                enabledPresetKeys = ByeDpiPrefs.toggleFavoritePreset(context, resolvedArgs)
+            },
+            onSetAllStrategiesEnabled = { enableAll ->
+                val keys = if (enableAll) {
+                    (customPresets + ByeDpiSettings.PRESETS + syncedPresets)
+                        .map { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
+                        .distinct()
+                } else {
+                    emptyList()
+                }
+                enabledPresetKeys = ByeDpiPrefs.saveFavoritePresetKeys(context, keys)
             },
             onDeleteCustomPreset = { title ->
                 customPresets = ByeDpiPrefs.deleteCustomPreset(context, title)
@@ -2453,12 +2776,15 @@ internal fun DashboardByeDpiSection(
             onToggleSniEnabled = { domain ->
                 disabledSniSet = ByeDpiPrefs.toggleSniEnabled(context, domain)
             },
-            onToggleFavoriteSni = { domain ->
-                favoriteSniSet = ByeDpiPrefs.toggleFavoriteSni(context, domain)
+            onSetAllSniEnabled = { enableAll ->
+                disabledSniSet = if (enableAll) {
+                    ByeDpiPrefs.saveDisabledSniSet(context, emptyList())
+                } else {
+                    ByeDpiPrefs.saveDisabledSniSet(context, sniList)
+                }
             },
             onDeleteCustomSni = { domain, wasSelected ->
                 sniList = ByeDpiPrefs.removeSni(context, domain)
-                favoriteSniSet = ByeDpiPrefs.loadFavoriteSniSet(context)
                 disabledSniSet = ByeDpiPrefs.loadDisabledSniSet(context)
                 if (wasSelected) {
                     byeDpiSni = sniList.firstOrNull() ?: ByeDpiSettings.DEFAULT_FAKE_SNI
@@ -2482,43 +2808,48 @@ internal fun DashboardByeDpiSection(
             onResetTestSites = {
                 testSites = ByeDpiPrefs.resetTestSites(context)
             },
-            onChangeScope = { testerScope = it },
-            onChangeSniMode = { testerSniMode = it },
+            onChangeScope = { testerState.scopeMode = it },
+            onChangeSniMode = { testerState.sniMode = it },
             onToggleSpeedTestEnabled = { enabled ->
-                testerSpeedTestEnabled = enabled
+                testerState.speedTestEnabled = enabled
                 ByeDpiPrefs.saveSpeedTestEnabled(context, enabled)
             },
             onChangeSpeedTestTopN = { topN ->
-                testerSpeedTestTopN = topN
+                testerState.speedTestTopN = topN
                 ByeDpiPrefs.saveSpeedTestTopN(context, topN)
             },
-            onChangeResultTab = { testerResultTab = it },
-            onChangeResultSort = { testerResultSort = it },
+            onChangeResultTab = { testerState.resultTab = it },
+            onChangeResultSort = { testerState.resultSort = it },
             onToggleRequiredSite = { domain ->
-                testerRequiredSites = if (domain in testerRequiredSites) testerRequiredSites - domain else testerRequiredSites + domain
+                testerState.requiredSites = if (domain in testerState.requiredSites) testerState.requiredSites - domain else testerState.requiredSites + domain
             },
-            onClearRequiredSites = { testerRequiredSites = emptySet() },
+            onClearRequiredSites = { testerState.requiredSites = emptySet() },
             onToggleExpandedResultKey = { key ->
-                testerExpandedKey = if (testerExpandedKey == key) null else key
+                testerState.expandedKey = if (testerState.expandedKey == key) null else key
+            },
+            onToggleExpandedSniKey = { sniKey ->
+                testerState.expandedSniKey = if (testerState.expandedSniKey?.equals(sniKey, ignoreCase = true) == true) null else sniKey
             },
             onSelectSniForStrategy = { strategyKey, sni ->
-                testerSelectedSniByStrategy = testerSelectedSniByStrategy + (strategyKey to sni)
+                testerState.selectedSniByStrategy = testerState.selectedSniByStrategy + (strategyKey to sni)
             },
             onRunSingleSpeedTest = { grp, run ->
-                runSingleStrategySpeedTest(grp, run)
+                testerState.runSingleSpeedTest(context, grp, run, byeDpiSni)
             },
-            onStartTest = { startConfiguredStrategyTest() },
-            onStopTest = { stopStrategyTester() },
-            onClearTestResults = {
-                testerGroupedResults = emptyList()
-                testerSniSummaries = emptyList()
-                testerSavedAtMs = 0L
-                testerRequiredSites = emptySet()
-                testerCurrentLabel = "Результаты очищены"
-                ByeDpiPrefs.clearLastTestResults(context)
+            onStartTest = {
+                val plan = buildTestPlan(testerState.scopeMode, testerState.sniMode)
+                if (plan.isNotEmpty()) {
+                    byeDpiTesterExpanded = true
+                    UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TESTER_EXPANDED, true)
+                    byeDpiTestResultsExpanded = true
+                    UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_RESULTS_EXPANDED, true)
+                }
+                testerState.startConfiguredTest(context, plan, testSites, byeDpiSni)
             },
+            onStopTest = { testerState.stop(context) },
+            onClearTestResults = { testerState.clearResults(context) },
             onApplyStrategyRun = { groupTitle, resolvedArgs, targetSni, message ->
-                if (testerRunning || testerSpeedTestingKey != null) stopStrategyTester()
+                if (testerState.isBusy) testerState.stop(context)
                 recentPresets = ByeDpiPrefs.recordRecentPreset(context, groupTitle, resolvedArgs)
                 applyByeDpiSettings(true, resolvedArgs, targetSni, message)
             },
@@ -2750,7 +3081,9 @@ internal fun DashboardProxyGroupsSection(
                     color = palette.textMuted
                 )
             } else {
+                val proxyColors = LocalProxyColors.current
                 detailedProxyGroups.forEach { grp ->
+                    val grpColor = ProxyColorPalette.colorFor(grp.name, proxyColors, palette.isDark)
                     val liveGrp = liveGroupsByName[grp.name]
                     val grpRulesCount = remember(rulesYaml, grp.name) {
                         ProxyLinkParser.extractRulesForConnection(rulesYaml, grp.name, emptyList()).size
@@ -2762,7 +3095,7 @@ internal fun DashboardProxyGroupsSection(
                             .background(palette.surface, RoundedCornerShape(7.dp))
                             .border(
                                 1.dp,
-                                if (isRulesExpanded) palette.primary.copy(alpha = 0.7f) else palette.border.copy(alpha = 0.7f),
+                                if (isRulesExpanded) grpColor else if (grp.enabled) grpColor.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.7f),
                                 RoundedCornerShape(7.dp)
                             )
                             .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -2782,7 +3115,7 @@ internal fun DashboardProxyGroupsSection(
                                         text = grp.name,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (grp.enabled) palette.textPrimary else palette.textMuted,
+                                        color = if (grp.enabled) grpColor else palette.textMuted,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -2790,9 +3123,9 @@ internal fun DashboardProxyGroupsSection(
                                         text = grp.type.ifBlank { "select" },
                                         fontSize = 9.sp,
                                         fontFamily = FontFamily.Monospace,
-                                        color = palette.primary,
+                                        color = grpColor,
                                         modifier = Modifier
-                                            .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                            .background(grpColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
                                             .padding(horizontal = 4.dp, vertical = 1.dp)
                                     )
                                 }
@@ -2806,7 +3139,9 @@ internal fun DashboardProxyGroupsSection(
                                     },
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = if (liveGrp != null && liveGrp.now.isNotBlank()) palette.success else palette.textMuted,
+                                    color = if (liveGrp != null && liveGrp.now.isNotBlank()) {
+                                        ProxyColorPalette.colorFor(liveGrp.now, proxyColors, palette.isDark)
+                                    } else palette.textMuted,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -2855,14 +3190,15 @@ internal fun DashboardProxyGroupsSection(
                             ) {
                                 liveGrp.all.forEach { node ->
                                     val isActiveNode = node == liveGrp.now
+                                    val nodeColor = ProxyColorPalette.colorFor(node, proxyColors, palette.isDark)
                                     val dMs = proxyDelays[node]
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(5.dp))
-                                            .background(if (isActiveNode) palette.primary else palette.editorBg)
+                                            .background(if (isActiveNode) nodeColor else nodeColor.copy(alpha = 0.12f))
                                             .border(
                                                 1.dp,
-                                                if (isActiveNode) palette.primary else palette.border,
+                                                if (isActiveNode) nodeColor else nodeColor.copy(alpha = 0.45f),
                                                 RoundedCornerShape(5.dp)
                                             )
                                             .clickable(enabled = !isActiveNode) {
@@ -2883,8 +3219,8 @@ internal fun DashboardProxyGroupsSection(
                                             text = "$node$suffix",
                                             fontSize = 10.sp,
                                             fontFamily = FontFamily.Monospace,
-                                            fontWeight = if (isActiveNode) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (isActiveNode) palette.primaryContent else palette.textPrimary,
+                                            fontWeight = if (isActiveNode) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isActiveNode) Color.White else nodeColor,
                                             maxLines = 1
                                         )
                                     }

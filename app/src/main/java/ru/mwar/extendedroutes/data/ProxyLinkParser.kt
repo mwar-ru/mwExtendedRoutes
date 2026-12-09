@@ -2025,11 +2025,15 @@ object ProxyLinkParser {
     }
 
     /**
-     * Разворачивает цепочки прокси в правилах (- TYPE,VAL,Proxy-1,Proxy-2,Proxy-3)
-     * в нативные mihomo-цепочки через dialer-proxy только в памяти (runtimeYaml),
-     * не изменяя исходный config.yaml пользователя.
+     * Разворачивает многоузловые правила (- TYPE,VAL,Proxy-1,Proxy-2,Proxy-3)
+     * только в памяти (runtimeYaml), не изменяя исходный config.yaml пользователя:
+     * - priorityMode = false: нативные mihomo-цепочки через dialer-proxy (__mw_chain_N_hM);
+     * - priorityMode = true: группы отказоустойчивого приоритета type: fallback (__mw_prio_N).
      */
-    fun expandProxyChainsInRuntimeYaml(fullYaml: String): ProxyChainExpandResult {
+    fun expandProxyChainsInRuntimeYaml(
+        fullYaml: String,
+        priorityMode: Boolean = false
+    ): ProxyChainExpandResult {
         val normalized = fullYaml.replace("\r\n", "\n")
         val lines = normalized.split('\n').toMutableList()
         val rulesRange = findRulesSectionRange(lines)
@@ -2054,6 +2058,7 @@ object ProxyLinkParser {
         }
 
         val generatedBlocks = mutableListOf<String>()
+        val generatedGroupBlocks = mutableListOf<String>()
         val chainTargetByKey = LinkedHashMap<String, String>()
         val warnings = mutableListOf<String>()
         var chainCounter = 0
@@ -2065,46 +2070,76 @@ object ProxyLinkParser {
             val hops = parsed.target.split(',').map { it.trim() }.filter { it.isNotEmpty() }
             if (hops.size < 2) continue
 
-            val chainKey = hops.joinToString("->")
+            val chainKey = (if (priorityMode) "prio:" else "chain:") + hops.joinToString("->")
             val finalTarget = chainTargetByKey[chainKey] ?: run {
-                val firstHop = hops.first()
-                val firstValid = firstHop.uppercase() in builtins ||
-                    firstHop in proxyByName ||
-                    firstHop in groupByName
-                if (!firstValid) {
-                    return ProxyChainExpandResult(
-                        yaml = normalized,
-                        expandedChainsCount = chainCounter,
-                        warnings = warnings,
-                        errorMessage = "Цепочка прокси: первый узел «$firstHop» не найден среди активных прокси/групп"
-                    )
-                }
-
-                chainCounter++
-                var prevDialer = firstHop
-                for (hopIdx in 1 until hops.size) {
-                    val hopName = hops[hopIdx]
-                    val concrete = resolveConcreteProxy(hopName)
-                        ?: return ProxyChainExpandResult(
+                if (priorityMode) {
+                    val missingHop = hops.firstOrNull { hop ->
+                        hop.uppercase() !in builtins && hop !in proxyByName && hop !in groupByName
+                    }
+                    if (missingHop != null) {
+                        return ProxyChainExpandResult(
                             yaml = normalized,
                             expandedChainsCount = chainCounter,
                             warnings = warnings,
-                            errorMessage = "Цепочка прокси: узел #${hopIdx + 1} «$hopName» не найден среди активных прокси/групп"
+                            errorMessage = "Приоритет прокси: узел «$missingHop» не найден среди активных прокси/групп"
                         )
-                    if (concrete.server == "127.0.0.1" || concrete.server.equals("localhost", ignoreCase = true)) {
-                        warnings.add("Узел #${hopIdx + 1} «$hopName» локальный (127.0.0.1) — локальные ByeDPI/PWDTT работают только первым звеном цепочки")
                     }
-                    val syntheticName = "__mw_chain_${chainCounter}_h${hopIdx + 1}"
-                    val cloned = cloneProxyBlockWithDialer(
-                        uncommentedBlock = concrete.uncommentedBlock,
-                        newName = syntheticName,
-                        dialerProxyName = prevDialer
-                    )
-                    generatedBlocks.add(cloned)
-                    prevDialer = syntheticName
+                    chainCounter++
+                    val synthGroupName = "__mw_prio_$chainCounter"
+                    val proxiesListYaml = hops.joinToString("\n") { "      - ${yamlQuote(it)}" }
+                    val groupBlock = buildString {
+                        append("  - name: ${yamlQuote(synthGroupName)}\n")
+                        append("    type: fallback\n")
+                        append("    url: https://www.gstatic.com/generate_204\n")
+                        append("    interval: 60\n")
+                        append("    timeout: 3000\n")
+                        append("    lazy: true\n")
+                        append("    proxies:\n")
+                        append(proxiesListYaml)
+                    }
+                    generatedGroupBlocks.add(groupBlock)
+                    chainTargetByKey[chainKey] = synthGroupName
+                    synthGroupName
+                } else {
+                    val firstHop = hops.first()
+                    val firstValid = firstHop.uppercase() in builtins ||
+                        firstHop in proxyByName ||
+                        firstHop in groupByName
+                    if (!firstValid) {
+                        return ProxyChainExpandResult(
+                            yaml = normalized,
+                            expandedChainsCount = chainCounter,
+                            warnings = warnings,
+                            errorMessage = "Цепочка прокси: первый узел «$firstHop» не найден среди активных прокси/групп"
+                        )
+                    }
+
+                    chainCounter++
+                    var prevDialer = firstHop
+                    for (hopIdx in 1 until hops.size) {
+                        val hopName = hops[hopIdx]
+                        val concrete = resolveConcreteProxy(hopName)
+                            ?: return ProxyChainExpandResult(
+                                yaml = normalized,
+                                expandedChainsCount = chainCounter,
+                                warnings = warnings,
+                                errorMessage = "Цепочка прокси: узел #${hopIdx + 1} «$hopName» не найден среди активных прокси/групп"
+                            )
+                        if (concrete.server == "127.0.0.1" || concrete.server.equals("localhost", ignoreCase = true)) {
+                            warnings.add("Узел #${hopIdx + 1} «$hopName» локальный (127.0.0.1) — локальные ByeDPI/PWDTT работают только первым звеном цепочки")
+                        }
+                        val syntheticName = "__mw_chain_${chainCounter}_h${hopIdx + 1}"
+                        val cloned = cloneProxyBlockWithDialer(
+                            uncommentedBlock = concrete.uncommentedBlock,
+                            newName = syntheticName,
+                            dialerProxyName = prevDialer
+                        )
+                        generatedBlocks.add(cloned)
+                        prevDialer = syntheticName
+                    }
+                    chainTargetByKey[chainKey] = prevDialer
+                    prevDialer
                 }
-                chainTargetByKey[chainKey] = prevDialer
-                prevDialer
             }
 
             lines[i] = formatRuleLine(
@@ -2117,7 +2152,7 @@ object ProxyLinkParser {
             )
         }
 
-        if (generatedBlocks.isEmpty()) {
+        if (generatedBlocks.isEmpty() && generatedGroupBlocks.isEmpty()) {
             return ProxyChainExpandResult(yaml = normalized, expandedChainsCount = 0)
         }
 
@@ -2126,6 +2161,9 @@ object ProxyLinkParser {
             val synthName = extractFirstNameFromYamlBlock(block).ifEmpty { "__mw_chain_gen_$idx" }
             updatedYaml = upsertProxyInProxiesYaml(updatedYaml, synthName, block)
         }
+        if (generatedGroupBlocks.isNotEmpty()) {
+            updatedYaml = appendProxyGroupBlocksToYaml(updatedYaml, generatedGroupBlocks)
+        }
 
         return ProxyChainExpandResult(
             yaml = updatedYaml,
@@ -2133,6 +2171,37 @@ object ProxyLinkParser {
             warnings = warnings.distinct(),
             errorMessage = null
         )
+    }
+
+    private fun appendProxyGroupBlocksToYaml(fullYaml: String, groupBlocks: List<String>): String {
+        val lines = fullYaml.replace("\r\n", "\n").split('\n').toMutableList()
+        val pgIdx = lines.indexOfFirst { line ->
+            val t = line.trim()
+            line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.startsWith("proxy-groups:")
+        }
+        if (pgIdx >= 0) {
+            var insertAt = pgIdx + 1
+            while (insertAt < lines.size) {
+                val l = lines[insertAt]
+                val t = l.trim()
+                val isTop = l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")
+                if (isTop) break
+                insertAt++
+            }
+            lines.addAll(insertAt, groupBlocks)
+            return lines.joinToString("\n")
+        }
+        val rulesIdx = lines.indexOfFirst { line ->
+            val t = line.trim()
+            line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.startsWith("rules:")
+        }
+        val section = listOf("proxy-groups:") + groupBlocks
+        if (rulesIdx >= 0) {
+            lines.addAll(rulesIdx, section)
+        } else {
+            lines.addAll(section)
+        }
+        return lines.joinToString("\n")
     }
 
     /**

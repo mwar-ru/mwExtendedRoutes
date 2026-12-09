@@ -703,18 +703,20 @@ class MwVpnService : VpnService() {
             }
         }
 
-        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(candidateYaml)
+        val priorityMode = CoreState.state.value.multiProxyMode == ru.mwar.extendedroutes.data.MultiProxyMode.PRIORITY
+        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(candidateYaml, priorityMode = priorityMode)
         expanded.warnings.forEach { warn ->
             CoreState.appendLog("WARN", "Chain", warn)
         }
         val err = expanded.errorMessage
         if (!err.isNullOrBlank()) {
             CoreState.appendLog("ERROR", "Chain", err)
-            CoreState.reportErrorBanner("Цепочка прокси", err)
+            CoreState.reportErrorBanner(if (priorityMode) "Приоритет прокси" else "Цепочка прокси", err)
             throw IllegalStateException(err)
         }
         if (expanded.expandedChainsCount > 0) {
-            CoreState.appendLog("INFO", "Chain", "Развёрнуто цепочек прокси (dialer-proxy): ${expanded.expandedChainsCount}")
+            val modeInfo = if (priorityMode) "приоритетных групп (fallback)" else "цепочек прокси (dialer-proxy)"
+            CoreState.appendLog("INFO", "Chain", "Развёрнуто $modeInfo: ${expanded.expandedChainsCount}")
         }
         return expanded.yaml to label
     }

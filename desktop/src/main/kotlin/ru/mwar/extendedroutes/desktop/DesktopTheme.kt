@@ -38,6 +38,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
@@ -603,32 +604,422 @@ fun OutlinedTextField(
     )
 }
 
+data class DesktopConfigDiffLine(
+    val kind: Char, // '+', '-', ' '
+    val text: String
+)
+
+data class DesktopConfigDiffResult(
+    val lines: List<DesktopConfigDiffLine>,
+    val addedCount: Int,
+    val removedCount: Int
+)
+
+fun computeDesktopConfigDiff(oldText: String, newText: String, contextLines: Int = 2): DesktopConfigDiffResult {
+    val a = oldText.replace("\r\n", "\n").split('\n')
+    val b = newText.replace("\r\n", "\n").split('\n')
+    if (a == b) return DesktopConfigDiffResult(emptyList(), 0, 0)
+
+    val rawOps = mutableListOf<DesktopConfigDiffLine>()
+    if (a.size * b.size <= 350_000) {
+        val m = a.size
+        val n = b.size
+        val dp = Array(m + 1) { IntArray(n + 1) }
+        for (i in m - 1 downTo 0) {
+            for (j in n - 1 downTo 0) {
+                dp[i][j] = if (a[i] == b[j]) dp[i + 1][j + 1] + 1
+                else maxOf(dp[i + 1][j], dp[i][j + 1])
+            }
+        }
+        var i = 0
+        var j = 0
+        while (i < m && j < n) {
+            when {
+                a[i] == b[j] -> { rawOps.add(DesktopConfigDiffLine(' ', a[i])); i++; j++ }
+                dp[i + 1][j] >= dp[i][j + 1] -> { rawOps.add(DesktopConfigDiffLine('-', a[i])); i++ }
+                else -> { rawOps.add(DesktopConfigDiffLine('+', b[j])); j++ }
+            }
+        }
+        while (i < m) { rawOps.add(DesktopConfigDiffLine('-', a[i])); i++ }
+        while (j < n) { rawOps.add(DesktopConfigDiffLine('+', b[j])); j++ }
+    } else {
+        val bSet = b.toHashSet()
+        val aSet = a.toHashSet()
+        var i = 0
+        var j = 0
+        while (i < a.size || j < b.size) {
+            when {
+                i < a.size && j < b.size && a[i] == b[j] -> { rawOps.add(DesktopConfigDiffLine(' ', a[i])); i++; j++ }
+                i < a.size && a[i] !in bSet -> { rawOps.add(DesktopConfigDiffLine('-', a[i])); i++ }
+                j < b.size && b[j] !in aSet -> { rawOps.add(DesktopConfigDiffLine('+', b[j])); j++ }
+                i < a.size -> { rawOps.add(DesktopConfigDiffLine('-', a[i])); i++ }
+                else -> { rawOps.add(DesktopConfigDiffLine('+', b[j])); j++ }
+            }
+        }
+    }
+
+    val added = rawOps.count { it.kind == '+' }
+    val removed = rawOps.count { it.kind == '-' }
+    if (added == 0 && removed == 0) return DesktopConfigDiffResult(emptyList(), 0, 0)
+
+    val keep = BooleanArray(rawOps.size)
+    for (idx in rawOps.indices) {
+        if (rawOps[idx].kind != ' ') {
+            val lo = (idx - contextLines).coerceAtLeast(0)
+            val hi = (idx + contextLines).coerceAtMost(rawOps.lastIndex)
+            for (k in lo..hi) keep[k] = true
+        }
+    }
+    val compacted = mutableListOf<DesktopConfigDiffLine>()
+    var skipping = false
+    for (idx in rawOps.indices) {
+        if (keep[idx]) {
+            if (skipping && compacted.isNotEmpty()) compacted.add(DesktopConfigDiffLine(' ', "···"))
+            skipping = false
+            compacted.add(rawOps[idx])
+        } else {
+            skipping = true
+        }
+    }
+    return DesktopConfigDiffResult(compacted.take(350), added, removed)
+}
+
+/**
+ * Детерминированная псевдорандомная палитра цветов для прокси и прокси-групп (идентична Android-версии).
+ */
+object DesktopProxyColorPalette {
+    val DARK_DIRECT = Color(0xFF22C55E)
+    val LIGHT_DIRECT = Color(0xFF16A34A)
+    val DARK_REJECT = Color(0xFFEF4444)
+    val LIGHT_REJECT = Color(0xFFDC2626)
+    val DARK_DPI_ORANGE = Color(0xFFF59E0B)
+    val LIGHT_DPI_ORANGE = Color(0xFFD97706)
+    val DARK_TG_BLUE = Color(0xFF2AABEE)
+    val LIGHT_TG_BLUE = Color(0xFF0088CC)
+
+    private val DARK_POOL = listOf(
+        Color(0xFFA78BFA), Color(0xFF2DD4BF), Color(0xFFF472B6), Color(0xFF818CF8), Color(0xFFE879F9),
+        Color(0xFF5EEAD4), Color(0xFFFB7185), Color(0xFF93C5FD), Color(0xFFC084FC), Color(0xFF67E8F9),
+        Color(0xFFF9A8D4), Color(0xFF6366F1), Color(0xFF14B8A6), Color(0xFFD946EF), Color(0xFFA5B4FC),
+        Color(0xFFFDA4AF), Color(0xFF7C3AED), Color(0xFF22D3EE), Color(0xFFEC4899), Color(0xFF60A5FA),
+        Color(0xFFD8B4FE), Color(0xFF06B6D4), Color(0xFFE11D48), Color(0xFF8B5CF6), Color(0xFF99F6E4),
+        Color(0xFFF0ABFC), Color(0xFF4F46E5), Color(0xFFBE185D), Color(0xFF0D9488), Color(0xFFC4B5FD)
+    )
+
+    private val LIGHT_POOL = listOf(
+        Color(0xFF6D28D9), Color(0xFF0F766E), Color(0xFFDB2777), Color(0xFF4338CA), Color(0xFFA21CAF),
+        Color(0xFF0D9488), Color(0xFFE11D48), Color(0xFF1D4ED8), Color(0xFF7E22CE), Color(0xFF0E7490),
+        Color(0xFFBE185D), Color(0xFF3730A3), Color(0xFF115E59), Color(0xFF86198F), Color(0xFF4F46E5),
+        Color(0xFFBE123C), Color(0xFF5B21B6), Color(0xFF0891B2), Color(0xFF9D174D), Color(0xFF1E40AF),
+        Color(0xFF9333EA), Color(0xFF155E75), Color(0xFF9F1239), Color(0xFF6B21A8), Color(0xFF047857),
+        Color(0xFFC026D3), Color(0xFF312E81), Color(0xFF831843), Color(0xFF134E4A), Color(0xFF7C3AED)
+    )
+
+    fun reservedColorOrNull(name: String, isDark: Boolean): Color? {
+        val norm = name.trim().uppercase(Locale.US)
+        if (norm.isEmpty()) return null
+        return when {
+            norm == "DIRECT" -> if (isDark) DARK_DIRECT else LIGHT_DIRECT
+            norm == "REJECT" || norm == "REJECT-DROP" || norm == "PASS" -> if (isDark) DARK_REJECT else LIGHT_REJECT
+            norm == "PWDTT" || norm == "BYEDPI" || norm == "PROXY-BYEDPI" || norm == "ZAPRET" || norm == "PROXY-ZAPRET" ->
+                if (isDark) DARK_DPI_ORANGE else LIGHT_DPI_ORANGE
+            norm == "TG-WS" || norm == "TG-WS-PROXY" || norm == "PROXY-TG-WS" ->
+                if (isDark) DARK_TG_BLUE else LIGHT_TG_BLUE
+            else -> null
+        }
+    }
+
+    private fun fnv1aSlot(name: String, poolSize: Int): Int {
+        var h = 0x811C9DC5.toInt()
+        val lower = name.trim().lowercase(Locale.US)
+        for (i in lower.indices) {
+            h = h xor lower[i].code
+            h *= 0x01000193
+        }
+        return ((h.toLong() and 0xFFFFFFFFL) % poolSize.toLong()).toInt()
+    }
+
+    fun buildColorMap(
+        groups: List<Pair<String, List<String>>>,
+        proxies: List<String>,
+        isDark: Boolean
+    ): Map<String, Color> {
+        val pool = if (isDark) DARK_POOL else LIGHT_POOL
+        val usedSlots = BooleanArray(pool.size)
+        val slotByLower = LinkedHashMap<String, Int>()
+        val colorByLower = LinkedHashMap<String, Color>()
+        val result = LinkedHashMap<String, Color>()
+
+        fun allocateSlot(seedName: String): Int {
+            if (usedSlots.all { it }) usedSlots.fill(false)
+            val base = fnv1aSlot(seedName, pool.size)
+            for (step in 0 until pool.size) {
+                val idx = (base + step) % pool.size
+                if (!usedSlots[idx]) {
+                    usedSlots[idx] = true
+                    return idx
+                }
+            }
+            return base
+        }
+
+        for ((groupName, members) in groups) {
+            val gTrim = groupName.trim()
+            val gLower = gTrim.lowercase(Locale.US)
+            if (gTrim.isEmpty()) continue
+            val directReserved = reservedColorOrNull(gTrim, isDark)
+            if (directReserved != null) {
+                colorByLower[gLower] = directReserved
+                result[gTrim] = directReserved
+                continue
+            }
+            val firstMember = members.map { it.trim() }.firstOrNull { m ->
+                m.isNotEmpty() && !m.equals("DIRECT", true) && !m.equals("REJECT", true) && !m.equals("REJECT-DROP", true)
+            } ?: members.firstOrNull()?.trim()
+
+            if (!firstMember.isNullOrEmpty()) {
+                val fmLower = firstMember.lowercase(Locale.US)
+                val fmReserved = reservedColorOrNull(firstMember, isDark)
+                if (fmReserved != null) {
+                    colorByLower[gLower] = fmReserved
+                    result[gTrim] = fmReserved
+                    colorByLower.putIfAbsent(fmLower, fmReserved)
+                    result.putIfAbsent(firstMember, fmReserved)
+                    continue
+                }
+                val existingSlot = slotByLower[fmLower]
+                if (existingSlot != null) {
+                    slotByLower[gLower] = existingSlot
+                    val c = pool[existingSlot]
+                    colorByLower[gLower] = c
+                    result[gTrim] = c
+                    continue
+                }
+                val slot = allocateSlot(gTrim)
+                val c = pool[slot]
+                slotByLower[gLower] = slot
+                slotByLower[fmLower] = slot
+                colorByLower[gLower] = c
+                colorByLower[fmLower] = c
+                result[gTrim] = c
+                result[firstMember] = c
+            } else {
+                val slot = allocateSlot(gTrim)
+                val c = pool[slot]
+                slotByLower[gLower] = slot
+                colorByLower[gLower] = c
+                result[gTrim] = c
+            }
+        }
+
+        fun ensureItem(rawName: String) {
+            val n = rawName.trim()
+            if (n.isEmpty()) return
+            val lower = n.lowercase(Locale.US)
+            val existing = colorByLower[lower]
+            if (existing != null) {
+                result.putIfAbsent(n, existing)
+                return
+            }
+            val res = reservedColorOrNull(n, isDark)
+            if (res != null) {
+                colorByLower[lower] = res
+                result[n] = res
+                return
+            }
+            val slot = allocateSlot(n)
+            val c = pool[slot]
+            slotByLower[lower] = slot
+            colorByLower[lower] = c
+            result[n] = c
+        }
+
+        proxies.forEach { ensureItem(it) }
+        groups.forEach { (_, members) -> members.forEach { ensureItem(it) } }
+        return result
+    }
+
+    fun buildColorMapFromYaml(yaml: String, isDark: Boolean): Map<String, Color> {
+        val groups = mutableListOf<Pair<String, MutableList<String>>>()
+        val proxies = mutableListOf<String>()
+        val lines = yaml.replace("\r\n", "\n").split('\n')
+        var section = ""
+        var curGroupName: String? = null
+        var curGroupMembers: MutableList<String>? = null
+        var inGroupProxies = false
+
+        fun flushGroup() {
+            val g = curGroupName
+            val m = curGroupMembers
+            if (!g.isNullOrBlank() && m != null) groups.add(g to m)
+            curGroupName = null
+            curGroupMembers = null
+            inGroupProxies = false
+        }
+
+        fun stripQuotes(s: String): String = s.trim().trim('"', '\'').trim()
+
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val indent = rawLine.takeWhile { it == ' ' || it == '\t' }.length
+            if (indent == 0 && trimmed.contains(":")) {
+                flushGroup()
+                section = trimmed.substringBefore(":").trim().lowercase(Locale.US)
+                continue
+            }
+            if (section == "proxies") {
+                if (trimmed.startsWith("-")) {
+                    val afterDash = trimmed.removePrefix("-").trim()
+                    if (afterDash.startsWith("{")) {
+                        val m = Regex("\\bname\\s*:\\s*([^,}]+)").find(afterDash)
+                        val name = m?.groupValues?.getOrNull(1)?.let(::stripQuotes).orEmpty()
+                        if (name.isNotEmpty()) proxies.add(name)
+                    } else if (afterDash.startsWith("name:")) {
+                        val name = stripQuotes(afterDash.substringAfter("name:").substringBefore("#"))
+                        if (name.isNotEmpty()) proxies.add(name)
+                    }
+                } else if (trimmed.startsWith("name:")) {
+                    val name = stripQuotes(trimmed.substringAfter("name:").substringBefore("#"))
+                    if (name.isNotEmpty()) proxies.add(name)
+                }
+            } else if (section == "proxy-groups") {
+                if (trimmed.startsWith("-") && indent <= 2) {
+                    val afterDash = trimmed.removePrefix("-").trim()
+                    if (afterDash.startsWith("name:")) {
+                        flushGroup()
+                        curGroupName = stripQuotes(afterDash.substringAfter("name:").substringBefore("#"))
+                        curGroupMembers = mutableListOf()
+                        inGroupProxies = false
+                    } else if (afterDash.startsWith("{")) {
+                        flushGroup()
+                        val nm = Regex("\\bname\\s*:\\s*([^,}]+)").find(afterDash)?.groupValues?.getOrNull(1)?.let(::stripQuotes).orEmpty()
+                        val prxMatch = Regex("\\bproxies\\s*:\\s*\\[([^\\]]*)\\]").find(afterDash)
+                        val members = prxMatch?.groupValues?.getOrNull(1)
+                            ?.split(',')
+                            ?.map(::stripQuotes)
+                            ?.filter { it.isNotEmpty() }
+                            ?.toMutableList() ?: mutableListOf()
+                        if (nm.isNotEmpty()) groups.add(nm to members)
+                    }
+                } else if (curGroupName != null) {
+                    if (trimmed.startsWith("proxies:")) {
+                        val rest = trimmed.substringAfter("proxies:").trim()
+                        if (rest.startsWith("[") && rest.endsWith("]")) {
+                            rest.removePrefix("[").removeSuffix("]")
+                                .split(',')
+                                .map(::stripQuotes)
+                                .filter { it.isNotEmpty() }
+                                .forEach { curGroupMembers?.add(it) }
+                            inGroupProxies = false
+                        } else {
+                            inGroupProxies = true
+                        }
+                    } else if (inGroupProxies && trimmed.startsWith("-")) {
+                        val item = stripQuotes(trimmed.removePrefix("-").substringBefore("#"))
+                        if (item.isNotEmpty()) curGroupMembers?.add(item)
+                    } else if (!trimmed.startsWith("-") && trimmed.contains(":")) {
+                        inGroupProxies = false
+                    }
+                }
+            }
+        }
+        flushGroup()
+        return buildColorMap(groups, proxies, isDark)
+    }
+
+    fun colorFor(name: String, colorMap: Map<String, Color>, isDark: Boolean): Color {
+        val clean = name.trim()
+        if (clean.isEmpty()) return if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+        colorMap[clean]?.let { return it }
+        val lower = clean.lowercase(Locale.US)
+        colorMap.entries.firstOrNull { it.key.lowercase(Locale.US) == lower }?.value?.let { return it }
+        reservedColorOrNull(clean, isDark)?.let { return it }
+        val pool = if (isDark) DARK_POOL else LIGHT_POOL
+        return pool[fnv1aSlot(clean, pool.size)]
+    }
+}
+
 class DesktopYamlVisualTransformation(
     private val palette: DesktopPalette,
     private val searchQuery: String = "",
-    private val activeMatchRange: IntRange? = null
+    private val activeMatchRange: IntRange? = null,
+    private val knownTargets: Set<String> = emptySet(),
+    private val ghostOffset: Int? = null,
+    private val ghostText: String = "",
+    private val proxyColors: Map<String, Color> = emptyMap()
 ) : VisualTransformation {
+    private val proxyColorsLower: Map<String, Color> =
+        proxyColors.entries.associate { it.key.trim().lowercase(Locale.US) to it.value }
     private val topSectionKeys = setOf(
         "proxies", "proxy-groups", "rules", "dns", "tun", "sniffer",
         "mixed-port", "port", "socks-port", "mode", "log-level", "ipv6",
         "allow-lan", "bind-address", "external-controller", "unified-delay", "tcp-concurrent"
     )
-    private val ruleKeywords = listOf(
+    private val ruleKeywords = setOf(
         "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN", "PROCESS-NAME", "PROCESS-PATH",
-        "IP-CIDR", "IP-CIDR6", "GEOIP", "GEOSITE", "DST-PORT", "SRC-PORT", "MATCH"
+        "IP-CIDR", "IP-CIDR6", "GEOIP", "GEOSITE", "DST-PORT", "SRC-PORT", "MATCH",
+        "RULE-SET", "AND", "OR", "NOT", "NETWORK", "UID"
     )
-    private val targetKeywords = setOf(
-        "DIRECT", "REJECT", "GLOBAL", "PROXY", "ByeDPI", "Proxy-ByeDPI", "TG-WS-Proxy", "PWDTT", "Zapret"
+    private val builtinTargetKeywords = setOf(
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "PROXY",
+        "ByeDPI", "Proxy-ByeDPI", "TG-WS", "TG-WS-Proxy", "Proxy-TG-WS", "PWDTT", "Zapret"
     )
+    private val trailingRuleModifiers = setOf("no-resolve", "src")
     private val numberRx = Regex("(?<![A-Za-z0-9_.-])-?[0-9]+(?:\\.[0-9]+)?(?![A-Za-z0-9_.-])")
     private val boolRx = Regex("\\b(true|false|yes|no|null)\\b", RegexOption.IGNORE_CASE)
     private val quotedRx = Regex("\"[^\"\\n]*\"|'[^'\\n]*'")
 
+    private fun resolveTargetColor(tok: String): Color? {
+        val clean = tok.trim().trim('"', '\'').trim()
+        if (clean.isEmpty()) return null
+        DesktopProxyColorPalette.reservedColorOrNull(clean, palette.isDark)?.let { return it }
+        proxyColorsLower[clean.lowercase(Locale.US)]?.let { return it }
+        return null
+    }
+
     override fun filter(text: AnnotatedString): TransformedText {
         val raw = text.text
-        if (raw.isEmpty()) return TransformedText(text, OffsetMapping.Identity)
+        val validGhostOffset = ghostOffset?.takeIf { ghostText.isNotEmpty() && it in 0..raw.length }
+        if (raw.isEmpty() && validGhostOffset == null) return TransformedText(text, OffsetMapping.Identity)
+
+        val ghostLen = if (validGhostOffset != null) ghostText.length else 0
+        fun mapPos(orig: Int): Int = if (validGhostOffset != null && orig > validGhostOffset) orig + ghostLen else orig
+
+        val allTargetsLower = if (knownTargets.isEmpty()) {
+            (builtinTargetKeywords + proxyColors.keys).map { it.lowercase(Locale.US) }.toSet()
+        } else {
+            (builtinTargetKeywords + knownTargets + proxyColors.keys).map { it.lowercase(Locale.US) }.toSet()
+        }
+
         val styled = buildAnnotatedString {
-            append(raw)
+            if (validGhostOffset != null) {
+                append(raw.substring(0, validGhostOffset))
+                val gStart = length
+                append(ghostText)
+                addStyle(
+                    SpanStyle(
+                        color = palette.textMuted.copy(alpha = 0.72f),
+                        fontStyle = FontStyle.Italic
+                    ),
+                    gStart,
+                    length
+                )
+                append(raw.substring(validGhostOffset))
+            } else {
+                append(raw)
+            }
+
+            fun addOrigStyle(style: SpanStyle, start: Int, end: Int) {
+                if (start >= end || start < 0 || end > raw.length) return
+                if (validGhostOffset != null && validGhostOffset in (start + 1) until end) {
+                    addStyle(style, start, validGhostOffset)
+                    addStyle(style, validGhostOffset + ghostLen, end + ghostLen)
+                } else {
+                    addStyle(style, mapPos(start), mapPos(end))
+                }
+            }
+
             var offset = 0
             val lines = raw.split("\n")
             for (line in lines) {
@@ -636,59 +1027,126 @@ class DesktopYamlVisualTransformation(
                 val trimmed = line.trimStart()
                 val leadingSpaces = lineLen - trimmed.length
                 if (trimmed.startsWith("#")) {
-                    addStyle(SpanStyle(color = palette.textMuted), offset, offset + lineLen)
+                    addOrigStyle(SpanStyle(color = palette.textMuted), offset, offset + lineLen)
                 } else {
-                    // Комментарий в конце строки (после пробела)
                     val hashIdx = findInlineCommentIndex(line)
                     val codeEnd = if (hashIdx >= 0) hashIdx else lineLen
                     if (hashIdx >= 0) {
-                        addStyle(SpanStyle(color = palette.textMuted), offset + hashIdx, offset + lineLen)
+                        addOrigStyle(SpanStyle(color = palette.textMuted), offset + hashIdx, offset + lineLen)
                     }
                     val codePart = line.substring(0, codeEnd)
                     val colonIdx = codePart.indexOf(':')
-                    if (colonIdx > 0 && !trimmed.startsWith("- DOMAIN") && !trimmed.startsWith("- PROCESS") && !trimmed.startsWith("- IP-") && !trimmed.startsWith("- GEO") && !trimmed.startsWith("- MATCH")) {
+                    val isRuleListItem = trimmed.startsWith("- ") && (
+                        codePart.contains(',') ||
+                            ruleKeywords.any { rk ->
+                                val afterDash = trimmed.removePrefix("-").trimStart()
+                                afterDash.equals(rk, ignoreCase = true) ||
+                                    afterDash.startsWith("$rk,", ignoreCase = true)
+                            }
+                        )
+                    if (colonIdx > 0 && !isRuleListItem) {
                         val keyStart = offset + leadingSpaces
                         val keyEnd = offset + colonIdx + 1
                         val rawKey = codePart.substring(leadingSpaces, colonIdx).removePrefix("-").trim()
                         if (leadingSpaces == 0 && rawKey in topSectionKeys) {
-                            addStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.Bold), keyStart, keyEnd)
+                            addOrigStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.Bold), keyStart, keyEnd)
                         } else {
-                            addStyle(SpanStyle(color = palette.primary), keyStart, keyEnd)
+                            addOrigStyle(SpanStyle(color = palette.primary), keyStart, keyEnd)
                         }
                         val valueRegion = codePart.substring(colonIdx + 1)
                         val valBase = offset + colonIdx + 1
-                        boolRx.findAll(valueRegion).forEach { m ->
-                            addStyle(SpanStyle(color = palette.warning, fontWeight = FontWeight.SemiBold), valBase + m.range.first, valBase + m.range.last + 1)
-                        }
-                        numberRx.findAll(valueRegion).forEach { m ->
-                            addStyle(SpanStyle(color = palette.warning), valBase + m.range.first, valBase + m.range.last + 1)
-                        }
-                        quotedRx.findAll(valueRegion).forEach { m ->
-                            addStyle(SpanStyle(color = palette.success), valBase + m.range.first, valBase + m.range.last + 1)
+                        val keyLower = rawKey.lowercase(Locale.US)
+                        val targetColor = if (keyLower == "name" || keyLower == "dialer-proxy") resolveTargetColor(valueRegion) else null
+                        if (targetColor != null) {
+                            var vs = 0
+                            while (vs < valueRegion.length && valueRegion[vs] == ' ') vs++
+                            var ve = valueRegion.length
+                            while (ve > vs && valueRegion[ve - 1] == ' ') ve--
+                            if (vs < ve) {
+                                addOrigStyle(SpanStyle(color = targetColor, fontWeight = FontWeight.SemiBold), valBase + vs, valBase + ve)
+                            }
+                        } else {
+                            boolRx.findAll(valueRegion).forEach { m ->
+                                addOrigStyle(SpanStyle(color = palette.warning, fontWeight = FontWeight.SemiBold), valBase + m.range.first, valBase + m.range.last + 1)
+                            }
+                            numberRx.findAll(valueRegion).forEach { m ->
+                                addOrigStyle(SpanStyle(color = palette.warning), valBase + m.range.first, valBase + m.range.last + 1)
+                            }
+                            quotedRx.findAll(valueRegion).forEach { m ->
+                                val inner = valueRegion.substring(m.range.first + 1, m.range.last)
+                                val c = resolveTargetColor(inner) ?: palette.success
+                                val fw = if (resolveTargetColor(inner) != null) FontWeight.SemiBold else FontWeight.Normal
+                                addOrigStyle(SpanStyle(color = c, fontWeight = fw), valBase + m.range.first, valBase + m.range.last + 1)
+                            }
                         }
                     } else if (trimmed.startsWith("-")) {
                         val dashPos = offset + leadingSpaces
-                        addStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.Bold), dashPos, dashPos + 1)
-                        for (rk in ruleKeywords) {
-                            val idx = codePart.indexOf(rk)
-                            if (idx >= 0) {
-                                addStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.SemiBold), offset + idx, offset + idx + rk.length)
-                                break
+                        addOrigStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.Bold), dashPos, dashPos + 1)
+
+                        var payloadStart = leadingSpaces + 1
+                        while (payloadStart < codePart.length && (codePart[payloadStart] == ' ' || codePart[payloadStart] == '\t')) {
+                            payloadStart++
+                        }
+                        val segStarts = mutableListOf<Int>()
+                        val segEnds = mutableListOf<Int>()
+                        var curStart = payloadStart
+                        for (i in payloadStart until codePart.length) {
+                            if (codePart[i] == ',') {
+                                segStarts.add(curStart)
+                                segEnds.add(i)
+                                curStart = i + 1
                             }
                         }
-                        for (tk in targetKeywords) {
-                            val idx = codePart.lastIndexOf(tk)
-                            if (idx >= 0) {
-                                val c = when (tk) {
-                                    "DIRECT" -> palette.success
-                                    "REJECT" -> palette.danger
-                                    else -> palette.warning
+                        if (payloadStart < codePart.length) {
+                            segStarts.add(curStart)
+                            segEnds.add(codePart.length)
+                        }
+
+                        var firstSegText = ""
+                        if (segStarts.isNotEmpty()) {
+                            var s0 = segStarts[0]
+                            var e0 = segEnds[0]
+                            while (s0 < e0 && (codePart[s0] == ' ' || codePart[s0] == '\t' || codePart[s0] == '"' || codePart[s0] == '\'')) s0++
+                            while (e0 > s0 && (codePart[e0 - 1] == ' ' || codePart[e0 - 1] == '\t' || codePart[e0 - 1] == '"' || codePart[e0 - 1] == '\'')) e0--
+                            firstSegText = codePart.substring(s0, e0)
+                            if (firstSegText.uppercase(Locale.US) in ruleKeywords) {
+                                addOrigStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.SemiBold), offset + s0, offset + e0)
+                            } else if (segStarts.size == 1 && firstSegText.lowercase(Locale.US) in allTargetsLower) {
+                                val c = resolveTargetColor(firstSegText) ?: palette.warning
+                                addOrigStyle(SpanStyle(color = c, fontWeight = FontWeight.SemiBold), offset + s0, offset + e0)
+                            }
+                        }
+
+                        if (segStarts.size >= 2) {
+                            val targetStartSeg = if (firstSegText.equals("MATCH", ignoreCase = true)) 1 else 2
+                            var targetEndSeg = segStarts.lastIndex
+                            while (targetEndSeg > targetStartSeg &&
+                                codePart.substring(segStarts[targetEndSeg], segEnds[targetEndSeg]).trim().lowercase(Locale.US) in trailingRuleModifiers
+                            ) {
+                                targetEndSeg--
+                            }
+                            if (targetStartSeg <= targetEndSeg) {
+                                for (segIdx in targetStartSeg..targetEndSeg) {
+                                    var ts = segStarts[segIdx]
+                                    var te = segEnds[segIdx]
+                                    while (ts < te && (codePart[ts] == ' ' || codePart[ts] == '\t' || codePart[ts] == '"' || codePart[ts] == '\'')) ts++
+                                    while (te > ts && (codePart[te - 1] == ' ' || codePart[te - 1] == '\t' || codePart[te - 1] == '"' || codePart[te - 1] == '\'')) te--
+                                    if (ts < te) {
+                                        val tok = codePart.substring(ts, te)
+                                        if (tok.lowercase(Locale.US) in allTargetsLower) {
+                                            val c = resolveTargetColor(tok) ?: palette.warning
+                                            addOrigStyle(SpanStyle(color = c, fontWeight = FontWeight.SemiBold), offset + ts, offset + te)
+                                        }
+                                    }
                                 }
-                                addStyle(SpanStyle(color = c, fontWeight = FontWeight.SemiBold), offset + idx, offset + idx + tk.length)
                             }
                         }
+
                         quotedRx.findAll(codePart).forEach { m ->
-                            addStyle(SpanStyle(color = palette.success), offset + m.range.first, offset + m.range.last + 1)
+                            val inner = codePart.substring(m.range.first + 1, m.range.last)
+                            val c = resolveTargetColor(inner) ?: palette.success
+                            val fw = if (resolveTargetColor(inner) != null) FontWeight.SemiBold else FontWeight.Normal
+                            addOrigStyle(SpanStyle(color = c, fontWeight = fw), offset + m.range.first, offset + m.range.last + 1)
                         }
                     }
                 }
@@ -698,7 +1156,7 @@ class DesktopYamlVisualTransformation(
                 var pos = raw.indexOf(searchQuery, ignoreCase = true)
                 while (pos >= 0) {
                     val end = (pos + searchQuery.length).coerceAtMost(raw.length)
-                    addStyle(
+                    addOrigStyle(
                         SpanStyle(
                             background = palette.warning.copy(alpha = 0.30f),
                             color = palette.textPrimary,
@@ -711,7 +1169,7 @@ class DesktopYamlVisualTransformation(
                 }
             }
             if (activeMatchRange != null && activeMatchRange.first >= 0 && activeMatchRange.first <= activeMatchRange.last && activeMatchRange.first < raw.length) {
-                addStyle(
+                addOrigStyle(
                     SpanStyle(
                         background = Color(0xFFFF6D00),
                         color = Color.White,
@@ -722,7 +1180,30 @@ class DesktopYamlVisualTransformation(
                 )
             }
         }
-        return TransformedText(styled, OffsetMapping.Identity)
+
+        val mapping = if (validGhostOffset == null) {
+            OffsetMapping.Identity
+        } else {
+            val gOff = validGhostOffset
+            val gLen = ghostLen
+            val rawLen = raw.length
+            object : OffsetMapping {
+                override fun originalToTransformed(offset: Int): Int {
+                    val safe = offset.coerceIn(0, rawLen)
+                    return if (safe <= gOff) safe else safe + gLen
+                }
+
+                override fun transformedToOriginal(offset: Int): Int {
+                    val safe = offset.coerceIn(0, rawLen + gLen)
+                    return when {
+                        safe <= gOff -> safe
+                        safe <= gOff + gLen -> gOff
+                        else -> (safe - gLen).coerceIn(0, rawLen)
+                    }
+                }
+            }
+        }
+        return TransformedText(styled, mapping)
     }
 
     private fun findInlineCommentIndex(line: String): Int {

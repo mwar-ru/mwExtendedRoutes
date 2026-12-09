@@ -32,6 +32,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -58,13 +59,20 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import java.awt.event.KeyEvent as AwtKeyEvent
 import java.io.File
 import java.security.MessageDigest
@@ -90,8 +98,152 @@ data class DesktopYamlMatch(
     val range: IntRange
 )
 
+data class DesktopYamlUndoSnapshot(
+    val f1: TextFieldValue,
+    val f2: TextFieldValue,
+    val f3: TextFieldValue,
+    val focusedSection: Int
+)
+
+data class DesktopRuleArgContext(
+    val lineStart: Int,
+    val argIndex: Int, // 1 = тип правила, 3 = цель/прокси/группа
+    val tokenStart: Int,
+    val tokenEnd: Int,
+    val currentToken: String
+)
+
+private val DESKTOP_RULE_TYPE_SUGGESTIONS = listOf(
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN",
+    "PROCESS-NAME",
+    "PROCESS-PATH",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "GEOIP",
+    "GEOSITE",
+    "DST-PORT",
+    "MATCH"
+)
+
+private val DESKTOP_RULES_HEADER_RX = Regex("^rules\\s*:", RegexOption.MULTILINE)
+
+private fun detectDesktopRuleArgumentContext(text: String, cursor: Int): DesktopRuleArgContext? {
+    if (cursor < 0 || cursor > text.length) return null
+    val lineStart = text.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
+    val lineEnd = text.indexOf('\n', cursor).let { if (it < 0) text.length else it }
+    if (lineStart > lineEnd) return null
+
+    val hasRulesHeader = DESKTOP_RULES_HEADER_RX.containsMatchIn(text)
+    if (hasRulesHeader) {
+        var inRulesSection = false
+        var scanIdx = 0
+        while (scanIdx < lineStart) {
+            val nl = text.indexOf('\n', scanIdx).let { if (it < 0 || it > lineStart) lineStart else it }
+            val prevLine = text.substring(scanIdx, nl)
+            val trimmedPrev = prevLine.trimStart()
+            val indent = prevLine.length - trimmedPrev.length
+            if (trimmedPrev.isNotEmpty() && !trimmedPrev.startsWith("#")) {
+                if (indent == 0 && trimmedPrev.startsWith("rules:")) {
+                    inRulesSection = true
+                } else if (indent == 0 && trimmedPrev.contains(":") && !trimmedPrev.startsWith("-")) {
+                    inRulesSection = false
+                }
+            }
+            scanIdx = nl + 1
+        }
+        if (!inRulesSection) return null
+    }
+
+    val line = text.substring(lineStart, lineEnd)
+    var rel = 0
+    while (rel < line.length && (line[rel] == ' ' || line[rel] == '\t')) rel++
+    if (rel < line.length && line[rel] == '#') {
+        rel++
+        while (rel < line.length && (line[rel] == ' ' || line[rel] == '\t')) rel++
+    }
+    if (rel >= line.length || line[rel] != '-') return null
+    rel++
+    if (rel >= line.length || (line[rel] != ' ' && line[rel] != '\t')) return null
+    while (rel < line.length && (line[rel] == ' ' || line[rel] == '\t')) rel++
+
+    val payloadStart = lineStart + rel
+    if (cursor < payloadStart) return null
+
+    var payloadEnd = lineEnd
+    var inQuotes = false
+    var quoteChar = '\u0000'
+    var k = rel
+    while (k < line.length) {
+        val ch = line[k]
+        if (inQuotes) {
+            if (ch == quoteChar) inQuotes = false
+        } else if (ch == '"' || ch == '\'') {
+            inQuotes = true
+            quoteChar = ch
+        } else if (ch == '#' && (k == rel || line[k - 1] == ' ' || line[k - 1] == '\t')) {
+            payloadEnd = lineStart + k
+            break
+        }
+        k++
+    }
+    if (cursor > payloadEnd) return null
+    if (!hasRulesHeader && !text.substring(payloadStart, payloadEnd).contains(',')) return null
+
+    val rawStarts = mutableListOf<Int>()
+    val rawEnds = mutableListOf<Int>()
+    var segStart = payloadStart
+    for (p in payloadStart until payloadEnd) {
+        if (text[p] == ',') {
+            rawStarts.add(segStart)
+            rawEnds.add(p)
+            segStart = p + 1
+        }
+    }
+    rawStarts.add(segStart)
+    rawEnds.add(payloadEnd)
+
+    fun makeCtx(segIdx: Int, argIndex: Int): DesktopRuleArgContext {
+        var tStart = rawStarts[segIdx]
+        var tEnd = rawEnds[segIdx]
+        while (tStart < tEnd && (text[tStart] == ' ' || text[tStart] == '\t')) tStart++
+        while (tEnd > tStart && (text[tEnd - 1] == ' ' || text[tEnd - 1] == '\t')) tEnd--
+        return DesktopRuleArgContext(
+            lineStart = lineStart,
+            argIndex = argIndex,
+            tokenStart = tStart,
+            tokenEnd = tEnd,
+            currentToken = text.substring(tStart, tEnd)
+        )
+    }
+
+    if (cursor in rawStarts[0]..rawEnds[0]) {
+        return makeCtx(0, 1)
+    }
+
+    val firstArg = text.substring(rawStarts[0], rawEnds[0]).trim()
+    val targetStartSeg = if (firstArg.equals("MATCH", ignoreCase = true)) 1 else 2
+    if (rawStarts.size > targetStartSeg) {
+        val trailingMods = setOf("no-resolve", "src")
+        var targetEndSeg = rawStarts.lastIndex
+        while (targetEndSeg > targetStartSeg &&
+            text.substring(rawStarts[targetEndSeg], rawEnds[targetEndSeg]).trim().lowercase(Locale.US) in trailingMods
+        ) {
+            targetEndSeg--
+        }
+        // Если пользователь редактирует конкретный сегмент цели/цепочки (3-й или последующий)
+        for (segIdx in targetStartSeg..targetEndSeg) {
+            if (cursor in rawStarts[segIdx]..rawEnds[segIdx]) {
+                return makeCtx(segIdx, 3)
+            }
+        }
+    }
+    return null
+}
+
 /**
- * Сохраняет состояние редактора YAML (черновик 3 блоков, undo/redo, панель поиска и индекс совпадения)
+ * Сохраняет состояние редактора YAML (черновик 3 блоков, undo/redo с позициями курсора, панель поиска и индекс совпадения)
  * при переключении между вкладками Desktop-приложения.
  */
 class DesktopYamlUiState(initialYaml: String) {
@@ -131,8 +283,15 @@ class DesktopYamlUiState(initialYaml: String) {
     var findFieldValue by mutableStateOf(TextFieldValue(""))
     var replaceQuery by mutableStateOf("")
     var activeMatchIndex by mutableIntStateOf(0)
-    var undoStack by mutableStateOf<List<Triple<String, String, String>>>(emptyList())
-    var redoStack by mutableStateOf<List<Triple<String, String, String>>>(emptyList())
+    var undoStack by mutableStateOf<List<DesktopYamlUndoSnapshot>>(emptyList())
+    var redoStack by mutableStateOf<List<DesktopYamlUndoSnapshot>>(emptyList())
+
+    fun snapshot(): DesktopYamlUndoSnapshot = DesktopYamlUndoSnapshot(
+        f1 = field1,
+        f2 = field2,
+        f3 = field3,
+        focusedSection = focusedSection
+    )
 
     fun syncFromExternalConfig(configYaml: String) {
         if (configYaml != lastSyncedConfig) {
@@ -149,6 +308,14 @@ class DesktopYamlUiState(initialYaml: String) {
     }
 }
 
+data class DesktopSyncConflict(
+    val filePath: String,
+    val localYaml: String,
+    val externalYaml: String,
+    val rawJson: String,
+    val externalHash: String
+)
+
 class DesktopAppController {
     val coreClient = DesktopCoreClient()
     val byeDpiManager = DesktopByeDpiManager()
@@ -164,6 +331,12 @@ class DesktopAppController {
     var running by mutableStateOf(false)
     var restarting by mutableStateOf(false)
     var configNeedsRestart by mutableStateOf(false)
+    var appliedConfigYaml by mutableStateOf<String?>(null)
+    var appliedSettings by mutableStateOf<DesktopSettings?>(null)
+    var pendingSyncConflict by mutableStateOf<DesktopSyncConflict?>(null)
+    var syncBannerMsg by mutableStateOf("")
+    private var lastSyncedFileHash: String? = null
+    private var lastSyncedLocalFingerprint: String? = null
     private val restartGuard = AtomicBoolean(false)
     private var appliedRuntimeFingerprint: String? = null
     var statusText by mutableStateOf("Остановлен")
@@ -173,6 +346,7 @@ class DesktopAppController {
     var liveProxyGroups by mutableStateOf<List<DesktopProxyGroupLive>>(emptyList())
     var proxyDelays by mutableStateOf<Map<String, Int>>(emptyMap())
     var speedHistory by mutableStateOf<List<Pair<Long, Long>>>(emptyList())
+    var speedHistoryPaused by mutableStateOf(false)
     var logs by mutableStateOf<List<DesktopLogEntry>>(emptyList())
     var releaseInfo by mutableStateOf<DesktopReleaseInfo?>(null)
     var updateBusy by mutableStateOf(false)
@@ -188,10 +362,31 @@ class DesktopAppController {
     var activeDnsPort by mutableIntStateOf(1053)
     val isAdmin: Boolean = DesktopPlatform.isAdmin
 
+    val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val initialDpiTestCache = DesktopDpiTestCacheStore.load()
     var lastDpiTestResults by mutableStateOf(initialDpiTestCache.results)
     var lastDpiSniScores by mutableStateOf(initialDpiTestCache.sniScores)
     var lastDpiTestSavedAtMs by mutableStateOf(initialDpiTestCache.savedAtMs)
+
+    // Живое состояние тестера DPI (сохраняется при переключении вкладок)
+    var dpiTesting by mutableStateOf(false)
+    var dpiSpeedPhase by mutableStateOf(false)
+    var dpiSpeedTestingKey by mutableStateOf<String?>(null)
+    var dpiProgressDone by mutableIntStateOf(0)
+    var dpiProgressTotal by mutableIntStateOf(0)
+    var dpiBusyMsg by mutableStateOf("")
+    var dpiTestScope by mutableStateOf(DesktopUnifiedTestScope.ALL)
+    var dpiSniMode by mutableStateOf(DesktopByeDpiSniMode.CURRENT)
+    var dpiSpeedTop by mutableIntStateOf(5)
+    var dpiResultsTab by mutableIntStateOf(0)
+    var dpiResultsSort by mutableStateOf(DesktopDpiResultSort.SCORE)
+    var dpiResultsEngineFilter by mutableStateOf<DesktopDpiEngineType?>(null)
+    var dpiRequiredSites by mutableStateOf<Set<String>>(emptySet())
+    var dpiExpandedResultKey by mutableStateOf<String?>(null)
+    var dpiExpandedSniKey by mutableStateOf<String?>(null)
+    private var dpiCancelFlag = AtomicBoolean(false)
+    private var dpiTestJob: Job? = null
 
     // Сохранение состояния сворачивания блоков главной страницы при переключении вкладок
     var homeProxiesCardExpanded by mutableStateOf(true)
@@ -221,10 +416,120 @@ class DesktopAppController {
         DesktopDpiTestCacheStore.save(emptyList(), emptyMap(), 0L)
     }
 
+    fun stopDpiTest() {
+        dpiCancelFlag.set(true)
+        dpiBusyMsg = "Остановка тестирования..."
+    }
+
+    fun startUnifiedDpiTest(
+        byeDpiPresets: List<DesktopByeDpiPreset>,
+        zapretStrategies: List<ZapretStrategyItem>,
+        snis: List<String>,
+        sites: List<String>,
+        speedTopCount: Int,
+        injectSniIfMissing: Boolean = false,
+        initialResultsTab: Int = 0
+    ) {
+        if (dpiTesting) return
+        val s = settings
+        val flag = AtomicBoolean(false)
+        dpiCancelFlag = flag
+        dpiTesting = true
+        dpiSpeedPhase = false
+        dpiProgressDone = 0
+        dpiProgressTotal = (byeDpiPresets.size + zapretStrategies.size).coerceAtLeast(1)
+        dpiBusyMsg = if (injectSniIfMissing) "Подготовка теста SNI..." else "Подготовка тестирования..."
+        dpiResultsTab = initialResultsTab
+        homeTestResultsExpanded = true
+        dpiTestJob = controllerScope.launch(Dispatchers.IO) {
+            byeDpiManager.stop()
+            zapretManager.stop(silent = true)
+            var accSniScores = lastDpiSniScores
+            val prevNonSniResults = if (injectSniIfMissing) lastDpiTestResults else emptyList()
+            val finalRes = byeDpiManager.runUnifiedDpiTester(
+                byeDpiPresets = byeDpiPresets,
+                zapretStrategies = zapretStrategies,
+                zapretDir = s.resolvedZapretDir(),
+                zapretManager = zapretManager,
+                snis = snis,
+                fallbackSni = s.byeDpiSni,
+                sites = sites,
+                speedTopCount = speedTopCount,
+                cancelFlag = flag,
+                injectSniIfMissing = injectSniIfMissing,
+                onLog = { lvl, m -> addLog(lvl, "DpiTest", m) }
+            ) { done, total, status, liveResults, liveSniScores ->
+                dpiProgressDone = done
+                dpiProgressTotal = total
+                dpiSpeedPhase = status.startsWith("Этап 2/2")
+                dpiBusyMsg = status
+                val mergedLive = if (injectSniIfMissing && prevNonSniResults.isNotEmpty()) {
+                    val liveKeys = liveResults.map { it.key }.toSet()
+                    liveResults + prevNonSniResults.filterNot { it.key in liveKeys }
+                } else {
+                    liveResults
+                }
+                lastDpiTestResults = mergedLive
+                if (liveSniScores.isNotEmpty()) {
+                    accSniScores = accSniScores + liveSniScores
+                    lastDpiSniScores = accSniScores
+                }
+            }
+            val mergedFinal = if (injectSniIfMissing && prevNonSniResults.isNotEmpty()) {
+                val newKeys = finalRes.map { it.key }.toSet()
+                finalRes + prevNonSniResults.filterNot { it.key in newKeys }
+            } else {
+                finalRes
+            }
+            saveDpiTestCache(mergedFinal, accSniScores)
+            syncDpiEngine(settings)
+            dpiTesting = false
+            dpiSpeedPhase = false
+            dpiBusyMsg = when {
+                flag.get() -> "Тест остановлен пользователем (результаты сохранены)"
+                injectSniIfMissing -> "Тест SNI завершён (${finalRes.size} проверок)"
+                else -> "Тестирование завершено (${finalRes.size} стратегий)"
+            }
+        }
+    }
+
+    fun runSingleDpiSpeedTest(res: DesktopUnifiedDpiResult) {
+        if (dpiTesting || dpiSpeedTestingKey != null) return
+        val rowKey = res.key
+        dpiSpeedTestingKey = rowKey
+        dpiBusyMsg = "Замер скорости [${res.engine.badge}] ${res.title}" + (if (res.sni.isNotBlank()) " · ${res.sni}" else "") + "..."
+        controllerScope.launch(Dispatchers.IO) {
+            val s = settings
+            val spd = when (res.engine) {
+                DesktopDpiEngineType.BYEDPI -> byeDpiManager.testSingleStrategySpeed(
+                    res.resolvedArgs,
+                    res.sni.ifBlank { s.byeDpiSni }
+                )
+                DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
+                    zapretManager.testSingleStrategySpeed(s.resolvedZapretDir(), it) { lvl, m -> addLog(lvl, "DpiTest", m) }
+                } ?: 0.0
+            }
+            syncDpiEngine(settings)
+            val updatedList = lastDpiTestResults.map { item ->
+                if (item.key == rowKey) item.copy(speedMbps = spd, speedTested = true) else item
+            }
+            saveDpiTestCache(updatedList, lastDpiSniScores)
+            dpiSpeedTestingKey = null
+            dpiBusyMsg = "Скорость [${res.engine.badge}] ${res.title}: ${String.format(Locale.US, "%.1f Mbps", spd)}"
+        }
+    }
+
+    private fun sha256Text(raw: String): String = runCatching {
+        MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }.getOrElse { "${raw.length}:${raw.hashCode()}" }
+
     private fun computeRuntimeFingerprint(s: DesktopSettings = settings, yaml: String = configYaml): String {
         val raw = buildString {
             append(yaml)
             append("|rm=").append(s.routingMode.name)
+            append("|mpm=").append(s.multiProxyMode.name)
             append("|tm=").append(s.trafficMode.name)
             append("|gsg=").append(s.globalSelectedGroup)
             append("|gpc=").append(s.globalProxyChain.joinToString(","))
@@ -237,16 +542,95 @@ class DesktopAppController {
             append("|tg=").append(s.tgWsEnabled).append(":").append(s.tgWsPort).append(":").append(s.tgWsDcIps)
             append("|pw=").append(s.pwdttEnabled).append(":").append(s.pwdttPort).append(":").append(s.pwdttLink).append(":").append(s.pwdttWorkers).append(":").append(s.pwdttObfsMode).append(":").append(s.pwdttTurnTcp)
         }
-        return runCatching {
-            MessageDigest.getInstance("SHA-256")
-                .digest(raw.toByteArray(Charsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
-        }.getOrElse { "${raw.length}:${raw.hashCode()}" }
+        return sha256Text(raw)
+    }
+
+    fun buildSettingsDiffSummary(s: DesktopSettings): String = buildString {
+        appendLine("# Режим маршрутизации: ${s.routingMode.label}")
+        appendLine("# Трафик: ${s.trafficMode.label}")
+        appendLine("# DNS: ${s.dnsEnhancedMode.label}")
+        appendLine("# Мульти-прокси: ${s.multiProxyMode.label}")
+        if (s.globalProxyChain.isNotEmpty()) appendLine("# Global-цепь: ${s.globalProxyChain.joinToString(" → ")}")
+        if (s.byeDpiEnabled) appendLine("# DPI: ${if (s.isZapretActiveStrategy) "Zapret (${s.zapretStrategy})" else "ByeDPI (${s.byeDpiSni})"}")
+        if (s.tgWsEnabled) appendLine("# TG-WS: :${s.tgWsPort}")
+        if (s.pwdttEnabled) appendLine("# PWDTT: :${s.pwdttPort}")
+    }
+
+    fun computePendingRestartDiff(): DesktopConfigDiffResult {
+        val oldYaml = appliedConfigYaml ?: return DesktopConfigDiffResult(emptyList(), 0, 0)
+        val oldSet = appliedSettings ?: settings
+        val oldDoc = buildSettingsDiffSummary(oldSet) + "\n" + oldYaml
+        val newDoc = buildSettingsDiffSummary(settings) + "\n" + configYaml
+        return computeDesktopConfigDiff(oldDoc, newDoc)
+    }
+
+    fun revertPendingChanges() {
+        val prevYaml = appliedConfigYaml
+        val prevSettings = appliedSettings
+        if (prevYaml == null && prevSettings == null) {
+            configNeedsRestart = false
+            return
+        }
+        if (prevSettings != null) {
+            settings = prevSettings
+            DesktopSettingsStore.save(prevSettings)
+        }
+        if (prevYaml != null) {
+            configYaml = prevYaml
+            DesktopDirs.configFile.writeText(prevYaml, Charsets.UTF_8)
+            val updatedProfiles = profiles.map { p ->
+                if (p.id == settings.activeProfileId) p.copy(configYaml = prevYaml, updatedAt = System.currentTimeMillis()) else p
+            }
+            profiles = updatedProfiles
+            DesktopStoreManager.saveProfiles(updatedProfiles)
+        }
+        pendingSyncConflict = null
+        maybeWriteAutoSyncFile(settings, configYaml, forceOverwrite = true)
+        refreshConfigNeedsRestart()
+        addLog("INFO", "Config", "Изменения отменены — восстановлена активная конфигурация")
     }
 
     fun refreshConfigNeedsRestart() {
         val applied = appliedRuntimeFingerprint
         configNeedsRestart = running && applied != null && computeRuntimeFingerprint() != applied
+    }
+
+    /**
+     * Список активных конкретных подключений для панели статуса (без общего «Mihomo»).
+     */
+    fun activeConnectionNames(): List<String> {
+        val result = LinkedHashSet<String>()
+        if (zapretRunning) result.add("Zapret")
+        if (byeDpiRunning) result.add("ByeDPI")
+        if (tgWsRunning) result.add("TG-WS")
+        if (pwdttManager.isRunning) result.add("PWDTT")
+        if (running) {
+            val builtinsSkip = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "COMPATIBLE", "BYEDPI", "ZAPRET", "TG-WS", "TG-WS-PROXY", "PWDTT")
+            // Сначала реальные активные узлы из живых прокси-групп и активных соединений
+            liveProxyGroups.forEach { g ->
+                val cur = g.now.trim()
+                if (cur.isNotEmpty() && cur.uppercase(Locale.US) !in builtinsSkip && !cur.startsWith("__mw_")) {
+                    result.add(cur)
+                }
+            }
+            snapshot.connections.forEach { c ->
+                c.chains.forEach { hop ->
+                    val clean = hop.trim()
+                    if (clean.isNotEmpty() && clean.uppercase(Locale.US) !in builtinsSkip && !clean.startsWith("__mw_")) {
+                        result.add(clean)
+                    }
+                }
+            }
+            if (result.none { it !in setOf("Zapret", "ByeDPI", "TG-WS", "PWDTT") }) {
+                DesktopYamlHelper.parseProxyEntries(configYaml)
+                    .filter { !it.commented }
+                    .forEach { p ->
+                        val n = p.name.trim()
+                        if (n.isNotEmpty() && n.uppercase(Locale.US) !in builtinsSkip) result.add(n)
+                    }
+            }
+        }
+        return result.toList()
     }
 
     fun syncTgWs(targetSettings: DesktopSettings = settings): Boolean {
@@ -412,14 +796,99 @@ class DesktopAppController {
         return applied
     }
 
-    private fun maybeWriteAutoSyncFile(s: DesktopSettings, yaml: String) {
+    private fun maybeWriteAutoSyncFile(s: DesktopSettings, yaml: String, forceOverwrite: Boolean = false) {
         val path = s.autoSyncFilePath.trim()
         if (path.isEmpty()) return
+        if (pendingSyncConflict != null && !forceOverwrite) return
         runCatching {
             val f = File(path)
             f.parentFile?.mkdirs()
-            f.writeText(DesktopSettingsStore.exportSharedJsonV1(s, yaml, profiles, proxyPatches), Charsets.UTF_8)
+            val payload = DesktopSettingsStore.exportSharedJsonV1(s, yaml, profiles, proxyPatches)
+            f.writeText(payload, Charsets.UTF_8)
+            lastSyncedFileHash = sha256Text(payload)
+            lastSyncedLocalFingerprint = computeRuntimeFingerprint(s, yaml)
         }
+    }
+
+    fun checkExternalSyncFile() {
+        val path = settings.autoSyncFilePath.trim()
+        if (path.isEmpty()) {
+            lastSyncedFileHash = null
+            pendingSyncConflict = null
+            return
+        }
+        val f = File(path)
+        if (!f.exists() || !f.isFile || !f.canRead()) return
+        val raw = runCatching { f.readText(Charsets.UTF_8) }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
+        val fileHash = sha256Text(raw)
+        if (fileHash == lastSyncedFileHash) return
+        if (pendingSyncConflict?.externalHash == fileHash) return
+
+        val parsed = runCatching { DesktopSettingsStore.importSharedJsonV1(raw, settings) }.getOrNull() ?: return
+        val (extSettings, extYaml) = parsed
+        val resolvedExtYaml = extYaml ?: configYaml
+        if (resolvedExtYaml == configYaml && extSettings.routingMode == settings.routingMode &&
+            extSettings.byeDpiArgs == settings.byeDpiArgs && extSettings.byeDpiSni == settings.byeDpiSni
+        ) {
+            lastSyncedFileHash = fileHash
+            lastSyncedLocalFingerprint = computeRuntimeFingerprint()
+            return
+        }
+
+        val currentFp = computeRuntimeFingerprint()
+        val hasLocalUnsyncedChanges = lastSyncedLocalFingerprint != null && currentFp != lastSyncedLocalFingerprint
+        if (!hasLocalUnsyncedChanges || settings.syncAutoOverwriteConflicts) {
+            applyExternalSyncPayload(raw, fileHash, extSettings, resolvedExtYaml)
+        } else {
+            pendingSyncConflict = DesktopSyncConflict(
+                filePath = path,
+                localYaml = configYaml,
+                externalYaml = resolvedExtYaml,
+                rawJson = raw,
+                externalHash = fileHash
+            )
+            addLog("WARN", "Sync", "Обнаружен конфликт с внешним файлом синхронизации: ${f.name}")
+        }
+    }
+
+    private fun applyExternalSyncPayload(
+        rawJson: String,
+        fileHash: String,
+        extSettings: DesktopSettings,
+        extYaml: String
+    ) {
+        val mergedSettings = extSettings.copy(
+            autoSyncFilePath = settings.autoSyncFilePath,
+            syncAutoOverwriteConflicts = settings.syncAutoOverwriteConflicts
+        )
+        profiles = DesktopStoreManager.loadProfiles(extYaml)
+        proxyPatches = DesktopStoreManager.loadProxyPatches()
+        settings = mergedSettings
+        DesktopSettingsStore.save(mergedSettings)
+        configYaml = extYaml
+        DesktopDirs.configFile.writeText(extYaml, Charsets.UTF_8)
+        DesktopStoreManager.recordYamlSnapshot(extYaml, "Внешняя синхронизация JSON")
+        lastSyncedFileHash = fileHash
+        lastSyncedLocalFingerprint = computeRuntimeFingerprint(mergedSettings, extYaml)
+        pendingSyncConflict = null
+        refreshConfigNeedsRestart()
+        syncBannerMsg = "Подтянуты изменения из файла синхронизации"
+        addLog("INFO", "Sync", "Подтянуты внешние изменения из JSON (без авто-перезапуска)")
+    }
+
+    fun resolveSyncConflictAcceptExternal() {
+        val c = pendingSyncConflict ?: return
+        runCatching {
+            val (extSettings, extYaml) = DesktopSettingsStore.importSharedJsonV1(c.rawJson, settings)
+            applyExternalSyncPayload(c.rawJson, c.externalHash, extSettings, extYaml ?: configYaml)
+        }
+    }
+
+    fun resolveSyncConflictKeepLocal() {
+        pendingSyncConflict = null
+        maybeWriteAutoSyncFile(settings, configYaml, forceOverwrite = true)
+        syncBannerMsg = "Файл синхронизации перезаписан локальной версией"
+        addLog("INFO", "Sync", "Конфликт решён: файл синхронизации перезаписан локальной версией")
     }
 
     fun startAll(): Boolean {
@@ -499,6 +968,8 @@ class DesktopAppController {
                 }
                 liveProxyGroups = coreClient.getProxyGroupsLive()
                 appliedRuntimeFingerprint = appliedFp
+                appliedConfigYaml = configYaml
+                appliedSettings = s
                 configNeedsRestart = false
                 running = true
                 val portNote = if (effMixedPort != s.mixedPort) " (порт $effMixedPort)" else ""
@@ -580,6 +1051,10 @@ class DesktopAppController {
             coreClient.flushWindowsDnsCacheAsync()
         }
         appliedRuntimeFingerprint = null
+        if (!forRestart) {
+            appliedConfigYaml = null
+            appliedSettings = null
+        }
         configNeedsRestart = false
         running = false
         if (!forRestart) {
@@ -591,6 +1066,8 @@ class DesktopAppController {
     }
 
     fun shutdown() {
+        dpiCancelFlag.set(true)
+        runCatching { controllerScope.cancel() }
         SystemProxyHelper.disable()
         stopTgWsNow()
         stopZapretNow()
@@ -603,6 +1080,7 @@ class DesktopAppController {
 }
 
 private val LocalCompactMode = compositionLocalOf { false }
+private val LocalDesktopProxyColors = compositionLocalOf<Map<String, Color>> { emptyMap() }
 
 @Composable
 fun DesktopAppRoot(controller: DesktopAppController) {
@@ -614,6 +1092,9 @@ fun DesktopAppRoot(controller: DesktopAppController) {
     }
     val palette = remember(isDark, s.accentColorHex, s.accentButtonsStrength, s.accentSurfacesStrength) {
         buildDesktopPalette(isDark, s.accentColorHex, s.accentButtonsStrength, s.accentSurfacesStrength)
+    }
+    val proxyColors = remember(controller.configYaml, isDark) {
+        DesktopProxyColorPalette.buildColorMapFromYaml(controller.configYaml, isDark)
     }
 
     var tab by remember { mutableIntStateOf(0) }
@@ -632,13 +1113,22 @@ fun DesktopAppRoot(controller: DesktopAppController) {
         }
     }
 
+    LaunchedEffect(s.autoSyncFilePath) {
+        while (true) {
+            withContext(Dispatchers.IO) { controller.checkExternalSyncFile() }
+            delay(4000)
+        }
+    }
+
     LaunchedEffect(controller.running) {
         var tick = 0
         while (controller.running) {
             val snap = withContext(Dispatchers.IO) { controller.coreClient.getConnectionsSnapshot() }
             val coreLogs = withContext(Dispatchers.IO) { controller.coreClient.fetchLogs() }
             controller.snapshot = snap
-            controller.speedHistory = (controller.speedHistory + (snap.downSpeed to snap.upSpeed)).takeLast(60)
+            if (!controller.speedHistoryPaused) {
+                controller.speedHistory = (controller.speedHistory + (snap.downSpeed to snap.upSpeed)).takeLast(60)
+            }
             if (coreLogs.isNotEmpty()) {
                 controller.logs = (coreLogs.reversed() + controller.logs).distinctBy { it.time + it.tag + it.message }.take(s.logMaxLines)
             }
@@ -666,6 +1156,15 @@ fun DesktopAppRoot(controller: DesktopAppController) {
     val compactLabels = remember {
         mapOf(0 to "Главная", 1 to "Прилож.", 2 to "YAML", 3 to "Топол.", 4 to "Настр.")
     }
+
+    val activeConnNames = remember(
+        controller.running, controller.zapretRunning, controller.byeDpiRunning,
+        controller.tgWsRunning, controller.pwdttManager.isRunning,
+        controller.liveProxyGroups, controller.snapshot, controller.configYaml
+    ) {
+        controller.activeConnectionNames()
+    }
+    val activeProfNameGlobal = controller.profiles.firstOrNull { it.id == s.activeProfileId }?.name ?: s.activeProfileId
 
     MaterialTheme(
         colorScheme = if (isDark) darkColorScheme(
@@ -709,10 +1208,20 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                 .background(palette.bg)
         ) {
             val isCompact = maxWidth < 760.dp
+            val baseDensity = LocalDensity.current
+            val uiScaleFactor = (s.uiScalePercent.coerceIn(65, 150)) / 100f
+            val scaledDensity = remember(baseDensity, uiScaleFactor) {
+                Density(
+                    density = baseDensity.density * uiScaleFactor,
+                    fontScale = baseDensity.fontScale
+                )
+            }
 
             CompositionLocalProvider(
                 LocalDesktopPalette provides palette,
+                LocalDesktopProxyColors provides proxyColors,
                 LocalCompactMode provides isCompact,
+                LocalDensity provides scaledDensity,
                 LocalTextStyle provides DesktopTypography.bodyMedium
             ) {
                 val mainContent: @Composable ColumnScope.() -> Unit = {
@@ -800,38 +1309,87 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "mwExtendedRoutes",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "v${DesktopPlatform.appVersion}",
-                                        fontSize = 10.sp,
-                                        fontFamily = DesktopMonoFont,
-                                        color = palette.textMuted
-                                    )
-                                }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                // Строка 1: Название + версия + статус + активный профиль
                                 Text(
-                                    text = if (controller.running) {
-                                        "● Подкл. · ↓${formatSpeedDesktop(controller.snapshot.downSpeed)} ↑${formatSpeedDesktop(controller.snapshot.upSpeed)}"
-                                    } else {
-                                        "○ Остановлен"
+                                    text = buildAnnotatedString {
+                                        withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = palette.textPrimary)) {
+                                            append("mwExtendedRoutes")
+                                        }
+                                        withStyle(SpanStyle(fontFamily = DesktopMonoFont, color = palette.textMuted, fontSize = 10.sp)) {
+                                            append(" v${DesktopPlatform.appVersion}")
+                                        }
+                                        withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
+                                        withStyle(SpanStyle(
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (controller.running) palette.success else palette.textMuted,
+                                            fontSize = 10.5.sp
+                                        )) {
+                                            append(if (controller.running) "● Подкл." else "○ Выкл")
+                                        }
+                                        withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
+                                        withStyle(SpanStyle(color = palette.primarySoftText, fontWeight = FontWeight.Medium, fontSize = 10.5.sp)) {
+                                            append(activeProfNameGlobal)
+                                        }
                                     },
-                                    fontSize = 10.sp,
-                                    fontFamily = DesktopMonoFont,
-                                    color = if (controller.running) palette.success else palette.textMuted,
+                                    fontSize = 13.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                // Строка 2: Скорость + цветной список активных подключений (строго в 1 строку с Ellipsis)
+                                Text(
+                                    text = buildAnnotatedString {
+                                        if (controller.running) {
+                                            withStyle(SpanStyle(color = palette.textSecondary)) {
+                                                append("↓${formatSpeedDesktop(controller.snapshot.downSpeed)} ↑${formatSpeedDesktop(controller.snapshot.upSpeed)}")
+                                            }
+                                            if (activeConnNames.isNotEmpty()) {
+                                                withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
+                                            }
+                                        }
+                                        if (activeConnNames.isEmpty()) {
+                                            withStyle(SpanStyle(color = palette.textMuted)) {
+                                                append(if (controller.running) "DIRECT" else "Нет активных подключений")
+                                            }
+                                        } else {
+                                            activeConnNames.forEachIndexed { cIdx, connName ->
+                                                if (cIdx > 0) {
+                                                    withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
+                                                }
+                                                val cColor = DesktopProxyColorPalette.colorFor(connName, proxyColors, isDark)
+                                                withStyle(SpanStyle(color = cColor, fontWeight = FontWeight.SemiBold)) {
+                                                    append(connName)
+                                                }
+                                            }
+                                        }
+                                    },
+                                    fontSize = 10.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (controller.dpiTesting || controller.dpiSpeedTestingKey != null) {
+                                val badgeText = if (controller.dpiTesting) {
+                                    "⚡ ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
+                                } else {
+                                    "⚡ Скор."
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.primarySoftBg)
+                                        .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            controller.homeByeDpiExpanded = true
+                                            controller.homeTesterExpanded = true
+                                            tab = 0
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                                ) {
+                                    Text(badgeText, fontSize = 10.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.primary)
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
                             }
                             controller.releaseInfo?.takeIf { it.isNewer }?.let { rel ->
                                 Box(
@@ -938,12 +1496,38 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     color = palette.textPrimary
                                 )
                             }
-                            Text(
-                                text = "v${DesktopPlatform.appVersion} · ${DesktopPlatform.os.name}",
-                                fontSize = 10.sp,
-                                fontFamily = DesktopMonoFont,
-                                color = palette.textMuted
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "v${DesktopPlatform.appVersion} · ${DesktopPlatform.os.name}",
+                                    fontSize = 10.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.textMuted,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (controller.dpiTesting || controller.dpiSpeedTestingKey != null) {
+                                    Text(
+                                        text = if (controller.dpiTesting) "⚡ ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}" else "⚡ Скор.",
+                                        fontSize = 9.5.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(palette.primarySoftBg)
+                                            .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                controller.homeByeDpiExpanded = true
+                                                controller.homeTesterExpanded = true
+                                                tab = 0
+                                            }
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1037,6 +1621,70 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             }
 
                             Spacer(modifier = Modifier.weight(1f))
+                            if (controller.dpiTesting || controller.dpiSpeedTestingKey != null) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(palette.primarySoftBg)
+                                        .border(1.dp, palette.primary.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            controller.homeByeDpiExpanded = true
+                                            controller.homeTesterExpanded = true
+                                            tab = 0
+                                        }
+                                        .padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = when {
+                                                controller.dpiSpeedTestingKey != null -> "⚡ Замер скорости"
+                                                controller.dpiSpeedPhase -> "⚡ Скорость ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
+                                                else -> "⚡ Тест ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
+                                            },
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.primary
+                                        )
+                                        if (controller.dpiTesting) {
+                                            Text(
+                                                text = "⏹",
+                                                fontSize = 11.sp,
+                                                color = palette.danger,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .clickable { controller.stopDpiTest() }
+                                                    .padding(horizontal = 4.dp)
+                                            )
+                                        }
+                                    }
+                                    if (controller.dpiTesting && controller.dpiProgressTotal > 0) {
+                                        LinearProgressIndicator(
+                                            progress = {
+                                                (controller.dpiProgressDone.toFloat() / controller.dpiProgressTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                                            },
+                                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                                            color = palette.primary,
+                                            trackColor = palette.surface
+                                        )
+                                    }
+                                    if (controller.dpiBusyMsg.isNotBlank()) {
+                                        Text(
+                                            text = controller.dpiBusyMsg,
+                                            fontSize = 9.5.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            color = palette.textSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
                             HorizontalDivider(color = palette.divider)
 
                             // Статусы движков в подвале сайдбара
@@ -1066,31 +1714,60 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    listOf(
-                                        "Mihomo" to controller.running,
-                                        "Zapret" to controller.zapretRunning,
-                                        "TG-WS" to controller.tgWsRunning,
-                                        "ByeDPI" to controller.byeDpiRunning,
-                                        "PWDTT" to controller.pwdttManager.isRunning
-                                    ).forEach { (engName, isOn) ->
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(if (isOn) palette.success.copy(alpha = 0.16f) else palette.surface)
-                                                .border(
-                                                    1.dp,
-                                                    if (isOn) palette.success.copy(alpha = 0.55f) else palette.border,
-                                                    RoundedCornerShape(4.dp)
+                                    val sidebarEntries = buildList<Pair<String, Boolean>> {
+                                        // Встроенные модули всегда показываем с их фирменными цветами, если включены/активны
+                                        if (controller.zapretRunning || (s.byeDpiEnabled && s.isZapretActiveStrategy)) {
+                                            add("Zapret" to controller.zapretRunning)
+                                        }
+                                        if (controller.byeDpiRunning || (s.byeDpiEnabled && !s.isZapretActiveStrategy)) {
+                                            add("ByeDPI" to controller.byeDpiRunning)
+                                        }
+                                        if (controller.tgWsRunning || s.tgWsEnabled) {
+                                            add("TG-WS" to controller.tgWsRunning)
+                                        }
+                                        if (controller.pwdttManager.isRunning || s.pwdttEnabled) {
+                                            add("PWDTT" to controller.pwdttManager.isRunning)
+                                        }
+                                        // Конкретные активные соединения Mihomo (без общего «Mihomo»)
+                                        activeConnNames
+                                            .filterNot { it in setOf("Zapret", "ByeDPI", "TG-WS", "PWDTT") }
+                                            .take(8)
+                                            .forEach { proxyName -> add(proxyName to true) }
+                                        if (isEmpty() && controller.running) {
+                                            add("DIRECT" to true)
+                                        }
+                                    }
+                                    if (sidebarEntries.isEmpty()) {
+                                        Text(
+                                            text = "Нет активных подключений",
+                                            fontSize = 9.5.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            color = palette.textMuted
+                                        )
+                                    } else {
+                                        sidebarEntries.forEach { (connName, isOn) ->
+                                            val connColor = DesktopProxyColorPalette.colorFor(connName, proxyColors, isDark)
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .background(if (isOn) connColor.copy(alpha = 0.16f) else palette.surface)
+                                                    .border(
+                                                        1.dp,
+                                                        if (isOn) connColor.copy(alpha = 0.65f) else palette.border,
+                                                        RoundedCornerShape(4.dp)
+                                                    )
+                                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                                            ) {
+                                                Text(
+                                                    text = connName,
+                                                    fontSize = 9.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    fontWeight = if (isOn) FontWeight.SemiBold else FontWeight.Normal,
+                                                    color = if (isOn) connColor else palette.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
-                                                .padding(horizontal = 5.dp, vertical = 2.dp)
-                                        ) {
-                                            Text(
-                                                text = engName,
-                                                fontSize = 9.sp,
-                                                fontFamily = DesktopMonoFont,
-                                                fontWeight = if (isOn) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = if (isOn) palette.success else palette.textMuted
-                                            )
+                                            }
                                         }
                                     }
                                 }
@@ -1115,6 +1792,14 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                     }
                 }
                 DesktopMiddleMouseOverlay()
+                controller.pendingSyncConflict?.let { conflict ->
+                    DesktopSyncConflictDialog(
+                        conflict = conflict,
+                        palette = palette,
+                        onAcceptExternal = { controller.resolveSyncConflictAcceptExternal() },
+                        onKeepLocal = { controller.resolveSyncConflictKeepLocal() }
+                    )
+                }
             }
         }
     }
@@ -1363,26 +2048,11 @@ private fun DesktopDashboardRoutingCard(
                 }
             }
 
-            if (controller.running && controller.configNeedsRestart) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.warning.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
-                        .border(1.dp, palette.warning, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "⚠ В конфиг внесены изменения — нажмите «Перезапустить» для применения.",
-                        fontSize = 11.sp,
-                        color = palette.textPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
+            DesktopRestartNeededBanner(controller, palette)
 
-            // Режим перехвата трафика, маршрутизация и DNS (FlowRow — красиво переносится как на Android)
+            // Режим перехвата трафика, маршрутизация, DNS и режим мульти-прокси
+            var showMultiProxyTooltip by remember { mutableStateOf(false) }
+            val proxyColors = LocalDesktopProxyColors.current
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1461,6 +2131,71 @@ private fun DesktopDashboardRoutingCard(
                         }
                     }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Несколько прокси:", fontSize = 11.sp, color = palette.textSecondary)
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border, CircleShape)
+                            .clickable { showMultiProxyTooltip = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+                    }
+                    DesktopMultiProxyMode.entries.forEach { mp ->
+                        val active = s.multiProxyMode == mp
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) palette.primary else palette.editorBg)
+                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable {
+                                    if (s.multiProxyMode != mp) {
+                                        controller.updateSettings(s.copy(multiProxyMode = mp))
+                                        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                    }
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text(mp.label, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary)
+                        }
+                    }
+                }
+            }
+            Text(
+                text = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) {
+                    "Приоритет (fallback): используется 1-й доступный прокси (A > B > C); при его отказе трафик автоматически переключается на следующий."
+                } else {
+                    "Цепочка (dialer-proxy): трафик проходит последовательно каскадом через все указанные узлы (A → B → C)."
+                },
+                fontSize = 10.5.sp,
+                color = palette.textSecondary
+            )
+            if (showMultiProxyTooltip) {
+                AlertDialog(
+                    onDismissRequest = { showMultiProxyTooltip = false },
+                    containerColor = palette.surface,
+                    title = { Text("Режим работы нескольких прокси в правиле", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "• Цепочка (dialer-proxy) — трафик проходит последовательно через все указанные узлы (A → B → C). Например: сначала ByeDPI, затем зарубежный VLESS.",
+                                fontSize = 12.sp,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "• Приоритет (fallback) — трафик идёт через первый доступный прокси из списка (A). Если он временно недоступен, mihomo автоматически переключается на следующий по приоритету (B, затем C).",
+                                fontSize = 12.sp,
+                                color = palette.textPrimary
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showMultiProxyTooltip = false }) { Text("Понятно") }
+                    }
+                )
             }
             if (showDesktopDnsTooltip) {
                 AlertDialog(
@@ -1519,23 +2254,26 @@ private fun DesktopDashboardRoutingCard(
                         Text("Группа Global:", fontSize = 11.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
                         groupNames.forEach { gName ->
                             val active = s.globalSelectedGroup == gName && s.globalProxyChain.isEmpty()
+                            val gColor = DesktopProxyColorPalette.colorFor(gName, proxyColors, palette.isDark)
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (active) palette.primary else palette.surface)
-                                    .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .background(if (active) gColor else gColor.copy(alpha = 0.12f))
+                                    .border(1.dp, if (active) gColor else gColor.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
                                     .clickable {
                                         controller.updateSettings(s.copy(globalSelectedGroup = gName, globalProxyChain = emptyList()))
                                         if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                                     }
                                     .padding(horizontal = 9.dp, vertical = 4.dp)
                             ) {
-                                Text(gName, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = if (active) palette.primaryContent else palette.textPrimary)
+                                Text(gName, fontSize = 11.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.SemiBold, color = if (active) Color.White else gColor)
                             }
                         }
                         OutlinedButton(onClick = { showGlobalChainDialog = true }) {
+                            val sep = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) " > " else " → "
+                            val lbl = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) "Приоритет" else "Цепочка"
                             Text(
-                                text = if (s.globalProxyChain.isEmpty()) "⛓ Цепочка прокси" else "⛓ ${s.globalProxyChain.joinToString(" → ")}",
+                                text = if (s.globalProxyChain.isEmpty()) "⛓ $lbl прокси" else "⛓ ${s.globalProxyChain.joinToString(sep)}",
                                 fontSize = 11.sp,
                                 color = palette.primary
                             )
@@ -2287,7 +3025,9 @@ private fun DesktopDashboardProxiesCard(
                             color = palette.textMuted
                         )
                     } else {
+                        val proxyColors = LocalDesktopProxyColors.current
                         parsedGroups.forEach { grp ->
+                            val grpColor = DesktopProxyColorPalette.colorFor(grp.name, proxyColors, palette.isDark)
                             val liveGrp = liveGroupsByName[grp.name.lowercase()]
                             val rulesForGroup = remember(controller.configYaml, grp.name) {
                                 DesktopYamlHelper.extractRulesForTarget(controller.configYaml, grp.name)
@@ -2301,7 +3041,7 @@ private fun DesktopDashboardProxiesCard(
                                     .background(palette.surface, RoundedCornerShape(8.dp))
                                     .border(
                                         1.dp,
-                                        if (!grp.commented) palette.primary.copy(alpha = 0.5f) else palette.border,
+                                        if (!grp.commented) grpColor.copy(alpha = 0.65f) else palette.border,
                                         RoundedCornerShape(8.dp)
                                     )
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -2321,7 +3061,7 @@ private fun DesktopDashboardProxiesCard(
                                                 text = grp.name,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (grp.commented) palette.textMuted else palette.textPrimary
+                                                color = if (grp.commented) palette.textMuted else grpColor
                                             )
                                             Text(
                                                 text = grp.type,
@@ -2333,14 +3073,16 @@ private fun DesktopDashboardProxiesCard(
                                                     .padding(horizontal = 5.dp, vertical = 1.dp)
                                             )
                                             if (liveGrp != null && liveGrp.now.isNotBlank()) {
+                                                val nowColor = DesktopProxyColorPalette.colorFor(liveGrp.now, proxyColors, palette.isDark)
                                                 Text(
                                                     text = "→ ${liveGrp.now}",
                                                     fontSize = 10.sp,
                                                     fontFamily = DesktopMonoFont,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    color = palette.primary,
+                                                    color = nowColor,
                                                     modifier = Modifier
-                                                        .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                                        .background(nowColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                                                        .border(1.dp, nowColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
                                                         .padding(horizontal = 5.dp, vertical = 1.dp)
                                                 )
                                             }
@@ -2402,15 +3144,16 @@ private fun DesktopDashboardProxiesCard(
                                     ) {
                                         membersList.forEach { candidate ->
                                             val isCurrent = liveGrp?.now == candidate
+                                            val candColor = DesktopProxyColorPalette.colorFor(candidate, proxyColors, palette.isDark)
                                             val delayMs = controller.proxyDelays[candidate]
                                             val canSelectLive = controller.running && liveGrp != null
                                             Box(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(5.dp))
-                                                    .background(if (isCurrent) palette.primary else palette.editorBg)
+                                                    .background(if (isCurrent) candColor else candColor.copy(alpha = 0.10f))
                                                     .border(
                                                         1.dp,
-                                                        if (isCurrent) palette.primary else palette.border,
+                                                        if (isCurrent) candColor else candColor.copy(alpha = 0.45f),
                                                         RoundedCornerShape(5.dp)
                                                     )
                                                     .then(
@@ -2430,7 +3173,8 @@ private fun DesktopDashboardProxiesCard(
                                                     text = candidate + (delayMs?.takeIf { it > 0 }?.let { " (${it}ms)" } ?: ""),
                                                     fontSize = 10.sp,
                                                     fontFamily = DesktopMonoFont,
-                                                    color = if (isCurrent) palette.primaryContent else palette.textPrimary
+                                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (isCurrent) Color.White else candColor
                                                 )
                                             }
                                         }
@@ -2518,7 +3262,9 @@ private fun DesktopDashboardProxiesCard(
                     if (parsedProxies.isEmpty()) {
                         Text("Секция proxies пуста. Добавьте прокси по ссылке или YAML-блоком выше.", fontSize = 11.sp, color = palette.textMuted)
                     } else {
+                        val proxyColorsList = LocalDesktopProxyColors.current
                         parsedProxies.forEach { p ->
+                            val pColor = DesktopProxyColorPalette.colorFor(p.name, proxyColorsList, palette.isDark)
                             val delayMs = controller.proxyDelays[p.name]
                             val rulesForProxy = remember(controller.configYaml, p.name) {
                                 DesktopYamlHelper.extractRulesForTarget(controller.configYaml, p.name)
@@ -2532,7 +3278,7 @@ private fun DesktopDashboardProxiesCard(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(palette.surface, RoundedCornerShape(8.dp))
-                                    .border(1.dp, if (!p.commented) palette.primary.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(8.dp))
+                                    .border(1.dp, if (!p.commented) pColor.copy(alpha = 0.6f) else palette.border, RoundedCornerShape(8.dp))
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
@@ -2550,7 +3296,7 @@ private fun DesktopDashboardProxiesCard(
                                                 text = p.name,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = if (p.commented) palette.textMuted else palette.textPrimary
+                                                color = if (p.commented) palette.textMuted else pColor
                                             )
                                             if (delayMs != null) {
                                                 Text(
@@ -3166,26 +3912,9 @@ private fun DesktopDashboardByeDpiCard(
         mutableStateOf(controller.zapretManager.listStrategies(effZapretDir))
     }
 
-    var byeDpiBusyMsg by remember { mutableStateOf("") }
+    var localActionMsg by remember { mutableStateOf("") }
     var syncingGithub by remember { mutableStateOf(false) }
-    var byeDpiTesting by remember { mutableStateOf(false) }
-    var byeDpiProgressDone by remember { mutableIntStateOf(0) }
-    var byeDpiProgressTotal by remember { mutableIntStateOf(0) }
-    var byeDpiCancelFlag by remember { mutableStateOf(AtomicBoolean(false)) }
-    var unifiedScope by remember { mutableStateOf(DesktopUnifiedTestScope.ALL) }
-    var byeDpiSniMode by remember { mutableStateOf(DesktopByeDpiSniMode.CURRENT) }
-    var byeDpiSpeedTop by remember { mutableIntStateOf(5) }
-    var byeDpiResultsTab by remember { mutableIntStateOf(0) }
-    var resultsSortMode by remember { mutableStateOf(DesktopDpiResultSort.SCORE) }
-    var resultsEngineFilter by remember { mutableStateOf<DesktopDpiEngineType?>(null) }
-    var requiredSiteFilters by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var expandedResultKey by remember { mutableStateOf<String?>(null) }
-    var speedTestingKey by remember { mutableStateOf<String?>(null) }
-    var customSniInput by remember { mutableStateOf("") }
     var customArgsInput by remember(s.byeDpiArgs) { mutableStateOf(s.byeDpiArgs) }
-    var newTestSiteInput by remember { mutableStateOf("") }
-    var strategyListFilter by remember { mutableIntStateOf(0) } // 0=Все, 1=Избранные, 2=ByeDPI, 3=Zapret, 4=Недавние
-    var strategySearchQuery by remember { mutableStateOf("") }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var savePresetName by remember { mutableStateOf("") }
 
@@ -3207,32 +3936,34 @@ private fun DesktopDashboardByeDpiCard(
             }
         }
     }
-    val favKeySet = remember(s.byeDpiFavoritePresetKeys) { s.byeDpiFavoritePresetKeys.toSet() }
-    val favoritePresets = remember(allPresets, favKeySet) {
-        allPresets.filter { favKeySet.contains(DesktopByeDpiManager.normalizeStrategyTemplate(it.args)) }
+    val enabledByeKeySet = remember(s.byeDpiFavoritePresetKeys) { s.byeDpiFavoritePresetKeys.toSet() }
+    val enabledByePresets = remember(allPresets, enabledByeKeySet) {
+        allPresets.filter { enabledByeKeySet.contains(DesktopByeDpiManager.normalizeStrategyTemplate(it.args)) }
     }
-    val favZapretSet = remember(s.zapretFavoriteStrategies) { s.zapretFavoriteStrategies.map { it.lowercase() }.toSet() }
-    val favoriteZapretStrategies = remember(zapretStrategies, favZapretSet) {
-        zapretStrategies.filter { it.fileName.lowercase() in favZapretSet }
+    val enabledZapretSet = remember(s.zapretFavoriteStrategies) { s.zapretFavoriteStrategies.map { it.lowercase() }.toSet() }
+    val enabledZapretStrategies = remember(zapretStrategies, enabledZapretSet) {
+        zapretStrategies.filter { it.fileName.lowercase() in enabledZapretSet }
     }
     val currentNorm = remember(s.byeDpiArgs) { DesktopByeDpiManager.normalizeStrategyTemplate(s.byeDpiArgs) }
     val activePresetTitle = remember(allPresets, currentNorm) {
         allPresets.firstOrNull { DesktopByeDpiManager.normalizeStrategyTemplate(it.args) == currentNorm }?.title ?: "Своя стратегия"
     }
     val totalStrategiesCount = allPresets.size + zapretStrategies.size
-    val totalFavoritesCount = favoritePresets.size + favoriteZapretStrategies.size
+    val totalEnabledStrategiesCount = enabledByePresets.size + enabledZapretStrategies.size
 
+    val enabledSniSet = remember(s.byeDpiFavoriteSnis) { s.byeDpiFavoriteSnis.toSet() }
     val allSnis = remember(s.byeDpiCustomSnis, s.byeDpiFavoriteSnis, byeDpiSniScores) {
         (DesktopByeDpiManager.DEFAULT_SNIS + s.byeDpiCustomSnis).distinct().sortedWith(
             compareByDescending<String> { byeDpiSniScores[it] ?: -1 }
                 .thenByDescending { s.byeDpiFavoriteSnis.contains(it) }
         )
     }
-    val bestSniPair = remember(byeDpiSniScores) {
-        byeDpiSniScores.entries.maxByOrNull { it.value }
+    val sniSummaries = remember(unifiedTestResults, byeDpiSniScores, activeTestSites.size) {
+        buildDesktopSniSummaries(unifiedTestResults, byeDpiSniScores, activeTestSites.size)
     }
+    val bestSniSummary = remember(sniSummaries) { sniSummaries.firstOrNull() }
     val topLeaderResult = remember(unifiedTestResults) { unifiedTestResults.firstOrNull() }
-    val lastTestPreviewText = remember(topLeaderResult, unifiedTestResults.size, byeDpiSniScores.size, savedTestTimeLabel) {
+    val lastTestPreviewText = remember(topLeaderResult, unifiedTestResults.size, sniSummaries.size, bestSniSummary, savedTestTimeLabel) {
         when {
             topLeaderResult != null -> buildString {
                 if (savedTestTimeLabel.isNotBlank()) append("[$savedTestTimeLabel] ")
@@ -3240,10 +3971,9 @@ private fun DesktopDashboardByeDpiCard(
                 topLeaderResult.speedMbps?.takeIf { it > 0.0 }?.let { append(" · " + String.format(Locale.US, "%.1f Mbps", it)) }
                 append(") · всего ${unifiedTestResults.size}")
             }
-            byeDpiSniScores.isNotEmpty() -> {
-                val top = bestSniPair
+            bestSniSummary != null -> {
                 val timePart = if (savedTestTimeLabel.isNotBlank()) "[$savedTestTimeLabel] " else ""
-                "${timePart}Проверено SNI: ${byeDpiSniScores.size}" + (top?.let { " · Лучший: ${it.key} (${it.value}/${activeTestSites.size})" } ?: "")
+                "${timePart}Проверено SNI: ${sniSummaries.size} · Лучший: ${bestSniSummary.sni} (${bestSniSummary.bestPassed}/${bestSniSummary.totalSites})"
             }
             else -> "Результатов тестов пока нет · Сайтов: ${activeTestSites.size} · Стратегий: $totalStrategiesCount · SNI: ${allSnis.size}"
         }
@@ -3287,24 +4017,41 @@ private fun DesktopDashboardByeDpiCard(
         }
     }
 
-    fun toggleByeDpiFavorite(preset: DesktopByeDpiPreset) {
+    fun toggleByeDpiEnabled(preset: DesktopByeDpiPreset) {
         val norm = DesktopByeDpiManager.normalizeStrategyTemplate(preset.args)
-        val nextFavs = if (s.byeDpiFavoritePresetKeys.contains(norm)) {
+        val nextList = if (s.byeDpiFavoritePresetKeys.contains(norm)) {
             s.byeDpiFavoritePresetKeys - norm
         } else {
             s.byeDpiFavoritePresetKeys + norm
         }
-        controller.updateSettings(s.copy(byeDpiFavoritePresetKeys = nextFavs))
+        controller.updateSettings(s.copy(byeDpiFavoritePresetKeys = nextList))
     }
 
-    fun toggleZapretFavorite(fileName: String) {
+    fun toggleZapretEnabled(fileName: String) {
         val exists = s.zapretFavoriteStrategies.any { it.equals(fileName, ignoreCase = true) }
-        val nextFavs = if (exists) {
+        val nextList = if (exists) {
             s.zapretFavoriteStrategies.filterNot { it.equals(fileName, ignoreCase = true) }
         } else {
             s.zapretFavoriteStrategies + fileName
         }
-        controller.updateSettings(s.copy(zapretFavoriteStrategies = nextFavs))
+        controller.updateSettings(s.copy(zapretFavoriteStrategies = nextList))
+    }
+
+    fun toggleSniEnabled(sniName: String) {
+        val nextList = if (s.byeDpiFavoriteSnis.contains(sniName)) {
+            s.byeDpiFavoriteSnis - sniName
+        } else {
+            s.byeDpiFavoriteSnis + sniName
+        }
+        controller.updateSettings(s.copy(byeDpiFavoriteSnis = nextList))
+    }
+
+    fun selectSni(sniName: String) {
+        val next = s.copy(byeDpiSni = sniName)
+        controller.updateSettings(next)
+        if (next.byeDpiEnabled && !next.isZapretActiveStrategy) {
+            scope.launch(Dispatchers.IO) { controller.syncDpiEngine(next) }
+        }
     }
 
     val isCompact = LocalCompactMode.current
@@ -3315,12 +4062,11 @@ private fun DesktopDashboardByeDpiCard(
         else -> "Активный движок: ByeDPI (Zapret остановлен) · ${controller.byeDpiStatus}"
     }
 
-    // 1. Единый блок ByeDPI + Zapret (в config.yaml оба представлены как единый прокси ByeDPI)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.editorBg, RoundedCornerShape(10.dp))
-            .border(1.dp, if (s.byeDpiEnabled) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(10.dp))
+            .border(1.dp, if (s.byeDpiEnabled || controller.dpiTesting) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(10.dp))
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -3372,6 +4118,18 @@ private fun DesktopDashboardByeDpiCard(
                             color = palette.textSecondary
                         )
                     }
+                    if (controller.dpiTesting) {
+                        Text(
+                            text = "⚡ Тест ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}",
+                            fontSize = 9.5.sp,
+                            fontFamily = DesktopMonoFont,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.primary,
+                            modifier = Modifier
+                                .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
                     if (DesktopPlatform.isWindows && !controller.isAdmin) {
                         Text(
                             text = "Zapret: UAC по запросу",
@@ -3392,12 +4150,12 @@ private fun DesktopDashboardByeDpiCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!controller.homeByeDpiExpanded && (topLeaderResult != null || byeDpiSniScores.isNotEmpty())) {
+                if (!controller.homeByeDpiExpanded && (controller.dpiTesting || topLeaderResult != null || sniSummaries.isNotEmpty())) {
                     Text(
-                        text = lastTestPreviewText,
+                        text = if (controller.dpiTesting && controller.dpiBusyMsg.isNotBlank()) controller.dpiBusyMsg else lastTestPreviewText,
                         fontSize = 10.sp,
                         fontFamily = DesktopMonoFont,
-                        color = palette.textSecondary,
+                        color = if (controller.dpiTesting) palette.primary else palette.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -3432,7 +4190,6 @@ private fun DesktopDashboardByeDpiCard(
         if (controller.homeByeDpiExpanded) {
             HorizontalDivider(color = palette.divider)
 
-            // Предупреждение UAC для Zapret при работе без прав администратора
             if (DesktopPlatform.isWindows && !controller.isAdmin) {
                 Row(
                     modifier = Modifier
@@ -3460,7 +4217,6 @@ private fun DesktopDashboardByeDpiCard(
                 }
             }
 
-            // Переключатель активного движка + быстрые кнопки
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3507,7 +4263,10 @@ private fun DesktopDashboardByeDpiCard(
                 }
             }
 
-            // Сворачиваемая панель ручного редактирования аргументов ByeDPI
+            if (localActionMsg.isNotBlank()) {
+                Text(localActionMsg, fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.primary)
+            }
+
             if (showManualArgsPanel) {
                 Column(
                     modifier = Modifier
@@ -3549,7 +4308,6 @@ private fun DesktopDashboardByeDpiCard(
                 }
             }
 
-            // Сворачиваемая панель папки и версий Zapret
             if (showZapretFolderPanel) {
                 Column(
                     modifier = Modifier
@@ -3606,38 +4364,38 @@ private fun DesktopDashboardByeDpiCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         OutlinedButton(
-                            enabled = !byeDpiTesting,
+                            enabled = !controller.dpiTesting,
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
-                                    byeDpiBusyMsg = "Проверка обновлений Zapret..."
+                                    localActionMsg = "Проверка обновлений Zapret..."
                                     zapretVersionInfo = controller.zapretManager.checkLatestVersion(s.resolvedZapretDir())
-                                    byeDpiBusyMsg = ""
+                                    localActionMsg = ""
                                 }
                             }
                         ) { Text("Проверить версии", fontSize = 10.5.sp) }
                         Button(
-                            enabled = !byeDpiTesting,
+                            enabled = !controller.dpiTesting,
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
-                                    controller.zapretManager.installOrUpdate(s.resolvedZapretDir(), "latest") { msg -> byeDpiBusyMsg = msg }
+                                    controller.zapretManager.installOrUpdate(s.resolvedZapretDir(), "latest") { msg -> localActionMsg = msg }
                                     zapretVersionInfo = controller.zapretManager.checkLatestVersion(s.resolvedZapretDir())
                                     zapretStrategies = controller.zapretManager.listStrategies(s.resolvedZapretDir())
-                                    byeDpiBusyMsg = ""
+                                    localActionMsg = ""
                                 }
                             }
                         ) { Text("Обновить Zapret", fontSize = 10.5.sp) }
                         OutlinedButton(
-                            enabled = !byeDpiTesting,
+                            enabled = !controller.dpiTesting,
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
-                                    controller.zapretManager.installOrUpdate(s.resolvedZapretDir(), ZapretManager.RECOMMENDED_VERSION) { msg -> byeDpiBusyMsg = msg }
+                                    controller.zapretManager.installOrUpdate(s.resolvedZapretDir(), ZapretManager.RECOMMENDED_VERSION) { msg -> localActionMsg = msg }
                                     zapretVersionInfo = ZapretVersionInfo(
                                         installedVersion = controller.zapretManager.readInstalledVersion(s.resolvedZapretDir()),
                                         folderExists = true,
                                         message = "Установлена рекомендуемая v${ZapretManager.RECOMMENDED_VERSION}"
                                     )
                                     zapretStrategies = controller.zapretManager.listStrategies(s.resolvedZapretDir())
-                                    byeDpiBusyMsg = ""
+                                    localActionMsg = ""
                                 }
                             }
                         ) { Text("Рек. v${ZapretManager.RECOMMENDED_VERSION}", fontSize = 10.5.sp) }
@@ -3648,1204 +4406,77 @@ private fun DesktopDashboardByeDpiCard(
                 }
             }
 
-            // =========================================================================
-            // БЛОК А: Сворачиваемый список стратегий (ByeDPI + Zapret) — БЕЗ внутреннего скролла
-            // =========================================================================
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.surface, RoundedCornerShape(8.dp))
-                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                    .padding(9.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { controller.homeStrategiesExpanded = !controller.homeStrategiesExpanded },
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Список стратегий ($totalStrategiesCount · ★ $totalFavoritesCount)",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
-                        )
-                        Text(
-                            text = if (s.isZapretActiveStrategy) {
-                                "Активна: [Zapret] ${s.zapretStrategy.removeSuffix(".bat")} · ByeDPI: ${allPresets.size}, Zapret: ${zapretStrategies.size}"
-                            } else {
-                                "Активна: [ByeDPI] $activePresetTitle · ByeDPI: ${allPresets.size}, Zapret: ${zapretStrategies.size}"
-                            },
-                            fontSize = 10.sp,
-                            fontFamily = DesktopMonoFont,
-                            color = palette.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    OutlinedButton(onClick = { controller.homeStrategiesExpanded = !controller.homeStrategiesExpanded }) {
-                        Text(if (controller.homeStrategiesExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.sp)
-                    }
-                }
-
-                if (controller.homeStrategiesExpanded) {
-                    HorizontalDivider(color = palette.divider)
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        listOf(
-                            0 to "Все ($totalStrategiesCount)",
-                            1 to "★ Избранные ($totalFavoritesCount)",
-                            2 to "ByeDPI (${allPresets.size})",
-                            3 to "Zapret (${zapretStrategies.size})",
-                            4 to "Недавние (${s.byeDpiRecentPresets.size + s.zapretRecentStrategies.size})"
-                        ).forEach { (idx, lbl) ->
-                            val act = strategyListFilter == idx
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(if (act) palette.primary else palette.editorBg)
-                                    .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                    .clickable { strategyListFilter = idx }
-                                    .padding(horizontal = 7.dp, vertical = 4.dp)
-                            ) { Text(lbl, fontSize = 10.sp, color = if (act) palette.primaryContent else palette.textPrimary) }
+            // БЛОК А: Список стратегий (ByeDPI + Zapret)
+            DesktopByeDpiStrategiesSection(
+                controller = controller,
+                palette = palette,
+                allPresets = allPresets,
+                zapretStrategies = zapretStrategies,
+                enabledByeKeySet = enabledByeKeySet,
+                enabledZapretSet = enabledZapretSet,
+                enabledByePresets = enabledByePresets,
+                enabledZapretStrategies = enabledZapretStrategies,
+                currentNorm = currentNorm,
+                activePresetTitle = activePresetTitle,
+                syncingGithub = syncingGithub,
+                onSyncGithub = {
+                    syncingGithub = true
+                    localActionMsg = "Синхронизация стратегий ByeDPI с GitHub..."
+                    scope.launch(Dispatchers.IO) {
+                        val res = DesktopByeDpiManager.syncPresetsFromGithub()
+                        res.onSuccess { synced ->
+                            controller.updateSettings(controller.settings.copy(byeDpiSyncedPresets = synced))
+                            localActionMsg = "Синхронизировано стратегий с GitHub: ${synced.size}"
+                        }.onFailure { err ->
+                            localActionMsg = "Ошибка синхронизации GitHub: ${err.message}"
                         }
-                        OutlinedButton(
-                            enabled = !syncingGithub,
-                            onClick = {
-                                syncingGithub = true
-                                byeDpiBusyMsg = "Синхронизация стратегий ByeDPI с GitHub..."
-                                scope.launch(Dispatchers.IO) {
-                                    val res = DesktopByeDpiManager.syncPresetsFromGithub()
-                                    res.onSuccess { synced ->
-                                        controller.updateSettings(controller.settings.copy(byeDpiSyncedPresets = synced))
-                                        byeDpiBusyMsg = "Синхронизировано стратегий с GitHub: ${synced.size}"
-                                    }.onFailure { err ->
-                                        byeDpiBusyMsg = "Ошибка синхронизации GitHub: ${err.message}"
-                                    }
-                                    syncingGithub = false
-                                }
-                            }
-                        ) { Text(if (syncingGithub) "Синхр..." else "↻ Синхр. GitHub", fontSize = 10.sp) }
+                        syncingGithub = false
                     }
-                    OutlinedTextField(
-                        value = strategySearchQuery,
-                        onValueChange = { strategySearchQuery = it },
-                        label = { Text("Фильтр по названию или флагам стратегии", fontSize = 10.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    val qLow = strategySearchQuery.trim().lowercase()
-                    val visibleBye = remember(allPresets, favoritePresets, s.byeDpiRecentPresets, strategyListFilter, qLow) {
-                        val base = when (strategyListFilter) {
-                            0, 2 -> allPresets
-                            1 -> favoritePresets
-                            4 -> s.byeDpiRecentPresets
-                            else -> emptyList()
-                        }
-                        if (qLow.isEmpty()) base else base.filter {
-                            it.title.lowercase().contains(qLow) || it.args.lowercase().contains(qLow)
-                        }
-                    }
-                    val visibleZap = remember(zapretStrategies, favoriteZapretStrategies, s.zapretRecentStrategies, strategyListFilter, qLow) {
-                        val base = when (strategyListFilter) {
-                            0, 3 -> zapretStrategies
-                            1 -> favoriteZapretStrategies
-                            4 -> s.zapretRecentStrategies.mapNotNull { fn ->
-                                zapretStrategies.firstOrNull { it.fileName.equals(fn, ignoreCase = true) }
-                            }
-                            else -> emptyList()
-                        }
-                        if (qLow.isEmpty()) base else base.filter {
-                            it.displayName.lowercase().contains(qLow) || it.fileName.lowercase().contains(qLow)
-                        }
-                    }
+                },
+                onApplyByeDpi = { p -> applyByeDpiStrategy(p, s.byeDpiSni, enableNow = s.byeDpiEnabled) },
+                onApplyZapret = { z -> applyZapretStrategy(z, enableNow = s.byeDpiEnabled) },
+                onToggleByeEnabled = ::toggleByeDpiEnabled,
+                onToggleZapretEnabled = ::toggleZapretEnabled
+            )
 
-                    if (visibleBye.isEmpty() && visibleZap.isEmpty()) {
-                        Text("По выбранному фильтру стратегий нет.", fontSize = 10.5.sp, color = palette.textMuted)
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            visibleBye.forEach { preset ->
-                                val norm = DesktopByeDpiManager.normalizeStrategyTemplate(preset.args)
-                                val isActive = !s.isZapretActiveStrategy && norm == currentNorm
-                                val isFav = favKeySet.contains(norm)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isActive) palette.primarySoftBg else palette.editorBg)
-                                        .border(1.dp, if (isActive) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                        .clickable { applyByeDpiStrategy(preset, s.byeDpiSni, enableNow = s.byeDpiEnabled) }
-                                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "[ByeDPI]",
-                                        fontSize = 9.5.sp,
-                                        fontFamily = DesktopMonoFont,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.primary
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = preset.title,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (isActive) palette.primary else palette.textPrimary
-                                        )
-                                        Text(
-                                            text = preset.args,
-                                            fontSize = 9.5.sp,
-                                            fontFamily = DesktopMonoFont,
-                                            color = palette.textMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Text(
-                                        text = if (isFav) "★" else "☆",
-                                        fontSize = 12.sp,
-                                        color = if (isFav) palette.warning else palette.textMuted,
-                                        modifier = Modifier
-                                            .clickable { toggleByeDpiFavorite(preset) }
-                                            .padding(horizontal = 4.dp)
-                                    )
-                                    if (preset.isCustom) {
-                                        Text(
-                                            text = "✕",
-                                            fontSize = 11.sp,
-                                            color = palette.danger,
-                                            modifier = Modifier
-                                                .clickable {
-                                                    controller.updateSettings(
-                                                        s.copy(byeDpiCustomPresets = s.byeDpiCustomPresets.filterNot {
-                                                            DesktopByeDpiManager.normalizeStrategyTemplate(it.args) == norm && it.title == preset.title
-                                                        })
-                                                    )
-                                                }
-                                                .padding(horizontal = 4.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            visibleZap.forEach { st ->
-                                val isActive = s.isZapretActiveStrategy && s.zapretStrategy.equals(st.fileName, ignoreCase = true)
-                                val isFav = st.fileName.lowercase() in favZapretSet
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isActive) palette.primarySoftBg else palette.editorBg)
-                                        .border(1.dp, if (isActive) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                        .clickable { applyZapretStrategy(st, enableNow = s.byeDpiEnabled) }
-                                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "[Zapret]",
-                                        fontSize = 9.5.sp,
-                                        fontFamily = DesktopMonoFont,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.warning
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = st.displayName,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (isActive) palette.primary else palette.textPrimary
-                                        )
-                                        Text(
-                                            text = st.fileName,
-                                            fontSize = 9.5.sp,
-                                            fontFamily = DesktopMonoFont,
-                                            color = palette.textMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Text(
-                                        text = if (isFav) "★" else "☆",
-                                        fontSize = 12.sp,
-                                        color = if (isFav) palette.warning else palette.textMuted,
-                                        modifier = Modifier
-                                            .clickable { toggleZapretFavorite(st.fileName) }
-                                            .padding(horizontal = 4.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // БЛОК Б: Список Fake SNI
+            DesktopByeDpiSniSection(
+                controller = controller,
+                palette = palette,
+                allSnis = allSnis,
+                enabledSniSet = enabledSniSet,
+                byeDpiSniScores = byeDpiSniScores,
+                bestSniSummary = bestSniSummary,
+                totalSitesCount = activeTestSites.size,
+                onSelectSni = ::selectSni,
+                onToggleSniEnabled = ::toggleSniEnabled
+            )
 
-            // =========================================================================
-            // БЛОК Б: Сворачиваемый список Fake SNI — БЕЗ внутреннего скролла и БЕЗ отдельной кнопки «Тест SNI»
-            // =========================================================================
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.surface, RoundedCornerShape(8.dp))
-                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                    .padding(9.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { controller.homeSniListExpanded = !controller.homeSniListExpanded },
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Список Fake SNI (${allSnis.size} · ★ ${s.byeDpiFavoriteSnis.size})",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
-                        )
-                        Text(
-                            text = buildString {
-                                append("Выбран: ${s.byeDpiSni}")
-                                bestSniPair?.let { append(" · Лучший по тесту: ${it.key} (${it.value}/${activeTestSites.size})") }
-                            },
-                            fontSize = 10.sp,
-                            fontFamily = DesktopMonoFont,
-                            color = palette.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    OutlinedButton(onClick = { controller.homeSniListExpanded = !controller.homeSniListExpanded }) {
-                        Text(if (controller.homeSniListExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.sp)
-                    }
-                }
-
-                if (controller.homeSniListExpanded) {
-                    HorizontalDivider(color = palette.divider)
-                    val addSniAction = {
-                        val added = customSniInput.trim()
-                        if (added.isNotBlank()) {
-                            customSniInput = ""
-                            val next = s.copy(
-                                byeDpiSni = added,
-                                byeDpiCustomSnis = (s.byeDpiCustomSnis + added).distinct()
-                            )
-                            controller.updateSettings(next)
-                            if (next.byeDpiEnabled && !next.isZapretActiveStrategy) {
-                                scope.launch(Dispatchers.IO) { controller.syncDpiEngine(next) }
-                            }
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = customSniInput,
-                            onValueChange = { customSniInput = it },
-                            label = { Text("Добавить свой SNI (например eh.vk.com)", fontSize = 10.sp) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedButton(enabled = customSniInput.isNotBlank(), onClick = { addSniAction() }) {
-                            Text("+ SNI", fontSize = 10.5.sp)
-                        }
-                    }
-
-                    // Естественная высота сетки SNI без встроенного скролла
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        val totalTestCount = activeTestSites.size
-                        allSnis.chunked(if (isCompact) 2 else 3).forEach { rowSnis ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
-                                rowSnis.forEach { sniItem ->
-                                    val isCurrent = s.byeDpiSni.equals(sniItem, true)
-                                    val isFav = s.byeDpiFavoriteSnis.contains(sniItem)
-                                    val isCustom = s.byeDpiCustomSnis.contains(sniItem) && !DesktopByeDpiManager.DEFAULT_SNIS.contains(sniItem)
-                                    val score = byeDpiSniScores[sniItem]
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isCurrent) palette.primarySoftBg else palette.editorBg)
-                                            .border(1.dp, if (isCurrent) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                val next = s.copy(byeDpiSni = sniItem)
-                                                controller.updateSettings(next)
-                                                if (next.byeDpiEnabled && !next.isZapretActiveStrategy) {
-                                                    scope.launch(Dispatchers.IO) { controller.syncDpiEngine(next) }
-                                                }
-                                            }
-                                            .padding(horizontal = 7.dp, vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(
-                                            text = (if (score != null) "[$score/$totalTestCount] " else "") + sniItem,
-                                            fontSize = 10.5.sp,
-                                            fontFamily = DesktopMonoFont,
-                                            color = if (isCurrent) palette.primary else palette.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            text = if (isFav) "★" else "☆",
-                                            fontSize = 12.sp,
-                                            color = if (isFav) palette.warning else palette.textMuted,
-                                            modifier = Modifier.clickable {
-                                                val nextFavs = if (isFav) s.byeDpiFavoriteSnis - sniItem else s.byeDpiFavoriteSnis + sniItem
-                                                controller.updateSettings(s.copy(byeDpiFavoriteSnis = nextFavs))
-                                            }
-                                        )
-                                        if (isCustom) {
-                                            Text(
-                                                text = "✕",
-                                                fontSize = 10.sp,
-                                                color = palette.danger,
-                                                modifier = Modifier.clickable {
-                                                    controller.updateSettings(s.copy(byeDpiCustomSnis = s.byeDpiCustomSnis - sniItem))
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // =========================================================================
-            // БЛОК В: Сворачиваемый Единый интерфейс тестирования (Стратегии + SNI + Целевые сайты + Детальные результаты)
-            // =========================================================================
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.surface, RoundedCornerShape(8.dp))
-                    .border(1.dp, if (byeDpiTesting) palette.primary else palette.border, RoundedCornerShape(8.dp))
-                    .padding(9.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { controller.homeTesterExpanded = !controller.homeTesterExpanded },
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "⚡ Единый интерфейс тестирования (Стратегии + SNI)",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
-                        )
-                        Text(
-                            text = if (byeDpiTesting && byeDpiBusyMsg.isNotBlank()) byeDpiBusyMsg else lastTestPreviewText,
-                            fontSize = 10.sp,
-                            fontFamily = DesktopMonoFont,
-                            color = if (byeDpiTesting) palette.primary else palette.textSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    OutlinedButton(onClick = { controller.homeTesterExpanded = !controller.homeTesterExpanded }) {
-                        Text(if (controller.homeTesterExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.sp)
-                    }
-                }
-
-                if (controller.homeTesterExpanded) {
-                    HorizontalDivider(color = palette.divider)
-
-                    // Подблок В1: Сворачиваемые целевые сайты тестирования (БЕЗ внутреннего скролла)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.editorBg, RoundedCornerShape(7.dp))
-                            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(5.dp))
-                                .clickable { controller.homeTestSitesExpanded = !controller.homeTestSitesExpanded },
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                Text(
-                                    text = "🌐 Целевые сайты тестирования (${activeTestSites.size})",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary
-                                )
-                                if (!controller.homeTestSitesExpanded) {
-                                    Text(
-                                        text = activeTestSites.take(4).joinToString(", ") { ZapretManager.displaySiteName(it) } +
-                                            if (activeTestSites.size > 4) " (+${activeTestSites.size - 4})" else "",
-                                        fontSize = 9.5.sp,
-                                        fontFamily = DesktopMonoFont,
-                                        color = palette.textMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                            Text(
-                                text = if (controller.homeTestSitesExpanded) "Свернуть ▴" else "Изменить ▾",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.primary
-                            )
-                        }
-                        if (controller.homeTestSitesExpanded) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                OutlinedTextField(
-                                    value = newTestSiteInput,
-                                    onValueChange = { newTestSiteInput = it },
-                                    label = { Text("Добавить сайт (например youtube.com)", fontSize = 10.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedButton(
-                                    enabled = newTestSiteInput.isNotBlank() && !byeDpiTesting,
-                                    onClick = {
-                                        val clean = newTestSiteInput.trim()
-                                        if (clean.isNotEmpty()) {
-                                            controller.updateSettings(s.copy(dpiTestSites = (activeTestSites + clean).distinct()))
-                                            newTestSiteInput = ""
-                                        }
-                                    }
-                                ) { Text("+ Сайт", fontSize = 10.sp) }
-                                TextButton(
-                                    enabled = !byeDpiTesting,
-                                    onClick = { controller.updateSettings(s.copy(dpiTestSites = emptyList())) }
-                                ) { Text("Сброс", fontSize = 10.sp) }
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                activeTestSites.forEach { site ->
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(palette.surface)
-                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = ZapretManager.displaySiteName(site),
-                                            fontSize = 10.sp,
-                                            fontFamily = DesktopMonoFont,
-                                            color = palette.textPrimary
-                                        )
-                                        if (activeTestSites.size > 1 && !byeDpiTesting) {
-                                            Text(
-                                                text = "✕",
-                                                fontSize = 9.5.sp,
-                                                color = palette.danger,
-                                                modifier = Modifier.clickable {
-                                                    controller.updateSettings(s.copy(dpiTestSites = activeTestSites.filterNot { it == site }))
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Охват тестирования (включая «Только SNI» вместо отдельной кнопки)
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Text("Охват:", fontSize = 11.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
-                        listOf(
-                            DesktopUnifiedTestScope.ALL to "Все ($totalStrategiesCount)",
-                            DesktopUnifiedTestScope.FAVORITES to "★ Избранные ($totalFavoritesCount)",
-                            DesktopUnifiedTestScope.BYEDPI_ONLY to "Только ByeDPI (${allPresets.size})",
-                            DesktopUnifiedTestScope.ZAPRET_ONLY to "Только Zapret (${zapretStrategies.size})",
-                            DesktopUnifiedTestScope.CURRENT to "Текущая",
-                            DesktopUnifiedTestScope.SNI_ONLY to "Только SNI (${allSnis.size})"
-                        ).forEach { (sc, lbl) ->
-                            val active = unifiedScope == sc
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(if (active) palette.primary else palette.editorBg)
-                                    .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                    .clickable(enabled = !byeDpiTesting) { unifiedScope = sc }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
-                        }
-                    }
-
-                    // Охват SNI
-                    if (unifiedScope != DesktopUnifiedTestScope.ZAPRET_ONLY) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Text("SNI:", fontSize = 11.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
-                            listOf(
-                                DesktopByeDpiSniMode.CURRENT to "Текущий (${s.byeDpiSni})",
-                                DesktopByeDpiSniMode.FAVORITES to "★ Избранные (${s.byeDpiFavoriteSnis.size})",
-                                DesktopByeDpiSniMode.ALL to "Все (${allSnis.size})"
-                            ).forEach { (sm, lbl) ->
-                                val active = byeDpiSniMode == sm
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(if (active) palette.primary else palette.editorBg)
-                                        .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                        .clickable(enabled = !byeDpiTesting) { byeDpiSniMode = sm }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
-                            }
-                        }
-                    }
-
-                    // Этап замера скорости + кнопка Старт / Стоп
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (unifiedScope != DesktopUnifiedTestScope.SNI_ONLY) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("Скорость (топ движка):", fontSize = 11.sp, color = palette.textSecondary)
-                                listOf(-1 to "Выкл", 3 to "Т3", 5 to "Т5", 10 to "Т10", 0 to "Все").forEach { (cnt, lbl) ->
-                                    val active = byeDpiSpeedTop == cnt
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(if (active) palette.primary else palette.editorBg)
-                                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                            .clickable(enabled = !byeDpiTesting) { byeDpiSpeedTop = cnt }
-                                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
-                                }
-                            }
-                        }
-                        if (byeDpiTesting) {
-                            Button(
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
-                                onClick = {
-                                    byeDpiCancelFlag.set(true)
-                                    byeDpiBusyMsg = "Остановка тестирования..."
-                                }
-                            ) { Text("⏹ Стоп", fontSize = 11.sp) }
-                        } else {
-                            Button(
-                                onClick = {
-                                    if (unifiedScope == DesktopUnifiedTestScope.SNI_ONLY) {
-                                        val snisToRun = when (byeDpiSniMode) {
-                                            DesktopByeDpiSniMode.FAVORITES -> s.byeDpiFavoriteSnis.ifEmpty { allSnis }
-                                            else -> allSnis
-                                        }
-                                        val flag = AtomicBoolean(false)
-                                        byeDpiCancelFlag = flag
-                                        byeDpiTesting = true
-                                        byeDpiProgressDone = 0
-                                        byeDpiProgressTotal = snisToRun.size.coerceAtLeast(1)
-                                        byeDpiResultsTab = 1
-                                        controller.homeTestResultsExpanded = true
-                                        scope.launch(Dispatchers.IO) {
-                                            val scores = controller.byeDpiManager.testSnis(
-                                                currentArgs = s.byeDpiArgs,
-                                                snis = snisToRun,
-                                                sites = activeTestSites,
-                                                cancelFlag = flag
-                                            ) { msg -> byeDpiBusyMsg = msg }
-                                            val mergedScores = controller.lastDpiSniScores + scores
-                                            controller.saveDpiTestCache(controller.lastDpiTestResults, mergedScores)
-                                            byeDpiTesting = false
-                                            byeDpiBusyMsg = if (flag.get()) "Тест SNI остановлен" else "Тест SNI завершён (${scores.size} доменов)"
-                                        }
-                                        return@Button
-                                    }
-
-                                    val targetByePresets: List<DesktopByeDpiPreset> = when (unifiedScope) {
-                                        DesktopUnifiedTestScope.ALL, DesktopUnifiedTestScope.BYEDPI_ONLY -> allPresets
-                                        DesktopUnifiedTestScope.FAVORITES -> favoritePresets
-                                        DesktopUnifiedTestScope.ZAPRET_ONLY -> emptyList()
-                                        DesktopUnifiedTestScope.CURRENT -> if (!s.isZapretActiveStrategy) listOf(DesktopByeDpiPreset(activePresetTitle, s.byeDpiArgs)) else emptyList()
-                                        DesktopUnifiedTestScope.SNI_ONLY -> emptyList()
-                                    }
-                                    val targetZapret: List<ZapretStrategyItem> = when (unifiedScope) {
-                                        DesktopUnifiedTestScope.ALL, DesktopUnifiedTestScope.ZAPRET_ONLY -> zapretStrategies
-                                        DesktopUnifiedTestScope.FAVORITES -> favoriteZapretStrategies
-                                        DesktopUnifiedTestScope.BYEDPI_ONLY, DesktopUnifiedTestScope.SNI_ONLY -> emptyList()
-                                        DesktopUnifiedTestScope.CURRENT -> if (s.isZapretActiveStrategy) {
-                                            zapretStrategies.filter { it.fileName.equals(s.zapretStrategy, ignoreCase = true) }.ifEmpty { zapretStrategies.take(1) }
-                                        } else emptyList()
-                                    }
-                                    if (targetZapret.isNotEmpty() && DesktopPlatform.isWindows && !controller.isAdmin) {
-                                        scope.launch(Dispatchers.IO) {
-                                            byeDpiBusyMsg = "Для пакетного теста Zapret на Windows нужны права администратора (UAC) — перезапуск..."
-                                            if (DesktopPlatform.relaunchAsAdmin()) {
-                                                controller.shutdown()
-                                                kotlin.system.exitProcess(0)
-                                            } else {
-                                                byeDpiBusyMsg = "Запрос UAC отклонён — выберите «Только ByeDPI» или перезапустите от администратора"
-                                            }
-                                        }
-                                        return@Button
-                                    }
-                                    val targetSnis = when (byeDpiSniMode) {
-                                        DesktopByeDpiSniMode.CURRENT -> listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI })
-                                        DesktopByeDpiSniMode.FAVORITES -> s.byeDpiFavoriteSnis.ifEmpty { listOf(s.byeDpiSni) }
-                                        DesktopByeDpiSniMode.ALL -> allSnis
-                                    }
-                                    val flag = AtomicBoolean(false)
-                                    byeDpiCancelFlag = flag
-                                    byeDpiTesting = true
-                                    byeDpiProgressDone = 0
-                                    byeDpiProgressTotal = (targetByePresets.size + targetZapret.size).coerceAtLeast(1)
-                                    byeDpiResultsTab = 0
-                                    controller.homeTestResultsExpanded = true
-                                    scope.launch(Dispatchers.IO) {
-                                        controller.byeDpiManager.stop()
-                                        controller.zapretManager.stop(silent = true)
-                                        var accSniScores = controller.lastDpiSniScores
-                                        val finalRes = controller.byeDpiManager.runUnifiedDpiTester(
-                                            byeDpiPresets = targetByePresets,
-                                            zapretStrategies = targetZapret,
-                                            zapretDir = s.resolvedZapretDir(),
-                                            zapretManager = controller.zapretManager,
-                                            snis = targetSnis,
-                                            fallbackSni = s.byeDpiSni,
-                                            sites = activeTestSites,
-                                            speedTopCount = byeDpiSpeedTop,
-                                            cancelFlag = flag,
-                                            onLog = { lvl, m -> controller.addLog(lvl, "DpiTest", m) }
-                                        ) { done, total, status, liveResults, liveSniScores ->
-                                            byeDpiProgressDone = done
-                                            byeDpiProgressTotal = total
-                                            byeDpiBusyMsg = status
-                                            controller.lastDpiTestResults = liveResults
-                                            if (liveSniScores.isNotEmpty()) {
-                                                accSniScores = accSniScores + liveSniScores
-                                                controller.lastDpiSniScores = accSniScores
-                                            }
-                                        }
-                                        controller.saveDpiTestCache(finalRes, accSniScores)
-                                        val freshSettings = controller.settings
-                                        controller.syncDpiEngine(freshSettings)
-                                        byeDpiTesting = false
-                                        if (flag.get()) {
-                                            byeDpiBusyMsg = "Тест остановлен пользователем (результаты сохранены)"
-                                        }
-                                    }
-                                }
-                            ) {
-                                Text(
-                                    if (unifiedScope == DesktopUnifiedTestScope.SNI_ONLY) "▶ Запустить тест SNI" else "▶ Запустить тестирование",
-                                    fontSize = 11.sp
-                                )
-                            }
-                        }
-                    }
-
-                    if (byeDpiTesting && byeDpiProgressTotal > 0) {
-                        LinearProgressIndicator(
-                            progress = { (byeDpiProgressDone.toFloat() / byeDpiProgressTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                            color = palette.primary,
-                            trackColor = palette.border
-                        )
-                    }
-                    if (byeDpiBusyMsg.isNotBlank()) {
-                        Text(byeDpiBusyMsg, fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.primary)
-                    }
-
-                    // =========================================================================
-                    // Подблок В2: Сворачиваемые детальные результаты тестирования (БЕЗ внутреннего скролла, с сохранением, сортировкой и фильтрацией)
-                    // =========================================================================
-                    if (unifiedTestResults.isNotEmpty() || byeDpiSniScores.isNotEmpty()) {
-                        val availableSiteDomains = remember(unifiedTestResults, activeTestSites) {
-                            val fromResults = unifiedTestResults.flatMap { r -> r.siteChecks.map { it.domain } }.distinct()
-                            fromResults.ifEmpty { activeTestSites.map { ZapretManager.displaySiteName(it) }.distinct() }
-                        }
-                        val filteredSortedResults = remember(unifiedTestResults, requiredSiteFilters, resultsEngineFilter, resultsSortMode) {
-                            val base = unifiedTestResults.filter { res ->
-                                (resultsEngineFilter == null || res.engine == resultsEngineFilter) &&
-                                    res.matchesRequiredSites(requiredSiteFilters)
-                            }
-                            when (resultsSortMode) {
-                                DesktopDpiResultSort.SCORE -> base.sortedWith(
-                                    compareByDescending<DesktopUnifiedDpiResult> { it.scorePercent }
-                                        .thenByDescending { it.passed }
-                                        .thenByDescending { it.speedMbps ?: -1.0 }
-                                        .thenBy { it.avgLatencyForSites(requiredSiteFilters) }
-                                )
-                                DesktopDpiResultSort.LATENCY -> base.sortedWith(
-                                    compareBy<DesktopUnifiedDpiResult> { if (it.passed <= 0) Int.MAX_VALUE else it.avgLatencyForSites(requiredSiteFilters) }
-                                        .thenByDescending { it.scorePercent }
-                                        .thenByDescending { it.speedMbps ?: -1.0 }
-                                )
-                                DesktopDpiResultSort.SPEED -> base.sortedWith(
-                                    compareByDescending<DesktopUnifiedDpiResult> { it.speedMbps ?: -1.0 }
-                                        .thenByDescending { it.scorePercent }
-                                        .thenBy { it.avgLatencyForSites(requiredSiteFilters) }
-                                )
-                            }
-                        }
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(palette.editorBg, RoundedCornerShape(7.dp))
-                                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
-                                .padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(7.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .clickable { controller.homeTestResultsExpanded = !controller.homeTestResultsExpanded },
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                    Text(
-                                        text = "📊 Детальные результаты тестирования" +
-                                            (if (savedTestTimeLabel.isNotBlank()) " ($savedTestTimeLabel)" else ""),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.textPrimary
-                                    )
-                                    Text(
-                                        text = lastTestPreviewText,
-                                        fontSize = 9.5.sp,
-                                        fontFamily = DesktopMonoFont,
-                                        color = palette.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    if (!byeDpiTesting && controller.homeTestResultsExpanded) {
-                                        TextButton(onClick = {
-                                            requiredSiteFilters = emptySet()
-                                            controller.clearDpiTestCache()
-                                        }) { Text("Очистить", fontSize = 10.sp, color = palette.danger) }
-                                    }
-                                    Text(
-                                        text = if (controller.homeTestResultsExpanded) "Свернуть ▴" else "Развернуть ▾",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.primary
-                                    )
-                                }
-                            }
-
-                            if (controller.homeTestResultsExpanded) {
-                                HorizontalDivider(color = palette.divider)
-                                // Вкладки: Стратегии / Рейтинг SNI
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    listOf(
-                                        0 to "Стратегии (${filteredSortedResults.size}/${unifiedTestResults.size})",
-                                        1 to "Рейтинг SNI (${byeDpiSniScores.size})"
-                                    ).forEach { (tabIdx, lbl) ->
-                                        val active = byeDpiResultsTab == tabIdx
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(if (active) palette.primarySoftBg else palette.surface)
-                                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                                .clickable { byeDpiResultsTab = tabIdx }
-                                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                                        ) {
-                                            Text(lbl, fontSize = 10.5.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) palette.primary else palette.textSecondary)
-                                        }
-                                    }
-                                }
-
-                                if (byeDpiResultsTab == 0) {
-                                    // Сортировка и фильтр по движку
-                                    FlowRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        Text("Сортировка:", fontSize = 10.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
-                                        DesktopDpiResultSort.entries.forEach { sm ->
-                                            val active = resultsSortMode == sm
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(5.dp))
-                                                    .background(if (active) palette.primary else palette.surface)
-                                                    .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                                    .clickable { resultsSortMode = sm }
-                                                    .padding(horizontal = 7.dp, vertical = 3.dp)
-                                            ) { Text(sm.label, fontSize = 10.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
-                                        }
-                                        Text("· Движок:", fontSize = 10.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
-                                        listOf<Pair<DesktopDpiEngineType?, String>>(
-                                            null to "Все",
-                                            DesktopDpiEngineType.BYEDPI to "ByeDPI",
-                                            DesktopDpiEngineType.ZAPRET to "Zapret"
-                                        ).forEach { (eng, lbl) ->
-                                            val active = resultsEngineFilter == eng
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(5.dp))
-                                                    .background(if (active) palette.primary else palette.surface)
-                                                    .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                                    .clickable { resultsEngineFilter = eng }
-                                                    .padding(horizontal = 7.dp, vertical = 3.dp)
-                                            ) { Text(lbl, fontSize = 10.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
-                                        }
-                                    }
-
-                                    // Фильтр результатов по успешности конкретных сайтов
-                                    if (availableSiteDomains.isNotEmpty()) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .background(palette.surface, RoundedCornerShape(7.dp))
-                                                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
-                                                .padding(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = if (requiredSiteFilters.isEmpty()) {
-                                                        "Фильтр по успешности сайтов (выберите нужные сайты):"
-                                                    } else {
-                                                        "Фильтр по сайтам (${requiredSiteFilters.size}) · Подходят: ${filteredSortedResults.size}/${unifiedTestResults.size}"
-                                                    },
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = if (requiredSiteFilters.isEmpty()) palette.textSecondary else palette.primary,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                if (requiredSiteFilters.isNotEmpty()) {
-                                                    Text(
-                                                        text = "Сбросить ✕",
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = palette.danger,
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(4.dp))
-                                                            .clickable { requiredSiteFilters = emptySet() }
-                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                                    )
-                                                }
-                                            }
-                                            FlowRow(
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                                            ) {
-                                                availableSiteDomains.forEach { domain ->
-                                                    val selected = domain in requiredSiteFilters
-                                                    val passCountForDomain = unifiedTestResults.count { r ->
-                                                        r.siteChecks.any { it.domain.equals(domain, ignoreCase = true) && it.ok }
-                                                    }
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(5.dp))
-                                                            .background(if (selected) palette.primary else palette.editorBg)
-                                                            .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                                            .clickable {
-                                                                requiredSiteFilters = if (selected) requiredSiteFilters - domain else requiredSiteFilters + domain
-                                                            }
-                                                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                                                    ) {
-                                                        Text(
-                                                            text = (if (selected) "✓ " else "") + "$domain ($passCountForDomain)",
-                                                            fontSize = 10.sp,
-                                                            fontFamily = DesktopMonoFont,
-                                                            color = if (selected) palette.primaryContent else palette.textPrimary
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Естественная высота списка результатов БЕЗ встроенного скролла
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        if (filteredSortedResults.isEmpty()) {
-                                            Text(
-                                                "Нет стратегий, удовлетворяющих текущим фильтрам. Попробуйте сбросить фильтр сайтов или движка.",
-                                                fontSize = 11.sp,
-                                                color = palette.warning,
-                                                modifier = Modifier.padding(4.dp)
-                                            )
-                                        }
-                                        filteredSortedResults.forEach { res ->
-                                            val rowKey = res.key
-                                            val isRowExpanded = expandedResultKey == rowKey
-                                            val isSpeedBusy = speedTestingKey == rowKey
-                                            val isFav = when (res.engine) {
-                                                DesktopDpiEngineType.BYEDPI -> res.byeDpiPreset?.let {
-                                                    favKeySet.contains(DesktopByeDpiManager.normalizeStrategyTemplate(it.args))
-                                                } == true
-                                                DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
-                                                    it.fileName.lowercase() in favZapretSet
-                                                } == true
-                                            }
-                                            val isCurrentlyActive = when (res.engine) {
-                                                DesktopDpiEngineType.BYEDPI -> !s.isZapretActiveStrategy && res.byeDpiPreset != null &&
-                                                    DesktopByeDpiManager.normalizeStrategyTemplate(res.byeDpiPreset.args) == currentNorm
-                                                DesktopDpiEngineType.ZAPRET -> s.isZapretActiveStrategy && res.zapretStrategy != null &&
-                                                    s.zapretStrategy.equals(res.zapretStrategy.fileName, ignoreCase = true)
-                                            }
-                                            val scoreColor = when {
-                                                res.scorePercent >= 80 -> palette.success
-                                                res.scorePercent >= 45 -> palette.warning
-                                                else -> palette.danger
-                                            }
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(7.dp))
-                                                    .background(if (isCurrentlyActive) palette.primarySoftBg else palette.surface)
-                                                    .border(1.dp, if (isCurrentlyActive) palette.primary else palette.border, RoundedCornerShape(7.dp))
-                                                    .padding(horizontal = 9.dp, vertical = 6.dp),
-                                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    Column(
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .clickable { expandedResultKey = if (isRowExpanded) null else rowKey },
-                                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                                    ) {
-                                                        FlowRow(
-                                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                                                        ) {
-                                                            Text(
-                                                                text = "[${res.engine.badge}]",
-                                                                fontSize = 10.sp,
-                                                                fontFamily = DesktopMonoFont,
-                                                                fontWeight = FontWeight.Bold,
-                                                                color = if (res.engine == DesktopDpiEngineType.ZAPRET) palette.warning else palette.primary,
-                                                                modifier = Modifier
-                                                                    .background(
-                                                                        if (res.engine == DesktopDpiEngineType.ZAPRET) palette.warning.copy(alpha = 0.14f) else palette.primarySoftBg,
-                                                                        RoundedCornerShape(4.dp)
-                                                                    )
-                                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
-                                                            )
-                                                            Text(res.title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                                                            if (res.usesSni && res.sni.isNotBlank()) {
-                                                                Text(
-                                                                    res.sni,
-                                                                    fontSize = 10.sp,
-                                                                    fontFamily = DesktopMonoFont,
-                                                                    color = palette.primary,
-                                                                    modifier = Modifier
-                                                                        .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
-                                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                                                )
-                                                            }
-                                                        }
-                                                        Text(
-                                                            text = buildString {
-                                                                append("${res.passed}/${res.total} (${res.scorePercent}%) · ${res.avgLatencyForSites(requiredSiteFilters)}ms")
-                                                                if (res.speedMbps != null) append(" · " + String.format(Locale.US, "%.1f Mbps", res.speedMbps))
-                                                            },
-                                                            fontSize = 10.5.sp,
-                                                            fontFamily = DesktopMonoFont,
-                                                            color = scoreColor
-                                                        )
-                                                    }
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(5.dp))
-                                                            .background(palette.editorBg)
-                                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                                            .clickable {
-                                                                when (res.engine) {
-                                                                    DesktopDpiEngineType.BYEDPI -> res.byeDpiPreset?.let { toggleByeDpiFavorite(it) }
-                                                                    DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let { toggleZapretFavorite(it.fileName) }
-                                                                }
-                                                            }
-                                                            .padding(horizontal = 7.dp, vertical = 4.dp)
-                                                    ) {
-                                                        Text(if (isFav) "★" else "☆", fontSize = 11.5.sp, color = if (isFav) palette.warning else palette.textMuted)
-                                                    }
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(5.dp))
-                                                            .background(palette.editorBg)
-                                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                                            .clickable(enabled = !isSpeedBusy && !byeDpiTesting) {
-                                                                speedTestingKey = rowKey
-                                                                scope.launch(Dispatchers.IO) {
-                                                                    val spd = when (res.engine) {
-                                                                        DesktopDpiEngineType.BYEDPI -> controller.byeDpiManager.testSingleStrategySpeed(res.resolvedArgs, res.sni)
-                                                                        DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
-                                                                            controller.zapretManager.testSingleStrategySpeed(s.resolvedZapretDir(), it)
-                                                                        } ?: 0.0
-                                                                    }
-                                                                    val freshSettings = controller.settings
-                                                                    controller.syncDpiEngine(freshSettings)
-                                                                    val updatedList = controller.lastDpiTestResults.map { item ->
-                                                                        if (item.key == rowKey) item.copy(speedMbps = spd, speedTested = true) else item
-                                                                    }
-                                                                    controller.saveDpiTestCache(updatedList, controller.lastDpiSniScores)
-                                                                    speedTestingKey = null
-                                                                }
-                                                            }
-                                                            .padding(horizontal = 7.dp, vertical = 4.dp)
-                                                    ) {
-                                                        Text(if (isSpeedBusy) "…" else "⚡", fontSize = 11.sp, color = palette.primary)
-                                                    }
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(5.dp))
-                                                            .background(palette.editorBg)
-                                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                                            .clickable { expandedResultKey = if (isRowExpanded) null else rowKey }
-                                                            .padding(horizontal = 7.dp, vertical = 4.dp)
-                                                    ) {
-                                                        Text(if (isRowExpanded) "▴" else "▾", fontSize = 11.sp, color = palette.textSecondary)
-                                                    }
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(5.dp))
-                                                            .background(palette.primary)
-                                                            .clickable {
-                                                                when (res.engine) {
-                                                                    DesktopDpiEngineType.BYEDPI -> res.byeDpiPreset?.let {
-                                                                        applyByeDpiStrategy(it, res.sni, enableNow = true)
-                                                                    }
-                                                                    DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
-                                                                        applyZapretStrategy(it, enableNow = true)
-                                                                    }
-                                                                }
-                                                            }
-                                                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                                                    ) {
-                                                        Text(if (isCurrentlyActive) "Активна" else "Выбрать", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.primaryContent)
-                                                    }
-                                                }
-                                                if (isRowExpanded) {
-                                                    val detailCmd = when (res.engine) {
-                                                        DesktopDpiEngineType.BYEDPI -> res.resolvedArgs
-                                                        DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.winwsArgs?.joinToString(" ").orEmpty().ifBlank { res.subtitle }
-                                                    }
-                                                    Text(detailCmd, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
-                                                    if (res.siteChecks.isNotEmpty()) {
-                                                        FlowRow(
-                                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                                        ) {
-                                                            res.siteChecks.forEach { chk ->
-                                                                val isHighlightedFilter = chk.domain in requiredSiteFilters
-                                                                Text(
-                                                                    text = if (chk.ok) "✓ ${chk.domain} ${chk.latencyMs}ms" else "✗ ${chk.domain}",
-                                                                    fontSize = 10.sp,
-                                                                    fontFamily = DesktopMonoFont,
-                                                                    fontWeight = if (isHighlightedFilter) FontWeight.Bold else FontWeight.Normal,
-                                                                    color = if (chk.ok) palette.success else palette.danger,
-                                                                    modifier = Modifier
-                                                                        .background((if (chk.ok) palette.success else palette.danger).copy(alpha = if (isHighlightedFilter) 0.24f else 0.12f), RoundedCornerShape(4.dp))
-                                                                        .border(
-                                                                            width = if (isHighlightedFilter) 1.dp else 0.dp,
-                                                                            color = if (isHighlightedFilter) palette.primary else Color.Transparent,
-                                                                            shape = RoundedCornerShape(4.dp)
-                                                                        )
-                                                                        .clickable {
-                                                                            requiredSiteFilters = if (chk.domain in requiredSiteFilters) {
-                                                                                requiredSiteFilters - chk.domain
-                                                                            } else {
-                                                                                requiredSiteFilters + chk.domain
-                                                                            }
-                                                                        }
-                                                                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Естественная высота рейтинга SNI БЕЗ встроенного скролла
-                                    val rankedSnis = byeDpiSniScores.entries.sortedByDescending { it.value }
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        if (rankedSnis.isEmpty()) {
-                                            Text("Нет результатов SNI. Запустите тестирование с охватом «Только SNI» или включённым перебором SNI.", fontSize = 10.5.sp, color = palette.textMuted)
-                                        }
-                                        rankedSnis.forEach { (sniName, score) ->
-                                            val isSel = s.byeDpiSni.equals(sniName, true)
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .background(if (isSel) palette.primarySoftBg else palette.surface)
-                                                    .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                                    .clickable {
-                                                        val next = s.copy(byeDpiSni = sniName)
-                                                        controller.updateSettings(next)
-                                                        if (next.byeDpiEnabled && !next.isZapretActiveStrategy) {
-                                                            scope.launch(Dispatchers.IO) { controller.syncDpiEngine(next) }
-                                                        }
-                                                    }
-                                                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(sniName, fontSize = 11.5.sp, fontFamily = DesktopMonoFont, color = if (isSel) palette.primary else palette.textPrimary)
-                                                Text(
-                                                    "$score/${activeTestSites.size}",
-                                                    fontSize = 11.sp,
-                                                    fontFamily = DesktopMonoFont,
-                                                    color = if (score * 2 >= activeTestSites.size) palette.success else palette.warning
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // БЛОК В: Единый тестер + Детальные результаты (с сохранением прогресса между вкладками)
+            DesktopByeDpiTesterAndResultsSection(
+                controller = controller,
+                palette = palette,
+                allPresets = allPresets,
+                zapretStrategies = zapretStrategies,
+                enabledByeKeySet = enabledByeKeySet,
+                enabledZapretSet = enabledZapretSet,
+                enabledByePresets = enabledByePresets,
+                enabledZapretStrategies = enabledZapretStrategies,
+                allSnis = allSnis,
+                enabledSniSet = enabledSniSet,
+                activeTestSites = activeTestSites,
+                currentNorm = currentNorm,
+                activePresetTitle = activePresetTitle,
+                sniSummaries = sniSummaries,
+                savedTestTimeLabel = savedTestTimeLabel,
+                lastTestPreviewText = lastTestPreviewText,
+                onApplyByeDpi = { p, sn -> applyByeDpiStrategy(p, sn, enableNow = true) },
+                onApplyZapret = { z -> applyZapretStrategy(z, enableNow = true) },
+                onToggleByeEnabled = ::toggleByeDpiEnabled,
+                onToggleZapretEnabled = ::toggleZapretEnabled,
+                onSelectSni = ::selectSni,
+                onToggleSniEnabled = ::toggleSniEnabled
+            )
         }
     }
 
@@ -4891,6 +4522,1446 @@ private fun DesktopDashboardByeDpiCard(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun DesktopByeDpiStrategiesSection(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    allPresets: List<DesktopByeDpiPreset>,
+    zapretStrategies: List<ZapretStrategyItem>,
+    enabledByeKeySet: Set<String>,
+    enabledZapretSet: Set<String>,
+    enabledByePresets: List<DesktopByeDpiPreset>,
+    enabledZapretStrategies: List<ZapretStrategyItem>,
+    currentNorm: String,
+    activePresetTitle: String,
+    syncingGithub: Boolean,
+    onSyncGithub: () -> Unit,
+    onApplyByeDpi: (DesktopByeDpiPreset) -> Unit,
+    onApplyZapret: (ZapretStrategyItem) -> Unit,
+    onToggleByeEnabled: (DesktopByeDpiPreset) -> Unit,
+    onToggleZapretEnabled: (String) -> Unit
+) {
+    val s = controller.settings
+    var strategyListFilter by remember { mutableIntStateOf(0) } // 0=Все, 1=Включённые, 2=ByeDPI, 3=Zapret, 4=Недавние
+    var strategySearchQuery by remember { mutableStateOf("") }
+    val totalCount = allPresets.size + zapretStrategies.size
+    val enabledCount = enabledByePresets.size + enabledZapretStrategies.size
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(8.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+            .padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { controller.homeStrategiesExpanded = !controller.homeStrategiesExpanded },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Список стратегий ($totalCount · Вкл: $enabledCount)",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = if (s.isZapretActiveStrategy) {
+                        "Активна: [Zapret] ${s.zapretStrategy.removeSuffix(".bat")} · ByeDPI: ${allPresets.size}, Zapret: ${zapretStrategies.size}"
+                    } else {
+                        "Активна: [ByeDPI] $activePresetTitle · ByeDPI: ${allPresets.size}, Zapret: ${zapretStrategies.size}"
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            OutlinedButton(onClick = { controller.homeStrategiesExpanded = !controller.homeStrategiesExpanded }) {
+                Text(if (controller.homeStrategiesExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.sp)
+            }
+        }
+
+        if (controller.homeStrategiesExpanded) {
+            HorizontalDivider(color = palette.divider)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                listOf(
+                    0 to "Все ($totalCount)",
+                    1 to "Включённые ($enabledCount)",
+                    2 to "ByeDPI (${allPresets.size})",
+                    3 to "Zapret (${zapretStrategies.size})",
+                    4 to "Недавние (${s.byeDpiRecentPresets.size + s.zapretRecentStrategies.size})"
+                ).forEach { (idx, lbl) ->
+                    val act = strategyListFilter == idx
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (act) palette.primary else palette.editorBg)
+                            .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                            .clickable { strategyListFilter = idx }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) { Text(lbl, fontSize = 10.sp, color = if (act) palette.primaryContent else palette.textPrimary) }
+                }
+                OutlinedButton(
+                    onClick = {
+                        controller.updateSettings(
+                            s.copy(
+                                byeDpiFavoritePresetKeys = allPresets.map { DesktopByeDpiManager.normalizeStrategyTemplate(it.args) }.distinct(),
+                                zapretFavoriteStrategies = zapretStrategies.map { it.fileName }.distinct()
+                            )
+                        )
+                    }
+                ) { Text("Вкл все", fontSize = 10.sp) }
+                OutlinedButton(
+                    onClick = {
+                        controller.updateSettings(s.copy(byeDpiFavoritePresetKeys = emptyList(), zapretFavoriteStrategies = emptyList()))
+                    }
+                ) { Text("Выкл все", fontSize = 10.sp) }
+                OutlinedButton(enabled = !syncingGithub, onClick = onSyncGithub) {
+                    Text(if (syncingGithub) "Синхр..." else "↻ Синхр. GitHub", fontSize = 10.sp)
+                }
+            }
+            OutlinedTextField(
+                value = strategySearchQuery,
+                onValueChange = { strategySearchQuery = it },
+                label = { Text("Фильтр по названию или флагам стратегии", fontSize = 10.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            val qLow = strategySearchQuery.trim().lowercase()
+            val visibleBye = remember(allPresets, enabledByePresets, s.byeDpiRecentPresets, strategyListFilter, qLow) {
+                val base = when (strategyListFilter) {
+                    0, 2 -> allPresets
+                    1 -> enabledByePresets
+                    4 -> s.byeDpiRecentPresets
+                    else -> emptyList()
+                }
+                if (qLow.isEmpty()) base else base.filter {
+                    it.title.lowercase().contains(qLow) || it.args.lowercase().contains(qLow)
+                }
+            }
+            val visibleZap = remember(zapretStrategies, enabledZapretStrategies, s.zapretRecentStrategies, strategyListFilter, qLow) {
+                val base = when (strategyListFilter) {
+                    0, 3 -> zapretStrategies
+                    1 -> enabledZapretStrategies
+                    4 -> s.zapretRecentStrategies.mapNotNull { fn ->
+                        zapretStrategies.firstOrNull { it.fileName.equals(fn, ignoreCase = true) }
+                    }
+                    else -> emptyList()
+                }
+                if (qLow.isEmpty()) base else base.filter {
+                    it.displayName.lowercase().contains(qLow) || it.fileName.lowercase().contains(qLow)
+                }
+            }
+
+            if (visibleBye.isEmpty() && visibleZap.isEmpty()) {
+                Text("По выбранному фильтру стратегий нет.", fontSize = 10.5.sp, color = palette.textMuted)
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    visibleBye.forEach { preset ->
+                        val norm = DesktopByeDpiManager.normalizeStrategyTemplate(preset.args)
+                        val isActive = !s.isZapretActiveStrategy && norm == currentNorm
+                        val isEnabled = enabledByeKeySet.contains(norm)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isActive) palette.primarySoftBg else palette.editorBg)
+                                .border(1.dp, if (isActive) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable { onApplyByeDpi(preset) }
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("[ByeDPI]", fontSize = 9.5.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.primary)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = preset.title,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isActive) palette.primary else palette.textPrimary
+                                )
+                                Text(
+                                    text = preset.args,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (isEnabled) palette.primarySoftBg else palette.surface)
+                                    .border(1.dp, if (isEnabled) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .clickable { onToggleByeEnabled(preset) }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = if (isEnabled) "Вкл" else "Выкл",
+                                    fontSize = 10.sp,
+                                    fontWeight = if (isEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isEnabled) palette.primary else palette.textMuted
+                                )
+                            }
+                            if (preset.isCustom) {
+                                Text(
+                                    text = "✕",
+                                    fontSize = 11.sp,
+                                    color = palette.danger,
+                                    modifier = Modifier
+                                        .clickable {
+                                            controller.updateSettings(
+                                                s.copy(byeDpiCustomPresets = s.byeDpiCustomPresets.filterNot {
+                                                    DesktopByeDpiManager.normalizeStrategyTemplate(it.args) == norm && it.title == preset.title
+                                                })
+                                            )
+                                        }
+                                        .padding(horizontal = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    visibleZap.forEach { st ->
+                        val isActive = s.isZapretActiveStrategy && s.zapretStrategy.equals(st.fileName, ignoreCase = true)
+                        val isEnabled = st.fileName.lowercase() in enabledZapretSet
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isActive) palette.primarySoftBg else palette.editorBg)
+                                .border(1.dp, if (isActive) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable { onApplyZapret(st) }
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("[Zapret]", fontSize = 9.5.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.warning)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = st.displayName,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isActive) palette.primary else palette.textPrimary
+                                )
+                                Text(
+                                    text = st.fileName,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (isEnabled) palette.primarySoftBg else palette.surface)
+                                    .border(1.dp, if (isEnabled) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .clickable { onToggleZapretEnabled(st.fileName) }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = if (isEnabled) "Вкл" else "Выкл",
+                                    fontSize = 10.sp,
+                                    fontWeight = if (isEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isEnabled) palette.primary else palette.textMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopByeDpiSniSection(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    allSnis: List<String>,
+    enabledSniSet: Set<String>,
+    byeDpiSniScores: Map<String, Int>,
+    bestSniSummary: DesktopSniSummary?,
+    totalSitesCount: Int,
+    onSelectSni: (String) -> Unit,
+    onToggleSniEnabled: (String) -> Unit
+) {
+    val s = controller.settings
+    val isCompact = LocalCompactMode.current
+    var customSniInput by remember { mutableStateOf("") }
+    val enabledCount = allSnis.count { it in enabledSniSet }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(8.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+            .padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { controller.homeSniListExpanded = !controller.homeSniListExpanded },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Список Fake SNI (${allSnis.size} · Вкл: $enabledCount)",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = buildString {
+                        append("Выбран: ${s.byeDpiSni}")
+                        bestSniSummary?.let { append(" · Лучший по тесту: ${it.sni} (${it.bestPassed}/${it.totalSites})") }
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            OutlinedButton(onClick = { controller.homeSniListExpanded = !controller.homeSniListExpanded }) {
+                Text(if (controller.homeSniListExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.sp)
+            }
+        }
+
+        if (controller.homeSniListExpanded) {
+            HorizontalDivider(color = palette.divider)
+            val addSniAction = {
+                val added = customSniInput.trim()
+                if (added.isNotBlank()) {
+                    customSniInput = ""
+                    val next = s.copy(
+                        byeDpiSni = added,
+                        byeDpiCustomSnis = (s.byeDpiCustomSnis + added).distinct(),
+                        byeDpiFavoriteSnis = (s.byeDpiFavoriteSnis + added).distinct()
+                    )
+                    controller.updateSettings(next)
+                    onSelectSni(added)
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedTextField(
+                    value = customSniInput,
+                    onValueChange = { customSniInput = it },
+                    label = { Text("Добавить свой SNI (например eh.vk.com)", fontSize = 10.sp) },
+                    singleLine = true,
+                    modifier = Modifier.widthIn(min = 210.dp).weight(1f, fill = false)
+                )
+                OutlinedButton(enabled = customSniInput.isNotBlank(), onClick = { addSniAction() }) {
+                    Text("+ SNI", fontSize = 10.5.sp)
+                }
+                OutlinedButton(onClick = { controller.updateSettings(s.copy(byeDpiFavoriteSnis = allSnis.distinct())) }) {
+                    Text("Вкл все", fontSize = 10.sp)
+                }
+                OutlinedButton(onClick = { controller.updateSettings(s.copy(byeDpiFavoriteSnis = emptyList())) }) {
+                    Text("Выкл все", fontSize = 10.sp)
+                }
+            }
+
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                allSnis.chunked(if (isCompact) 2 else 3).forEach { rowSnis ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                        rowSnis.forEach { sniItem ->
+                            val isCurrent = s.byeDpiSni.equals(sniItem, true)
+                            val isEnabled = sniItem in enabledSniSet
+                            val isCustom = s.byeDpiCustomSnis.contains(sniItem) && !DesktopByeDpiManager.DEFAULT_SNIS.contains(sniItem)
+                            val score = byeDpiSniScores[sniItem]
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isCurrent) palette.primarySoftBg else palette.editorBg)
+                                    .border(1.dp, if (isCurrent) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable { onSelectSni(sniItem) }
+                                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = (if (score != null) "[$score/$totalSitesCount] " else "") + sniItem,
+                                    fontSize = 10.5.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = if (isCurrent) palette.primary else palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isEnabled) palette.primarySoftBg else palette.surface)
+                                        .border(1.dp, if (isEnabled) palette.primary else palette.border, RoundedCornerShape(4.dp))
+                                        .clickable { onToggleSniEnabled(sniItem) }
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = if (isEnabled) "Вкл" else "Выкл",
+                                        fontSize = 9.sp,
+                                        fontWeight = if (isEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isEnabled) palette.primary else palette.textMuted
+                                    )
+                                }
+                                if (isCustom) {
+                                    Text(
+                                        text = "✕",
+                                        fontSize = 10.sp,
+                                        color = palette.danger,
+                                        modifier = Modifier.clickable {
+                                            controller.updateSettings(
+                                                s.copy(
+                                                    byeDpiCustomSnis = s.byeDpiCustomSnis - sniItem,
+                                                    byeDpiFavoriteSnis = s.byeDpiFavoriteSnis - sniItem
+                                                )
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopByeDpiTesterAndResultsSection(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    allPresets: List<DesktopByeDpiPreset>,
+    zapretStrategies: List<ZapretStrategyItem>,
+    enabledByeKeySet: Set<String>,
+    enabledZapretSet: Set<String>,
+    enabledByePresets: List<DesktopByeDpiPreset>,
+    enabledZapretStrategies: List<ZapretStrategyItem>,
+    allSnis: List<String>,
+    enabledSniSet: Set<String>,
+    activeTestSites: List<String>,
+    currentNorm: String,
+    activePresetTitle: String,
+    sniSummaries: List<DesktopSniSummary>,
+    savedTestTimeLabel: String,
+    lastTestPreviewText: String,
+    onApplyByeDpi: (DesktopByeDpiPreset, String) -> Unit,
+    onApplyZapret: (ZapretStrategyItem) -> Unit,
+    onToggleByeEnabled: (DesktopByeDpiPreset) -> Unit,
+    onToggleZapretEnabled: (String) -> Unit,
+    onSelectSni: (String) -> Unit,
+    onToggleSniEnabled: (String) -> Unit
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var newTestSiteInput by remember { mutableStateOf("") }
+    val unifiedTestResults = controller.lastDpiTestResults
+    val byeDpiTesting = controller.dpiTesting
+    val totalStrategiesCount = allPresets.size + zapretStrategies.size
+    val totalEnabledCount = enabledByePresets.size + enabledZapretStrategies.size
+    val enabledSnisList = remember(allSnis, enabledSniSet) { allSnis.filter { it in enabledSniSet } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(8.dp))
+            .border(1.dp, if (byeDpiTesting) palette.primary else palette.border, RoundedCornerShape(8.dp))
+            .padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { controller.homeTesterExpanded = !controller.homeTesterExpanded },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "⚡ Единый интерфейс тестирования (Стратегии + SNI)",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = if ((byeDpiTesting || controller.dpiSpeedTestingKey != null) && controller.dpiBusyMsg.isNotBlank()) controller.dpiBusyMsg else lastTestPreviewText,
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = if (byeDpiTesting || controller.dpiSpeedTestingKey != null) palette.primary else palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            OutlinedButton(onClick = { controller.homeTesterExpanded = !controller.homeTesterExpanded }) {
+                Text(if (controller.homeTesterExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.sp)
+            }
+        }
+
+        if (controller.homeTesterExpanded) {
+            HorizontalDivider(color = palette.divider)
+
+            // Подблок В1: Целевые сайты тестирования
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.editorBg, RoundedCornerShape(7.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(5.dp))
+                        .clickable { controller.homeTestSitesExpanded = !controller.homeTestSitesExpanded },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = "🌐 Целевые сайты тестирования (${activeTestSites.size})",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        if (!controller.homeTestSitesExpanded) {
+                            Text(
+                                text = activeTestSites.take(4).joinToString(", ") { ZapretManager.displaySiteName(it) } +
+                                    if (activeTestSites.size > 4) " (+${activeTestSites.size - 4})" else "",
+                                fontSize = 9.5.sp,
+                                fontFamily = DesktopMonoFont,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (controller.homeTestSitesExpanded) "Свернуть ▴" else "Изменить ▾",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primary
+                    )
+                }
+                if (controller.homeTestSitesExpanded) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = newTestSiteInput,
+                            onValueChange = { newTestSiteInput = it },
+                            label = { Text("Добавить сайт (например youtube.com)", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            enabled = newTestSiteInput.isNotBlank() && !byeDpiTesting,
+                            onClick = {
+                                val clean = newTestSiteInput.trim()
+                                if (clean.isNotEmpty()) {
+                                    controller.updateSettings(s.copy(dpiTestSites = (activeTestSites + clean).distinct()))
+                                    newTestSiteInput = ""
+                                }
+                            }
+                        ) { Text("+ Сайт", fontSize = 10.sp) }
+                        TextButton(
+                            enabled = !byeDpiTesting,
+                            onClick = { controller.updateSettings(s.copy(dpiTestSites = emptyList())) }
+                        ) { Text("Сброс", fontSize = 10.sp) }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        activeTestSites.forEach { site ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(ZapretManager.displaySiteName(site), fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary)
+                                if (activeTestSites.size > 1 && !byeDpiTesting) {
+                                    Text(
+                                        text = "✕",
+                                        fontSize = 9.5.sp,
+                                        color = palette.danger,
+                                        modifier = Modifier.clickable {
+                                            controller.updateSettings(s.copy(dpiTestSites = activeTestSites.filterNot { it == site }))
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Охват стратегий (Текущая / Включённые / Все / Только ByeDPI / Только Zapret / Только SNI)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text("Охват:", fontSize = 11.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
+                listOf(
+                    DesktopUnifiedTestScope.CURRENT to "Текущая",
+                    DesktopUnifiedTestScope.ENABLED to "Включённые ($totalEnabledCount)",
+                    DesktopUnifiedTestScope.ALL to "Все ($totalStrategiesCount)",
+                    DesktopUnifiedTestScope.BYEDPI_ONLY to "Только ByeDPI (${allPresets.size})",
+                    DesktopUnifiedTestScope.ZAPRET_ONLY to "Только Zapret (${zapretStrategies.size})",
+                    DesktopUnifiedTestScope.SNI_ONLY to "Только SNI"
+                ).forEach { (sc, lbl) ->
+                    val active = controller.dpiTestScope == sc
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (active) palette.primary else palette.editorBg)
+                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                            .clickable(enabled = !byeDpiTesting) { controller.dpiTestScope = sc }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                }
+            }
+
+            // Охват SNI (Текущий / Включённые / Все)
+            if (controller.dpiTestScope != DesktopUnifiedTestScope.ZAPRET_ONLY) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text("SNI:", fontSize = 11.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
+                    listOf(
+                        DesktopByeDpiSniMode.CURRENT to "Текущий (${s.byeDpiSni})",
+                        DesktopByeDpiSniMode.ENABLED to "Включённые (${enabledSnisList.size})",
+                        DesktopByeDpiSniMode.ALL to "Все (${allSnis.size})"
+                    ).forEach { (sm, lbl) ->
+                        val active = controller.dpiSniMode == sm
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(if (active) palette.primary else palette.editorBg)
+                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                .clickable(enabled = !byeDpiTesting) { controller.dpiSniMode = sm }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                    }
+                }
+            }
+
+            // Этап замера скорости + Старт / Стоп
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Скорость (топ):", fontSize = 11.sp, color = palette.textSecondary)
+                    listOf(-1 to "Выкл", 3 to "Т3", 5 to "Т5", 10 to "Т10", 0 to "Все").forEach { (cnt, lbl) ->
+                        val active = controller.dpiSpeedTop == cnt
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(if (active) palette.primary else palette.editorBg)
+                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                .clickable(enabled = !byeDpiTesting) { controller.dpiSpeedTop = cnt }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                    }
+                }
+                if (byeDpiTesting) {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
+                        onClick = { controller.stopDpiTest() }
+                    ) { Text("⏹ Стоп", fontSize = 11.sp) }
+                } else {
+                    Button(
+                        onClick = {
+                            val sc = controller.dpiTestScope
+                            val targetSnis = when (controller.dpiSniMode) {
+                                DesktopByeDpiSniMode.CURRENT -> listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI })
+                                DesktopByeDpiSniMode.ENABLED -> enabledSnisList.ifEmpty { allSnis }
+                                DesktopByeDpiSniMode.ALL -> allSnis
+                            }
+                            if (sc == DesktopUnifiedTestScope.SNI_ONLY) {
+                                val snisForTest = when (controller.dpiSniMode) {
+                                    DesktopByeDpiSniMode.CURRENT -> listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI })
+                                    DesktopByeDpiSniMode.ENABLED -> enabledSnisList.ifEmpty { allSnis }
+                                    DesktopByeDpiSniMode.ALL -> allSnis
+                                }
+                                controller.startUnifiedDpiTest(
+                                    byeDpiPresets = listOf(DesktopByeDpiPreset(activePresetTitle, s.byeDpiArgs)),
+                                    zapretStrategies = emptyList(),
+                                    snis = snisForTest,
+                                    sites = activeTestSites,
+                                    speedTopCount = controller.dpiSpeedTop,
+                                    injectSniIfMissing = true,
+                                    initialResultsTab = 1
+                                )
+                                return@Button
+                            }
+                            val targetByePresets: List<DesktopByeDpiPreset> = when (sc) {
+                                DesktopUnifiedTestScope.ALL, DesktopUnifiedTestScope.BYEDPI_ONLY -> allPresets
+                                DesktopUnifiedTestScope.ENABLED -> enabledByePresets
+                                DesktopUnifiedTestScope.ZAPRET_ONLY, DesktopUnifiedTestScope.SNI_ONLY -> emptyList()
+                                DesktopUnifiedTestScope.CURRENT -> if (!s.isZapretActiveStrategy) listOf(DesktopByeDpiPreset(activePresetTitle, s.byeDpiArgs)) else emptyList()
+                            }
+                            val targetZapret: List<ZapretStrategyItem> = when (sc) {
+                                DesktopUnifiedTestScope.ALL, DesktopUnifiedTestScope.ZAPRET_ONLY -> zapretStrategies
+                                DesktopUnifiedTestScope.ENABLED -> enabledZapretStrategies
+                                DesktopUnifiedTestScope.BYEDPI_ONLY, DesktopUnifiedTestScope.SNI_ONLY -> emptyList()
+                                DesktopUnifiedTestScope.CURRENT -> if (s.isZapretActiveStrategy) {
+                                    zapretStrategies.filter { it.fileName.equals(s.zapretStrategy, ignoreCase = true) }.ifEmpty { zapretStrategies.take(1) }
+                                } else emptyList()
+                            }
+                            if (targetZapret.isNotEmpty() && DesktopPlatform.isWindows && !controller.isAdmin) {
+                                scope.launch(Dispatchers.IO) {
+                                    controller.dpiBusyMsg = "Для пакетного теста Zapret на Windows нужны права администратора (UAC) — перезапуск..."
+                                    if (DesktopPlatform.relaunchAsAdmin()) {
+                                        controller.shutdown()
+                                        kotlin.system.exitProcess(0)
+                                    } else {
+                                        controller.dpiBusyMsg = "Запрос UAC отклонён — выберите «Только ByeDPI» или перезапустите от администратора"
+                                    }
+                                }
+                                return@Button
+                            }
+                            if (targetByePresets.isEmpty() && targetZapret.isEmpty()) {
+                                controller.dpiBusyMsg = "Нет включённых стратегий для выбранного охвата — включите нужные в списке выше"
+                                return@Button
+                            }
+                            controller.startUnifiedDpiTest(
+                                byeDpiPresets = targetByePresets,
+                                zapretStrategies = targetZapret,
+                                snis = targetSnis,
+                                sites = activeTestSites,
+                                speedTopCount = controller.dpiSpeedTop,
+                                injectSniIfMissing = false,
+                                initialResultsTab = 0
+                            )
+                        }
+                    ) {
+                        Text(
+                            if (controller.dpiTestScope == DesktopUnifiedTestScope.SNI_ONLY) "▶ Запустить тест SNI" else "▶ Запустить тестирование",
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
+
+            if (byeDpiTesting && controller.dpiProgressTotal > 0) {
+                LinearProgressIndicator(
+                    progress = { (controller.dpiProgressDone.toFloat() / controller.dpiProgressTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                    color = palette.primary,
+                    trackColor = palette.border
+                )
+            }
+            if (controller.dpiBusyMsg.isNotBlank()) {
+                Text(controller.dpiBusyMsg, fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.primary)
+            }
+
+            // Подблок В2: Детальные результаты тестирования (Стратегии + раскрываемый Рейтинг SNI)
+            if (unifiedTestResults.isNotEmpty() || sniSummaries.isNotEmpty()) {
+                val availableSiteDomains = remember(unifiedTestResults, activeTestSites) {
+                    val fromResults = unifiedTestResults.flatMap { r -> r.siteChecks.map { it.domain } }.distinct()
+                    fromResults.ifEmpty { activeTestSites.map { ZapretManager.displaySiteName(it) }.distinct() }
+                }
+                val filteredSortedResults = remember(
+                    unifiedTestResults,
+                    controller.dpiRequiredSites,
+                    controller.dpiResultsEngineFilter,
+                    controller.dpiResultsSort
+                ) {
+                    val base = unifiedTestResults.filter { res ->
+                        (controller.dpiResultsEngineFilter == null || res.engine == controller.dpiResultsEngineFilter) &&
+                            res.matchesRequiredSites(controller.dpiRequiredSites)
+                    }
+                    when (controller.dpiResultsSort) {
+                        DesktopDpiResultSort.SCORE -> base.sortedWith(
+                            compareByDescending<DesktopUnifiedDpiResult> { it.scorePercent }
+                                .thenByDescending { it.passed }
+                                .thenByDescending { it.speedMbps ?: -1.0 }
+                                .thenBy { it.avgLatencyForSites(controller.dpiRequiredSites) }
+                        )
+                        DesktopDpiResultSort.LATENCY -> base.sortedWith(
+                            compareBy<DesktopUnifiedDpiResult> { if (it.passed <= 0) Int.MAX_VALUE else it.avgLatencyForSites(controller.dpiRequiredSites) }
+                                .thenByDescending { it.scorePercent }
+                                .thenByDescending { it.speedMbps ?: -1.0 }
+                        )
+                        DesktopDpiResultSort.SPEED -> base.sortedWith(
+                            compareByDescending<DesktopUnifiedDpiResult> { it.speedMbps ?: -1.0 }
+                                .thenByDescending { it.scorePercent }
+                                .thenBy { it.avgLatencyForSites(controller.dpiRequiredSites) }
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(7.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(5.dp))
+                            .clickable { controller.homeTestResultsExpanded = !controller.homeTestResultsExpanded },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = "📊 Детальные результаты тестирования" + (if (savedTestTimeLabel.isNotBlank()) " ($savedTestTimeLabel)" else ""),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = lastTestPreviewText,
+                                fontSize = 9.5.sp,
+                                fontFamily = DesktopMonoFont,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (!byeDpiTesting && controller.homeTestResultsExpanded) {
+                                TextButton(onClick = {
+                                    controller.dpiRequiredSites = emptySet()
+                                    controller.clearDpiTestCache()
+                                }) { Text("Очистить", fontSize = 10.sp, color = palette.danger) }
+                            }
+                            Text(
+                                text = if (controller.homeTestResultsExpanded) "Свернуть ▴" else "Развернуть ▾",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary
+                            )
+                        }
+                    }
+
+                    if (controller.homeTestResultsExpanded) {
+                        HorizontalDivider(color = palette.divider)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            listOf(
+                                0 to "Стратегии (${filteredSortedResults.size}/${unifiedTestResults.size})",
+                                1 to "Рейтинг SNI (${sniSummaries.size})"
+                            ).forEach { (tabIdx, lbl) ->
+                                val active = controller.dpiResultsTab == tabIdx
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) palette.primarySoftBg else palette.surface)
+                                        .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable { controller.dpiResultsTab = tabIdx }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(lbl, fontSize = 10.5.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) palette.primary else palette.textSecondary)
+                                }
+                            }
+                        }
+
+                        if (controller.dpiResultsTab == 0) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text("Сортировка:", fontSize = 10.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
+                                DesktopDpiResultSort.entries.forEach { sm ->
+                                    val active = controller.dpiResultsSort == sm
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(if (active) palette.primary else palette.surface)
+                                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                            .clickable { controller.dpiResultsSort = sm }
+                                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                                    ) { Text(sm.label, fontSize = 10.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                                }
+                                Text("· Движок:", fontSize = 10.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
+                                listOf<Pair<DesktopDpiEngineType?, String>>(
+                                    null to "Все",
+                                    DesktopDpiEngineType.BYEDPI to "ByeDPI",
+                                    DesktopDpiEngineType.ZAPRET to "Zapret"
+                                ).forEach { (eng, lbl) ->
+                                    val active = controller.dpiResultsEngineFilter == eng
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(if (active) palette.primary else palette.surface)
+                                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                            .clickable { controller.dpiResultsEngineFilter = eng }
+                                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                                    ) { Text(lbl, fontSize = 10.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                                }
+                            }
+
+                            if (availableSiteDomains.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(palette.surface, RoundedCornerShape(7.dp))
+                                        .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                                        .padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (controller.dpiRequiredSites.isEmpty()) {
+                                                "Фильтр по успешности сайтов (выберите нужные сайты):"
+                                            } else {
+                                                "Фильтр по сайтам (${controller.dpiRequiredSites.size}) · Подходят: ${filteredSortedResults.size}/${unifiedTestResults.size}"
+                                            },
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (controller.dpiRequiredSites.isEmpty()) palette.textSecondary else palette.primary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (controller.dpiRequiredSites.isNotEmpty()) {
+                                            Text(
+                                                text = "Сбросить ✕",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.danger,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .clickable { controller.dpiRequiredSites = emptySet() }
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        availableSiteDomains.forEach { domain ->
+                                            val selected = domain in controller.dpiRequiredSites
+                                            val passCountForDomain = unifiedTestResults.count { r ->
+                                                r.siteChecks.any { it.domain.equals(domain, ignoreCase = true) && it.ok }
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(if (selected) palette.primary else palette.editorBg)
+                                                    .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                                    .clickable {
+                                                        controller.dpiRequiredSites = if (selected) {
+                                                            controller.dpiRequiredSites - domain
+                                                        } else {
+                                                            controller.dpiRequiredSites + domain
+                                                        }
+                                                    }
+                                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                                            ) {
+                                                Text(
+                                                    text = (if (selected) "✓ " else "") + "$domain ($passCountForDomain)",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = if (selected) palette.primaryContent else palette.textPrimary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                if (filteredSortedResults.isEmpty()) {
+                                    Text(
+                                        "Нет стратегий, удовлетворяющих текущим фильтрам. Попробуйте сбросить фильтр сайтов или движка.",
+                                        fontSize = 11.sp,
+                                        color = palette.warning,
+                                        modifier = Modifier.padding(4.dp)
+                                    )
+                                }
+                                filteredSortedResults.forEach { res ->
+                                    DesktopDpiResultCard(
+                                        res = res,
+                                        controller = controller,
+                                        palette = palette,
+                                        enabledByeKeySet = enabledByeKeySet,
+                                        enabledZapretSet = enabledZapretSet,
+                                        currentNorm = currentNorm,
+                                        onApplyByeDpi = onApplyByeDpi,
+                                        onApplyZapret = onApplyZapret,
+                                        onToggleByeEnabled = onToggleByeEnabled,
+                                        onToggleZapretEnabled = onToggleZapretEnabled
+                                    )
+                                }
+                            }
+                        } else {
+                            // Вкладка «Рейтинг SNI» с раскрытием всех проведённых тестов, кнопкой Вкл/Выкл, принудительным ⚡ тестом скорости и Выбрать
+                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                if (sniSummaries.isEmpty()) {
+                                    Text(
+                                        "Нет результатов SNI. Запустите тестирование с охватом «Только SNI» или режимом SNI «Включённые» / «Все».",
+                                        fontSize = 10.5.sp,
+                                        color = palette.textMuted
+                                    )
+                                }
+                                sniSummaries.forEach { summary ->
+                                    DesktopSniSummaryCard(
+                                        summary = summary,
+                                        controller = controller,
+                                        palette = palette,
+                                        isEnabled = summary.sni in enabledSniSet,
+                                        isCurrentSni = s.byeDpiSni.equals(summary.sni, ignoreCase = true),
+                                        onSelectSni = { onSelectSni(summary.sni) },
+                                        onToggleEnabled = { onToggleSniEnabled(summary.sni) },
+                                        onApplyByeDpi = onApplyByeDpi,
+                                        onApplyZapret = onApplyZapret
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopDpiResultCard(
+    res: DesktopUnifiedDpiResult,
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    enabledByeKeySet: Set<String>,
+    enabledZapretSet: Set<String>,
+    currentNorm: String,
+    onApplyByeDpi: (DesktopByeDpiPreset, String) -> Unit,
+    onApplyZapret: (ZapretStrategyItem) -> Unit,
+    onToggleByeEnabled: (DesktopByeDpiPreset) -> Unit,
+    onToggleZapretEnabled: (String) -> Unit
+) {
+    val s = controller.settings
+    val rowKey = res.key
+    val isRowExpanded = controller.dpiExpandedResultKey == rowKey
+    val isSpeedBusy = controller.dpiSpeedTestingKey == rowKey
+    val isEnabled = when (res.engine) {
+        DesktopDpiEngineType.BYEDPI -> res.byeDpiPreset?.let {
+            enabledByeKeySet.contains(DesktopByeDpiManager.normalizeStrategyTemplate(it.args))
+        } == true
+        DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
+            it.fileName.lowercase() in enabledZapretSet
+        } == true
+    }
+    val isCurrentlyActive = when (res.engine) {
+        DesktopDpiEngineType.BYEDPI -> !s.isZapretActiveStrategy && res.byeDpiPreset != null &&
+            DesktopByeDpiManager.normalizeStrategyTemplate(res.byeDpiPreset.args) == currentNorm
+        DesktopDpiEngineType.ZAPRET -> s.isZapretActiveStrategy && res.zapretStrategy != null &&
+            s.zapretStrategy.equals(res.zapretStrategy.fileName, ignoreCase = true)
+    }
+    val scoreColor = when {
+        res.scorePercent >= 80 -> palette.success
+        res.scorePercent >= 45 -> palette.warning
+        else -> palette.danger
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (isCurrentlyActive) palette.primarySoftBg else palette.surface)
+            .border(1.dp, if (isCurrentlyActive) palette.primary else palette.border, RoundedCornerShape(7.dp))
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { controller.dpiExpandedResultKey = if (isRowExpanded) null else rowKey },
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "[${res.engine.badge}]",
+                        fontSize = 10.sp,
+                        fontFamily = DesktopMonoFont,
+                        fontWeight = FontWeight.Bold,
+                        color = if (res.engine == DesktopDpiEngineType.ZAPRET) palette.warning else palette.primary,
+                        modifier = Modifier
+                            .background(
+                                if (res.engine == DesktopDpiEngineType.ZAPRET) palette.warning.copy(alpha = 0.14f) else palette.primarySoftBg,
+                                RoundedCornerShape(4.dp)
+                            )
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                    Text(res.title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                    if (res.usesSni && res.sni.isNotBlank()) {
+                        Text(
+                            res.sni,
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.primary,
+                            modifier = Modifier
+                                .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = buildString {
+                        append("${res.passed}/${res.total} (${res.scorePercent}%) · ${res.avgLatencyForSites(controller.dpiRequiredSites)}ms")
+                        if (res.speedMbps != null) append(" · " + String.format(Locale.US, "%.1f Mbps", res.speedMbps))
+                    },
+                    fontSize = 10.5.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = scoreColor
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(if (isEnabled) palette.primarySoftBg else palette.editorBg)
+                    .border(1.dp, if (isEnabled) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                    .clickable {
+                        when (res.engine) {
+                            DesktopDpiEngineType.BYEDPI -> res.byeDpiPreset?.let { onToggleByeEnabled(it) }
+                            DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let { onToggleZapretEnabled(it.fileName) }
+                        }
+                    }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = if (isEnabled) "Вкл" else "Выкл",
+                    fontSize = 10.sp,
+                    fontWeight = if (isEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isEnabled) palette.primary else palette.textMuted
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(palette.editorBg)
+                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                    .clickable(enabled = !isSpeedBusy && !controller.dpiTesting && controller.dpiSpeedTestingKey == null) {
+                        controller.runSingleDpiSpeedTest(res)
+                    }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) {
+                Text(if (isSpeedBusy) "…" else "⚡", fontSize = 11.sp, color = palette.primary)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(palette.editorBg)
+                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                    .clickable { controller.dpiExpandedResultKey = if (isRowExpanded) null else rowKey }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) {
+                Text(if (isRowExpanded) "▴" else "▾", fontSize = 11.sp, color = palette.textSecondary)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(palette.primary)
+                    .clickable {
+                        when (res.engine) {
+                            DesktopDpiEngineType.BYEDPI -> res.byeDpiPreset?.let { onApplyByeDpi(it, res.sni) }
+                            DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let { onApplyZapret(it) }
+                        }
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(if (isCurrentlyActive) "Активна" else "Выбрать", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.primaryContent)
+            }
+        }
+        if (isRowExpanded) {
+            val detailCmd = when (res.engine) {
+                DesktopDpiEngineType.BYEDPI -> res.resolvedArgs
+                DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.winwsArgs?.joinToString(" ").orEmpty().ifBlank { res.subtitle }
+            }
+            Text(detailCmd, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+            if (res.siteChecks.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    res.siteChecks.forEach { chk ->
+                        val isHighlightedFilter = chk.domain in controller.dpiRequiredSites
+                        Text(
+                            text = if (chk.ok) "✓ ${chk.domain} ${chk.latencyMs}ms" else "✗ ${chk.domain}",
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            fontWeight = if (isHighlightedFilter) FontWeight.Bold else FontWeight.Normal,
+                            color = if (chk.ok) palette.success else palette.danger,
+                            modifier = Modifier
+                                .background((if (chk.ok) palette.success else palette.danger).copy(alpha = if (isHighlightedFilter) 0.24f else 0.12f), RoundedCornerShape(4.dp))
+                                .border(
+                                    width = if (isHighlightedFilter) 1.dp else 0.dp,
+                                    color = if (isHighlightedFilter) palette.primary else Color.Transparent,
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .clickable {
+                                    controller.dpiRequiredSites = if (chk.domain in controller.dpiRequiredSites) {
+                                        controller.dpiRequiredSites - chk.domain
+                                    } else {
+                                        controller.dpiRequiredSites + chk.domain
+                                    }
+                                }
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopSniSummaryCard(
+    summary: DesktopSniSummary,
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    isEnabled: Boolean,
+    isCurrentSni: Boolean,
+    onSelectSni: () -> Unit,
+    onToggleEnabled: () -> Unit,
+    onApplyByeDpi: (DesktopByeDpiPreset, String) -> Unit,
+    onApplyZapret: (ZapretStrategyItem) -> Unit
+) {
+    val isExpanded = controller.dpiExpandedSniKey == summary.sni
+    val scoreColor = when {
+        summary.bestScorePercent >= 80 -> palette.success
+        summary.bestScorePercent >= 45 -> palette.warning
+        else -> palette.danger
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (isCurrentSni) palette.primarySoftBg else palette.surface)
+            .border(1.dp, if (isCurrentSni) palette.primary else palette.border, RoundedCornerShape(7.dp))
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { controller.dpiExpandedSniKey = if (isExpanded) null else summary.sni },
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = summary.sni,
+                        fontSize = 11.5.sp,
+                        fontFamily = DesktopMonoFont,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isCurrentSni) palette.primary else palette.textPrimary
+                    )
+                    if (summary.runs.isNotEmpty()) {
+                        Text(
+                            text = "тестов: ${summary.runs.size}",
+                            fontSize = 9.5.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textMuted,
+                            modifier = Modifier
+                                .background(palette.editorBg, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = buildString {
+                        append("Лучший: ${summary.bestPassed}/${summary.totalSites} (${summary.bestScorePercent}%)")
+                        if (summary.runs.size > 1) append(" · Средн: ${summary.avgScorePercent}%")
+                        if (summary.avgLatencyMs < 9999) append(" · ${summary.avgLatencyMs}ms")
+                        summary.bestSpeedMbps?.let { append(" · " + String.format(Locale.US, "%.1f Mbps", it)) }
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = scoreColor
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(if (isEnabled) palette.primarySoftBg else palette.editorBg)
+                    .border(1.dp, if (isEnabled) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                    .clickable { onToggleEnabled() }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = if (isEnabled) "Вкл" else "Выкл",
+                    fontSize = 10.sp,
+                    fontWeight = if (isEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isEnabled) palette.primary else palette.textMuted
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(palette.editorBg)
+                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                    .clickable { controller.dpiExpandedSniKey = if (isExpanded) null else summary.sni }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) {
+                Text(if (isExpanded) "▴" else "▾", fontSize = 11.sp, color = palette.textSecondary)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(palette.primary)
+                    .clickable { onSelectSni() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(if (isCurrentSni) "Активен" else "Выбрать", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.primaryContent)
+            }
+        }
+
+        if (isExpanded) {
+            HorizontalDivider(color = palette.divider)
+            if (summary.runs.isEmpty()) {
+                Text(
+                    "Подробности по отдельным тестам недоступны (результат из старого кэша). Перезапустите тест SNI для полной детализации.",
+                    fontSize = 10.sp,
+                    color = palette.textMuted
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    summary.runs.forEach { run ->
+                        val isRunSpeedBusy = controller.dpiSpeedTestingKey == run.key
+                        val runColor = when {
+                            run.scorePercent >= 80 -> palette.success
+                            run.scorePercent >= 45 -> palette.warning
+                            else -> palette.danger
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(6.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                .padding(7.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = "[${run.engine.badge}] ${run.title}",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append("${run.passed}/${run.total} (${run.scorePercent}%) · ${run.avgLatencyMs}ms")
+                                            run.speedMbps?.let { append(" · " + String.format(Locale.US, "%.1f Mbps", it)) }
+                                        },
+                                        fontSize = 10.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = runColor
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+                                        .clickable(enabled = !isRunSpeedBusy && !controller.dpiTesting && controller.dpiSpeedTestingKey == null) {
+                                            controller.runSingleDpiSpeedTest(run)
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                ) {
+                                    Text(if (isRunSpeedBusy) "…" else "⚡", fontSize = 10.5.sp, color = palette.primary)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(palette.primary)
+                                        .clickable {
+                                            when (run.engine) {
+                                                DesktopDpiEngineType.BYEDPI -> run.byeDpiPreset?.let { onApplyByeDpi(it, summary.sni) }
+                                                DesktopDpiEngineType.ZAPRET -> run.zapretStrategy?.let { onApplyZapret(it) }
+                                            }
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text("Применить", fontSize = 10.sp, fontWeight = FontWeight.Medium, color = palette.primaryContent)
+                                }
+                            }
+                            if (run.siteChecks.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    run.siteChecks.forEach { chk ->
+                                        Text(
+                                            text = if (chk.ok) "✓ ${chk.domain} ${chk.latencyMs}ms" else "✗ ${chk.domain}",
+                                            fontSize = 9.5.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            color = if (chk.ok) palette.success else palette.danger,
+                                            modifier = Modifier
+                                                .background((if (chk.ok) palette.success else palette.danger).copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5456,27 +6527,144 @@ private fun DesktopDashboardUpdateCard(
 }
 
 @Composable
+private fun DesktopConfigDiffView(
+    diff: DesktopConfigDiffResult,
+    palette: DesktopPalette
+) {
+    val addBg = if (palette.isDark) Color(0xFF14532D).copy(alpha = 0.55f) else Color(0xFFDCFCE7)
+    val addFg = if (palette.isDark) Color(0xFF86EFAC) else Color(0xFF166534)
+    val delBg = if (palette.isDark) Color(0xFF7F1D1D).copy(alpha = 0.55f) else Color(0xFFFEE2E2)
+    val delFg = if (palette.isDark) Color(0xFFFCA5A5) else Color(0xFF991B1B)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 360.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(palette.editorBg)
+            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+            .verticalScroll(rememberScrollState())
+            .padding(6.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp)
+    ) {
+        if (diff.lines.isEmpty()) {
+            Text("Нет текстовых отличий.", fontSize = 11.sp, color = palette.textMuted, modifier = Modifier.padding(6.dp))
+        } else {
+            diff.lines.forEach { line ->
+                val bg = when (line.kind) {
+                    '+' -> addBg
+                    '-' -> delBg
+                    else -> Color.Transparent
+                }
+                val fg = when (line.kind) {
+                    '+' -> addFg
+                    '-' -> delFg
+                    else -> palette.textMuted
+                }
+                val prefix = if (line.kind == ' ') "  " else "${line.kind} "
+                Text(
+                    text = prefix + line.text,
+                    fontSize = 10.5.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = fg,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(bg, RoundedCornerShape(3.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopSyncConflictDialog(
+    conflict: DesktopSyncConflict,
+    palette: DesktopPalette,
+    onAcceptExternal: () -> Unit,
+    onKeepLocal: () -> Unit
+) {
+    val diff = remember(conflict.localYaml, conflict.externalYaml) {
+        computeDesktopConfigDiff(conflict.localYaml, conflict.externalYaml)
+    }
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = palette.surface,
+        title = {
+            Text(
+                text = "Конфликт синхронизации JSON (+${diff.addedCount} / -${diff.removedCount})",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.warning
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Файл синхронизации изменился извне, но есть и несохранённые локальные правки. Зелёным показаны строки из файла, красным — локальные:",
+                    fontSize = 11.5.sp,
+                    color = palette.textSecondary
+                )
+                DesktopConfigDiffView(diff, palette)
+            }
+        },
+        confirmButton = {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = onKeepLocal) {
+                    Text("Перезаписать локальной версией", fontSize = 11.sp)
+                }
+                Button(onClick = onAcceptExternal) {
+                    Text("Принять из файла", fontSize = 11.sp)
+                }
+            }
+        }
+    )
+}
+
+@Composable
 private fun DesktopRestartNeededBanner(
     controller: DesktopAppController,
     palette: DesktopPalette
 ) {
     if (!controller.running || !controller.configNeedsRestart) return
     val scope = rememberCoroutineScope()
-    Row(
+    var showDiffDialog by remember { mutableStateOf(false) }
+    val diff = remember(controller.configYaml, controller.settings, controller.appliedConfigYaml, controller.appliedSettings) {
+        controller.computePendingRestartDiff()
+    }
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.warning.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
             .border(1.dp, palette.warning, RoundedCornerShape(8.dp))
             .padding(horizontal = 10.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Text(
-            text = "⚠ В конфиг внесены изменения — перезапустите роутер для применения.",
+            text = "⚠ В конфиг внесены изменения" + if (diff.addedCount + diff.removedCount > 0) " (+${diff.addedCount} / -${diff.removedCount})" else "",
             fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
             color = palette.textPrimary,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.align(Alignment.CenterVertically)
         )
+        if (diff.addedCount + diff.removedCount > 0) {
+            OutlinedButton(
+                onClick = { showDiffDialog = true },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.height(28.dp)
+            ) {
+                Text("± Изменения", fontSize = 11.sp, color = palette.primary)
+            }
+        }
+        OutlinedButton(
+            enabled = !controller.restarting,
+            onClick = { controller.revertPendingChanges() },
+            border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.65f)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            modifier = Modifier.height(28.dp)
+        ) {
+            Text("↺ Отменить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
+        }
         Button(
             enabled = !controller.restarting,
             onClick = { scope.launch(Dispatchers.IO) { controller.restartAll() } },
@@ -5494,6 +6682,35 @@ private fun DesktopRestartNeededBanner(
                 color = Color.White
             )
         }
+    }
+
+    if (showDiffDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiffDialog = false },
+            containerColor = palette.surface,
+            title = {
+                Text(
+                    text = "Неприменённые изменения (+${diff.addedCount} / -${diff.removedCount})",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = { DesktopConfigDiffView(diff, palette) },
+            confirmButton = {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = { showDiffDialog = false }) { Text("Закрыть") }
+                    OutlinedButton(onClick = {
+                        showDiffDialog = false
+                        controller.revertPendingChanges()
+                    }) { Text("↺ Отменить", color = palette.danger) }
+                    Button(onClick = {
+                        showDiffDialog = false
+                        scope.launch(Dispatchers.IO) { controller.restartAll() }
+                    }) { Text("↻ Перезапустить") }
+                }
+            }
+        )
     }
 }
 
@@ -5623,37 +6840,49 @@ private fun DesktopProcessesTab(
             }
         }
 
+        val proxyColors = LocalDesktopProxyColors.current
+        val sep = if (controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY) ">" else "→"
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             items(filtered, key = { it.processName }) { proc ->
                 val currentRule = rulesMap[proc.processName]
+                val hops = remember(currentRule) {
+                    currentRule?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                }
+                val primaryHopColor = hops.firstOrNull()?.let { DesktopProxyColorPalette.colorFor(it, proxyColors, palette.isDark) }
                 if (isCompact) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(palette.surface, RoundedCornerShape(8.dp))
-                            .border(1.dp, if (currentRule != null) palette.primary.copy(alpha = 0.5f) else palette.border, RoundedCornerShape(8.dp))
+                            .border(1.dp, primaryHopColor?.copy(alpha = 0.55f) ?: palette.border, RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            Text(proc.processName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(proc.processName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(proc.fullPath, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            if (currentRule != null) {
+                            hops.forEachIndexed { hIdx, hop ->
+                                if (hIdx > 0) {
+                                    Text(sep, fontSize = 10.sp, color = palette.textMuted, modifier = Modifier.align(Alignment.CenterVertically))
+                                }
+                                val hColor = DesktopProxyColorPalette.colorFor(hop, proxyColors, palette.isDark)
                                 Text(
-                                    text = currentRule.split(",").joinToString(" → "),
+                                    text = hop,
                                     fontSize = 10.sp,
                                     fontFamily = DesktopMonoFont,
-                                    color = palette.primary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = hColor,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(5.dp))
-                                        .background(palette.primarySoftBg)
+                                        .background(hColor.copy(alpha = 0.14f))
+                                        .border(1.dp, hColor.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
                                         .clickable { editingProc = proc.processName }
-                                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
                                 )
                             }
                             OutlinedButton(onClick = { editingProc = proc.processName }) {
@@ -5675,37 +6904,74 @@ private fun DesktopProcessesTab(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(palette.surface, RoundedCornerShape(8.dp))
-                            .border(1.dp, if (currentRule != null) palette.primary.copy(alpha = 0.5f) else palette.border, RoundedCornerShape(8.dp))
+                            .border(1.dp, primaryHopColor?.copy(alpha = 0.55f) ?: palette.border, RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(proc.processName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                            Text(proc.fullPath, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        if (currentRule != null) {
+                        // Пропорциональное распределение ширины: название программы (44%) и цепочка/кнопки (56%) с аккуратными переносами
+                        Column(modifier = Modifier.weight(0.44f)) {
                             Text(
-                                text = currentRule.split(",").joinToString(" → "),
+                                text = proc.processName,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = proc.fullPath,
                                 fontSize = 10.sp,
                                 fontFamily = DesktopMonoFont,
-                                color = palette.primary,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(palette.primarySoftBg)
-                                    .clickable { editingProc = proc.processName }
-                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            TextButton(onClick = {
-                                val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, proc.processName, "")
-                                controller.saveConfigYaml(updated, "Сброшен маршрут ${proc.processName}")
-                                scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                            }) {
-                                Text("✕", fontSize = 11.sp, color = palette.danger)
-                            }
                         }
-                        OutlinedButton(onClick = { editingProc = proc.processName }) {
-                            Text(if (currentRule != null) "Изменить ▾" else "Прокси / Цепочка ▾", fontSize = 11.sp)
+                        FlowRow(
+                            modifier = Modifier.weight(0.56f),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            hops.forEachIndexed { hIdx, hop ->
+                                if (hIdx > 0) {
+                                    Text(sep, fontSize = 10.sp, color = palette.textMuted, modifier = Modifier.align(Alignment.CenterVertically))
+                                }
+                                val hColor = DesktopProxyColorPalette.colorFor(hop, proxyColors, palette.isDark)
+                                Text(
+                                    text = hop,
+                                    fontSize = 10.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = hColor,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(hColor.copy(alpha = 0.14f))
+                                        .border(1.dp, hColor.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                                        .clickable { editingProc = proc.processName }
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                            if (currentRule != null) {
+                                TextButton(
+                                    onClick = {
+                                        val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, proc.processName, "")
+                                        controller.saveConfigYaml(updated, "Сброшен маршрут ${proc.processName}")
+                                        scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text("✕", fontSize = 11.sp, color = palette.danger)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { editingProc = proc.processName },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text(if (currentRule != null) "Изменить ▾" else "Прокси / Цепочка ▾", fontSize = 11.sp)
+                            }
                         }
                     }
                 }
@@ -5993,7 +7259,7 @@ private fun DesktopYamlTab(
                 yamlScrollState.animateScrollTo(target)
                 return
             }
-            if (layout.layoutInput.text.length != text.length) continue
+            if (layout.layoutInput.text.length < text.length) continue
             val safePos = charOffset.coerceIn(0, (text.length - 1).coerceAtLeast(0))
             val line = layout.getLineForOffset(safePos)
             val lineTop = layout.getLineTop(line)
@@ -6058,30 +7324,46 @@ private fun DesktopYamlTab(
         }
     }
 
-    fun pushUndo() {
-        yamlState.undoStack = (yamlState.undoStack + Triple(yamlState.part1, yamlState.part2, yamlState.part3)).takeLast(30)
+    fun pushUndo(snap: DesktopYamlUndoSnapshot = yamlState.snapshot()) {
+        val last = yamlState.undoStack.lastOrNull()
+        if (last != null &&
+            last.f1.text == snap.f1.text &&
+            last.f2.text == snap.f2.text &&
+            last.f3.text == snap.f3.text
+        ) {
+            // Обновляем последнюю позицию курсора/выделения перед правкой
+            yamlState.undoStack = yamlState.undoStack.dropLast(1) + snap
+            return
+        }
+        yamlState.undoStack = (yamlState.undoStack + snap).takeLast(50)
         yamlState.redoStack = emptyList()
     }
 
     val performUndo = {
         if (yamlState.undoStack.isNotEmpty()) {
             val last = yamlState.undoStack.last()
-            yamlState.redoStack = (yamlState.redoStack + Triple(yamlState.part1, yamlState.part2, yamlState.part3)).takeLast(30)
+            yamlState.redoStack = (yamlState.redoStack + yamlState.snapshot()).takeLast(50)
             yamlState.undoStack = yamlState.undoStack.dropLast(1)
-            yamlState.part1 = last.first
-            yamlState.part2 = last.second
-            yamlState.part3 = last.third
+            yamlState.field1 = last.f1
+            yamlState.field2 = last.f2
+            yamlState.field3 = last.f3
+            if (last.focusedSection in 0..2) {
+                yamlState.focusedSection = last.focusedSection
+            }
         }
     }
 
     val performRedo = {
         if (yamlState.redoStack.isNotEmpty()) {
             val last = yamlState.redoStack.last()
-            yamlState.undoStack = (yamlState.undoStack + Triple(yamlState.part1, yamlState.part2, yamlState.part3)).takeLast(30)
+            yamlState.undoStack = (yamlState.undoStack + yamlState.snapshot()).takeLast(50)
             yamlState.redoStack = yamlState.redoStack.dropLast(1)
-            yamlState.part1 = last.first
-            yamlState.part2 = last.second
-            yamlState.part3 = last.third
+            yamlState.field1 = last.f1
+            yamlState.field2 = last.f2
+            yamlState.field3 = last.f3
+            if (last.focusedSection in 0..2) {
+                yamlState.focusedSection = last.focusedSection
+            }
         }
     }
 
@@ -6108,14 +7390,14 @@ private fun DesktopYamlTab(
         if (start < 0 || endExclusive > src.length) return
         pushUndo()
         val replaced = src.substring(0, start) + yamlState.replaceQuery + src.substring(endExclusive)
+        val cursorAfter = start + yamlState.replaceQuery.length
         when (m.section) {
-            0 -> yamlState.part1 = replaced
-            1 -> yamlState.part2 = replaced
-            else -> yamlState.part3 = replaced
+            0 -> yamlState.field1 = TextFieldValue(replaced, TextRange(cursorAfter))
+            1 -> yamlState.field2 = TextFieldValue(replaced, TextRange(cursorAfter))
+            else -> yamlState.field3 = TextFieldValue(replaced, TextRange(cursorAfter))
         }
         val afterMatches = computeMatches(findQuery)
         if (afterMatches.isNotEmpty()) {
-            val cursorAfter = start + yamlState.replaceQuery.length
             val nextIdx = afterMatches.indexOfFirst { nm ->
                 nm.section > m.section || (nm.section == m.section && nm.range.first >= cursorAfter)
             }.let { if (it >= 0) it else 0 }
@@ -6144,29 +7426,132 @@ private fun DesktopYamlTab(
         yamlFeedbackMsg = "Заменено совпадений: $totalReplaced" + if (searchExpandedOnly) " (только в развёрнутых блоках)" else ""
     }
 
-    val yamlHighlighter = remember(palette) { DesktopYamlVisualTransformation(palette) }
-    val vt0 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand1, activeMatch) {
+    // Инлайн-подсказки правил (серым текстом прямо у курсора, перебор ↑/↓, принятие Tab/→, без выпадающих списков)
+    val allTargetSuggestionPool = remember(targetCandidates) {
+        (targetCandidates + listOf("DIRECT", "REJECT", "PROXY", "ByeDPI", "TG-WS-Proxy", "PWDTT"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.US) }
+    }
+    val knownTargetSet = remember(allTargetSuggestionPool) { allTargetSuggestionPool.toSet() }
+
+    var ghostSuggestionIdx by remember { mutableIntStateOf(0) }
+    var dismissedGhostAnchor by remember { mutableStateOf<String?>(null) }
+    var forceGhostAnchor by remember { mutableStateOf<String?>(null) }
+    var lastEditedRuleLineStart by remember { mutableIntStateOf(-1) }
+
+    val activeRuleCtx = remember(yamlState.focusedSection, expand3, yamlState.field3, yamlState.showSearchBar) {
+        if (yamlState.focusedSection != 2 || !expand3 || yamlState.showSearchBar || !yamlState.field3.selection.collapsed) {
+            null
+        } else {
+            detectDesktopRuleArgumentContext(yamlState.field3.text, yamlState.field3.selection.start)
+        }
+    }
+    val currentGhostAnchor = activeRuleCtx?.let {
+        "${it.lineStart}:${it.argIndex}:${it.currentToken}"
+    }
+    LaunchedEffect(currentGhostAnchor) {
+        ghostSuggestionIdx = 0
+    }
+
+    val activeGhostCandidates = remember(activeRuleCtx, allTargetSuggestionPool, dismissedGhostAnchor, forceGhostAnchor, lastEditedRuleLineStart, yamlState.field3.selection.start) {
+        val ctx = activeRuleCtx ?: return@remember emptyList<String>()
+        val anchor = "${ctx.lineStart}:${ctx.argIndex}:${ctx.currentToken}"
+        if (anchor == dismissedGhostAnchor) return@remember emptyList<String>()
+        val pool = if (ctx.argIndex == 1) DESKTOP_RULE_TYPE_SUGGESTIONS else allTargetSuggestionPool
+        val tok = ctx.currentToken.trim()
+        val isForced = anchor == forceGhostAnchor
+        val isExactValid = tok.isNotEmpty() && pool.any { it.equals(tok, ignoreCase = true) }
+        val wasRecentlyEditedLine = lastEditedRuleLineStart == ctx.lineStart
+
+        // Не перехватываем стрелки ↑/↓ при обычной навигации по уже завершённым строкам правил
+        if (isExactValid && !isForced && !wasRecentlyEditedLine) {
+            return@remember emptyList<String>()
+        }
+
+        val candidates = if (tok.isEmpty()) {
+            pool
+        } else {
+            val prefixMatches = pool.filter { it.startsWith(tok, ignoreCase = true) && !it.equals(tok, ignoreCase = true) }
+            val containsMatches = pool.filter {
+                !it.startsWith(tok, ignoreCase = true) && it.contains(tok, ignoreCase = true) && !it.equals(tok, ignoreCase = true)
+            }
+            if (isForced) {
+                (prefixMatches + containsMatches + pool.filterNot { it.equals(tok, ignoreCase = true) }).distinct()
+            } else {
+                (prefixMatches + containsMatches).distinct()
+            }
+        }
+        candidates
+    }
+
+    val selectedGhostCandidate = activeGhostCandidates.getOrNull(
+        if (activeGhostCandidates.isEmpty()) 0 else ((ghostSuggestionIdx % activeGhostCandidates.size) + activeGhostCandidates.size) % activeGhostCandidates.size
+    )
+    val computedGhostText = remember(activeRuleCtx, selectedGhostCandidate) {
+        val ctx = activeRuleCtx ?: return@remember ""
+        val cand = selectedGhostCandidate ?: return@remember ""
+        val tok = ctx.currentToken
+        when {
+            tok.isEmpty() -> cand
+            cand.startsWith(tok, ignoreCase = true) -> cand.substring(tok.length)
+            else -> " → $cand"
+        }
+    }
+    val computedGhostOffset = remember(activeRuleCtx, computedGhostText, yamlState.field3.selection.start) {
+        val ctx = activeRuleCtx ?: return@remember null
+        if (computedGhostText.isEmpty()) null else ctx.tokenEnd.coerceIn(0, yamlState.field3.text.length)
+    }
+
+    fun applyActiveGhostSuggestion(): Boolean {
+        val ctx = activeRuleCtx ?: return false
+        val cand = selectedGhostCandidate ?: return false
+        val src = yamlState.field3.text
+        if (ctx.tokenStart !in 0..src.length || ctx.tokenEnd !in ctx.tokenStart..src.length) return false
+        pushUndo()
+        val nextText = src.substring(0, ctx.tokenStart) + cand + src.substring(ctx.tokenEnd)
+        val nextCursor = ctx.tokenStart + cand.length
+        yamlState.field3 = TextFieldValue(nextText, TextRange(nextCursor))
+        dismissedGhostAnchor = "${ctx.lineStart}:${ctx.argIndex}:$cand"
+        forceGhostAnchor = null
+        lastEditedRuleLineStart = -1
+        return true
+    }
+
+    val proxyColors = LocalDesktopProxyColors.current
+    val yamlHighlighter = remember(palette, knownTargetSet, proxyColors) {
+        DesktopYamlVisualTransformation(palette = palette, knownTargets = knownTargetSet, proxyColors = proxyColors)
+    }
+    val vt0 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand1, activeMatch, knownTargetSet, proxyColors) {
         val enabled = yamlState.showSearchBar && (!searchExpandedOnly || expand1)
         DesktopYamlVisualTransformation(
             palette = palette,
             searchQuery = if (enabled) findQuery else "",
-            activeMatchRange = if (enabled && activeMatch?.section == 0) activeMatch.range else null
+            activeMatchRange = if (enabled && activeMatch?.section == 0) activeMatch.range else null,
+            knownTargets = knownTargetSet,
+            proxyColors = proxyColors
         )
     }
-    val vt1 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand2, activeMatch) {
+    val vt1 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand2, activeMatch, knownTargetSet, proxyColors) {
         val enabled = yamlState.showSearchBar && (!searchExpandedOnly || expand2)
         DesktopYamlVisualTransformation(
             palette = palette,
             searchQuery = if (enabled) findQuery else "",
-            activeMatchRange = if (enabled && activeMatch?.section == 1) activeMatch.range else null
+            activeMatchRange = if (enabled && activeMatch?.section == 1) activeMatch.range else null,
+            knownTargets = knownTargetSet,
+            proxyColors = proxyColors
         )
     }
-    val vt2 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand3, activeMatch) {
+    val vt2 = remember(palette, yamlState.showSearchBar, findQuery, searchExpandedOnly, expand3, activeMatch, knownTargetSet, computedGhostOffset, computedGhostText, proxyColors) {
         val enabled = yamlState.showSearchBar && (!searchExpandedOnly || expand3)
         DesktopYamlVisualTransformation(
             palette = palette,
             searchQuery = if (enabled) findQuery else "",
-            activeMatchRange = if (enabled && activeMatch?.section == 2) activeMatch.range else null
+            activeMatchRange = if (enabled && activeMatch?.section == 2) activeMatch.range else null,
+            knownTargets = knownTargetSet,
+            ghostOffset = computedGhostOffset,
+            ghostText = computedGhostText,
+            proxyColors = proxyColors
         )
     }
 
@@ -6196,6 +7581,7 @@ private fun DesktopYamlTab(
             return@rememberUpdatedState false
         }
         val ctrl = ev.isCtrlPressed || ev.isMetaPressed
+        val hasGhost = activeGhostCandidates.isNotEmpty() && selectedGhostCandidate != null && yamlState.focusedSection == 2
         val isCommentShortcut = ctrl && !ev.isAltPressed && run {
             val k = ev.key
             val rawCode = (ev.nativeKeyEvent as? AwtKeyEvent)?.keyCode
@@ -6205,6 +7591,34 @@ private fun DesktopYamlTab(
                 ch == '/' || ch == '.'
         }
         when {
+            // При наличии инлайн-подсказки в правилах: ↑/↓ пролистывают варианты прямо в тексте, Tab/→ принимают, Esc скрывает.
+            // Если подсказок нет — стрелки работают как обычно и перемещают курсор по строкам!
+            hasGhost && !ctrl && !ev.isAltPressed && !ev.isShiftPressed && ev.key == Key.DirectionDown -> {
+                ghostSuggestionIdx = (ghostSuggestionIdx + 1) % activeGhostCandidates.size
+                true
+            }
+            hasGhost && !ctrl && !ev.isAltPressed && !ev.isShiftPressed && ev.key == Key.DirectionUp -> {
+                ghostSuggestionIdx = (ghostSuggestionIdx - 1 + activeGhostCandidates.size) % activeGhostCandidates.size
+                true
+            }
+            hasGhost && !ctrl && !ev.isAltPressed && ev.key == Key.Tab -> {
+                applyActiveGhostSuggestion()
+            }
+            hasGhost && !ctrl && !ev.isAltPressed && !ev.isShiftPressed && ev.key == Key.DirectionRight &&
+                activeRuleCtx != null && yamlState.field3.selection.start == activeRuleCtx.tokenEnd -> {
+                applyActiveGhostSuggestion()
+            }
+            hasGhost && ev.key == Key.Escape -> {
+                dismissedGhostAnchor = currentGhostAnchor
+                forceGhostAnchor = null
+                true
+            }
+            ctrl && ev.key == Key.Spacebar && yamlState.focusedSection == 2 && activeRuleCtx != null -> {
+                dismissedGhostAnchor = null
+                forceGhostAnchor = currentGhostAnchor
+                ghostSuggestionIdx = 0
+                true
+            }
             isCommentShortcut && yamlState.focusedSection in 0..2 -> {
                 performToggleComment()
             }
@@ -6595,11 +8009,42 @@ private fun DesktopYamlTab(
                             1 -> yamlState.field2
                             else -> yamlState.field3
                         }
+                        if (secIdx == 2 && activeGhostCandidates.isNotEmpty() && selectedGhostCandidate != null) {
+                            val curPos = ((ghostSuggestionIdx % activeGhostCandidates.size) + activeGhostCandidates.size) % activeGhostCandidates.size + 1
+                            Text(
+                                text = "Подсказка ($curPos/${activeGhostCandidates.size}): $selectedGhostCandidate · ↑↓ перебор · Tab / → принять · Esc скрыть",
+                                fontSize = 10.sp,
+                                fontFamily = DesktopMonoFont,
+                                color = palette.textMuted
+                            )
+                        }
                         DesktopYamlCodeBlock(
                             value = secField,
                             onValueChange = { nextVal: TextFieldValue ->
                                 if (nextVal.text != secField.text) {
-                                    pushUndo()
+                                    pushUndo(
+                                        yamlState.snapshot().copy(
+                                            f1 = if (secIdx == 0) secField else yamlState.field1,
+                                            f2 = if (secIdx == 1) secField else yamlState.field2,
+                                            f3 = if (secIdx == 2) secField else yamlState.field3,
+                                            focusedSection = secIdx
+                                        )
+                                    )
+                                    if (secIdx == 2) {
+                                        val cPos = nextVal.selection.start.coerceIn(0, nextVal.text.length)
+                                        val lStart = nextVal.text.lastIndexOf('\n', (cPos - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
+                                        lastEditedRuleLineStart = lStart
+                                        dismissedGhostAnchor = null
+                                        forceGhostAnchor = null
+                                    }
+                                } else if (secIdx == 2) {
+                                    // Если пользователь перешёл на другую строку — сбрасываем режим редактирования строки
+                                    val cPos = nextVal.selection.start.coerceIn(0, nextVal.text.length)
+                                    val lStart = nextVal.text.lastIndexOf('\n', (cPos - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
+                                    if (lStart != lastEditedRuleLineStart) {
+                                        lastEditedRuleLineStart = -1
+                                        forceGhostAnchor = null
+                                    }
                                 }
                                 when (secIdx) {
                                     0 -> yamlState.field1 = nextVal
@@ -6612,6 +8057,10 @@ private fun DesktopYamlTab(
                                     yamlState.focusedSection = secIdx
                                 } else if (yamlState.focusedSection == secIdx) {
                                     yamlState.focusedSection = -1
+                                    if (secIdx == 2) {
+                                        lastEditedRuleLineStart = -1
+                                        forceGhostAnchor = null
+                                    }
                                 }
                             },
                             fontSizeSp = fontSizeSp,
@@ -6682,81 +8131,272 @@ private fun DesktopYamlTab(
 
     if (showHistoryDialog) {
         var historyList by remember { mutableStateOf(DesktopStoreManager.loadYamlHistory()) }
-        var filterNamedOnly by remember { mutableStateOf(false) }
+        var historyFilter by remember { mutableIntStateOf(0) } // 0: Все, 1: 📌 Именованные, 2: Авто
         var renamingSnapId by remember { mutableStateOf<String?>(null) }
         var renameSnapInput by remember { mutableStateOf("") }
-        val visibleHistory = remember(historyList, filterNamedOnly) {
-            if (filterNamedOnly) historyList.filter { it.isNamed } else historyList
+        var previewState by remember { mutableStateOf<Pair<String, Int>?>(null) } // snap.id to mode (1 = vs Current, 2 = vs Previous version)
+        var fullDiffModal by remember { mutableStateOf<Triple<String, String, DesktopConfigDiffResult>?>(null) }
+        val namedCount = historyList.count { it.isNamed }
+        val autoCount = historyList.size - namedCount
+        val visibleHistory = remember(historyList, historyFilter) {
+            when (historyFilter) {
+                1 -> historyList.filter { it.isNamed }
+                2 -> historyList.filter { !it.isNamed }
+                else -> historyList
+            }
         }
-        AlertDialog(
+        val currentEditorYaml = remember(yamlState.part1, yamlState.part2, yamlState.part3) {
+            yamlState.composeFullYaml()
+        }
+
+        Dialog(
             onDismissRequest = { showHistoryDialog = false },
-            containerColor = palette.surface,
-            title = { Text("История версий config.yaml (${visibleHistory.size}/${historyList.size})", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth(0.94f)
+                    .fillMaxHeight(0.92f)
+                    .padding(vertical = 8.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surface,
+                border = BorderStroke(1.dp, palette.border)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "История версий config.yaml (${visibleHistory.size}/${historyList.size})",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "📌 Именованные снимки — без лимита · Авто-снимки — последние изменения",
+                                fontSize = 10.5.sp,
+                                color = palette.textMuted
+                            )
+                        }
+                        TextButton(onClick = { showHistoryDialog = false }) {
+                            Text("Закрыть", fontSize = 12.sp)
+                        }
+                    }
+
+                    HorizontalDivider(color = palette.divider)
+
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(false to "Все (${historyList.size})", true to "📌 Именованные (${historyList.count { it.isNamed }})").forEach { (onlyNamed, lbl) ->
-                            val act = filterNamedOnly == onlyNamed
+                        listOf(
+                            0 to "Все (${historyList.size})",
+                            1 to "📌 Именованные ($namedCount)",
+                            2 to "Авто ($autoCount)"
+                        ).forEach { (idx, lbl) ->
+                            val act = historyFilter == idx
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (act) palette.primary else palette.editorBg)
                                     .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                    .clickable { filterNamedOnly = onlyNamed }
-                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .clickable { historyFilter = idx }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
-                                Text(lbl, fontSize = 10.5.sp, color = if (act) palette.primaryContent else palette.textPrimary)
+                                Text(lbl, fontSize = 11.sp, color = if (act) palette.primaryContent else palette.textPrimary)
                             }
                         }
                     }
+
                     if (visibleHistory.isEmpty()) {
-                        Text("Снимков в выбранной категории пока нет.", fontSize = 12.sp, color = palette.textSecondary)
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Text("Снимков в выбранной категории пока нет.", fontSize = 12.sp, color = palette.textSecondary)
+                        }
                     } else {
-                        LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
                             items(visibleHistory, key = { it.id }) { snap ->
+                                val fullIdx = historyList.indexOfFirst { it.id == snap.id }
+                                val prevSnap = if (fullIdx >= 0 && fullIdx + 1 < historyList.size) historyList[fullIdx + 1] else null
+                                val diffVsCurrent = remember(snap.yaml, currentEditorYaml) {
+                                    computeDesktopConfigDiff(snap.yaml, currentEditorYaml)
+                                }
+                                val diffVsPrev = remember(prevSnap?.yaml.orEmpty(), snap.yaml) {
+                                    computeDesktopConfigDiff(prevSnap?.yaml.orEmpty(), snap.yaml)
+                                }
+                                val activePreviewMode = if (previewState?.first == snap.id) previewState?.second else null
+                                val snapLineCount = remember(snap.yaml) {
+                                    if (snap.yaml.isEmpty()) 0 else snap.yaml.count { it == '\n' } + 1
+                                }
+
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(palette.editorBg, RoundedCornerShape(7.dp))
-                                        .border(1.dp, if (snap.isNamed) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(7.dp))
-                                        .padding(8.dp),
+                                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                                        .border(
+                                            1.dp,
+                                            if (snap.isNamed) palette.primary.copy(alpha = 0.55f) else palette.border,
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .padding(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = (if (snap.isNamed) "📌 " else "") + snap.label,
-                                                fontSize = 12.sp,
+                                                fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = palette.textPrimary
+                                                color = if (snap.isNamed) palette.primary else palette.textPrimary
                                             )
-                                            Text("${snap.timestamp} · ${snap.yaml.length} байт", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                                            Text(
+                                                text = "${snap.timestamp} · $snapLineCount стр. · ${snap.yaml.length} байт",
+                                                fontSize = 10.5.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                color = palette.textMuted
+                                            )
                                         }
-                                        OutlinedButton(onClick = {
-                                            renamingSnapId = snap.id
-                                            renameSnapInput = snap.label
-                                        }) { Text("✎", fontSize = 10.sp) }
-                                        TextButton(onClick = {
-                                            DesktopStoreManager.deleteYamlSnapshot(snap.id)
-                                            historyList = DesktopStoreManager.loadYamlHistory()
-                                        }) { Text("✕", fontSize = 10.5.sp, color = palette.danger) }
-                                        Button(onClick = {
-                                            pushUndo()
-                                            val split = DesktopYamlHelper.splitYamlInto3Parts(snap.yaml)
-                                            yamlState.part1 = split.first
-                                            yamlState.part2 = split.second
-                                            yamlState.part3 = split.third
-                                            yamlState.markSaved(snap.yaml)
-                                            controller.saveConfigYaml(snap.yaml, "Восстановлено: ${snap.label}")
-                                            showHistoryDialog = false
-                                        }) {
-                                            Text("Восстановить", fontSize = 11.sp)
+                                        if (diffVsCurrent.hasChanges) {
+                                            Text(
+                                                text = "±тек: +${diffVsCurrent.addedCount}/-${diffVsCurrent.removedCount}",
+                                                fontSize = 10.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                color = palette.warning
+                                            )
+                                        } else {
+                                            Text(
+                                                text = "= текущая",
+                                                fontSize = 10.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                color = palette.success
+                                            )
                                         }
                                     }
+
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        val isMode1 = activePreviewMode == 1
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (isMode1) palette.primary else palette.surface)
+                                                .border(1.dp, if (isMode1) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    previewState = if (isMode1) null else (snap.id to 1)
+                                                }
+                                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        ) {
+                                            Text(
+                                                text = "± С текущей (+${diffVsCurrent.addedCount}/-${diffVsCurrent.removedCount})",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isMode1) palette.primaryContent else palette.textPrimary
+                                            )
+                                        }
+
+                                        val isMode2 = activePreviewMode == 2
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (isMode2) palette.primary else palette.surface)
+                                                .border(1.dp, if (isMode2) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    previewState = if (isMode2) null else (snap.id to 2)
+                                                }
+                                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        ) {
+                                            Text(
+                                                text = if (prevSnap != null) {
+                                                    "Δ Изменения версии (+${diffVsPrev.addedCount}/-${diffVsPrev.removedCount})"
+                                                } else {
+                                                    "Δ Содержимое версии ($snapLineCount стр.)"
+                                                },
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isMode2) palette.primaryContent else palette.textPrimary
+                                            )
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(palette.surface)
+                                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    renamingSnapId = if (renamingSnapId == snap.id) null else snap.id
+                                                    renameSnapInput = snap.label
+                                                }
+                                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        ) {
+                                            Text("✎ Имя", fontSize = 10.5.sp, color = palette.textPrimary)
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(palette.surface)
+                                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    pushUndo()
+                                                    val split = DesktopYamlHelper.splitYamlInto3Parts(snap.yaml)
+                                                    yamlState.part1 = split.first
+                                                    yamlState.part2 = split.second
+                                                    yamlState.part3 = split.third
+                                                    showHistoryDialog = false
+                                                }
+                                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        ) {
+                                            Text("В редактор", fontSize = 10.5.sp, color = palette.textPrimary)
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(palette.primary)
+                                                .clickable {
+                                                    pushUndo()
+                                                    val split = DesktopYamlHelper.splitYamlInto3Parts(snap.yaml)
+                                                    yamlState.part1 = split.first
+                                                    yamlState.part2 = split.second
+                                                    yamlState.part3 = split.third
+                                                    yamlState.markSaved(snap.yaml)
+                                                    controller.saveConfigYaml(snap.yaml, "Восстановлено: ${snap.label}")
+                                                    showHistoryDialog = false
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Text("Применить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryContent)
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(palette.surface)
+                                                .border(1.dp, palette.danger.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    DesktopStoreManager.deleteYamlSnapshot(snap.id)
+                                                    historyList = DesktopStoreManager.loadYamlHistory()
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                                        ) {
+                                            Text("✕", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                                        }
+                                    }
+
                                     if (renamingSnapId == snap.id) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                             OutlinedTextField(
@@ -6776,16 +8416,119 @@ private fun DesktopYamlTab(
                                             ) { Text("ОК", fontSize = 10.sp) }
                                         }
                                     }
+
+                                    if (activePreviewMode != null) {
+                                        val previewDiff = if (activePreviewMode == 1) diffVsCurrent else diffVsPrev
+                                        val previewTitle = if (activePreviewMode == 1) {
+                                            "Отличия текущей версии от «${snap.label}» (− сохранённая, + текущая)"
+                                        } else if (prevSnap != null) {
+                                            "Что изменилось в «${snap.label}» относительно «${prevSnap.label}» (${prevSnap.timestamp})"
+                                        } else {
+                                            "Первая сохранённая версия в истории («${snap.label}»)"
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(palette.surface, RoundedCornerShape(7.dp))
+                                                .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = previewTitle,
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = palette.textSecondary,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(
+                                                    text = "Развернуть на всё окно ↗",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = palette.primary,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .clickable {
+                                                            fullDiffModal = Triple(snap.label, previewTitle, previewDiff)
+                                                        }
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                            DesktopConfigDiffView(
+                                                diff = previewDiff,
+                                                palette = palette,
+                                                maxHeightDp = 210
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showHistoryDialog = false }) { Text("Закрыть") }
             }
-        )
+        }
+
+        val activeFullDiff = fullDiffModal
+        if (activeFullDiff != null) {
+            Dialog(
+                onDismissRequest = { fullDiffModal = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth(0.94f)
+                        .fillMaxHeight(0.92f)
+                        .padding(vertical = 8.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.border)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Сравнение: ${activeFullDiff.first}",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = activeFullDiff.second,
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            TextButton(onClick = { fullDiffModal = null }) {
+                                Text("Закрыть", fontSize = 12.sp)
+                            }
+                        }
+                        HorizontalDivider(color = palette.divider)
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            DesktopConfigDiffView(
+                                diff = activeFullDiff.third,
+                                palette = palette,
+                                maxHeightDp = 1200
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (showDefaultRefDialog) {
@@ -6822,6 +8565,232 @@ private fun DesktopYamlTab(
     }
 }
 
+private fun computeNiceDesktopSpeedCeiling(rawMaxBps: Long): Long {
+    val kb = 1024L
+    val mb = 1024L * 1024L
+    val gb = 1024L * 1024L * 1024L
+    val steps = longArrayOf(
+        16L * kb, 30L * kb, 60L * kb, 120L * kb, 240L * kb, 480L * kb, 960L * kb,
+        1536L * kb, 3L * mb, 6L * mb, 12L * mb, 24L * mb, 48L * mb, 96L * mb,
+        150L * mb, 300L * mb, 600L * mb, 1200L * mb, 3L * gb
+    )
+    val safeMax = rawMaxBps.coerceAtLeast(16L * kb)
+    return steps.firstOrNull { it >= safeMax } ?: ((safeMax / (3L * mb) + 1L) * (3L * mb))
+}
+
+@Composable
+private fun DesktopLiveSpeedChartCard(
+    history: List<Pair<Long, Long>>,
+    currentDownBps: Long,
+    currentUpBps: Long,
+    paused: Boolean,
+    onTogglePause: () -> Unit,
+    onReset: () -> Unit,
+    palette: DesktopPalette
+) {
+    val rawPeakBps = remember(history) {
+        history.maxOfOrNull { maxOf(it.first, it.second) } ?: 0L
+    }
+    val ceilingBps = remember(rawPeakBps) { computeNiceDesktopSpeedCeiling(rawPeakBps) }
+    val tick2Bps = (ceilingBps * 2L) / 3L
+    val tick1Bps = ceilingBps / 3L
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(10.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                "Скорость (60 сек)",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                modifier = Modifier.align(Alignment.CenterVertically)
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(modifier = Modifier.size(7.dp).background(palette.primary, CircleShape))
+                Text(
+                    "↓ ${formatSpeedDesktop(currentDownBps)}",
+                    fontSize = 11.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.primary
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(modifier = Modifier.size(7.dp).background(palette.success, CircleShape))
+                Text(
+                    "↑ ${formatSpeedDesktop(currentUpBps)}",
+                    fontSize = 11.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.success
+                )
+            }
+            Text(
+                "Пик: ${formatSpeedDesktop(rawPeakBps)} · Шкала: ${formatSpeedDesktop(ceilingBps)}",
+                fontSize = 10.sp,
+                fontFamily = DesktopMonoFont,
+                color = palette.textMuted,
+                modifier = Modifier.align(Alignment.CenterVertically)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (paused) palette.warning.copy(alpha = 0.16f) else palette.editorBg)
+                        .border(1.dp, if (paused) palette.warning else palette.border, RoundedCornerShape(5.dp))
+                        .clickable { onTogglePause() }
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        if (paused) "▶ Live" else "⏸ Пауза",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (paused) palette.warning else palette.textSecondary
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                        .clickable { onReset() }
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                ) {
+                    Text("Сброс", fontSize = 10.sp, color = palette.textSecondary)
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                .border(1.dp, palette.divider, RoundedCornerShape(8.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(112.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(
+                    modifier = Modifier.width(64.dp).fillMaxHeight(),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                    horizontalAlignment = Alignment.End
+                ) {
+                    listOf(
+                        formatSpeedDesktop(ceilingBps),
+                        formatSpeedDesktop(tick2Bps),
+                        formatSpeedDesktop(tick1Bps),
+                        "0 B/s"
+                    ).forEach { lbl ->
+                        Text(
+                            text = lbl,
+                            fontSize = 9.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textMuted,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Canvas(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(vertical = 4.dp)
+                ) {
+                    val w = size.width
+                    val h = size.height
+                    val dashEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f), 0f)
+                    val gridColor = palette.divider.copy(alpha = 0.85f)
+
+                    // Горизонтальная сетка (100%, 67%, 33%, 0%)
+                    listOf(0f, 1f / 3f, 2f / 3f, 1f).forEach { frac ->
+                        val y = h * frac
+                        drawLine(
+                            color = gridColor,
+                            start = Offset(0f, y),
+                            end = Offset(w, y),
+                            strokeWidth = if (frac == 1f) 1.2f else 1f,
+                            pathEffect = if (frac == 1f) null else dashEffect
+                        )
+                    }
+
+                    // Вертикальная сетка времени (-60s, -45s, -30s, -15s, 0s)
+                    listOf(0f, 0.25f, 0.5f, 0.75f, 1f).forEach { frac ->
+                        val x = w * frac
+                        drawLine(
+                            color = gridColor.copy(alpha = 0.55f),
+                            start = Offset(x, 0f),
+                            end = Offset(x, h),
+                            strokeWidth = 1f,
+                            pathEffect = dashEffect
+                        )
+                    }
+
+                    if (history.size < 2) return@Canvas
+                    val maxPoints = 60
+                    val stepX = w / (maxPoints - 1).coerceAtLeast(1)
+                    val startOffset = (maxPoints - history.size).coerceAtLeast(0)
+
+                    fun drawSeries(color: Color, selector: (Pair<Long, Long>) -> Long) {
+                        val linePath = Path()
+                        val fillPath = Path()
+                        history.forEachIndexed { idx, sample ->
+                            val x = (startOffset + idx) * stepX
+                            val ratio = (selector(sample).toFloat() / ceilingBps.toFloat()).coerceIn(0f, 1f)
+                            val y = h - (ratio * h)
+                            if (idx == 0) {
+                                linePath.moveTo(x, y)
+                                fillPath.moveTo(x, h)
+                                fillPath.lineTo(x, y)
+                            } else {
+                                linePath.lineTo(x, y)
+                                fillPath.lineTo(x, y)
+                            }
+                            if (idx == history.lastIndex) {
+                                fillPath.lineTo(x, h)
+                                fillPath.close()
+                            }
+                        }
+                        drawPath(fillPath, color = color.copy(alpha = 0.16f))
+                        drawPath(linePath, color = color, style = Stroke(width = 2.1f, cap = StrokeCap.Round))
+                    }
+
+                    drawSeries(palette.primary) { it.first }
+                    drawSeries(palette.success) { it.second }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 72.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("-60с", fontSize = 9.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                Text("-45с", fontSize = 9.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                Text("-30с", fontSize = 9.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                Text("-15с", fontSize = 9.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                Text("0с", fontSize = 9.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+            }
+        }
+    }
+}
+
 @Composable
 private fun DesktopLogAndTopologyTab(
     controller: DesktopAppController,
@@ -6841,6 +8810,8 @@ private fun DesktopLogAndTopologyTab(
         if (includeRecentClosed) (snap.connections + snap.closedConnections) else snap.connections
     }
 
+    val logMaxLimit = controller.settings.logMaxLines.coerceIn(100, 5000)
+
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (isCompact) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -6848,7 +8819,7 @@ private fun DesktopLogAndTopologyTab(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf(0 to "Журнал (${controller.logs.size})", 1 to "Топология", 2 to "Трафик").forEach { (idx, lbl) ->
+                    listOf(0 to "Журнал (${controller.logs.size}/$logMaxLimit)", 1 to "Топология", 2 to "Трафик").forEach { (idx, lbl) ->
                         val active = mode == idx
                         Box(
                             modifier = Modifier
@@ -6878,7 +8849,7 @@ private fun DesktopLogAndTopologyTab(
             }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                listOf(0 to "Журнал (${controller.logs.size})", 1 to "Топология сети", 2 to "Использование").forEach { (idx, lbl) ->
+                listOf(0 to "Журнал (${controller.logs.size}/$logMaxLimit)", 1 to "Топология сети", 2 to "Использование").forEach { (idx, lbl) ->
                     val active = mode == idx
                     Box(
                         modifier = Modifier
@@ -6904,6 +8875,13 @@ private fun DesktopLogAndTopologyTab(
 
         when (mode) {
             0 -> {
+                val applyLogLimit: (Int) -> Unit = { newLimit ->
+                    val clamped = newLimit.coerceIn(100, 5000)
+                    controller.updateSettings(controller.settings.copy(logMaxLines = clamped))
+                    if (controller.logs.size > clamped) {
+                        controller.logs = controller.logs.take(clamped)
+                    }
+                }
                 if (isCompact) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedTextField(
@@ -6936,34 +8914,69 @@ private fun DesktopLogAndTopologyTab(
                             }) { Text("Копировать", fontSize = 10.sp) }
                             OutlinedButton(onClick = { controller.logs = emptyList() }) { Text("Очистить", fontSize = 10.sp) }
                         }
-                    }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = logFilterText,
-                            onValueChange = { logFilterText = it },
-                            label = { Text("Фильтр логов (по тегу или тексту)", fontSize = 10.sp) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        listOf("ALL" to "Все", "INFO" to "INFO", "WARN" to "WARN", "ERROR" to "ERROR").forEach { (lvl, lbl) ->
-                            val act = logLevelFilter == lvl
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(if (act) palette.primary else palette.surface)
-                                    .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                    .clickable { logLevelFilter = lvl }
-                                    .padding(horizontal = 8.dp, vertical = 5.dp)
-                            ) {
-                                Text(lbl, fontSize = 10.sp, color = if (act) palette.primaryContent else palette.textPrimary)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("Лимит строк:", fontSize = 10.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
+                            listOf(200, 500, 1000, 2000, 5000).forEach { lim ->
+                                val act = logMaxLimit == lim
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (act) palette.primary else palette.surface)
+                                        .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                        .clickable { applyLogLimit(lim) }
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) { Text("$lim", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textPrimary) }
                             }
                         }
-                        OutlinedButton(onClick = {
-                            val text = controller.logs.joinToString("\n") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
-                            DesktopTgWsManager.copyLinkToClipboard(text)
-                        }) { Text("Копировать", fontSize = 10.sp) }
-                        OutlinedButton(onClick = { controller.logs = emptyList() }) { Text("Очистить", fontSize = 10.sp) }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = logFilterText,
+                                onValueChange = { logFilterText = it },
+                                label = { Text("Фильтр логов (по тегу или тексту)", fontSize = 10.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            listOf("ALL" to "Все", "INFO" to "INFO", "WARN" to "WARN", "ERROR" to "ERROR").forEach { (lvl, lbl) ->
+                                val act = logLevelFilter == lvl
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (act) palette.primary else palette.surface)
+                                        .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                        .clickable { logLevelFilter = lvl }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                ) {
+                                    Text(lbl, fontSize = 10.sp, color = if (act) palette.primaryContent else palette.textPrimary)
+                                }
+                            }
+                            OutlinedButton(onClick = {
+                                val text = controller.logs.joinToString("\n") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
+                                DesktopTgWsManager.copyLinkToClipboard(text)
+                            }) { Text("Копировать", fontSize = 10.sp) }
+                            OutlinedButton(onClick = { controller.logs = emptyList() }) { Text("Очистить", fontSize = 10.sp) }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Лимит буфера журнала (строк):", fontSize = 10.5.sp, color = palette.textSecondary)
+                            listOf(100, 250, 500, 1000, 2000, 5000).forEach { lim ->
+                                val act = logMaxLimit == lim
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (act) palette.primary else palette.surface)
+                                        .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                        .clickable { applyLogLimit(lim) }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) { Text("$lim", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textPrimary) }
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                            Text("Показано: ${controller.logs.size} / $logMaxLimit", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                        }
                     }
                 }
                 val filteredLogs = remember(controller.logs, logFilterText, logLevelFilter) {
@@ -7040,52 +9053,16 @@ private fun DesktopLogAndTopologyTab(
                     modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // График скорости за последние 60 секунд (↓ / ↑)
-                    if (controller.speedHistory.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(palette.surface, RoundedCornerShape(10.dp))
-                                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text("Скорость (60 сек)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
-                                Text(
-                                    text = "↓ ${formatSpeedDesktop(snap.downSpeed)} · ↑ ${formatSpeedDesktop(snap.upSpeed)}",
-                                    fontSize = 11.sp,
-                                    fontFamily = DesktopMonoFont,
-                                    color = palette.primary
-                                )
-                            }
-                            val history = controller.speedHistory
-                            Canvas(modifier = Modifier.fillMaxWidth().height(54.dp)) {
-                                val maxVal = (history.maxOfOrNull { maxOf(it.first, it.second) } ?: 1024L).coerceAtLeast(1024L).toFloat()
-                                val stepX = size.width / (history.size.coerceAtLeast(2) - 1).toFloat()
-                                val downPath = Path()
-                                val upPath = Path()
-                                history.forEachIndexed { idx, (d, u) ->
-                                    val x = idx * stepX
-                                    val yDown = size.height - (d.toFloat() / maxVal) * (size.height - 6f) - 3f
-                                    val yUp = size.height - (u.toFloat() / maxVal) * (size.height - 6f) - 3f
-                                    if (idx == 0) {
-                                        downPath.moveTo(x, yDown)
-                                        upPath.moveTo(x, yUp)
-                                    } else {
-                                        downPath.lineTo(x, yDown)
-                                        upPath.lineTo(x, yUp)
-                                    }
-                                }
-                                drawPath(downPath, palette.primary, style = Stroke(width = 2.2f, cap = StrokeCap.Round))
-                                drawPath(upPath, palette.success, style = Stroke(width = 1.6f, cap = StrokeCap.Round))
-                            }
-                        }
-                    }
+                    // График скорости за последние 60 секунд (↓ / ↑) с сеткой, шкалой скорости и паузой
+                    DesktopLiveSpeedChartCard(
+                        history = controller.speedHistory,
+                        currentDownBps = snap.downSpeed,
+                        currentUpBps = snap.upSpeed,
+                        paused = controller.speedHistoryPaused,
+                        onTogglePause = { controller.speedHistoryPaused = !controller.speedHistoryPaused },
+                        onReset = { controller.speedHistory = emptyList() },
+                        palette = palette
+                    )
 
                     Column(
                         modifier = Modifier
@@ -7158,6 +9135,11 @@ private fun DesktopLogAndTopologyTab(
                         }
 
                         // Авто-расширяемый блок схемы без фиксированной высоты и без обрезки
+                        val topoProxyColors = LocalDesktopProxyColors.current
+                        fun chainPrimaryColor(chainStr: String): Color {
+                            val token = chainStr.split("→").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: chainStr
+                            return DesktopProxyColorPalette.colorFor(token, topoProxyColors, palette.isDark)
+                        }
                         Box(modifier = Modifier.fillMaxWidth().onGloballyPositioned { boxCoords = it }) {
                             Canvas(modifier = Modifier.matchParentSize()) {
                                 val parent = boxCoords?.takeIf { it.isAttached } ?: return@Canvas
@@ -7175,8 +9157,9 @@ private fun DesktopLogAndTopologyTab(
                                             moveTo(start.x, start.y)
                                             cubicTo(start.x + dx * 0.48f, start.y, end.x - dx * 0.48f, end.y, end.x, end.y)
                                         }
-                                        val lineColor = if (hasLive) palette.primary.copy(alpha = 0.72f) else palette.textMuted.copy(alpha = 0.35f)
-                                        drawPath(path, lineColor, style = Stroke(width = if (hasLive) 2.2f else 1.4f, cap = StrokeCap.Round))
+                                        val baseCol = chainPrimaryColor(ch)
+                                        val lineColor = if (hasLive) baseCol.copy(alpha = 0.85f) else baseCol.copy(alpha = 0.35f)
+                                        drawPath(path, lineColor, style = Stroke(width = if (hasLive) 2.4f else 1.4f, cap = StrokeCap.Round))
                                     }
                                 }
                             }
@@ -7185,6 +9168,7 @@ private fun DesktopLogAndTopologyTab(
                                     exits.forEachIndexed { idx, (chain, totalCnt, activeAndBytes) ->
                                         val (activeCnt, totalBytes) = activeAndBytes
                                         val sel = selectedChain == chain
+                                        val nodeColor = chainPrimaryColor(chain)
                                         val displayChain = if (chain == "ByeDPI" || chain.endsWith("→ ByeDPI")) {
                                             val modeTag = if (controller.settings.isZapretActiveStrategy) "Zapret" else "ByeDPI"
                                             "$chain [$modeTag]"
@@ -7194,20 +9178,20 @@ private fun DesktopLogAndTopologyTab(
                                                 .fillMaxWidth()
                                                 .onGloballyPositioned { leftCoords[idx] = it }
                                                 .clip(RoundedCornerShape(6.dp))
-                                                .background(if (sel) palette.primarySoftBg else palette.editorBg)
+                                                .background(if (sel) nodeColor.copy(alpha = 0.18f) else palette.editorBg)
                                                 .border(
-                                                    1.dp,
-                                                    when {
-                                                        sel -> palette.primary
-                                                        activeCnt > 0 -> palette.primary.copy(alpha = 0.45f)
-                                                        else -> palette.border
+                                                    width = if (sel) 1.5.dp else 1.dp,
+                                                    color = when {
+                                                        sel -> nodeColor
+                                                        activeCnt > 0 -> nodeColor.copy(alpha = 0.7f)
+                                                        else -> nodeColor.copy(alpha = 0.35f)
                                                     },
-                                                    RoundedCornerShape(6.dp)
+                                                    shape = RoundedCornerShape(6.dp)
                                                 )
                                                 .clickable { selectedChain = if (sel) null else chain }
                                                 .padding(8.dp)
                                         ) {
-                                            Text(displayChain, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (activeCnt > 0 || sel) palette.primary else palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(displayChain, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = nodeColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Text(
                                                 text = if (totalCnt > 0) {
                                                     "Акт: $activeCnt / Всего: $totalCnt · ${formatBytesDesktop(totalBytes)}"
@@ -7335,34 +9319,39 @@ private fun DesktopLogAndTopologyTab(
                     val totalTraffic = remember(groupedStats) {
                         groupedStats.sumOf { it.value.first + it.value.second }.coerceAtLeast(1L)
                     }
+                    val usageProxyColors = LocalDesktopProxyColors.current
                     LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         items(groupedStats, key = { it.key }) { (title, stats) ->
                             val (dl, ul, count) = stats
                             val share = ((dl + ul).toDouble() / totalTraffic.toDouble()).toFloat().coerceIn(0f, 1f)
+                            val barColor = if (usageSlice == 0) {
+                                val tok = title.split("→").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: title
+                                DesktopProxyColorPalette.colorFor(tok, usageProxyColors, palette.isDark)
+                            } else palette.primary
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(palette.surface, RoundedCornerShape(8.dp))
-                                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                    .border(1.dp, if (usageSlice == 0) barColor.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(8.dp))
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 if (isCompact) {
-                                    Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = DesktopMonoFont, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = DesktopMonoFont, color = if (usageSlice == 0) barColor else palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(
                                         text = "↓${formatBytesDesktop(dl)} · ↑${formatBytesDesktop(ul)} · $count соед. (${(share * 100).toInt()}%)",
                                         fontSize = 10.sp,
                                         fontFamily = DesktopMonoFont,
-                                        color = palette.primary
+                                        color = barColor
                                     )
                                 } else {
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = DesktopMonoFont, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = DesktopMonoFont, color = if (usageSlice == 0) barColor else palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                         Text(
                                             text = "↓${formatBytesDesktop(dl)} · ↑${formatBytesDesktop(ul)} · $count соед. (${(share * 100).toInt()}%)",
                                             fontSize = 10.sp,
                                             fontFamily = DesktopMonoFont,
-                                            color = palette.primary
+                                            color = barColor
                                         )
                                     }
                                 }
@@ -7377,7 +9366,7 @@ private fun DesktopLogAndTopologyTab(
                                         modifier = Modifier
                                             .fillMaxWidth(share.coerceAtLeast(0.02f))
                                             .fillMaxHeight()
-                                            .background(palette.primary)
+                                            .background(barColor)
                                     )
                                 }
                             }
@@ -7485,41 +9474,6 @@ private fun DesktopSettingsTab(
     var deviceNameInput by remember(s.deviceName) { mutableStateOf(s.deviceName) }
     var osAutoStartStatus by remember { mutableStateOf("") }
     var osAutoStartBusy by remember { mutableStateOf(false) }
-
-    // Модульный экспорт / импорт чистого YAML (3 символические части)
-    var yamlSelPart1 by remember { mutableStateOf(true) }
-    var yamlSelPart2 by remember { mutableStateOf(true) }
-    var yamlSelPart3 by remember { mutableStateOf(true) }
-    var yamlAutoApplyPatches by remember { mutableStateOf(true) }
-    var yamlIoStatus by remember { mutableStateOf("") }
-
-    // Точечный патч прокси (несколько версий одного прокси под разные профили)
-    val parsedProxiesForPatch = remember(controller.configYaml) {
-        DesktopYamlHelper.parseProxyEntries(controller.configYaml)
-    }
-    val allPatchProxyNames = remember(parsedProxiesForPatch, controller.proxyPatches) {
-        (parsedProxiesForPatch.map { it.name } + controller.proxyPatches.map { it.proxyName })
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinctBy { it.lowercase(Locale.US) }
-    }
-    var patchProxyName by remember { mutableStateOf(allPatchProxyNames.firstOrNull().orEmpty()) }
-    var patchProfileKey by remember(s.activeProfileId) { mutableStateOf(s.activeProfileId) }
-    var patchYamlInput by remember { mutableStateOf("") }
-    var patchLinkInput by remember { mutableStateOf("") }
-    var patchStatusMsg by remember { mutableStateOf("") }
-
-    LaunchedEffect(patchProxyName, patchProfileKey, controller.proxyPatches, controller.configYaml) {
-        if (patchProxyName.isNotBlank() && patchProfileKey.isNotBlank()) {
-            val existing = controller.proxyPatches.firstOrNull {
-                it.proxyName.equals(patchProxyName, ignoreCase = true) &&
-                    it.profileKey.equals(patchProfileKey, ignoreCase = true)
-            }
-            patchYamlInput = existing?.proxyYamlBlock
-                ?: parsedProxiesForPatch.firstOrNull { it.name.equals(patchProxyName, ignoreCase = true) }?.rawBlock
-                ?: ""
-        }
-    }
 
     LaunchedEffect(subTab) {
         if (subTab == 2) {
@@ -7815,18 +9769,18 @@ private fun DesktopSettingsTab(
                     }
                 }
 
-                // Кроссплатформенная синхронизация (JSON v1 с Android) + автосинхронизация в общий файл
+                // Упрощённая синхронизация через единый JSON-файл + Экспорт в Загрузки / Импорт JSON
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(palette.surface, RoundedCornerShape(12.dp))
                         .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                         .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Синхронизация с Android и облачной папкой (JSON v1)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text("Синхронизация и бэкап (JSON)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Text(
-                        text = "Файл автосинхронизации (OneDrive / Syncthing / Google Drive): при любом сохранении настроек или YAML приложение автоматически обновляет указанный JSON-файл.",
+                        text = "Укажите путь к общему JSON-файлу (например, в Syncthing / OneDrive / Яндекс.Диск). Любые локальные изменения автоматически записываются в этот файл, а внешние изменения подтягиваются на лету без автоперезапуска.",
                         fontSize = 11.sp,
                         color = palette.textSecondary
                     )
@@ -7836,8 +9790,9 @@ private fun DesktopSettingsTab(
                             fileFilter = FileNameExtensionFilter("JSON", "json")
                         }
                         if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
-                            controller.updateSettings(s.copy(autoSyncFilePath = chooser.selectedFile.absolutePath))
-                            syncStatus = "Назначен файл автосинхронизации: ${chooser.selectedFile.absolutePath}"
+                            val chosenPath = chooser.selectedFile.absolutePath
+                            controller.updateSettings(s.copy(autoSyncFilePath = chosenPath))
+                            syncStatus = "Назначен файл синхронизации: $chosenPath"
                         }
                     }
                     if (isCompact) {
@@ -7845,500 +9800,101 @@ private fun DesktopSettingsTab(
                             OutlinedTextField(
                                 value = s.autoSyncFilePath,
                                 onValueChange = { controller.updateSettings(s.copy(autoSyncFilePath = it)) },
-                                label = { Text("Путь к mwExtendedRoutes-sync.json", fontSize = 10.sp) },
+                                label = { Text("Путь к JSON-файлу синхронизации", fontSize = 10.sp) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            OutlinedButton(onClick = pickSyncFile, modifier = Modifier.fillMaxWidth()) { Text("Выбрать файл...", fontSize = 11.sp) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(onClick = pickSyncFile, modifier = Modifier.weight(1f)) { Text("Выбрать файл...", fontSize = 11.sp) }
+                                if (s.autoSyncFilePath.isNotBlank()) {
+                                    TextButton(onClick = {
+                                        controller.updateSettings(s.copy(autoSyncFilePath = ""))
+                                        syncStatus = "Автосинхронизация отключена"
+                                    }) { Text("Очистить", fontSize = 11.sp, color = palette.danger) }
+                                }
+                            }
                         }
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(
                                 value = s.autoSyncFilePath,
                                 onValueChange = { controller.updateSettings(s.copy(autoSyncFilePath = it)) },
-                                label = { Text("Путь к общему файлу mwExtendedRoutes-sync.json", fontSize = 10.sp) },
+                                label = { Text("Путь к JSON-файлу синхронизации", fontSize = 10.sp) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
                             OutlinedButton(onClick = pickSyncFile) { Text("Выбрать...", fontSize = 11.sp) }
+                            if (s.autoSyncFilePath.isNotBlank()) {
+                                TextButton(onClick = {
+                                    controller.updateSettings(s.copy(autoSyncFilePath = ""))
+                                    syncStatus = "Автосинхронизация отключена"
+                                }) { Text("✕", fontSize = 11.sp, color = palette.danger) }
+                            }
                         }
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Автоматически перезаписывать конфликтующие изменения",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "Если выключено — при одновременных локальных и внешних правках откроется окно сравнения изменений.",
+                                fontSize = 10.sp,
+                                color = palette.textMuted
+                            )
+                        }
+                        Switch(
+                            checked = s.syncAutoOverwriteConflicts,
+                            onCheckedChange = { enabled ->
+                                controller.updateSettings(s.copy(syncAutoOverwriteConflicts = enabled))
+                            }
+                        )
+                    }
+                    HorizontalDivider(color = palette.divider)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Button(onClick = {
-                            val chooser = JFileChooser(DesktopDirs.dataDir).apply {
-                                selectedFile = File(DesktopDirs.dataDir, "mwExtendedRoutes-sync.json")
-                                fileFilter = FileNameExtensionFilter("JSON", "json")
+                            runCatching {
+                                val json = DesktopSettingsStore.exportSharedJsonV1(s, controller.configYaml, controller.profiles, controller.proxyPatches)
+                                val savedFile = DesktopSettingsStore.exportJsonToDownloads(json)
+                                syncStatus = "Сохранено в Загрузки: ${savedFile.absolutePath}"
+                            }.onFailure { err ->
+                                syncStatus = "Ошибка экспорта: ${err.message}"
                             }
-                            if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                chooser.selectedFile.writeText(
-                                    DesktopSettingsStore.exportSharedJsonV1(s, controller.configYaml, controller.profiles, controller.proxyPatches),
-                                    Charsets.UTF_8
-                                )
-                                syncStatus = "Экспортировано (профили + 3 части + точечные патчи): ${chooser.selectedFile.name}"
-                            }
-                        }) { Text("Экспорт JSON v1", fontSize = 11.sp) }
+                        }) { Text("Экспорт JSON (в Загрузки)", fontSize = 11.sp) }
 
                         OutlinedButton(onClick = {
-                            val chooser = JFileChooser(DesktopDirs.dataDir).apply {
+                            val chooser = JFileChooser(DesktopSettingsStore.resolveDownloadsDir()).apply {
                                 fileFilter = FileNameExtensionFilter("JSON", "json")
                             }
                             if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
                                 runCatching {
                                     val (nextSettings, importedYaml) = DesktopSettingsStore.importSharedJsonV1(chooser.selectedFile.readText(Charsets.UTF_8), s)
+                                    controller.profiles = DesktopStoreManager.loadProfiles(importedYaml ?: controller.configYaml)
                                     controller.proxyPatches = DesktopStoreManager.loadProxyPatches()
-                                    controller.updateSettings(nextSettings)
+                                    controller.updateSettings(nextSettings.copy(
+                                        autoSyncFilePath = s.autoSyncFilePath,
+                                        syncAutoOverwriteConflicts = s.syncAutoOverwriteConflicts
+                                    ))
                                     if (importedYaml != null) {
-                                        controller.saveConfigYaml(importedYaml, "Импорт JSON v1")
-                                        controller.applyActiveProxyPatches("Авто-патч после JSON v1")
+                                        controller.saveConfigYaml(importedYaml, "Импорт JSON")
                                     }
                                     syncStatus = "Импортировано: ${chooser.selectedFile.name}"
                                 }.onFailure { syncStatus = "Ошибка импорта: ${it.message}" }
                             }
-                        }) { Text("Импорт JSON v1", fontSize = 11.sp) }
+                        }) { Text("Импорт JSON", fontSize = 11.sp) }
                     }
                     if (syncStatus.isNotBlank()) Text(syncStatus, fontSize = 11.sp, color = palette.primarySoftText)
-                }
-
-                // Модульный экспорт / импорт чистого YAML по 3 символическим частям
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(12.dp))
-                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Экспорт и импорт YAML отдельно (3 символические части)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    Text(
-                        text = "Удобно редактировать конфиг вручную и переносить только нужные части между устройствами (например, оставить локальную «1. Базу» ПК, но импортировать «2. Прокси» и «3. Группы и правила»).",
-                        fontSize = 11.sp,
-                        color = palette.textSecondary
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = yamlSelPart1, onCheckedChange = { yamlSelPart1 = it })
-                            Text("1. Базовые настройки", fontSize = 11.5.sp, color = palette.textPrimary)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = yamlSelPart2, onCheckedChange = { yamlSelPart2 = it })
-                            Text("2. Прокси", fontSize = 11.5.sp, color = palette.textPrimary)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = yamlSelPart3, onCheckedChange = { yamlSelPart3 = it })
-                            Text("3. Группы и правила", fontSize = 11.5.sp, color = palette.textPrimary)
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = yamlAutoApplyPatches, onCheckedChange = { yamlAutoApplyPatches = it })
-                        Text("После импорта YAML автоматически применять точечные патчи активного профиля", fontSize = 11.sp, color = palette.textSecondary)
-                    }
-                    val anyPartChecked = yamlSelPart1 || yamlSelPart2 || yamlSelPart3
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Button(
-                            enabled = anyPartChecked,
-                            onClick = {
-                                val defName = when {
-                                    yamlSelPart1 && yamlSelPart2 && yamlSelPart3 -> "mwExtendedRoutes-config.yaml"
-                                    yamlSelPart1 && !yamlSelPart2 && !yamlSelPart3 -> "1_base.yaml"
-                                    !yamlSelPart1 && yamlSelPart2 && !yamlSelPart3 -> "2_proxies.yaml"
-                                    !yamlSelPart1 && !yamlSelPart2 && yamlSelPart3 -> "3_rules.yaml"
-                                    else -> "mwExtendedRoutes-parts.yaml"
-                                }
-                                val chooser = JFileChooser(DesktopDirs.dataDir).apply {
-                                    selectedFile = File(DesktopDirs.dataDir, defName)
-                                    fileFilter = FileNameExtensionFilter("YAML (*.yaml, *.yml)", "yaml", "yml")
-                                }
-                                if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                    val text = DesktopYamlHelper.exportModularYaml(
-                                        controller.configYaml, yamlSelPart1, yamlSelPart2, yamlSelPart3
-                                    )
-                                    chooser.selectedFile.writeText(text, Charsets.UTF_8)
-                                    yamlIoStatus = "YAML экспортирован: ${chooser.selectedFile.name}"
-                                }
-                            }
-                        ) { Text("Экспорт YAML (выбр. части)", fontSize = 11.sp) }
-
-                        OutlinedButton(
-                            enabled = anyPartChecked,
-                            onClick = {
-                                val chooser = JFileChooser(DesktopDirs.dataDir).apply {
-                                    fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
-                                    dialogTitle = "Выберите папку для 3 файлов YAML"
-                                }
-                                if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                    val dir = chooser.selectedFile
-                                    dir.mkdirs()
-                                    val written = mutableListOf<String>()
-                                    if (yamlSelPart1) {
-                                        File(dir, "1_base.yaml").writeText(
-                                            DesktopYamlHelper.exportModularYaml(controller.configYaml, true, false, false),
-                                            Charsets.UTF_8
-                                        )
-                                        written.add("1_base.yaml")
-                                    }
-                                    if (yamlSelPart2) {
-                                        File(dir, "2_proxies.yaml").writeText(
-                                            DesktopYamlHelper.exportModularYaml(controller.configYaml, false, true, false),
-                                            Charsets.UTF_8
-                                        )
-                                        written.add("2_proxies.yaml")
-                                    }
-                                    if (yamlSelPart3) {
-                                        File(dir, "3_rules.yaml").writeText(
-                                            DesktopYamlHelper.exportModularYaml(controller.configYaml, false, false, true),
-                                            Charsets.UTF_8
-                                        )
-                                        written.add("3_rules.yaml")
-                                    }
-                                    yamlIoStatus = "Сохранено в ${dir.name}: ${written.joinToString(", ")}"
-                                }
-                            }
-                        ) { Text("Экспорт в папку (3 файла)", fontSize = 11.sp) }
-
-                        OutlinedButton(
-                            enabled = anyPartChecked,
-                            onClick = {
-                                val chooser = JFileChooser(DesktopDirs.dataDir).apply {
-                                    fileFilter = FileNameExtensionFilter("YAML (*.yaml, *.yml)", "yaml", "yml")
-                                }
-                                if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                    runCatching {
-                                        val raw = chooser.selectedFile.readText(Charsets.UTF_8)
-                                        val (merged, appliedParts) = DesktopYamlHelper.mergeSelectiveYamlImport(
-                                            controller.configYaml, raw, yamlSelPart1, yamlSelPart2, yamlSelPart3
-                                        )
-                                        if (appliedParts.isEmpty()) {
-                                            yamlIoStatus = "В файле не найдены выбранные части YAML"
-                                        } else {
-                                            controller.saveConfigYaml(merged, "Импорт YAML (${appliedParts.joinToString(", ")})")
-                                            val patched = if (yamlAutoApplyPatches && yamlSelPart2) {
-                                                controller.applyActiveProxyPatches("Авто-патч после импорта YAML")
-                                            } else emptyList()
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                            val pInfo = if (patched.isNotEmpty()) " · патчи: ${patched.joinToString(", ")}" else ""
-                                            yamlIoStatus = "Импортировано: ${appliedParts.joinToString(", ")}$pInfo"
-                                        }
-                                    }.onFailure { yamlIoStatus = "Ошибка импорта YAML: ${it.message}" }
-                                }
-                            }
-                        ) { Text("Импорт YAML (выбр. части)", fontSize = 11.sp) }
-
-                        OutlinedButton(
-                            enabled = anyPartChecked,
-                            onClick = {
-                                val chooser = JFileChooser(DesktopDirs.dataDir).apply {
-                                    fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
-                                    dialogTitle = "Выберите папку с 1_base.yaml / 2_proxies.yaml / 3_rules.yaml"
-                                }
-                                if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                    runCatching {
-                                        val dir = chooser.selectedFile
-                                        var cur = controller.configYaml
-                                        val applied = mutableListOf<String>()
-                                        val f1 = File(dir, "1_base.yaml")
-                                        val f2 = File(dir, "2_proxies.yaml")
-                                        val f3 = File(dir, "3_rules.yaml")
-                                        if (yamlSelPart1 && f1.exists()) {
-                                            val (m, a) = DesktopYamlHelper.mergeSelectiveYamlImport(cur, f1.readText(Charsets.UTF_8), true, false, false)
-                                            cur = m; applied.addAll(a)
-                                        }
-                                        if (yamlSelPart2 && f2.exists()) {
-                                            val (m, a) = DesktopYamlHelper.mergeSelectiveYamlImport(cur, f2.readText(Charsets.UTF_8), false, true, false)
-                                            cur = m; applied.addAll(a)
-                                        }
-                                        if (yamlSelPart3 && f3.exists()) {
-                                            val (m, a) = DesktopYamlHelper.mergeSelectiveYamlImport(cur, f3.readText(Charsets.UTF_8), false, false, true)
-                                            cur = m; applied.addAll(a)
-                                        }
-                                        if (applied.isEmpty()) {
-                                            yamlIoStatus = "В папке не найдены файлы 1_base.yaml / 2_proxies.yaml / 3_rules.yaml для выбранных частей"
-                                        } else {
-                                            controller.saveConfigYaml(cur, "Импорт папки YAML (${applied.joinToString(", ")})")
-                                            val patched = if (yamlAutoApplyPatches && yamlSelPart2) {
-                                                controller.applyActiveProxyPatches("Авто-патч после импорта папки")
-                                            } else emptyList()
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                            val pInfo = if (patched.isNotEmpty()) " · патчи: ${patched.joinToString(", ")}" else ""
-                                            yamlIoStatus = "Импортировано из ${dir.name}: ${applied.joinToString(", ")}$pInfo"
-                                        }
-                                    }.onFailure { yamlIoStatus = "Ошибка импорта папки: ${it.message}" }
-                                }
-                            }
-                        ) { Text("Импорт из папки (3 файла)", fontSize = 11.sp) }
-                    }
-                    if (yamlIoStatus.isNotBlank()) Text(yamlIoStatus, fontSize = 11.sp, color = palette.primarySoftText)
-                }
-
-                // Точечный патч прокси (несколько версий одного прокси под конкретные профили)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(12.dp))
-                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Точечный патч прокси (резерв версий по профилям)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    Text(
-                        text = "Если конфиг и правила общие на всех устройствах, но конкретный прокси должен иметь разные ключи/IP на разных профилях — сохраните здесь отдельные версии этого прокси под каждый профиль. При переключении профиля или импорте YAML нужная версия подставится автоматически.",
-                        fontSize = 11.sp,
-                        color = palette.textSecondary
-                    )
-
-                    Text("1. Выберите прокси для патча:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        allPatchProxyNames.forEach { pName ->
-                            val selected = patchProxyName.equals(pName, ignoreCase = true)
-                            val varCount = controller.proxyPatches.count { it.proxyName.equals(pName, ignoreCase = true) }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (selected) palette.primary else palette.editorBg)
-                                    .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                    .clickable { patchProxyName = pName }
-                                    .padding(horizontal = 9.dp, vertical = 5.dp)
-                            ) {
-                                Text(
-                                    text = if (varCount > 0) "$pName ($varCount)" else pName,
-                                    fontSize = 11.sp,
-                                    color = if (selected) palette.primaryContent else palette.textPrimary
-                                )
-                            }
-                        }
-                    }
-                    OutlinedTextField(
-                        value = patchProxyName,
-                        onValueChange = { patchProxyName = it },
-                        label = { Text("Логическое имя прокси (как в proxies: и rules:)", fontSize = 10.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Text("2. Выберите профиль, для которого задаётся версия:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        controller.profiles.forEach { prof ->
-                            val selected = patchProfileKey.equals(prof.id, ignoreCase = true)
-                            val hasVariant = controller.proxyPatches.any {
-                                it.proxyName.equals(patchProxyName, ignoreCase = true) &&
-                                    it.profileKey.equals(prof.id, ignoreCase = true)
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (selected) palette.primary else if (hasVariant) palette.primarySoftBg else palette.editorBg)
-                                    .border(1.dp, if (selected || hasVariant) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                    .clickable { patchProfileKey = prof.id }
-                                    .padding(horizontal = 9.dp, vertical = 5.dp)
-                            ) {
-                                Text(
-                                    text = (if (hasVariant) "★ " else "") + prof.name,
-                                    fontSize = 11.sp,
-                                    color = if (selected) palette.primaryContent else palette.textPrimary
-                                )
-                            }
-                        }
-                        // Также можно привязать точечный патч напрямую к имени этого устройства
-                        val devSelected = patchProfileKey.equals(s.deviceName, ignoreCase = true)
-                        val devHas = controller.proxyPatches.any {
-                            it.proxyName.equals(patchProxyName, ignoreCase = true) &&
-                                it.profileKey.equals(s.deviceName, ignoreCase = true)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (devSelected) palette.primary else if (devHas) palette.primarySoftBg else palette.editorBg)
-                                .border(1.dp, if (devSelected || devHas) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                .clickable { patchProfileKey = s.deviceName }
-                                .padding(horizontal = 9.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                text = (if (devHas) "★ " else "") + "Устройство: ${s.deviceName}",
-                                fontSize = 11.sp,
-                                color = if (devSelected) palette.primaryContent else palette.textPrimary
-                            )
-                        }
-                    }
-
-                    // Быстрая вставка ссылки (vless/hy2/wg/trojan/ss/socks5) с сохранением имени прокси
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = patchLinkInput,
-                            onValueChange = { patchLinkInput = it },
-                            label = { Text("Вставить ссылку (vless://, hy2://, wg://, trojan://, ss://...)", fontSize = 10.sp) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedButton(
-                            enabled = patchLinkInput.isNotBlank() && patchProxyName.isNotBlank(),
-                            onClick = {
-                                val block = DesktopYamlHelper.buildProxyBlockFromUri(patchLinkInput, patchProxyName)
-                                if (block != null) {
-                                    patchYamlInput = block
-                                    patchLinkInput = ""
-                                    patchStatusMsg = "YAML-блок собран из ссылки с именем «$patchProxyName» — нажмите «Сохранить версию»"
-                                } else {
-                                    patchStatusMsg = "Не удалось разобрать ссылку подключения"
-                                }
-                            }
-                        ) { Text("Из ссылки", fontSize = 11.sp) }
-                    }
-
-                    OutlinedTextField(
-                        value = patchYamlInput,
-                        onValueChange = { patchYamlInput = it },
-                        label = { Text("YAML-блок версии прокси (имя «$patchProxyName» фиксируется автоматически)", fontSize = 10.sp) },
-                        textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 11.sp, color = palette.textPrimary),
-                        minLines = 5,
-                        maxLines = 12,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    val selectedProfileLabel = controller.profiles.firstOrNull { it.id == patchProfileKey }?.name
-                        ?: if (patchProfileKey.equals(s.deviceName, ignoreCase = true)) s.deviceName else patchProfileKey
-                    val hasSavedVariant = controller.proxyPatches.any {
-                        it.proxyName.equals(patchProxyName, ignoreCase = true) &&
-                            it.profileKey.equals(patchProfileKey, ignoreCase = true)
-                    }
-
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Button(
-                            enabled = patchProxyName.isNotBlank() && patchProfileKey.isNotBlank() && patchYamlInput.isNotBlank(),
-                            onClick = {
-                                val nextPatches = DesktopStoreManager.upsertProxyPatch(
-                                    controller.proxyPatches, patchProxyName, patchProfileKey, selectedProfileLabel, patchYamlInput
-                                )
-                                controller.proxyPatches = nextPatches
-                                if (patchProfileKey.equals(s.activeProfileId, true) || patchProfileKey.equals(s.deviceName, true)) {
-                                    controller.applyActiveProxyPatches("Точечный патч $patchProxyName")
-                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                }
-                                patchStatusMsg = "Сохранена версия «$patchProxyName» для «$selectedProfileLabel»"
-                            }
-                        ) { Text("Сохранить версию", fontSize = 11.sp) }
-
-                        OutlinedButton(
-                            enabled = patchProxyName.isNotBlank(),
-                            onClick = {
-                                val current = parsedProxiesForPatch.firstOrNull { it.name.equals(patchProxyName, ignoreCase = true) }
-                                if (current != null) {
-                                    patchYamlInput = current.rawBlock
-                                    patchStatusMsg = "Загружен текущий блок «$patchProxyName» из активного YAML"
-                                } else {
-                                    patchStatusMsg = "Прокси «$patchProxyName» не найден в текущем YAML"
-                                }
-                            }
-                        ) { Text("Взять из YAML", fontSize = 11.sp) }
-
-                        if (hasSavedVariant) {
-                            TextButton(onClick = {
-                                controller.proxyPatches = DesktopStoreManager.deleteProxyPatch(
-                                    controller.proxyPatches, patchProxyName, patchProfileKey
-                                )
-                                patchStatusMsg = "Удалена версия «$patchProxyName» для «$selectedProfileLabel»"
-                            }) { Text("✕ Удалить версию", fontSize = 11.sp, color = palette.danger) }
-                        }
-
-                        OutlinedButton(
-                            enabled = controller.proxyPatches.isNotEmpty(),
-                            onClick = {
-                                val applied = controller.applyActiveProxyPatches("Ручной точечный патч")
-                                if (applied.isNotEmpty()) {
-                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                    patchStatusMsg = "Применены патчи: ${applied.joinToString(", ")}"
-                                } else {
-                                    patchStatusMsg = "Нет подходящих патчей для активного профиля"
-                                }
-                            }
-                        ) { Text("Применить сейчас", fontSize = 11.sp) }
-
-                        OutlinedButton(
-                            enabled = controller.proxyPatches.isNotEmpty(),
-                            onClick = {
-                                val chooser = JFileChooser(DesktopDirs.dataDir).apply {
-                                    selectedFile = File(DesktopDirs.dataDir, "mwExtendedRoutes-proxy-patches.json")
-                                    fileFilter = FileNameExtensionFilter("JSON", "json")
-                                }
-                                if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                    chooser.selectedFile.writeText(
-                                        DesktopStoreManager.exportProxyPatchesJson(controller.proxyPatches),
-                                        Charsets.UTF_8
-                                    )
-                                    patchStatusMsg = "Патчи экспортированы: ${chooser.selectedFile.name}"
-                                }
-                            }
-                        ) { Text("Экспорт патчей", fontSize = 11.sp) }
-
-                        OutlinedButton(onClick = {
-                            val chooser = JFileChooser(DesktopDirs.dataDir).apply {
-                                fileFilter = FileNameExtensionFilter("JSON", "json")
-                            }
-                            if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                DesktopStoreManager.importProxyPatchesJson(chooser.selectedFile.readText(Charsets.UTF_8)).fold(
-                                    onSuccess = { merged ->
-                                        controller.proxyPatches = merged
-                                        val applied = controller.applyActiveProxyPatches("Импорт патчей")
-                                        if (applied.isNotEmpty() && controller.running) {
-                                            scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                        }
-                                        patchStatusMsg = "Импортировано патчей (всего: ${merged.size})"
-                                    },
-                                    onFailure = { err -> patchStatusMsg = "Ошибка импорта патчей: ${err.message}" }
-                                )
-                            }
-                        }) { Text("Импорт патчей", fontSize = 11.sp) }
-                    }
-
-                    if (controller.proxyPatches.isNotEmpty()) {
-                        HorizontalDivider(color = palette.divider)
-                        Text("Зарезервированные версии (${controller.proxyPatches.size}):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
-                        controller.proxyPatches.groupBy { it.proxyName }.forEach { (pName, list) ->
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text("$pName:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, modifier = Modifier.align(Alignment.CenterVertically))
-                                list.forEach { item ->
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(palette.editorBg)
-                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                            .clickable {
-                                                patchProxyName = item.proxyName
-                                                patchProfileKey = item.profileKey
-                                            }
-                                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                                    ) {
-                                        Text(item.profileLabel, fontSize = 10.5.sp, color = palette.textPrimary)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (patchStatusMsg.isNotBlank()) Text(patchStatusMsg, fontSize = 11.sp, color = palette.primarySoftText)
+                    if (controller.syncBannerMsg.isNotBlank()) Text(controller.syncBannerMsg, fontSize = 11.sp, color = palette.warning)
                 }
             }
             1 -> {
@@ -8660,6 +10216,31 @@ private fun DesktopSettingsTab(
                             Text("Сворачивать в системный трей при закрытии", fontSize = 11.5.sp, color = palette.textPrimary)
                         }
                     }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Лимит строк журнала (текущий: ${s.logMaxLines}):",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                        )
+                        listOf(100, 250, 500, 1000, 2000, 5000).forEach { lim ->
+                            val act = s.logMaxLines == lim
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (act) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        controller.updateSettings(s.copy(logMaxLines = lim))
+                                        if (controller.logs.size > lim) controller.logs = controller.logs.take(lim)
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                            ) { Text("$lim", fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textPrimary) }
+                        }
+                    }
                     if (osAutoStartStatus.isNotBlank()) {
                         Text(osAutoStartStatus, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.primary)
                     }
@@ -8703,6 +10284,77 @@ private fun DesktopSettingsTab(
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                             ) { Text(tm.label, fontSize = 11.sp, color = if (act) palette.primaryContent else palette.textPrimary) }
                         }
+                    }
+
+                    // Масштабирование интерфейса (65% — 150%, стандарт = 100%)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = "Масштаб интерфейса (${s.uiScalePercent}%):",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                    .clickable { controller.updateSettings(s.copy(uiScalePercent = (s.uiScalePercent - 5).coerceIn(65, 150))) }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text("−", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            }
+                            listOf(65, 75, 85, 100, 115, 130, 150).forEach { presetPct ->
+                                val isSel = s.uiScalePercent == presetPct
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (isSel) palette.primary else palette.surface)
+                                        .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                        .clickable { controller.updateSettings(s.copy(uiScalePercent = presetPct)) }
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "${presetPct}%",
+                                        fontSize = 10.5.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSel) palette.primaryContent else palette.textPrimary
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                    .clickable { controller.updateSettings(s.copy(uiScalePercent = (s.uiScalePercent + 5).coerceIn(65, 150))) }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text("+", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            }
+                        }
+                        Slider(
+                            value = s.uiScalePercent.toFloat(),
+                            onValueChange = { controller.updateSettings(s.copy(uiScalePercent = it.roundToInt().coerceIn(65, 150))) },
+                            valueRange = 65f..150f
+                        )
                     }
 
                     FlowRow(
@@ -8989,7 +10641,7 @@ private fun DesktopByeDpiPresetsDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     listOf(
                         0 to "Все (${allCombined.size + zapretStrategies.size})",
-                        1 to "★ Избранные (${favByeItems.size + favZapItems.size})",
+                        1 to "Включённые (${favByeItems.size + favZapItems.size})",
                         2 to "Zapret (${zapretStrategies.size})",
                         3 to "ByeDPI (${allCombined.size})"
                     ).forEach { (idx, lbl) ->
@@ -9045,7 +10697,7 @@ private fun DesktopByeDpiPresetsDialog(
                         }
                     }
                     if (favZapItems.isNotEmpty() || favByeItems.isNotEmpty()) {
-                        Text("★ Избранные стратегии (${favZapItems.size + favByeItems.size})", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.warning)
+                        Text("Включённые стратегии (${favZapItems.size + favByeItems.size})", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
                         if (showZapret) {
                             favZapItems.forEach { st ->
                                 DesktopZapretStrategyCatalogRow(
@@ -9149,15 +10801,21 @@ private fun DesktopZapretStrategyCatalogRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Text(
-            text = if (isFav) "★" else "☆",
-            fontSize = 14.sp,
-            color = if (isFav) palette.warning else palette.textMuted,
+        Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
+                .clip(RoundedCornerShape(5.dp))
+                .background(if (isFav) palette.primarySoftBg else palette.surface)
+                .border(1.dp, if (isFav) palette.primary else palette.border, RoundedCornerShape(5.dp))
                 .clickable { onToggleFavorite() }
-                .padding(horizontal = 4.dp, vertical = 2.dp)
-        )
+                .padding(horizontal = 7.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = if (isFav) "Вкл" else "Выкл",
+                fontSize = 10.sp,
+                fontWeight = if (isFav) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isFav) palette.primary else palette.textMuted
+            )
+        }
     }
 }
 
@@ -9212,15 +10870,21 @@ private fun DesktopByeDpiPresetRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Text(
-            text = if (isFav) "★" else "☆",
-            fontSize = 14.sp,
-            color = if (isFav) palette.warning else palette.textMuted,
+        Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
+                .clip(RoundedCornerShape(5.dp))
+                .background(if (isFav) palette.primarySoftBg else palette.surface)
+                .border(1.dp, if (isFav) palette.primary else palette.border, RoundedCornerShape(5.dp))
                 .clickable { onToggleFavorite(preset) }
-                .padding(horizontal = 4.dp, vertical = 2.dp)
-        )
+                .padding(horizontal = 7.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = if (isFav) "Вкл" else "Выкл",
+                fontSize = 10.sp,
+                fontWeight = if (isFav) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isFav) palette.primary else palette.textMuted
+            )
+        }
         if (canDelete) {
             Text(
                 text = "✕",

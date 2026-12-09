@@ -310,7 +310,7 @@ enum class DesktopDpiEngineType(val badge: String) {
 
 enum class DesktopUnifiedTestScope(val label: String) {
     ALL("Все (ByeDPI + Zapret)"),
-    FAVORITES("★ Избранные"),
+    ENABLED("Включённые"),
     BYEDPI_ONLY("Только ByeDPI"),
     ZAPRET_ONLY("Только Zapret"),
     CURRENT("Текущая"),
@@ -319,14 +319,14 @@ enum class DesktopUnifiedTestScope(val label: String) {
 
 enum class DesktopByeDpiTestScope(val label: String) {
     CURRENT("Текущая"),
-    FAVORITES("Избранные"),
-    ALL("Все пресеты")
+    ENABLED("Включённые"),
+    ALL("Все")
 }
 
 enum class DesktopByeDpiSniMode(val label: String) {
-    CURRENT("Текущий SNI"),
-    FAVORITES("Избранные SNI"),
-    ALL("Все SNI")
+    CURRENT("Текущий"),
+    ENABLED("Включённые"),
+    ALL("Все")
 }
 
 enum class DesktopDpiResultSort(val label: String) {
@@ -384,6 +384,78 @@ data class DesktopUnifiedDpiResult(
         return siteChecks.filter { it.ok && it.domain.lowercase() in reqLow }
             .map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: avgLatencyMs
     }
+}
+
+data class DesktopSniSummary(
+    val sni: String,
+    val runs: List<DesktopUnifiedDpiResult>,
+    val bestPassed: Int,
+    val totalSites: Int,
+    val avgScorePercent: Int,
+    val bestScorePercent: Int,
+    val avgLatencyMs: Int,
+    val bestSpeedMbps: Double?
+)
+
+fun buildDesktopSniSummaries(
+    results: List<DesktopUnifiedDpiResult>,
+    sniScores: Map<String, Int>,
+    fallbackSitesCount: Int
+): List<DesktopSniSummary> {
+    val grouped = linkedMapOf<String, MutableList<DesktopUnifiedDpiResult>>()
+    results.filter { it.usesSni && it.sni.isNotBlank() }.forEach { r ->
+        grouped.getOrPut(r.sni.trim()) { mutableListOf() }.add(r)
+    }
+    val allSniKeys = linkedSetOf<String>()
+    allSniKeys.addAll(grouped.keys)
+    allSniKeys.addAll(sniScores.keys.map { it.trim() }.filter { it.isNotBlank() })
+
+    return allSniKeys.map { sniKey ->
+        val runs = (grouped[sniKey] ?: emptyList()).sortedWith(
+            compareByDescending<DesktopUnifiedDpiResult> { it.scorePercent }
+                .thenByDescending { it.passed }
+                .thenByDescending { it.speedMbps ?: -1.0 }
+                .thenBy { it.avgLatencyMs }
+        )
+        if (runs.isNotEmpty()) {
+            val totalSites = runs.maxOf { it.total }.coerceAtLeast(fallbackSitesCount.coerceAtLeast(1))
+            val bestPassed = maxOf(runs.maxOf { it.passed }, sniScores[sniKey] ?: 0).coerceAtMost(totalSites)
+            val bestPct = runs.maxOf { it.scorePercent }
+            val avgPct = runs.map { it.scorePercent }.average().toInt().coerceIn(0, 100)
+            val validLat = runs.filter { it.passed > 0 && it.avgLatencyMs < 9999 }.map { it.avgLatencyMs }
+            val avgLat = if (validLat.isNotEmpty()) validLat.average().toInt() else 9999
+            val bestSpd = runs.mapNotNull { it.speedMbps }.filter { it > 0.0 }.maxOrNull()
+            DesktopSniSummary(
+                sni = sniKey,
+                runs = runs,
+                bestPassed = bestPassed,
+                totalSites = totalSites,
+                avgScorePercent = avgPct,
+                bestScorePercent = bestPct,
+                avgLatencyMs = avgLat,
+                bestSpeedMbps = bestSpd
+            )
+        } else {
+            val totalSites = fallbackSitesCount.coerceAtLeast(1)
+            val bestPassed = (sniScores[sniKey] ?: 0).coerceIn(0, totalSites)
+            val pct = ((bestPassed * 100.0) / totalSites).toInt().coerceIn(0, 100)
+            DesktopSniSummary(
+                sni = sniKey,
+                runs = emptyList(),
+                bestPassed = bestPassed,
+                totalSites = totalSites,
+                avgScorePercent = pct,
+                bestScorePercent = pct,
+                avgLatencyMs = 9999,
+                bestSpeedMbps = null
+            )
+        }
+    }.sortedWith(
+        compareByDescending<DesktopSniSummary> { it.bestScorePercent }
+            .thenByDescending { it.avgScorePercent }
+            .thenByDescending { it.bestSpeedMbps ?: -1.0 }
+            .thenBy { it.avgLatencyMs }
+    )
 }
 
 data class DesktopDpiTestCache(
@@ -585,7 +657,7 @@ class DesktopByeDpiManager {
                 description = "Применяет обход только при RST или таймауте"
             ),
             DesktopByeDpiPreset(
-                title = "ByeByeDPI #9 ★ (Каскад Split + Disorder + OOB)",
+                title = "ByeByeDPI #9 (Каскад Split + Disorder + OOB)",
                 args = "-d1 -q2 -a1 -At,r,s,c -s5 -o1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1",
                 description = "Рекомендуемая стратегия #L9 из romanvht/ByeByeDPI"
             )
@@ -1155,6 +1227,7 @@ class DesktopByeDpiManager {
         sites: List<String>,
         speedTopCount: Int, // -1 = выкл, 0 = все, 3/5/10 = топ-N каждого движка
         cancelFlag: AtomicBoolean,
+        injectSniIfMissing: Boolean = false,
         onLog: (String, String) -> Unit,
         onUpdate: (done: Int, total: Int, status: String, results: List<DesktopUnifiedDpiResult>, sniScores: Map<String, Int>) -> Unit
     ): List<DesktopUnifiedDpiResult> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -1164,7 +1237,7 @@ class DesktopByeDpiManager {
         data class ByePlan(val preset: DesktopByeDpiPreset, val sni: String, val usesSni: Boolean)
         val byePlan = buildList {
             for (p in byeDpiPresets) {
-                val uSni = usesFakeSni(p.args)
+                val uSni = injectSniIfMissing || usesFakeSni(p.args)
                 if (uSni) {
                     for (s in effectiveSnis) add(ByePlan(p, s, true))
                 } else {
@@ -1195,13 +1268,13 @@ class DesktopByeDpiManager {
                 if (!DesktopPlatform.isWindows) bin.setExecutable(true)
                 val queue = ConcurrentLinkedQueue<ByePlan>(byePlan)
                 val workers = minOf(TEST_PARALLEL_WORKERS, byePlan.size.coerceAtLeast(1))
-                onUpdate(0, totalTests, "Этап 1/2 · ByeDPI: параллельная проверка ${byePlan.size} стратегий (${activeSites.size} сайтов)...", emptyList(), emptyMap())
+                onUpdate(0, totalTests, "Этап 1/2 · ByeDPI: параллельная проверка ${byePlan.size} тестов (${activeSites.size} сайтов)...", emptyList(), emptyMap())
                 val threads = (0 until workers).map { wi ->
                     val port = TEST_PORT_BASE + wi
                     Thread({
                         while (!cancelFlag.get()) {
                             val item = queue.poll() ?: break
-                            val resolved = ensureTtlGuard(applySniToArgs(item.preset.args, item.sni, injectIfMissing = false))
+                            val resolved = ensureTtlGuard(applySniToArgs(item.preset.args, item.sni, injectIfMissing = injectSniIfMissing))
                             val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
                             val p = runCatching {
                                 ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", port.toString()) + tokens)
@@ -3366,7 +3439,7 @@ object DesktopYamlHelper {
         // 6. Анти-петля TUN: процессы локальных движков (ciadpi, pwdtt, winws, mwcore-desktop) всегда идут в DIRECT
         yaml = prependLoopGuardRules(yaml)
 
-        return expandMultiHopRules(yaml)
+        return expandMultiHopRules(yaml, priorityMode = settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY)
     }
 
     private fun replaceTopLevelScalar(yaml: String, key: String, value: String): String {
@@ -3620,9 +3693,201 @@ object DesktopYamlHelper {
         return out.joinToString("\n") + "\nrules:\n" + rules.joinToString("\n") { "  - $it" } + "\n"
     }
 
-    private fun expandMultiHopRules(yaml: String): String {
-        val lines = yaml.split("\n").toMutableList()
+    private fun yamlQuoteSafe(value: String): String =
+        "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    private fun extractConcreteProxyBlocks(yaml: String): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val lines = yaml.replace("\r\n", "\n").split("\n")
+        var inProxies = false
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                inProxies = t.startsWith("proxies:")
+                i++
+                continue
+            }
+            if (!inProxies || t.isEmpty() || t.startsWith("#")) {
+                i++
+                continue
+            }
+            if (t.startsWith("-")) {
+                val itemIndent = line.takeWhile { it == ' ' || it == '\t' }.length
+                val afterDash = t.removePrefix("-").trim()
+                if (afterDash.startsWith("{")) {
+                    val m = Regex("\\bname\\s*:\\s*([^,}]+)").find(afterDash)
+                    val nm = m?.groupValues?.getOrNull(1)?.trim()?.trim('"', '\'').orEmpty()
+                    if (nm.isNotEmpty()) out[nm] = line
+                    i++
+                } else {
+                    val blockLines = mutableListOf(line)
+                    var nm = if (afterDash.startsWith("name:")) {
+                        afterDash.substringAfter("name:").substringBefore("#").trim().trim('"', '\'')
+                    } else ""
+                    i++
+                    while (i < lines.size) {
+                        val l = lines[i]
+                        val lt = l.trim()
+                        val lTop = l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !lt.startsWith("#") && lt.contains(":")
+                        if (lTop) break
+                        val curIndent = l.takeWhile { it == ' ' || it == '\t' }.length
+                        if (lt.isNotEmpty() && !lt.startsWith("#") && (curIndent < itemIndent || (curIndent == itemIndent && lt.startsWith("-")))) {
+                            break
+                        }
+                        if (nm.isEmpty() && lt.startsWith("name:")) {
+                            nm = lt.substringAfter("name:").substringBefore("#").trim().trim('"', '\'')
+                        }
+                        blockLines.add(l)
+                        i++
+                    }
+                    if (nm.isNotEmpty()) out[nm] = blockLines.joinToString("\n")
+                }
+            } else {
+                i++
+            }
+        }
+        return out
+    }
+
+    private fun extractGroupMembersMap(yaml: String): Map<String, List<String>> {
+        val out = LinkedHashMap<String, MutableList<String>>()
+        val lines = yaml.replace("\r\n", "\n").split("\n")
+        var inGroups = false
+        var curGroup: String? = null
+        var inProxiesList = false
+        for (line in lines) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            val indent = line.takeWhile { it == ' ' || it == '\t' }.length
+            if (indent == 0 && t.contains(":")) {
+                inGroups = t.startsWith("proxy-groups:")
+                curGroup = null
+                inProxiesList = false
+                continue
+            }
+            if (!inGroups) continue
+            if (t.startsWith("-") && indent <= 2) {
+                val after = t.removePrefix("-").trim()
+                if (after.startsWith("name:")) {
+                    curGroup = after.substringAfter("name:").substringBefore("#").trim().trim('"', '\'')
+                    out[curGroup] = mutableListOf()
+                    inProxiesList = false
+                }
+            } else if (curGroup != null) {
+                if (t.startsWith("proxies:")) {
+                    val rest = t.substringAfter("proxies:").trim()
+                    if (rest.startsWith("[") && rest.endsWith("]")) {
+                        rest.removePrefix("[").removeSuffix("]").split(',')
+                            .map { it.trim().trim('"', '\'') }
+                            .filter { it.isNotEmpty() }
+                            .forEach { out[curGroup]?.add(it) }
+                        inProxiesList = false
+                    } else {
+                        inProxiesList = true
+                    }
+                } else if (inProxiesList && t.startsWith("-")) {
+                    val m = t.removePrefix("-").substringBefore("#").trim().trim('"', '\'')
+                    if (m.isNotEmpty()) out[curGroup]?.add(m)
+                } else if (!t.startsWith("-") && t.contains(":")) {
+                    inProxiesList = false
+                }
+            }
+        }
+        return out
+    }
+
+    private fun cloneDesktopProxyBlockWithDialer(block: String, newName: String, dialerProxy: String): String {
+        val trimmed = block.trim()
+        if (trimmed.startsWith("-") && trimmed.removePrefix("-").trim().startsWith("{")) {
+            val indent = block.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+            var body = trimmed.removePrefix("-").trim().removePrefix("{").removeSuffix("}").trim()
+            body = body.replace(Regex("\\bname\\s*:\\s*[^,}]+"), "name: ${yamlQuoteSafe(newName)}")
+            body = body.replace(Regex(",?\\s*dialer-proxy\\s*:\\s*[^,}]+"), "")
+            return "${indent}- { $body, dialer-proxy: ${yamlQuoteSafe(dialerProxy)} }"
+        }
+        val lines = block.split("\n")
+        val out = mutableListOf<String>()
+        var replacedName = false
+        var fieldIndent = "    "
+        for (rawLine in lines) {
+            val t = rawLine.trim()
+            if (t.startsWith("dialer-proxy:")) continue
+            if (!replacedName && (t.startsWith("- name:") || t.startsWith("name:"))) {
+                val lead = rawLine.takeWhile { it == ' ' || it == '\t' }
+                if (t.startsWith("- name:")) {
+                    out.add("${lead}- name: ${yamlQuoteSafe(newName)}")
+                    fieldIndent = lead + "  "
+                } else {
+                    out.add("${lead}name: ${yamlQuoteSafe(newName)}")
+                    fieldIndent = lead
+                }
+                replacedName = true
+            } else {
+                if (t.isNotEmpty() && !t.startsWith("-") && !t.startsWith("#")) {
+                    val sp = rawLine.takeWhile { it == ' ' || it == '\t' }
+                    if (sp.length > fieldIndent.length || fieldIndent == "    ") fieldIndent = sp
+                }
+                out.add(rawLine)
+            }
+        }
+        out.add("${fieldIndent}dialer-proxy: ${yamlQuoteSafe(dialerProxy)}")
+        return out.joinToString("\n")
+    }
+
+    private fun appendDesktopProxyGroups(yaml: String, groupBlocks: List<String>): String {
+        if (groupBlocks.isEmpty()) return yaml
+        val lines = yaml.replace("\r\n", "\n").split("\n").toMutableList()
+        val pgIdx = lines.indexOfFirst { line ->
+            val t = line.trim()
+            line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.startsWith("proxy-groups:")
+        }
+        if (pgIdx >= 0) {
+            var insertAt = pgIdx + 1
+            while (insertAt < lines.size) {
+                val l = lines[insertAt]
+                val t = l.trim()
+                val isTop = l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")
+                if (isTop) break
+                insertAt++
+            }
+            lines.addAll(insertAt, groupBlocks)
+            return lines.joinToString("\n")
+        }
+        val rulesIdx = lines.indexOfFirst { line ->
+            val t = line.trim()
+            line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.startsWith("rules:")
+        }
+        val section = listOf("proxy-groups:") + groupBlocks
+        if (rulesIdx >= 0) lines.addAll(rulesIdx, section) else lines.addAll(section)
+        return lines.joinToString("\n")
+    }
+
+    private fun expandMultiHopRules(yaml: String, priorityMode: Boolean): String {
+        val lines = yaml.replace("\r\n", "\n").split("\n").toMutableList()
+        val proxyBlocks = extractConcreteProxyBlocks(yaml)
+        val groupMembers = extractGroupMembersMap(yaml)
+        val builtins = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS")
+
+        fun resolveConcreteBlock(hopName: String, visited: MutableSet<String> = HashSet()): String? {
+            proxyBlocks[hopName]?.let { return it }
+            if (!visited.add(hopName)) return null
+            val members = groupMembers[hopName] ?: return null
+            for (m in members) {
+                if (m.uppercase(Locale.US) in builtins) continue
+                resolveConcreteBlock(m, visited)?.let { return it }
+            }
+            return null
+        }
+
+        val generatedProxyBlocks = mutableListOf<Pair<String, String>>()
+        val generatedGroupBlocks = mutableListOf<String>()
+        val targetByKey = LinkedHashMap<String, String>()
+        var counter = 0
         var inRules = false
+
         for (i in lines.indices) {
             val line = lines[i]
             val t = line.trim()
@@ -3638,12 +3903,60 @@ object DesktopYamlHelper {
             val targetStart = if (isMatch) 1 else 2
             val tail = parts.drop(targetStart)
             val modifiers = tail.filter { it.equals("no-resolve", true) || it.equals("src", true) }
-            val hops = tail.filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
-            if (hops.size >= 2) {
-                val rebuilt = (parts.take(targetStart) + listOf(hops.last()) + modifiers).joinToString(",")
-                lines[i] = "  - $rebuilt"
+            val hops = tail.filterNot { it.equals("no-resolve", true) || it.equals("src", true) }.filter { it.isNotEmpty() }
+            if (hops.size < 2) continue
+
+            val key = (if (priorityMode) "prio:" else "chain:") + hops.joinToString("->")
+            val finalTarget = targetByKey[key] ?: run {
+                counter++
+                if (priorityMode) {
+                    val synthGroup = "__mw_prio_$counter"
+                    val membersYaml = hops.joinToString("\n") { "      - ${yamlQuoteSafe(it)}" }
+                    val block = buildString {
+                        append("  - name: ${yamlQuoteSafe(synthGroup)}\n")
+                        append("    type: fallback\n")
+                        append("    url: https://www.gstatic.com/generate_204\n")
+                        append("    interval: 60\n")
+                        append("    timeout: 3000\n")
+                        append("    lazy: true\n")
+                        append("    proxies:\n")
+                        append(membersYaml)
+                    }
+                    generatedGroupBlocks.add(block)
+                    targetByKey[key] = synthGroup
+                    synthGroup
+                } else {
+                    var prevDialer = hops.first()
+                    var valid = true
+                    for (hopIdx in 1 until hops.size) {
+                        val hopName = hops[hopIdx]
+                        val concrete = resolveConcreteBlock(hopName)
+                        if (concrete == null) {
+                            valid = false
+                            break
+                        }
+                        val synthName = "__mw_chain_${counter}_h${hopIdx + 1}"
+                        val cloned = cloneDesktopProxyBlockWithDialer(concrete, synthName, prevDialer)
+                        generatedProxyBlocks.add(synthName to cloned)
+                        prevDialer = synthName
+                    }
+                    val resolved = if (valid) prevDialer else hops.last()
+                    targetByKey[key] = resolved
+                    resolved
+                }
             }
+
+            val rebuilt = (parts.take(targetStart) + listOf(finalTarget) + modifiers).joinToString(",")
+            lines[i] = "  - $rebuilt"
         }
-        return lines.joinToString("\n")
+
+        var updated = lines.joinToString("\n")
+        for ((synthName, block) in generatedProxyBlocks) {
+            updated = upsertProxyDefinition(updated, synthName, block)
+        }
+        if (generatedGroupBlocks.isNotEmpty()) {
+            updated = appendDesktopProxyGroups(updated, generatedGroupBlocks)
+        }
+        return updated
     }
 }

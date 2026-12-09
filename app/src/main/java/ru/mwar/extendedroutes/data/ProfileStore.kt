@@ -1,8 +1,11 @@
 package ru.mwar.extendedroutes.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,6 +16,7 @@ import ru.mwar.extendedroutes.service.PwdttProfile
 import ru.mwar.extendedroutes.service.TgWsPrefs
 import ru.mwar.extendedroutes.service.TgWsSettings
 import java.io.File
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -39,6 +43,7 @@ data class AppProfile(
     val proxiesYaml: String,
     val rulesYaml: String,
     val routingMode: RoutingMode = RoutingMode.RULE,
+    val multiProxyMode: MultiProxyMode = MultiProxyMode.CHAIN,
     val globalProxyGroup: String = "",
     val globalProxyChain: List<String> = emptyList(),
     val globalSelectedAppsOnly: Boolean = false,
@@ -76,10 +81,26 @@ data class SyncConfig(
     val syncUri: String,
     val syncDisplayName: String,
     val autoSyncOnSave: Boolean,
+    val syncAutoOverwriteConflicts: Boolean,
     val autoSwitchByNetwork: Boolean,
     val lastSyncMs: Long,
     val lastSyncStatus: String
 )
+
+data class AndroidSyncConflict(
+    val syncUri: String,
+    val displayName: String,
+    val localYaml: String,
+    val externalYaml: String,
+    val rawJson: String,
+    val externalHash: String
+)
+
+sealed class ExternalSyncCheckResult {
+    data object NoChange : ExternalSyncCheckResult()
+    data class PullClean(val rawJson: String, val externalYaml: String, val externalHash: String) : ExternalSyncCheckResult()
+    data class Conflict(val conflict: AndroidSyncConflict) : ExternalSyncCheckResult()
+}
 
 data class ImportBundleResult(
     val collection: ProfileCollection,
@@ -97,6 +118,9 @@ object ProfileStore {
     private const val KEY_SYNC_URI = "sync_uri"
     private const val KEY_SYNC_DISPLAY_NAME = "sync_display_name"
     private const val KEY_AUTO_SYNC_ON_SAVE = "auto_sync_on_save"
+    private const val KEY_SYNC_AUTO_OVERWRITE_CONFLICTS = "sync_auto_overwrite_conflicts"
+    private const val KEY_LAST_SYNCED_FILE_HASH = "last_synced_file_hash"
+    private const val KEY_LAST_SYNCED_LOCAL_FP = "last_synced_local_fp"
     private const val KEY_AUTO_SWITCH_NETWORK = "auto_switch_by_network"
     private const val KEY_LAST_SYNC_MS = "last_sync_ms"
     private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
@@ -125,7 +149,8 @@ object ProfileStore {
             activeProfileId = sp.getString(KEY_ACTIVE_PROFILE_ID, "").orEmpty(),
             syncUri = sp.getString(KEY_SYNC_URI, "").orEmpty(),
             syncDisplayName = sp.getString(KEY_SYNC_DISPLAY_NAME, "").orEmpty(),
-            autoSyncOnSave = sp.getBoolean(KEY_AUTO_SYNC_ON_SAVE, false),
+            autoSyncOnSave = sp.getBoolean(KEY_AUTO_SYNC_ON_SAVE, true),
+            syncAutoOverwriteConflicts = sp.getBoolean(KEY_SYNC_AUTO_OVERWRITE_CONFLICTS, false),
             autoSwitchByNetwork = sp.getBoolean(KEY_AUTO_SWITCH_NETWORK, false),
             lastSyncMs = sp.getLong(KEY_LAST_SYNC_MS, 0L),
             lastSyncStatus = sp.getString(KEY_LAST_SYNC_STATUS, "").orEmpty()
@@ -142,6 +167,9 @@ object ProfileStore {
         prefs(context).edit()
             .putString(KEY_SYNC_URI, uriOrPath.trim())
             .putString(KEY_SYNC_DISPLAY_NAME, displayName.trim())
+            .putBoolean(KEY_AUTO_SYNC_ON_SAVE, true)
+            .remove(KEY_LAST_SYNCED_FILE_HASH)
+            .remove(KEY_LAST_SYNCED_LOCAL_FP)
             .apply()
         return loadSyncConfig(context)
     }
@@ -150,6 +178,8 @@ object ProfileStore {
         prefs(context).edit()
             .remove(KEY_SYNC_URI)
             .remove(KEY_SYNC_DISPLAY_NAME)
+            .remove(KEY_LAST_SYNCED_FILE_HASH)
+            .remove(KEY_LAST_SYNCED_LOCAL_FP)
             .putBoolean(KEY_AUTO_SYNC_ON_SAVE, false)
             .apply()
         return loadSyncConfig(context)
@@ -160,9 +190,117 @@ object ProfileStore {
         return loadSyncConfig(context)
     }
 
+    fun setSyncAutoOverwriteConflicts(context: Context, enabled: Boolean): SyncConfig {
+        prefs(context).edit().putBoolean(KEY_SYNC_AUTO_OVERWRITE_CONFLICTS, enabled).apply()
+        return loadSyncConfig(context)
+    }
+
     fun setAutoSwitchByNetwork(context: Context, enabled: Boolean): SyncConfig {
         prefs(context).edit().putBoolean(KEY_AUTO_SWITCH_NETWORK, enabled).apply()
         return loadSyncConfig(context)
+    }
+
+    fun sha256Hex(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun computeLocalFingerprint(context: Context, parts: ConfigParts): String {
+        val ui = CoreState.state.value
+        val payload = listOf(
+            parts.base.trim(),
+            parts.proxies.trim(),
+            parts.rules.trim(),
+            ui.routingMode.key,
+            ui.multiProxyMode.key,
+            ui.globalProxyGroup,
+            ui.globalProxyChain.joinToString(",")
+        ).joinToString("\n===\n")
+        return sha256Hex(payload)
+    }
+
+    fun markSyncedState(context: Context, fileHash: String, localFingerprint: String) {
+        prefs(context).edit()
+            .putString(KEY_LAST_SYNCED_FILE_HASH, fileHash)
+            .putString(KEY_LAST_SYNCED_LOCAL_FP, localFingerprint)
+            .apply()
+    }
+
+    fun extractProfileYamlFromBundle(rawJson: String, deviceName: String): String {
+        return runCatching {
+            val col = parseCollectionJson(JSONObject(rawJson))
+            if (col.profiles.isEmpty()) return ""
+            val prof = resolveProfileForDevice(col, deviceName)
+            prof.toConfigParts().combineToConfigYaml()
+        }.getOrDefault("")
+    }
+
+    fun checkExternalSync(context: Context, currentParts: ConfigParts): ExternalSyncCheckResult {
+        val sync = loadSyncConfig(context)
+        if (sync.syncUri.isBlank()) return ExternalSyncCheckResult.NoChange
+        val raw = readFromTarget(context, sync.syncUri).getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return ExternalSyncCheckResult.NoChange
+        val extHash = sha256Hex(raw)
+        val sp = prefs(context)
+        val prevFileHash = sp.getString(KEY_LAST_SYNCED_FILE_HASH, null)
+        val currentLocalFp = computeLocalFingerprint(context, currentParts)
+        if (prevFileHash == null) {
+            markSyncedState(context, extHash, currentLocalFp)
+            return ExternalSyncCheckResult.NoChange
+        }
+        if (extHash == prevFileHash) return ExternalSyncCheckResult.NoChange
+
+        val prevLocalFp = sp.getString(KEY_LAST_SYNCED_LOCAL_FP, null)
+        val hasLocalUnsynced = prevLocalFp != null && prevLocalFp != currentLocalFp
+        val extYaml = extractProfileYamlFromBundle(raw, sync.deviceName)
+        if (extYaml.isBlank()) return ExternalSyncCheckResult.NoChange
+
+        return if (!hasLocalUnsynced || sync.syncAutoOverwriteConflicts) {
+            ExternalSyncCheckResult.PullClean(rawJson = raw, externalYaml = extYaml, externalHash = extHash)
+        } else {
+            ExternalSyncCheckResult.Conflict(
+                AndroidSyncConflict(
+                    syncUri = sync.syncUri,
+                    displayName = sync.syncDisplayName.ifBlank { sync.syncUri },
+                    localYaml = currentParts.combineToConfigYaml(),
+                    externalYaml = extYaml,
+                    rawJson = raw,
+                    externalHash = extHash
+                )
+            )
+        }
+    }
+
+    fun exportJsonToDownloads(context: Context, jsonText: String): Result<String> = runCatching {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        val fileName = "mwExtendedRoutes-backup-$stamp.json"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Не удалось создать файл в Загрузках")
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(jsonText.toByteArray(Charsets.UTF_8))
+            } ?: error("Нет доступа на запись в Загрузки")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "Downloads/$fileName"
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                ?: context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: context.filesDir
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = File(dir, fileName)
+            outFile.writeText(jsonText, Charsets.UTF_8)
+            outFile.absolutePath
+        }
     }
 
     fun recordSyncStatus(context: Context, status: String, timestampMs: Long = System.currentTimeMillis()): SyncConfig {
@@ -221,6 +359,7 @@ object ProfileStore {
             proxiesYaml = currentParts.proxies,
             rulesYaml = currentParts.rules,
             routingMode = uiState.routingMode,
+            multiProxyMode = uiState.multiProxyMode,
             globalProxyGroup = uiState.globalProxyGroup,
             globalProxyChain = uiState.globalProxyChain,
             globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
@@ -275,6 +414,7 @@ object ProfileStore {
                     proxiesYaml = parts.proxies,
                     rulesYaml = parts.rules,
                     routingMode = uiState.routingMode,
+                    multiProxyMode = uiState.multiProxyMode,
                     globalProxyGroup = uiState.globalProxyGroup,
                     globalProxyChain = uiState.globalProxyChain,
                     globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
@@ -287,10 +427,11 @@ object ProfileStore {
         }
         val next = col.copy(profiles = updatedProfiles, updatedAtMs = now)
         saveCollection(context, next)
-        if (triggerAutoSync && sync.autoSyncOnSave && sync.syncUri.isNotBlank()) {
+        if (triggerAutoSync && sync.syncUri.isNotBlank()) {
             runCatching {
-                val payload = exportSharedBundleJson(context, includeFullBackup = false)
+                val payload = exportSharedBundleJson(context, includeFullBackup = true)
                 writeToTarget(context, sync.syncUri, payload).onSuccess {
+                    markSyncedState(context, sha256Hex(payload), computeLocalFingerprint(context, parts))
                     recordSyncStatus(context, "Автосохранено", now)
                 }.onFailure { err ->
                     recordSyncStatus(context, "Ошибка автозаписи: ${err.message ?: "IO"}", now)
@@ -439,6 +580,7 @@ object ProfileStore {
         val nextParts = rawParts.copy(proxies = patchedProxies)
         ConfigHistoryManager.saveParts(context.filesDir, nextParts, "Профиль: ${target.name}", isNamed = false)
         CoreState.setRoutingMode(context, target.routingMode)
+        CoreState.setMultiProxyMode(context, target.multiProxyMode)
         CoreState.setGlobalProxyGroup(context, target.globalProxyGroup)
         CoreState.setGlobalProxyChain(context, target.globalProxyChain)
         CoreState.setGlobalSelectedAppsOnly(context, target.globalSelectedAppsOnly)
@@ -572,7 +714,9 @@ object ProfileStore {
                     put("accentColorHex", uiState.accentColorHex)
                     put("accentButtonsStrength", uiState.accentButtonsStrength)
                     put("accentSurfacesStrength", uiState.accentSurfacesStrength)
+                    put("uiScalePercent", uiState.uiScalePercent)
                     put("dnsEnhancedMode", uiState.dnsEnhancedMode.key)
+                    put("multiProxyMode", uiState.multiProxyMode.key)
                     put("appsOnlyBlacklist", uiState.appsOnlyBlacklist)
                     put("appsOnlyProxyTarget", uiState.appsOnlyProxyTarget)
                     put("appsOnlyBlacklistPackages", JSONArray(uiState.appsOnlyBlacklistPackages))
@@ -723,8 +867,14 @@ object ProfileStore {
                 if (sys.has("accentSurfacesStrength")) {
                     CoreState.setAccentSurfacesStrength(context, sys.optInt("accentSurfacesStrength", CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH))
                 }
+                if (sys.has("uiScalePercent")) {
+                    CoreState.setUiScalePercent(context, sys.optInt("uiScalePercent", CoreState.DEFAULT_UI_SCALE_PERCENT))
+                }
                 if (sys.has("dnsEnhancedMode")) {
                     CoreState.setDnsEnhancedMode(context, DnsEnhancedMode.fromKey(sys.optString("dnsEnhancedMode")))
+                }
+                if (sys.has("multiProxyMode")) {
+                    CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(sys.optString("multiProxyMode")))
                 }
                 if (sys.has("appsOnlyBlacklist")) {
                     CoreState.setAppsOnlyBlacklist(context, sys.optBoolean("appsOnlyBlacklist", false))
@@ -793,11 +943,13 @@ object ProfileStore {
 
     private fun maybeAutoWriteSharedFile(context: Context) {
         val sync = loadSyncConfig(context)
-        if (!sync.autoSyncOnSave || sync.syncUri.isBlank()) return
+        if (sync.syncUri.isBlank()) return
         val now = System.currentTimeMillis()
         runCatching {
-            val payload = exportSharedBundleJson(context, includeFullBackup = false)
+            val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+            val payload = exportSharedBundleJson(context, includeFullBackup = true)
             writeToTarget(context, sync.syncUri, payload).onSuccess {
+                markSyncedState(context, sha256Hex(payload), computeLocalFingerprint(context, currentParts))
                 recordSyncStatus(context, "Автосохранено", now)
             }
         }
@@ -826,6 +978,7 @@ object ProfileStore {
                     put("proxiesYaml", p.proxiesYaml)
                     put("rulesYaml", p.rulesYaml)
                     put("routingMode", p.routingMode.key)
+                    put("multiProxyMode", p.multiProxyMode.key)
                     put("globalProxyGroup", p.globalProxyGroup)
                     put("globalProxyChain", JSONArray(p.globalProxyChain))
                     put("globalSelectedAppsOnly", p.globalSelectedAppsOnly)
@@ -879,6 +1032,7 @@ object ProfileStore {
                     proxiesYaml = o.optString("proxiesYaml").ifBlank { fallbackParts.second ?: CoreState.defaultProxiesConfigYaml },
                     rulesYaml = o.optString("rulesYaml").ifBlank { fallbackParts.third ?: CoreState.defaultRulesConfigYaml },
                     routingMode = RoutingMode.fromKey(o.optString("routingMode")),
+                    multiProxyMode = MultiProxyMode.fromKey(o.optString("multiProxyMode")),
                     globalProxyGroup = o.optString("globalProxyGroup"),
                     globalProxyChain = chain,
                     globalSelectedAppsOnly = o.optBoolean("globalSelectedAppsOnly", false),

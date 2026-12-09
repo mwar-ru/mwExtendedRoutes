@@ -66,16 +66,15 @@ import ru.mwar.extendedroutes.data.TopologyExitNode
 import ru.mwar.extendedroutes.data.TopologyFlowLink
 import ru.mwar.extendedroutes.data.TopologySourceNode
 import ru.mwar.extendedroutes.data.UsageBucket
+import ru.mwar.extendedroutes.ui.ProxyColorPalette
 import java.util.Locale
 
-private fun nodeAccentColor(nodeName: String, palette: MwPalette): Color {
-    val low = nodeName.lowercase(Locale.US)
-    return when {
-        low == "direct" -> palette.textSecondary
-        low == "reject" || low.contains("reject") || low.contains("block") -> palette.danger
-        low.contains("byedpi") || low.contains("pwdtt") -> palette.success
-        else -> palette.primary
-    }
+private fun nodeAccentColor(
+    nodeName: String,
+    palette: MwPalette,
+    proxyColors: Map<String, Color> = emptyMap()
+): Color {
+    return ProxyColorPalette.colorFor(nodeName, proxyColors, palette.isDark)
 }
 
 private fun shortProcessLabel(proc: String): String {
@@ -107,6 +106,7 @@ internal fun NetworkTopologyView(
     var selectedChainFilter by remember { mutableStateOf<String?>(null) }
     var expandedConnId by remember { mutableStateOf<String?>(null) }
     var actionHint by remember { mutableStateOf("") }
+    val proxyColors = LocalProxyColors.current
 
     val baseList = if (showClosed) monitor.closedConnections else monitor.activeConnections
     val filtered = remember(baseList, search, selectedChainFilter, sortMode) {
@@ -337,7 +337,7 @@ internal fun NetworkTopologyView(
                     ) {
                         monitor.topologyExits.forEach { exit ->
                             val isSelected = selectedChainFilter == exit.chainPath
-                            val accent = nodeAccentColor(exit.finalNode, palette)
+                            val accent = nodeAccentColor(exit.finalNode, palette, proxyColors)
                             Column(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
@@ -546,7 +546,7 @@ internal fun NetworkTopologyView(
         } else {
             items(filtered, key = { "${if (it.active) "a" else "c"}_${it.id}" }) { conn ->
                 val isExpanded = expandedConnId == conn.id
-                val accent = nodeAccentColor(conn.finalNode, palette)
+                val accent = nodeAccentColor(conn.finalNode, palette, proxyColors)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -899,6 +899,8 @@ private fun LiveTopologyCanvasCard(
             }
         }
 
+        val topoProxyColors = LocalProxyColors.current
+
         // Авто-расширяемый контейнер схемы (без фиксированной высоты — ничего не обрезается)
         Box(
             modifier = Modifier
@@ -921,7 +923,7 @@ private fun LiveTopologyCanvasCard(
 
                 directLinks.forEach { link ->
                     val exit = exits.getOrNull(link.leftIdx) ?: return@forEach
-                    val accent = nodeAccentColor(exit.finalNode, palette)
+                    val accent = nodeAccentColor(exit.finalNode, palette, topoProxyColors)
                     val isHighlighted = selectedChain == null || selectedChain == exit.chainPath
                     val lChild = leftCoords[link.leftIdx]?.takeIf { it.isAttached }
                     val rChild = rightCoords[link.rightIdx]?.takeIf { it.isAttached }
@@ -964,7 +966,7 @@ private fun LiveTopologyCanvasCard(
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     exits.forEachIndexed { idx, exit ->
-                        val accent = nodeAccentColor(exit.finalNode, palette)
+                        val accent = nodeAccentColor(exit.finalNode, palette, topoProxyColors)
                         val isSelected = selectedChain == exit.chainPath
                         val hasChainArrow = exit.chainPath.contains("→")
                         Column(
@@ -1107,6 +1109,7 @@ internal fun NetworkUsageView(
     // 0: Прокси/Цепочки, 1: Приложения, 2: Домены, 3: Правила
     var breakdownTab by remember { mutableIntStateOf(0) }
     var copyHint by remember { mutableStateOf("") }
+    val usageProxyColors = LocalProxyColors.current
 
     val activeBuckets = when (breakdownTab) {
         0 -> monitor.byChainUsage
@@ -1345,7 +1348,7 @@ internal fun NetworkUsageView(
                     val share = (bucket.totalBytes.toFloat() / totalBucketBytes.toFloat()).coerceIn(0f, 1f)
                     val pct = (share * 100f)
                     val accent = if (breakdownTab == 0) {
-                        nodeAccentColor(bucket.key.substringAfterLast("→").trim(), palette)
+                        nodeAccentColor(bucket.key.substringAfterLast("→").trim(), palette, usageProxyColors)
                     } else {
                         palette.primary
                     }
@@ -1434,80 +1437,164 @@ internal fun NetworkUsageView(
     }
 }
 
+private fun computeNiceSpeedCeiling(rawMaxBps: Long): Long {
+    val kb = 1024L
+    val mb = 1024L * 1024L
+    val gb = 1024L * 1024L * 1024L
+    val steps = longArrayOf(
+        16L * kb, 30L * kb, 60L * kb, 120L * kb, 240L * kb, 480L * kb, 960L * kb,
+        1536L * kb, 3L * mb, 6L * mb, 12L * mb, 24L * mb, 48L * mb, 96L * mb,
+        150L * mb, 300L * mb, 600L * mb, 1200L * mb, 3L * gb
+    )
+    val safeMax = rawMaxBps.coerceAtLeast(16L * kb)
+    return steps.firstOrNull { it >= safeMax } ?: ((safeMax / (3L * mb) + 1L) * (3L * mb))
+}
+
 @Composable
 private fun LiveSpeedChart(
     samples: List<SpeedSample>,
     palette: MwPalette
 ) {
-    val peakBps = remember(samples) {
-        samples.maxOfOrNull { maxOf(it.downBps, it.upBps) }?.coerceAtLeast(16L * 1024L) ?: (64L * 1024L)
+    val rawPeakBps = remember(samples) {
+        samples.maxOfOrNull { maxOf(it.downBps, it.upBps) } ?: 0L
     }
+    val ceilingBps = remember(rawPeakBps) { computeNiceSpeedCeiling(rawPeakBps) }
+    val tick2Bps = (ceilingBps * 2L) / 3L
+    val tick1Bps = ceilingBps / 3L
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(112.dp)
             .background(palette.editorBg, RoundedCornerShape(8.dp))
             .border(1.dp, palette.divider, RoundedCornerShape(8.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
-
-            // Горизонтальная сетка (25%, 50%, 75%)
-            listOf(0.25f, 0.5f, 0.75f).forEach { frac ->
-                val y = h * frac
-                drawLine(
-                    color = palette.divider,
-                    start = Offset(0f, y),
-                    end = Offset(w, y),
-                    strokeWidth = 1f,
-                    pathEffect = dashEffect
-                )
-            }
-
-            if (samples.size < 2) return@Canvas
-            val maxPoints = 60
-            val stepX = w / (maxPoints - 1).coerceAtLeast(1)
-            val startOffset = (maxPoints - samples.size).coerceAtLeast(0)
-
-            fun drawSeries(color: Color, selector: (SpeedSample) -> Long) {
-                val linePath = Path()
-                val fillPath = Path()
-                samples.forEachIndexed { idx, sample ->
-                    val x = (startOffset + idx) * stepX
-                    val ratio = (selector(sample).toFloat() / peakBps.toFloat()).coerceIn(0f, 1f)
-                    val y = h - (ratio * (h - 6f)) - 2f
-                    if (idx == 0) {
-                        linePath.moveTo(x, y)
-                        fillPath.moveTo(x, h)
-                        fillPath.lineTo(x, y)
-                    } else {
-                        linePath.lineTo(x, y)
-                        fillPath.lineTo(x, y)
-                    }
-                    if (idx == samples.lastIndex) {
-                        fillPath.lineTo(x, h)
-                        fillPath.close()
-                    }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.size(7.dp).background(palette.primary, CircleShape))
+                    Text("↓ Вход", fontSize = 9.sp, color = palette.textSecondary)
                 }
-                drawPath(fillPath, color = color.copy(alpha = 0.16f))
-                drawPath(linePath, color = color, style = Stroke(width = 2f * density, cap = StrokeCap.Round))
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.size(7.dp).background(palette.success, CircleShape))
+                    Text("↑ Исход", fontSize = 9.sp, color = palette.textSecondary)
+                }
             }
-
-            drawSeries(palette.primary) { it.downBps }
-            drawSeries(palette.success) { it.upBps }
+            Text(
+                text = "Пик: ${MihomoMonitor.formatSpeed(rawPeakBps)} · Шкала: ${MihomoMonitor.formatSpeed(ceilingBps)}",
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                color = palette.textMuted
+            )
         }
 
-        Text(
-            text = "Пик: ${MihomoMonitor.formatSpeed(peakBps)}",
-            fontSize = 9.sp,
-            fontFamily = FontFamily.Monospace,
-            color = palette.textMuted,
-            modifier = Modifier.align(Alignment.TopEnd)
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth().height(114.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Column(
+                modifier = Modifier.width(56.dp).fillMaxHeight(),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.End
+            ) {
+                listOf(
+                    MihomoMonitor.formatSpeed(ceilingBps),
+                    MihomoMonitor.formatSpeed(tick2Bps),
+                    MihomoMonitor.formatSpeed(tick1Bps),
+                    "0 B/s"
+                ).forEach { lbl ->
+                    Text(
+                        text = lbl,
+                        fontSize = 8.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textMuted,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(vertical = 4.dp)
+            ) {
+                val w = size.width
+                val h = size.height
+                val dashEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f), 0f)
+                val gridColor = palette.divider.copy(alpha = 0.85f)
+
+                // Горизонтальная сетка (100%, 67%, 33%, 0%)
+                listOf(0f, 1f / 3f, 2f / 3f, 1f).forEach { frac ->
+                    val y = h * frac
+                    drawLine(
+                        color = gridColor,
+                        start = Offset(0f, y),
+                        end = Offset(w, y),
+                        strokeWidth = if (frac == 1f) 1.2f else 1f,
+                        pathEffect = if (frac == 1f) null else dashEffect
+                    )
+                }
+
+                // Вертикальная сетка времени (-60s, -45s, -30s, -15s, 0s)
+                listOf(0f, 0.25f, 0.5f, 0.75f, 1f).forEach { frac ->
+                    val x = w * frac
+                    drawLine(
+                        color = gridColor.copy(alpha = 0.55f),
+                        start = Offset(x, 0f),
+                        end = Offset(x, h),
+                        strokeWidth = 1f,
+                        pathEffect = dashEffect
+                    )
+                }
+
+                if (samples.size < 2) return@Canvas
+                val maxPoints = 60
+                val stepX = w / (maxPoints - 1).coerceAtLeast(1)
+                val startOffset = (maxPoints - samples.size).coerceAtLeast(0)
+
+                fun drawSeries(color: Color, selector: (SpeedSample) -> Long) {
+                    val linePath = Path()
+                    val fillPath = Path()
+                    samples.forEachIndexed { idx, sample ->
+                        val x = (startOffset + idx) * stepX
+                        val ratio = (selector(sample).toFloat() / ceilingBps.toFloat()).coerceIn(0f, 1f)
+                        val y = h - (ratio * h)
+                        if (idx == 0) {
+                            linePath.moveTo(x, y)
+                            fillPath.moveTo(x, h)
+                            fillPath.lineTo(x, y)
+                        } else {
+                            linePath.lineTo(x, y)
+                            fillPath.lineTo(x, y)
+                        }
+                        if (idx == samples.lastIndex) {
+                            fillPath.lineTo(x, h)
+                            fillPath.close()
+                        }
+                    }
+                    drawPath(fillPath, color = color.copy(alpha = 0.16f))
+                    drawPath(linePath, color = color, style = Stroke(width = 2f * density, cap = StrokeCap.Round))
+                }
+
+                drawSeries(palette.primary) { it.downBps }
+                drawSeries(palette.success) { it.upBps }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 62.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("-60с", fontSize = 8.5.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
+            Text("-30с", fontSize = 8.5.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
+            Text("0с", fontSize = 8.5.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
+        }
     }
 }
 

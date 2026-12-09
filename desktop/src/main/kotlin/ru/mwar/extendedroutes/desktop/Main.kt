@@ -201,6 +201,51 @@ private fun forceWindowToForeground(w: Window) {
 
 private val DESKTOP_ICON_MIPMAP_SIZES = listOf(16, 20, 24, 28, 30, 32, 36, 40, 48, 64, 72, 96, 128, 256)
 
+/**
+ * Состояния подключения для динамической подсветки иконки системного трея на ПК:
+ * - НЕ уменьшая саму иконку, рисует мягкое свечение по её контуру (переходящее в полную прозрачность)
+ * - и одновременно окрашивает внутреннюю часть шилдика в левой нижней четверти этим же цветом,
+ *   оставляя фирменный фиолетовый контур (#8924C4) вокруг шилдика.
+ */
+enum class DesktopTrayConnectionState(
+    val colorRgb: Int,
+    val label: String
+) {
+    TUN_FAKE_IP(0x8924C4, "Подключено · TUN · fake-ip"),
+    TUN_REDIR_HOST(0x00B4D8, "Подключено · TUN · redir-host"),
+    SYS_PROXY_FAKE_IP(0x10B981, "Подключено · Системный прокси · fake-ip"),
+    SYS_PROXY_REDIR_HOST(0xF59E0B, "Подключено · Системный прокси · redir-host"),
+    STANDALONE_ONLY(0x2AABEE, "Вспомогательные службы (Zapret / TG-WS)"),
+    DISCONNECTED(0x788296, "Отключено"),
+    ERROR(0xEF4444, "Ошибка");
+
+    companion object {
+        fun resolve(controller: DesktopAppController): DesktopTrayConnectionState {
+            val s = controller.settings
+            val st = controller.statusText
+            val hasError = st.contains("Ошибка", ignoreCase = true) ||
+                st.contains("сбой", ignoreCase = true) ||
+                (controller.bannerText.isNotBlank() && !controller.running)
+            if (hasError) return ERROR
+            if (!controller.running) {
+                return if (controller.zapretRunning || controller.tgWsRunning) {
+                    STANDALONE_ONLY
+                } else {
+                    DISCONNECTED
+                }
+            }
+            return when (s.trafficMode) {
+                DesktopTrafficMode.TUN -> {
+                    if (s.dnsEnhancedMode == DesktopDnsEnhancedMode.FAKE_IP) TUN_FAKE_IP else TUN_REDIR_HOST
+                }
+                DesktopTrafficMode.SYSTEM_PROXY -> {
+                    if (s.dnsEnhancedMode == DesktopDnsEnhancedMode.FAKE_IP) SYS_PROXY_FAKE_IP else SYS_PROXY_REDIR_HOST
+                }
+            }
+        }
+    }
+}
+
 private object MwTrayIconPainter : Painter() {
     override val intrinsicSize = Size(32f, 32f)
     override fun DrawScope.onDraw() {
@@ -224,6 +269,198 @@ private fun loadMultiResAwtIcons(): List<Image> {
     val fallback = loadResourceImage("icon.png")
         ?: runCatching { File(DesktopDirs.appDir, "Icon.png").takeIf { it.exists() }?.let { ImageIO.read(it) } }.getOrNull()
     return if (fallback != null) listOf(fallback) else emptyList()
+}
+
+private fun loadBaseRawAwtIcons(): Map<Int, java.awt.image.BufferedImage> {
+    val map = LinkedHashMap<Int, java.awt.image.BufferedImage>()
+    for (sz in DESKTOP_ICON_MIPMAP_SIZES) {
+        val img = loadResourceImage("icon-$sz.png")
+        if (img != null) {
+            map[sz] = img
+        }
+    }
+    if (map.isNotEmpty()) return map
+    val fallback = loadResourceImage("icon.png")
+        ?: runCatching { File(DesktopDirs.appDir, "Icon.png").takeIf { it.exists() }?.let { ImageIO.read(it) } }.getOrNull()
+    if (fallback != null) {
+        map[fallback.width] = fallback
+    }
+    return map
+}
+
+/**
+ * Строит вариант иконки для системного трея БЕЗ уменьшения базовой иконки:
+ * 1) Мягкая контурная подсветка цветом состояния, повторяющая точный силуэт (альфа-канал) иконки
+ *    и плавно переходящая в полную прозрачность к краям и вовнутрь.
+ * 2) Векторный шилдик в левой нижней четверти в 4x SSAA: снаружи сохраняется небольшой фирменный
+ *    фиолетовый контур (#8924C4), а внутренняя заливка шилдика окрашивается тем же цветом состояния
+ *    с чёткой белой галочкой поверх.
+ */
+private fun renderTrayIconWithContourAndBadge(
+    baseImg: java.awt.image.BufferedImage,
+    stateColorRgb: Int
+): java.awt.image.BufferedImage {
+    val w = baseImg.width
+    val h = baseImg.height
+    val srcPixels = IntArray(w * h)
+    baseImg.getRGB(0, 0, w, h, srcPixels, 0, w)
+
+    val cR = (stateColorRgb ushr 16) and 0xFF
+    val cG = (stateColorRgb ushr 8) and 0xFF
+    val cB = stateColorRgb and 0xFF
+
+    // 1. Вычисляем мягкое контурное свечение на основе градиента альфа-канала иконки
+    val radius = (w * 0.14).roundToInt().coerceIn(2, 12)
+    val radF = radius.toDouble()
+    val alphaArr = FloatArray(w * h) { i -> ((srcPixels[i] ushr 24) and 0xFF) / 255f }
+    val outPixels = IntArray(w * h)
+
+    for (y in 0 until h) {
+        val rowOff = y * w
+        for (x in 0 until w) {
+            val idx = rowOff + x
+            val aCenter = alphaArr[idx]
+            var maxOutside = 0f
+            var maxInside = 0f
+
+            val yMin = (y - radius).coerceAtLeast(0)
+            val yMax = (y + radius).coerceAtMost(h - 1)
+            val xMin = (x - radius).coerceAtLeast(0)
+            val xMax = (x + radius).coerceAtMost(w - 1)
+
+            for (ny in yMin..yMax) {
+                val dy = (ny - y).toDouble()
+                val nRow = ny * w
+                for (nx in xMin..xMax) {
+                    val dx = (nx - x).toDouble()
+                    val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                    if (dist > radF) continue
+                    // Плавное затухание в полную прозрачность (smooth cubic falloff)
+                    val t = (1.0 - dist / radF).coerceIn(0.0, 1.0)
+                    val falloff = (t * t * (3.0 - 2.0 * t)).toFloat()
+                    val nA = alphaArr[nRow + nx]
+                    val inContrib = nA * falloff
+                    if (inContrib > maxInside) maxInside = inContrib
+                    val outContrib = (1f - nA) * falloff
+                    if (outContrib > maxOutside) maxOutside = outContrib
+                }
+            }
+            // Внешние прозрачные края вокруг силуэта получают мягкое свечение наружу до полной прозрачности,
+            // а внутренний край силуэта — мягкий переход подсветки вдоль самого контура без уменьшения иконки.
+            val outerGlow = ((1f - aCenter) * maxInside * 0.92f).coerceIn(0f, 1f)
+            val innerRim = (aCenter * maxOutside * 0.68f).coerceIn(0f, 1f)
+
+            val srcArgb = srcPixels[idx]
+            val sR = (srcArgb ushr 16) and 0xFF
+            val sG = (srcArgb ushr 8) and 0xFF
+            val sB = srcArgb and 0xFF
+
+            // Смешиваем оригинальный пиксель (с мягким внутренним ободком контура) поверх внешнего ореола
+            val rimMix = innerRim
+            val bodyR = (sR * (1f - rimMix) + cR * rimMix).roundToInt().coerceIn(0, 255)
+            val bodyG = (sG * (1f - rimMix) + cG * rimMix).roundToInt().coerceIn(0, 255)
+            val bodyB = (sB * (1f - rimMix) + cB * rimMix).roundToInt().coerceIn(0, 255)
+
+            val outA = (aCenter + outerGlow * (1f - aCenter)).coerceIn(0f, 1f)
+            val aByte = (outA * 255f + 0.5f).toInt().coerceIn(0, 255)
+            if (aByte <= 0) {
+                outPixels[idx] = 0
+            } else {
+                val bodyW = aCenter / outA
+                val glowW = (outerGlow * (1f - aCenter)) / outA
+                val rByte = (bodyR * bodyW + cR * glowW).roundToInt().coerceIn(0, 255)
+                val gByte = (bodyG * bodyW + cG * glowW).roundToInt().coerceIn(0, 255)
+                val bByte = (bodyB * bodyW + cB * glowW).roundToInt().coerceIn(0, 255)
+                outPixels[idx] = (aByte shl 24) or (rByte shl 16) or (gByte shl 8) or bByte
+            }
+        }
+    }
+
+    val glowingBase = java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+    glowingBase.setRGB(0, 0, w, h, outPixels, 0, w)
+
+    // 2. Перерисовываем векторный шилдик в левой нижней четверти в 4x SSAA:
+    // оставляем фирменный фиолетовый контур (#8924C4) вокруг шилдика, а внутри заливаем цветом состояния.
+    val ssFactor = if (w <= 128) 4 else 2
+    val ssSize = w * ssFactor
+    val k = ssSize / 1024.0
+    fun qx(vx: Double): Double = (256.0 + (vx - 54.0) * 6.55) * k
+    fun qy(vy: Double): Double = (520.0 + (vy - 18.0) * 6.55) * k
+
+    fun buildShieldPath(insetUnits: Double): java.awt.geom.GeneralPath {
+        val cx = 54.0
+        val cy = 55.5
+        val scale = ((30.0 - insetUnits) / 30.0).coerceIn(0.45, 1.0)
+        fun sx(vx: Double) = qx(cx + (vx - cx) * scale)
+        fun sy(vy: Double) = qy(cy + (vy - cy) * scale)
+        return java.awt.geom.GeneralPath().apply {
+            moveTo(sx(54.0), sy(18.0))
+            lineTo(sx(84.0), sy(30.0))
+            lineTo(sx(84.0), sy(54.0))
+            curveTo(sx(84.0), sy(73.0), sx(71.0), sy(87.0), sx(54.0), sy(93.0))
+            curveTo(sx(37.0), sy(87.0), sx(24.0), sy(73.0), sx(24.0), sy(54.0))
+            lineTo(sx(24.0), sy(30.0))
+            closePath()
+        }
+    }
+
+    val outerShield = buildShieldPath(0.0)
+    // Внутренняя область шилдика (оставляет аккуратный фиолетовый ободок #8924C4 по периметру шилдика)
+    val innerShield = buildShieldPath(4.6)
+    val checkPath = java.awt.geom.GeneralPath().apply {
+        moveTo(qx(40.0), qy(56.0))
+        lineTo(qx(50.0), qy(66.0))
+        lineTo(qx(70.0), qy(44.0))
+        lineTo(qx(65.5), qy(39.5))
+        lineTo(qx(50.0), qy(57.0))
+        lineTo(qx(44.5), qy(51.5))
+        closePath()
+    }
+
+    val badgeHighRes = java.awt.image.BufferedImage(ssSize, ssSize, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+    run {
+        val g = badgeHighRes.createGraphics()
+        g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON)
+        g.setRenderingHint(java.awt.RenderingHints.KEY_RENDERING, java.awt.RenderingHints.VALUE_RENDER_QUALITY)
+        g.setRenderingHint(java.awt.RenderingHints.KEY_STROKE_CONTROL, java.awt.RenderingHints.VALUE_STROKE_PURE)
+
+        // Внешний фиолетовый корпус шилдика (#8924C4)
+        val baseViolet = java.awt.Color(0x89, 0x24, 0xC4)
+        g.color = baseViolet
+        g.fill(outerShield)
+        g.stroke = java.awt.BasicStroke((9.0 * k).toFloat().coerceAtLeast(1.2f), java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND)
+        g.draw(outerShield)
+
+        // Внутренняя заливка шилдика цветом текущего режима подключения
+        val stateAwtColor = java.awt.Color(cR, cG, cB)
+        g.color = stateAwtColor
+        g.fill(innerShield)
+
+        // Белая галочка поверх
+        val checkBoost = if (w <= 24) 11.0 else if (w <= 40) 7.5 else 4.5
+        g.color = java.awt.Color.WHITE
+        g.fill(checkPath)
+        g.stroke = java.awt.BasicStroke((checkBoost * k).toFloat().coerceAtLeast(1.0f), java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND)
+        g.draw(checkPath)
+        g.dispose()
+    }
+
+    // Линейный даунсемплинг 4x SSAA шилдика в размер мипмапа
+    val badgeScaled = java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+    run {
+        val gB = badgeScaled.createGraphics()
+        gB.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+        gB.setRenderingHint(java.awt.RenderingHints.KEY_RENDERING, java.awt.RenderingHints.VALUE_RENDER_QUALITY)
+        gB.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON)
+        gB.drawImage(badgeHighRes, 0, 0, w, h, null)
+        gB.dispose()
+    }
+
+    val gOut = glowingBase.createGraphics()
+    gOut.composite = java.awt.AlphaComposite.SrcOver
+    gOut.drawImage(badgeScaled, 0, 0, null)
+    gOut.dispose()
+    return glowingBase
 }
 
 /**
@@ -261,21 +498,21 @@ private class MultiResIconPainter(
     }
 }
 
-private fun loadTrayIconPainter(): Painter {
-    return runCatching {
+private fun buildTrayPaintersByState(
+    rawIcons: Map<Int, java.awt.image.BufferedImage>
+): Map<DesktopTrayConnectionState, Painter> {
+    if (rawIcons.isEmpty()) {
+        return DesktopTrayConnectionState.entries.associateWith { MwTrayIconPainter }
+    }
+    // Для трея достаточно размеров до 64px (16, 20, 24, 28, 30, 32, 36, 40, 48, 64), чтобы мгновенно генерировать все состояния
+    val traySubset = rawIcons.filterKeys { it <= 64 }.ifEmpty { rawIcons }
+    return DesktopTrayConnectionState.entries.associateWith { st ->
         val map = LinkedHashMap<Int, ImageBitmap>()
-        for (sz in DESKTOP_ICON_MIPMAP_SIZES) {
-            val img = loadResourceImage("icon-$sz.png")
-            if (img != null) {
-                map[sz] = img.toComposeImageBitmap()
-            }
+        for ((sz, raw) in traySubset) {
+            map[sz] = renderTrayIconWithContourAndBadge(raw, st.colorRgb).toComposeImageBitmap()
         }
-        if (map.isNotEmpty()) return MultiResIconPainter(map)
-        val fallback = loadResourceImage("icon.png")
-            ?: File(DesktopDirs.appDir, "Icon.png").takeIf { it.exists() }?.let { ImageIO.read(it) }
-        if (fallback != null) return MultiResIconPainter(mapOf(fallback.width to fallback.toComposeImageBitmap()))
-        MwTrayIconPainter
-    }.getOrDefault(MwTrayIconPainter)
+        MultiResIconPainter(map)
+    }
 }
 
 fun main(args: Array<String>) {
@@ -285,8 +522,11 @@ fun main(args: Array<String>) {
 
     application {
         val controller = remember { DesktopAppController() }
-        val trayIconPainter = remember { loadTrayIconPainter() }
+        val baseRawAwtIcons = remember { loadBaseRawAwtIcons() }
+        val trayPaintersByState = remember(baseRawAwtIcons) { buildTrayPaintersByState(baseRawAwtIcons) }
         val multiResAwtIcons = remember { loadMultiResAwtIcons() }
+        val currentTrayState = DesktopTrayConnectionState.resolve(controller)
+        val trayIconPainter = trayPaintersByState[currentTrayState] ?: MwTrayIconPainter
         val launchedMinimized = remember {
             args.any { it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true) }
         }
@@ -360,9 +600,13 @@ fun main(args: Array<String>) {
         if (isTraySupported) {
             Tray(
                 icon = trayIconPainter,
-                tooltip = "mwExtendedRoutes — ${controller.statusText}",
+                tooltip = "mwExtendedRoutes — ${currentTrayState.label} (${controller.statusText})",
                 onAction = { restoreAndFocusWindow() },
                 menu = {
+                    Item("Режим: ${currentTrayState.label}") {
+                        restoreAndFocusWindow()
+                    }
+                    Separator()
                     Item(if (windowVisible && !windowState.isMinimized) "Свернуть в трей" else "Открыть окно") {
                         if (windowVisible && !windowState.isMinimized) {
                             windowVisible = false

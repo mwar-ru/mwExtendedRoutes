@@ -2315,11 +2315,20 @@ private fun ByeDpiRoutingSection(
                     color = palette.textPrimary
                 )
                 if (!ui.byeDpiRoutingExpanded) {
+                    val byeProxyColors = LocalProxyColors.current
                     Text(
-                        text = if (linkedGroups.isEmpty()) "Не привязан к группам" else "Группы: ${linkedGroups.joinToString(", ") { it.name }}",
+                        text = ProxyColorPalette.buildColoredSummary(
+                            prefix = if (linkedGroups.isEmpty()) "" else "Группы: ",
+                            entries = linkedGroups.map { it.name },
+                            colorMap = byeProxyColors,
+                            isDark = palette.isDark,
+                            prefixColor = palette.textMuted,
+                            sepColor = palette.textMuted,
+                            separator = ", ",
+                            emptyText = "Не привязан к группам"
+                        ),
                         fontSize = 9.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = palette.textMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -3035,15 +3044,19 @@ internal fun DashboardProxyGroupsSection(
                     color = palette.textPrimary
                 )
                 if (!expanded) {
+                    val grpHeaderColors = LocalProxyColors.current
                     Text(
-                        text = if (activeProxyGroupPreview.isEmpty()) {
-                            "Нет активных групп — раскройте для настройки"
-                        } else {
-                            activeProxyGroupPreview.joinToString(" · ")
-                        },
+                        text = ProxyColorPalette.buildColoredSummary(
+                            entries = activeProxyGroupPreview,
+                            colorMap = grpHeaderColors,
+                            isDark = palette.isDark,
+                            prefixColor = palette.textSecondary,
+                            sepColor = palette.textMuted,
+                            separator = " · ",
+                            emptyText = "Нет активных групп — раскройте для настройки"
+                        ),
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = palette.textSecondary,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -3129,19 +3142,25 @@ internal fun DashboardProxyGroupsSection(
                                             .padding(horizontal = 4.dp, vertical = 1.dp)
                                     )
                                 }
+                                val briefNodes = remember(liveGrp, grp.members) {
+                                    buildList {
+                                        if (liveGrp != null && liveGrp.now.isNotBlank()) add("Сейчас: ${liveGrp.now}")
+                                        addAll(grp.members.take(4))
+                                    }
+                                }
                                 Text(
-                                    text = buildString {
-                                        if (liveGrp != null && liveGrp.now.isNotBlank()) {
-                                            append("Сейчас: ${liveGrp.now} · ")
-                                        }
-                                        append("Узлы (${grp.members.size}): ${grp.members.take(4).joinToString(", ")}")
-                                        if (grp.members.size > 4) append("…")
-                                    },
+                                    text = ProxyColorPalette.buildColoredSummary(
+                                        prefix = if (liveGrp != null && liveGrp.now.isNotBlank()) "" else "Узлы (${grp.members.size}): ",
+                                        entries = briefNodes,
+                                        colorMap = proxyColors,
+                                        isDark = palette.isDark,
+                                        prefixColor = palette.textMuted,
+                                        sepColor = palette.textMuted,
+                                        separator = " · ",
+                                        suffix = if (grp.members.size > 4) " (+${grp.members.size - 4})" else ""
+                                    ),
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = if (liveGrp != null && liveGrp.now.isNotBlank()) {
-                                        ProxyColorPalette.colorFor(liveGrp.now, proxyColors, palette.isDark)
-                                    } else palette.textMuted,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -3285,15 +3304,19 @@ internal fun DashboardStandaloneProxiesSection(
                     color = palette.textPrimary
                 )
                 if (!expanded) {
+                    val standaloneHeaderColors = LocalProxyColors.current
                     Text(
-                        text = if (activeStandalone.isEmpty()) {
-                            "Нет активных отдельных прокси"
-                        } else {
-                            activeStandalone.joinToString(" · ") { "${it.name} (${it.type})" }
-                        },
+                        text = ProxyColorPalette.buildColoredSummary(
+                            entries = activeStandalone.map { "${it.name} (${it.type})" },
+                            colorMap = standaloneHeaderColors,
+                            isDark = palette.isDark,
+                            prefixColor = palette.textSecondary,
+                            sepColor = palette.textMuted,
+                            separator = " · ",
+                            emptyText = "Нет активных отдельных прокси"
+                        ),
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = palette.textSecondary,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )

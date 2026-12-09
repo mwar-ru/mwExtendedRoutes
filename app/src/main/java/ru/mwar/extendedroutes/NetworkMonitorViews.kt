@@ -288,6 +288,21 @@ internal fun NetworkTopologyView(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
+                                .background(palette.danger.copy(alpha = 0.14f))
+                                .border(1.dp, palette.danger.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                .clickable { onCloseAllConnections() }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "Сбросить соед.",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.danger
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
                                 .background(if (paused) palette.warning.copy(alpha = 0.16f) else palette.editorBg)
                                 .border(1.dp, if (paused) palette.warning else palette.border, RoundedCornerShape(6.dp))
                                 .clickable { onTogglePaused() }
@@ -1120,7 +1135,19 @@ private fun LiveTopologyCanvasCard(
                     }
                 }
 
-                // 1. Существующие связи (для переназначенного адреса старая связь — тем же цветом, но пунктиром)
+                // Определяем, какая связь заменяется прямо сейчас во время перетаскивания
+                val activeDragRightIdx: Int? = when (dragFromSide) {
+                    0 -> dragHoverOppositeIdx
+                    1 -> dragFromIdx.takeIf { it >= 0 }
+                    else -> null
+                }
+                val activeDragTargetProxy: String? = when (dragFromSide) {
+                    0 -> displayExits.getOrNull(dragFromIdx)?.chainPath?.substringBefore(" → ")?.trim()
+                    1 -> dragHoverOppositeIdx?.let { displayExits.getOrNull(it)?.chainPath?.substringBefore(" → ")?.trim() }
+                    else -> null
+                }
+
+                // 1. Существующие связи (единая толщина с Desktop + живая подсветка/мерцание заменяемой связи при drag)
                 directLinks.forEach { link ->
                     val exit = displayExits.getOrNull(link.leftIdx) ?: return@forEach
                     val rItem = rightItems.getOrNull(link.rightIdx) ?: return@forEach
@@ -1139,25 +1166,52 @@ private fun LiveTopologyCanvasCard(
                         Offset(fallbackRightX, fallbackY(link.rightIdx, rightItems.size))
                     }
                     val weight = (link.speedBps.coerceAtLeast(1L) + link.activeCount * 4096L).toFloat() / maxLinkWeight.toFloat()
-                    val strokePx = (1.5f + weight.coerceIn(0f, 1f) * 3.0f) * density
+                    val strokePx = if (link.activeCount > 0) {
+                        (1.6f + weight.coerceIn(0f, 1f) * 1.1f) * density
+                    } else {
+                        1.2f * density
+                    }
                     val path = buildBezier(start, end)
+                    val linkProxyRoot = link.chainPath.substringBefore(" → ").trim()
+                    val isBeingReplacedOnDrag = activeDragRightIdx != null &&
+                        link.rightIdx == activeDragRightIdx &&
+                        (activeDragTargetProxy == null || !linkProxyRoot.equals(activeDragTargetProxy, ignoreCase = true))
                     val pending = pendingReroutes[rItem.key]
                     val isOldSuperseded = pending != null && (
                         link.chainPath in pending.oldChainPaths ||
-                            !link.chainPath.substringBefore(" → ").trim().equals(pending.newTargetProxy, ignoreCase = true)
+                            !linkProxyRoot.equals(pending.newTargetProxy, ignoreCase = true)
                         )
-                    if (isOldSuperseded) {
-                        drawPath(
-                            path = path,
-                            color = accent.copy(alpha = 0.85f),
-                            style = Stroke(width = strokePx.coerceAtMost(2.5f * density), cap = StrokeCap.Round, pathEffect = dashedEffect)
-                        )
-                    } else {
-                        drawPath(
-                            path = path,
-                            color = accent.copy(alpha = if (isHighlighted) 0.72f else 0.16f),
-                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                        )
+                    when {
+                        isBeingReplacedOnDrag -> {
+                            drawPath(
+                                path = path,
+                                color = accent.copy(alpha = (0.18f + shimmerAlpha * 0.34f).coerceIn(0f, 1f)),
+                                style = Stroke(width = 6.2f * density, cap = StrokeCap.Round)
+                            )
+                            drawPath(
+                                path = path,
+                                color = accent.copy(alpha = (0.35f + shimmerAlpha * 0.65f).coerceIn(0f, 1f)),
+                                style = Stroke(
+                                    width = 3.6f * density,
+                                    cap = StrokeCap.Round,
+                                    pathEffect = if (isOldSuperseded) dashedEffect else null
+                                )
+                            )
+                        }
+                        isOldSuperseded -> {
+                            drawPath(
+                                path = path,
+                                color = accent.copy(alpha = 0.85f),
+                                style = Stroke(width = strokePx.coerceAtMost(2.2f * density), cap = StrokeCap.Round, pathEffect = dashedEffect)
+                            )
+                        }
+                        else -> {
+                            drawPath(
+                                path = path,
+                                color = accent.copy(alpha = if (isHighlighted) (if (link.activeCount > 0) 0.82f else 0.36f) else 0.16f),
+                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                            )
+                        }
                     }
                 }
 

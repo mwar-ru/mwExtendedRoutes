@@ -2478,12 +2478,13 @@ private fun MwAppRoot(
         }
     }
 
+    fun normYaml(s: String): String = s.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
     val anySectionDirty = if (configSplitBlocks) {
-        baseField.text != savedParts.base ||
-            proxiesField.text != savedParts.proxies ||
-            rulesField.text != savedParts.rules
+        normYaml(baseField.text) != normYaml(savedParts.base) ||
+            normYaml(proxiesField.text) != normYaml(savedParts.proxies) ||
+            normYaml(rulesField.text) != normYaml(savedParts.rules)
     } else {
-        unifiedField.text != savedParts.combineToConfigYaml()
+        normYaml(unifiedField.text) != normYaml(savedParts.combineToConfigYaml())
     }
 
     val proxyGroupEntries = remember(baseField.text, proxiesField.text, rulesField.text) {
@@ -3468,22 +3469,26 @@ private fun MwAppRoot(
                         }
                     },
                     onSaveNow = {
-                        val parts = currentDraftParts()
-                        if (!configSplitBlocks) {
-                            baseField = TextFieldValue(parts.base)
-                            proxiesField = TextFieldValue(parts.proxies)
-                            rulesField = TextFieldValue(parts.rules)
-                            val comb = parts.combineToConfigYaml()
-                            unifiedField = TextFieldValue(comb, TextRange(unifiedField.selection.start.coerceIn(0, comb.length)))
-                            lastUnifiedSyncedCombined = comb
-                        } else {
-                            val comb = parts.combineToConfigYaml()
-                            unifiedField = TextFieldValue(comb)
-                            lastUnifiedSyncedCombined = comb
+                        if (anySectionDirty) {
+                            val parts = currentDraftParts()
+                            if (normYaml(parts.combineToConfigYaml()) != normYaml(savedParts.combineToConfigYaml())) {
+                                if (!configSplitBlocks) {
+                                    baseField = TextFieldValue(parts.base)
+                                    proxiesField = TextFieldValue(parts.proxies)
+                                    rulesField = TextFieldValue(parts.rules)
+                                    val comb = parts.combineToConfigYaml()
+                                    unifiedField = TextFieldValue(comb, TextRange(unifiedField.selection.start.coerceIn(0, comb.length)))
+                                    lastUnifiedSyncedCombined = comb
+                                } else {
+                                    val comb = parts.combineToConfigYaml()
+                                    unifiedField = TextFieldValue(comb)
+                                    lastUnifiedSyncedCombined = comb
+                                }
+                                savedParts = parts
+                                migrationWarning = false
+                                configVersions = onSaveParts(parts, true, "Сохранено", false)
+                            }
                         }
-                        savedParts = parts
-                        migrationWarning = false
-                        configVersions = onSaveParts(parts, true, "Сохранено", false)
                     },
                     onLoadVersionToDraft = { version ->
                         val parts = ConfigHistoryManager.readVersionParts(version)
@@ -5086,27 +5091,36 @@ private fun DashboardTab(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (proxiesSectionCollapsed) {
+                        val homeProxyColors = LocalProxyColors.current
                         Text(
-                            text = if (activeConnectionsPreview.isEmpty()) {
-                                "Подключения: нет активных"
-                            } else {
-                                "Подключения: ${activeConnectionsPreview.joinToString(" · ")}"
-                            },
+                            text = ProxyColorPalette.buildColoredSummary(
+                                prefix = "Подключения: ",
+                                entries = activeConnectionsPreview,
+                                colorMap = homeProxyColors,
+                                isDark = palette.isDark,
+                                prefixColor = palette.textMuted,
+                                sepColor = palette.textMuted,
+                                separator = " · ",
+                                emptyText = "нет активных"
+                            ),
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
-                            color = palette.textPrimary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (activeProxyGroupPreview.isEmpty()) {
-                                "Группы: нет активных"
-                            } else {
-                                "Группы: ${activeProxyGroupPreview.joinToString(", ")}"
-                            },
+                            text = ProxyColorPalette.buildColoredSummary(
+                                prefix = "Группы: ",
+                                entries = activeProxyGroupPreview,
+                                colorMap = homeProxyColors,
+                                isDark = palette.isDark,
+                                prefixColor = palette.textMuted,
+                                sepColor = palette.textMuted,
+                                separator = ", ",
+                                emptyText = "нет активных"
+                            ),
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
-                            color = palette.textSecondary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -12384,7 +12398,7 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "История версий (${versions.size + 1})",
+                                    "Версии (${versions.size + 1})",
                                     fontSize = 13.sp,
                                     color = if (!isViewingDefault) palette.textPrimary else palette.textMuted
                                 )
@@ -12683,7 +12697,7 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "История версий (${versions.size + 1})",
+                                    "Версии (${versions.size + 1})",
                                     fontSize = 13.sp,
                                     color = if (!isViewingDefault) palette.textPrimary else palette.textMuted
                                 )
@@ -13561,7 +13575,7 @@ private fun ConfigTab(
         }
 
         CompactModalDialog(
-            title = "История версий (${shownVersions.size}/${allVersions.size})",
+            title = "Версии (${shownVersions.size}/${allVersions.size})",
             palette = palette,
             fillHeightFraction = 0.94f,
             onDismiss = { showHistoryDialog = false },
@@ -14494,62 +14508,160 @@ private fun LogsTab(
 
         when (logsSubTab) {
             0 -> {
+                var logFilterText by remember { mutableStateOf("") }
+                var logLevelFilter by remember { mutableStateOf("ALL") }
+                val logProxyColors = LocalProxyColors.current
+                val filteredLogs = remember(state.logs, logFilterText, logLevelFilter) {
+                    val q = logFilterText.trim()
+                    state.logs.filter { item ->
+                        val normLvl = ProxyColorPalette.normalizeLogLevel(item.level, item.message)
+                        (logLevelFilter == "ALL" || normLvl == logLevelFilter) &&
+                            (q.isEmpty() || item.message.contains(q, true) || item.tag.contains(q, true) || item.level.contains(q, true))
+                    }
+                }
+                val logDebugColor = if (palette.isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Журнал (${state.logs.size}/${state.maxLogs})",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    // Поле живого поиска/фильтра логов прямо на строке действий
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                            .background(palette.editorBg, RoundedCornerShape(7.dp))
+                            .border(
+                                1.dp,
+                                if (logFilterText.isNotEmpty() || logLevelFilter != "ALL") palette.primary else palette.border,
+                                RoundedCornerShape(7.dp)
+                            )
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.CenterStart
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                if (logFilterText.isEmpty()) {
+                                    Text(
+                                        text = if (logLevelFilter == "ALL") "Фильтр логов..." else "[$logLevelFilter] Фильтр...",
+                                        fontSize = 11.5.sp,
+                                        color = palette.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                BasicTextField(
+                                    value = logFilterText,
+                                    onValueChange = { logFilterText = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.textPrimary
+                                    ),
+                                    cursorBrush = SolidColor(palette.primary),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            if (logFilterText.isNotEmpty()) {
+                                Text(
+                                    text = "✕",
+                                    fontSize = 11.sp,
+                                    color = palette.textMuted,
+                                    modifier = Modifier.clickable { logFilterText = "" }.padding(horizontal = 2.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val raw = filteredLogs.joinToString("\n") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
+                            onCopyLogs(raw)
+                            banner = "Логи скопированы (${filteredLogs.size} строк)"
+                        },
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) { Text("Копировать", fontSize = 11.5.sp, color = palette.textPrimary, maxLines = 1) }
+
+                    OutlinedButton(
+                        onClick = {
+                            CoreState.clearLogs()
+                            banner = "Журнал очищен"
+                        },
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) { Text("Очистить", fontSize = 11.5.sp, color = palette.textPrimary, maxLines = 1) }
+
+                    Box {
                         OutlinedButton(
-                            onClick = {
-                                val raw = state.logs.joinToString("\n") { "${it.time} [${it.level}] [${it.tag}] ${it.message}" }
-                                onCopyLogs(raw)
-                                banner = "Логи скопированы (${state.logs.size} строк)"
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            onClick = { menuOpen = true },
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                             modifier = Modifier.height(34.dp)
-                        ) { Text("Копировать", fontSize = 12.sp, color = palette.textPrimary) }
+                        ) {
+                            Text(
+                                text = if (logLevelFilter == "ALL") "⋮" else "⋮•",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (logLevelFilter == "ALL") palette.textPrimary else palette.primary
+                            )
+                        }
 
-                        OutlinedButton(
-                            onClick = {
-                                CoreState.clearLogs()
-                                banner = "Журнал очищен"
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier.height(34.dp)
-                        ) { Text("Очистить", fontSize = 12.sp, color = palette.textPrimary) }
-
-                        Box {
-                            OutlinedButton(
-                                onClick = { menuOpen = true },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.height(34.dp)
-                            ) { Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) }
-
-                            DropdownMenu(
-                                expanded = menuOpen,
-                                onDismissRequest = { menuOpen = false }
-                            ) {
+                        DropdownMenu(
+                            expanded = menuOpen,
+                            onDismissRequest = { menuOpen = false }
+                        ) {
+                            Text(
+                                text = "Фильтр уровня (${filteredLogs.size}/${state.logs.size})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textMuted,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                            )
+                            listOf(
+                                "ALL" to "Все уровни",
+                                "INFO" to "INFO",
+                                "WARN" to "WARN / WARNING",
+                                "ERROR" to "ERROR",
+                                "DEBUG" to "DEBUG"
+                            ).forEach { (lvl, lbl) ->
+                                val active = logLevelFilter == lvl
+                                val itemColor = when (lvl) {
+                                    "ERROR" -> palette.danger
+                                    "WARN" -> palette.warning
+                                    "DEBUG" -> logDebugColor
+                                    "INFO" -> palette.success
+                                    else -> palette.textPrimary
+                                }
                                 DropdownMenuItem(
-                                    text = { Text("Настроить длину лога (${state.maxLogs})", fontSize = 13.sp) },
+                                    text = {
+                                        Text(
+                                            text = (if (active) "✓ " else "   ") + lbl,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (active) itemColor else palette.textPrimary
+                                        )
+                                    },
                                     onClick = {
+                                        logLevelFilter = lvl
                                         menuOpen = false
-                                        limitInput = state.maxLogs.toString()
-                                        showLimitDialog = true
                                     }
                                 )
                             }
+                            HorizontalDivider(color = palette.divider)
+                            DropdownMenuItem(
+                                text = { Text("Настроить длину лога (${state.maxLogs})", fontSize = 13.sp) },
+                                onClick = {
+                                    menuOpen = false
+                                    limitInput = state.maxLogs.toString()
+                                    showLimitDialog = true
+                                }
+                            )
                         }
                     }
                 }
@@ -14567,16 +14679,24 @@ private fun LogsTab(
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    items(state.logs) { item ->
+                    items(filteredLogs) { item ->
                         Text(
-                            text = "${item.time} [${item.level}] [${item.tag}] ${item.message}",
+                            text = ProxyColorPalette.buildColoredLogLine(
+                                time = item.time,
+                                rawLevel = item.level,
+                                tag = item.tag,
+                                message = item.message,
+                                colorMap = logProxyColors,
+                                isDark = palette.isDark,
+                                baseColor = palette.textSecondary,
+                                mutedColor = palette.textMuted,
+                                infoColor = palette.success,
+                                warnColor = palette.warning,
+                                errorColor = palette.danger,
+                                debugColor = logDebugColor
+                            ),
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            color = when (item.level) {
-                                "ERROR" -> palette.danger
-                                "WARN" -> palette.warning
-                                else -> palette.textSecondary
-                            }
+                            fontSize = 11.sp
                         )
                     }
                 }

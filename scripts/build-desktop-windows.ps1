@@ -18,17 +18,21 @@ go build -tags "with_gvisor" -trimpath -ldflags "-s -w -buildid= -X github.com/m
 Pop-Location
 
 $ByedpiVer = "0.17.3"
-$PwdttVer = "1.1.4"
+$PwdttVer = "1.6.0"
 $TmpDir = Join-Path $env:TEMP ("mw_build_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
     Write-Host "[2/5] Building or fetching ciadpi.exe (hufrea/byedpi) for windows/amd64..."
+    try {
+        $ByeRelMeta = Invoke-RestMethod -Uri "https://api.github.com/repos/hufrea/byedpi/releases/latest" -UseBasicParsing
+        if ($ByeRelMeta.tag_name) { $ByedpiVer = $ByeRelMeta.tag_name.ToString().Trim().TrimStart('v', 'V') }
+    } catch { }
     $CiadpiOut = Join-Path $BinDir "ciadpi.exe"
     try {
         git clone --depth 1 https://github.com/hufrea/byedpi.git (Join-Path $TmpDir "byedpi")
         Push-Location (Join-Path $TmpDir "byedpi")
         $TagOut = (git describe --tags --abbrev=0 2>$null)
-        if ($TagOut) { $ByedpiVer = $TagOut.Trim().TrimStart('v', 'V') }
+        if ($TagOut -and $ByedpiVer -eq "0.17.3") { $ByedpiVer = $TagOut.Trim().TrimStart('v', 'V') }
         $Gcc = Get-Command gcc -ErrorAction SilentlyContinue
         if ($Gcc) {
             $SrcFiles = Get-ChildItem -Filter "*.c" | Where-Object { $_.Name -notmatch "test" } | ForEach-Object { $_.Name }
@@ -62,8 +66,18 @@ try {
     $PwdttDir = Join-Path $TmpDir "pwdtt"
     $PwdttCliDir = Join-Path $TmpDir "pwdtt-cli"
     git clone --depth 1 https://github.com/luminescq/PWDTT.git $PwdttDir
-    $PwdttTagOut = (git -C $PwdttDir describe --tags --abbrev=0 2>$null)
-    if ($PwdttTagOut) { $PwdttVer = $PwdttTagOut.Trim().TrimStart('v', 'V') }
+    try {
+        $PwdttRelMeta = Invoke-RestMethod -Uri "https://api.github.com/repos/luminescq/PWDTT/releases/latest" -UseBasicParsing
+        if ($PwdttRelMeta.tag_name) { $PwdttVer = $PwdttRelMeta.tag_name.ToString().Trim().TrimStart('v', 'V') }
+    } catch {
+        $RemoteTag = (git ls-remote --tags --refs --sort=-v:refname https://github.com/luminescq/PWDTT.git 2>$null | Select-Object -First 1)
+        if ($RemoteTag -and $RemoteTag -match "refs/tags/(.+)$") {
+            $PwdttVer = $Matches[1].Trim().TrimStart('v', 'V')
+        } else {
+            $PwdttTagOut = (git -C $PwdttDir describe --tags --abbrev=0 2>$null)
+            if ($PwdttTagOut) { $PwdttVer = $PwdttTagOut.Trim().TrimStart('v', 'V') }
+        }
+    }
     New-Item -ItemType Directory -Force -Path $PwdttCliDir | Out-Null
     Copy-Item -Force (Join-Path $RootDir "pwdtt-android\main.go") (Join-Path $PwdttCliDir "main.go")
 

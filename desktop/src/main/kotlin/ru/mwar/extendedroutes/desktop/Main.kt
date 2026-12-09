@@ -591,9 +591,6 @@ fun main(args: Array<String>) {
                         controller.syncZapret(s)
                     }
                 }
-                DesktopUpdateManager.checkLatestRelease().onSuccess { info ->
-                    controller.releaseInfo = info
-                }
                 controller.refreshModuleVersions()
             }
         }

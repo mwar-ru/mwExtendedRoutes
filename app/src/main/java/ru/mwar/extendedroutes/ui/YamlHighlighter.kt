@@ -108,8 +108,10 @@ fun computeConfigLineDiff(oldText: String, newText: String, contextLines: Int = 
 /**
  * Детерминированная псевдорандомная палитра цветов для прокси и прокси-групп.
  * - Исключены зарезервированные встроенные цвета:
- *   DIRECT (зелёный), REJECT (красный), PWDTT/ByeDPI/Zapret (оранжевый), TG-WS (фирменный синий Telegram #2AABEE).
- * - Соседние цвета в пуле из 30 оттенков максимально контрастны.
+ *   DIRECT (зелёный), REJECT (красный), PWDTT/ByeDPI/Zapret (оранжевый), TG-WS (фирменный синий Telegram #2AABEE),
+ *   а также чисто белый #FFFFFF (зарезервирован для изменяющихся связей топологии).
+ * - Пул организован в 4 группы по 7 максимально отличных семейств (тон + яркость):
+ *   каждые 7 подключений подряд гарантированно получают ощутимо разные цвета.
  * - Прокси-группа и её ПЕРВЫЙ прокси получают один и тот же цвет; остальные прокси в группе получают независимые цвета.
  */
 object ProxyColorPalette {
@@ -122,70 +124,78 @@ object ProxyColorPalette {
     val DARK_TG_BLUE = Color(0xFF2AABEE)
     val LIGHT_TG_BLUE = Color(0xFF0088CC)
 
+    private const val CYCLE_GROUP_SIZE = 7
+
+    // 4 цикла × 7 контрастных семейств (Violet, Cyan, Hot Pink, Lemon/Gold, Indigo, Mint Teal, Slate/Sand)
     private val DARK_POOL = listOf(
-        Color(0xFFA78BFA), // 0: Violet
-        Color(0xFF2DD4BF), // 1: Teal
+        // Цикл 1 (0..6) — основные яркие, максимально разнесённые по тону и светлоте
+        Color(0xFFA855F7), // 0: Vivid Violet
+        Color(0xFF22D3EE), // 1: Electric Cyan
         Color(0xFFF472B6), // 2: Hot Pink
-        Color(0xFF818CF8), // 3: Indigo
-        Color(0xFFE879F9), // 4: Fuchsia
-        Color(0xFF5EEAD4), // 5: Aquamarine
-        Color(0xFFFB7185), // 6: Rose
-        Color(0xFF93C5FD), // 7: Periwinkle (distinct from TG #2AABEE)
-        Color(0xFFC084FC), // 8: Orchid
-        Color(0xFF67E8F9), // 9: Ice Cyan
-        Color(0xFFF9A8D4), // 10: Flamingo Pink
-        Color(0xFF6366F1), // 11: Cobalt Indigo
-        Color(0xFF14B8A6), // 12: Deep Teal
-        Color(0xFFD946EF), // 13: Magenta
-        Color(0xFFA5B4FC), // 14: Lavender Blue
-        Color(0xFFFDA4AF), // 15: Coral Rose
-        Color(0xFF7C3AED), // 16: Amethyst
-        Color(0xFF22D3EE), // 17: Turquoise
-        Color(0xFFEC4899), // 18: Cerise
-        Color(0xFF60A5FA), // 19: Royal Blue
-        Color(0xFFD8B4FE), // 20: Lilac
-        Color(0xFF06B6D4), // 21: Sea Cyan
-        Color(0xFFE11D48), // 22: Berry Crimson
-        Color(0xFF8B5CF6), // 23: Iris Purple
-        Color(0xFF99F6E4), // 24: Mint Aqua
-        Color(0xFFF0ABFC), // 25: Heliotrope
-        Color(0xFF4F46E5), // 26: Ultramarine
-        Color(0xFFBE185D), // 27: Plum Berry
-        Color(0xFF0D9488), // 28: Pine Teal
-        Color(0xFFC4B5FD)  // 29: Soft Violet
+        Color(0xFFFDE047), // 3: Lemon Yellow
+        Color(0xFF6366F1), // 4: Royal Indigo
+        Color(0xFF2DD4BF), // 5: Mint Teal
+        Color(0xFFCBD5E1), // 6: Cool Silver-Slate (не чисто белый)
+        // Цикл 2 (7..13) — средний регистр / насыщенные оттенки
+        Color(0xFFC084FC), // 7: Soft Orchid
+        Color(0xFF06B6D4), // 8: Deep Turquoise
+        Color(0xFFEC4899), // 9: Vivid Cerise
+        Color(0xFFEAB308), // 10: Warm Gold
+        Color(0xFF818CF8), // 11: Periwinkle Indigo
+        Color(0xFF14B8A6), // 12: Jade Teal
+        Color(0xFFD6A68E), // 13: Warm Terracotta Sand
+        // Цикл 3 (14..20) — глубокий / светлый контрастный сдвиг
+        Color(0xFF7C3AED), // 14: Deep Amethyst
+        Color(0xFF67E8F9), // 15: Ice Cyan
+        Color(0xFFF9A8D4), // 16: Pastel Flamingo
+        Color(0xFFD9F99D), // 17: Pale Chartreuse
+        Color(0xFF4F46E5), // 18: Deep Ultramarine
+        Color(0xFF5EEAD4), // 19: Aquamarine
+        Color(0xFF94A3B8), // 20: Steel Slate
+        // Цикл 4 (21..27) — дополнительный резервный цикл
+        Color(0xFFDDD6FE), // 21: Pale Lilac
+        Color(0xFF0891B2), // 22: Petrol Cyan
+        Color(0xFFDB2777), // 23: Berry Magenta
+        Color(0xFFFACC15), // 24: Sunburst Yellow
+        Color(0xFFA5B4FC), // 25: Lavender Cobalt
+        Color(0xFF0D9488), // 26: Pine Teal
+        Color(0xFFB8C5D6)  // 27: Frost Steel
     )
 
+    // 4 цикла × 7 контрастных семейств для светлой темы (включая глубокий графит/обсидиан)
     private val LIGHT_POOL = listOf(
-        Color(0xFF6D28D9), // 0: Violet
-        Color(0xFF0F766E), // 1: Teal
+        // Цикл 1 (0..6)
+        Color(0xFF7C3AED), // 0: Rich Violet
+        Color(0xFF0891B2), // 1: Deep Cyan
         Color(0xFFDB2777), // 2: Hot Pink
-        Color(0xFF4338CA), // 3: Indigo
-        Color(0xFFA21CAF), // 4: Fuchsia
-        Color(0xFF0D9488), // 5: Aquamarine
-        Color(0xFFE11D48), // 6: Rose
-        Color(0xFF1D4ED8), // 7: Royal Cobalt
-        Color(0xFF7E22CE), // 8: Orchid
-        Color(0xFF0E7490), // 9: Deep Cyan
-        Color(0xFFBE185D), // 10: Flamingo Berry
-        Color(0xFF3730A3), // 11: Cobalt Indigo
-        Color(0xFF115E59), // 12: Deep Teal
-        Color(0xFF86198F), // 13: Magenta
-        Color(0xFF4F46E5), // 14: Lavender Indigo
-        Color(0xFFBE123C), // 15: Coral Rose
-        Color(0xFF5B21B6), // 16: Amethyst
-        Color(0xFF0891B2), // 17: Turquoise
-        Color(0xFF9D174D), // 18: Cerise
-        Color(0xFF1E40AF), // 19: Royal Blue
-        Color(0xFF9333EA), // 20: Lilac
-        Color(0xFF155E75), // 21: Sea Cyan
-        Color(0xFF9F1239), // 22: Berry Crimson
-        Color(0xFF6B21A8), // 23: Iris Purple
-        Color(0xFF047857), // 24: Mint Teal
-        Color(0xFFC026D3), // 25: Heliotrope
-        Color(0xFF312E81), // 26: Ultramarine
-        Color(0xFF831843), // 27: Plum Berry
-        Color(0xFF134E4A), // 28: Pine Teal
-        Color(0xFF7C3AED)  // 29: Soft Violet
+        Color(0xFFA16207), // 3: Antique Gold
+        Color(0xFF4338CA), // 4: Royal Indigo
+        Color(0xFF0F766E), // 5: Pine Teal
+        Color(0xFF1E293B), // 6: Obsidian Charcoal (тёмный, отлично читается на светлом)
+        // Цикл 2 (7..13)
+        Color(0xFF5B21B6), // 7: Deep Amethyst
+        Color(0xFF0E7490), // 8: Petrol Cyan
+        Color(0xFFBE185D), // 9: Deep Berry
+        Color(0xFF854D0E), // 10: Deep Ochre
+        Color(0xFF312E81), // 11: Dark Navy-Indigo
+        Color(0xFF115E59), // 12: Deep Forest Teal
+        Color(0xFF57534E), // 13: Warm Graphite
+        // Цикл 3 (14..20)
+        Color(0xFF9333EA), // 14: Bright Purple
+        Color(0xFF06B6D4), // 15: Turquoise
+        Color(0xFFEC4899), // 16: Vivid Cerise
+        Color(0xFFCA8A04), // 17: Mustard Gold
+        Color(0xFF4F46E5), // 18: Bright Indigo
+        Color(0xFF0D9488), // 19: Bright Teal
+        Color(0xFF475569), // 20: Cool Slate
+        // Цикл 4 (21..27)
+        Color(0xFF4C1D95), // 21: Dark Eggplant
+        Color(0xFF155E75), // 22: Dark Sea Cyan
+        Color(0xFF9D174D), // 23: Dark Raspberry
+        Color(0xFF65A30D), // 24: Olive Chartreuse
+        Color(0xFF1E3A8A), // 25: Deep Cobalt
+        Color(0xFF134E4A), // 26: Dark Jade
+        Color(0xFF7C2D12)  // 27: Espresso Mahogany
     )
 
     fun reservedColorOrNull(name: String, isDark: Boolean): Color? {
@@ -219,21 +229,38 @@ object ProxyColorPalette {
     ): Map<String, Color> {
         val pool = if (isDark) DARK_POOL else LIGHT_POOL
         val usedSlots = BooleanArray(pool.size)
+        var allocatedCount = 0
         val slotByLower = LinkedHashMap<String, Int>()
         val colorByLower = LinkedHashMap<String, Color>()
         val result = LinkedHashMap<String, Color>()
 
         fun allocateSlot(seedName: String): Int {
-            if (usedSlots.all { it }) usedSlots.fill(false)
-            val base = fnv1aSlot(seedName, pool.size)
-            for (step in 0 until pool.size) {
-                val idx = (base + step) % pool.size
+            val bands = (pool.size / CYCLE_GROUP_SIZE).coerceAtLeast(1)
+            val bandIdx = (allocatedCount / CYCLE_GROUP_SIZE) % bands
+            val bandStart = bandIdx * CYCLE_GROUP_SIZE
+            val bandEnd = (bandStart + CYCLE_GROUP_SIZE).coerceAtMost(pool.size)
+            var hasFreeInBand = false
+            for (i in bandStart until bandEnd) {
+                if (!usedSlots[i]) {
+                    hasFreeInBand = true
+                    break
+                }
+            }
+            if (!hasFreeInBand) {
+                for (i in bandStart until bandEnd) usedSlots[i] = false
+            }
+            val span = (bandEnd - bandStart).coerceAtLeast(1)
+            val offset = fnv1aSlot(seedName, span)
+            for (step in 0 until span) {
+                val idx = bandStart + ((offset + step) % span)
                 if (!usedSlots[idx]) {
                     usedSlots[idx] = true
+                    allocatedCount++
                     return idx
                 }
             }
-            return base
+            allocatedCount++
+            return bandStart + offset
         }
 
         // 1. Сначала группы и их ПЕРВЫЙ значимый прокси получают один и тот же цвет
@@ -414,6 +441,234 @@ object ProxyColorPalette {
         reservedColorOrNull(clean, isDark)?.let { return it }
         val pool = if (isDark) DARK_POOL else LIGHT_POOL
         return pool[fnv1aSlot(clean, pool.size)]
+    }
+
+    /**
+     * Форматирует краткий список прокси/групп (для заголовков и свёрнутых карточек) с цветной подсветкой каждого узла.
+     * Поддерживает форматы: "Proxy-One→ProxyOne", "TG-WS (:10810)", "ProxyOne (vless)", "Group: Node", "ProxyOne".
+     */
+    fun buildColoredSummary(
+        prefix: String = "",
+        entries: List<String>,
+        colorMap: Map<String, Color>,
+        isDark: Boolean,
+        prefixColor: Color,
+        sepColor: Color,
+        separator: String = ", ",
+        suffix: String = "",
+        emptyText: String = ""
+    ): AnnotatedString = buildAnnotatedString {
+        if (prefix.isNotEmpty()) {
+            pushStyle(SpanStyle(color = prefixColor))
+            append(prefix)
+            pop()
+        }
+        if (entries.isEmpty()) {
+            if (emptyText.isNotEmpty()) {
+                pushStyle(SpanStyle(color = sepColor))
+                append(emptyText)
+                pop()
+            }
+            return@buildAnnotatedString
+        }
+        fun appendToken(raw: String) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return
+            val parenIdx = trimmed.indexOf(" (")
+            if (parenIdx > 0) {
+                val head = trimmed.substring(0, parenIdx)
+                val tail = trimmed.substring(parenIdx)
+                pushStyle(SpanStyle(color = colorFor(head, colorMap, isDark), fontWeight = FontWeight.SemiBold))
+                append(head)
+                pop()
+                pushStyle(SpanStyle(color = sepColor))
+                append(tail)
+                pop()
+            } else {
+                pushStyle(SpanStyle(color = colorFor(trimmed, colorMap, isDark), fontWeight = FontWeight.SemiBold))
+                append(trimmed)
+                pop()
+            }
+        }
+        entries.forEachIndexed { idx, item ->
+            if (idx > 0) {
+                pushStyle(SpanStyle(color = sepColor))
+                append(separator)
+                pop()
+            }
+            val arrowIdx = item.indexOf('→')
+            val colonIdx = item.indexOf(": ")
+            when {
+                arrowIdx > 0 -> {
+                    val left = item.substring(0, arrowIdx).trim()
+                    val right = item.substring(arrowIdx + 1).trim()
+                    appendToken(left)
+                    pushStyle(SpanStyle(color = sepColor))
+                    append("→")
+                    pop()
+                    appendToken(right)
+                }
+                colonIdx > 0 -> {
+                    val left = item.substring(0, colonIdx).trim()
+                    val right = item.substring(colonIdx + 2).trim()
+                    if (left.equals("Сейчас", ignoreCase = true) || left.equals("Узлы", ignoreCase = true)) {
+                        pushStyle(SpanStyle(color = prefixColor))
+                        append(left)
+                        pop()
+                    } else {
+                        appendToken(left)
+                    }
+                    pushStyle(SpanStyle(color = sepColor))
+                    append(": ")
+                    pop()
+                    if (right == "—") {
+                        pushStyle(SpanStyle(color = sepColor))
+                        append(right)
+                        pop()
+                    } else {
+                        appendToken(right)
+                    }
+                }
+                else -> appendToken(item)
+            }
+        }
+        if (suffix.isNotEmpty()) {
+            pushStyle(SpanStyle(color = sepColor))
+            append(suffix)
+            pop()
+        }
+    }
+
+    fun normalizeLogLevel(rawLevel: String, message: String = ""): String {
+        val lvl = rawLevel.trim().uppercase(Locale.US)
+        when (lvl) {
+            "ERROR", "ERR", "FATAL", "PANIC", "CRITICAL" -> return "ERROR"
+            "WARN", "WARNING" -> return "WARN"
+            "DEBUG", "DBG", "TRACE" -> return "DEBUG"
+        }
+        if (message.isNotEmpty()) {
+            val m = message.lowercase(Locale.US)
+            if (m.contains("level=error") || m.contains("level=fatal") || m.contains("[error]") || m.contains("[err]")) return "ERROR"
+            if (m.contains("level=warning") || m.contains("level=warn") || m.contains("[warn]") || m.contains("[warning]")) return "WARN"
+            if (m.contains("level=debug") || m.contains("[debug]")) return "DEBUG"
+        }
+        return "INFO"
+    }
+
+    private fun isTokenChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_' || ch == '-'
+
+    fun buildColoredLogLine(
+        time: String,
+        rawLevel: String,
+        tag: String,
+        message: String,
+        colorMap: Map<String, Color>,
+        isDark: Boolean,
+        baseColor: Color,
+        mutedColor: Color,
+        infoColor: Color,
+        warnColor: Color,
+        errorColor: Color,
+        debugColor: Color
+    ): AnnotatedString {
+        val normLevel = normalizeLogLevel(rawLevel, message)
+        val levelColor = when (normLevel) {
+            "ERROR" -> errorColor
+            "WARN" -> warnColor
+            "DEBUG" -> debugColor
+            else -> infoColor
+        }
+        val lineBaseColor = when (normLevel) {
+            "ERROR" -> errorColor.copy(alpha = 0.90f)
+            "WARN" -> warnColor.copy(alpha = 0.90f)
+            else -> baseColor
+        }
+        val builtinNames = listOf(
+            "DIRECT", "REJECT-DROP", "REJECT", "Proxy-ByeDPI", "Proxy-Zapret", "Proxy-TG-WS",
+            "TG-WS-Proxy", "TG-WS", "ByeDPI", "Zapret", "PWDTT"
+        )
+        val candidateNames = (colorMap.keys + builtinNames)
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .distinctBy { it.lowercase(Locale.US) }
+            .sortedByDescending { it.length }
+
+        return buildAnnotatedString {
+            if (time.isNotEmpty()) {
+                pushStyle(SpanStyle(color = mutedColor))
+                append("[$time] ")
+                pop()
+            }
+            pushStyle(SpanStyle(color = levelColor, fontWeight = FontWeight.Bold))
+            append("[$normLevel]")
+            pop()
+            if (tag.isNotEmpty()) {
+                val tagCol = reservedColorOrNull(tag, isDark)
+                    ?: colorMap.entries.firstOrNull { it.key.equals(tag, ignoreCase = true) }?.value
+                    ?: mutedColor
+                pushStyle(SpanStyle(color = tagCol, fontWeight = if (tagCol != mutedColor) FontWeight.SemiBold else FontWeight.Normal))
+                append(" [$tag]")
+                pop()
+            }
+            append(" ")
+
+            val msgStart = length
+            pushStyle(SpanStyle(color = lineBaseColor))
+            append(message)
+            pop()
+
+            // Подсветка ключевых слов уровня в тексте сообщения
+            val kwPatterns = listOf(
+                "ERROR" to errorColor,
+                "FATAL" to errorColor,
+                "WARNING" to warnColor,
+                "WARN" to warnColor,
+                "DEBUG" to debugColor,
+                "INFO" to infoColor
+            )
+            for ((kw, col) in kwPatterns) {
+                var idx = message.indexOf(kw, startIndex = 0, ignoreCase = true)
+                while (idx >= 0) {
+                    val end = idx + kw.length
+                    val prevOk = idx == 0 || !isTokenChar(message[idx - 1])
+                    val nextOk = end >= message.length || !isTokenChar(message[end])
+                    if (prevOk && nextOk) {
+                        addStyle(SpanStyle(color = col, fontWeight = FontWeight.Bold), msgStart + idx, msgStart + end)
+                    }
+                    idx = message.indexOf(kw, startIndex = end, ignoreCase = true)
+                }
+            }
+
+            // Подсветка имён прокси и прокси-групп их назначенным цветом (вкл. Proxy-One[ProxyOne], DIRECT, TG-WS и т.д.)
+            val claimed = BooleanArray(message.length)
+            for (name in candidateNames) {
+                val col = colorFor(name, colorMap, isDark)
+                var idx = message.indexOf(name, startIndex = 0, ignoreCase = true)
+                while (idx >= 0) {
+                    val end = idx + name.length
+                    val prevOk = idx == 0 || !isTokenChar(message[idx - 1])
+                    val nextOk = end >= message.length || !isTokenChar(message[end])
+                    if (prevOk && nextOk) {
+                        var overlaps = false
+                        for (k in idx until end) {
+                            if (claimed[k]) {
+                                overlaps = true
+                                break
+                            }
+                        }
+                        if (!overlaps) {
+                            for (k in idx until end) claimed[k] = true
+                            addStyle(
+                                SpanStyle(color = col, fontWeight = FontWeight.SemiBold),
+                                msgStart + idx,
+                                msgStart + end
+                            )
+                        }
+                    }
+                    idx = message.indexOf(name, startIndex = end, ignoreCase = true)
+                }
+            }
+        }
     }
 }
 

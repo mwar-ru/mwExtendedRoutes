@@ -699,22 +699,30 @@ object DesktopProxyColorPalette {
     val DARK_TG_BLUE = Color(0xFF2AABEE)
     val LIGHT_TG_BLUE = Color(0xFF0088CC)
 
+    private const val CYCLE_GROUP_SIZE = 7
+
+    // 4 цикла × 7 контрастных семейств (Violet, Cyan, Hot Pink, Lemon/Gold, Indigo, Mint Teal, Slate/Sand; без чисто белого #FFFFFF)
     private val DARK_POOL = listOf(
-        Color(0xFFA78BFA), Color(0xFF2DD4BF), Color(0xFFF472B6), Color(0xFF818CF8), Color(0xFFE879F9),
-        Color(0xFF5EEAD4), Color(0xFFFB7185), Color(0xFF93C5FD), Color(0xFFC084FC), Color(0xFF67E8F9),
-        Color(0xFFF9A8D4), Color(0xFF6366F1), Color(0xFF14B8A6), Color(0xFFD946EF), Color(0xFFA5B4FC),
-        Color(0xFFFDA4AF), Color(0xFF7C3AED), Color(0xFF22D3EE), Color(0xFFEC4899), Color(0xFF60A5FA),
-        Color(0xFFD8B4FE), Color(0xFF06B6D4), Color(0xFFE11D48), Color(0xFF8B5CF6), Color(0xFF99F6E4),
-        Color(0xFFF0ABFC), Color(0xFF4F46E5), Color(0xFFBE185D), Color(0xFF0D9488), Color(0xFFC4B5FD)
+        // Цикл 1 (0..6)
+        Color(0xFFA855F7), Color(0xFF22D3EE), Color(0xFFF472B6), Color(0xFFFDE047), Color(0xFF6366F1), Color(0xFF2DD4BF), Color(0xFFCBD5E1),
+        // Цикл 2 (7..13)
+        Color(0xFFC084FC), Color(0xFF06B6D4), Color(0xFFEC4899), Color(0xFFEAB308), Color(0xFF818CF8), Color(0xFF14B8A6), Color(0xFFD6A68E),
+        // Цикл 3 (14..20)
+        Color(0xFF7C3AED), Color(0xFF67E8F9), Color(0xFFF9A8D4), Color(0xFFD9F99D), Color(0xFF4F46E5), Color(0xFF5EEAD4), Color(0xFF94A3B8),
+        // Цикл 4 (21..27)
+        Color(0xFFDDD6FE), Color(0xFF0891B2), Color(0xFFDB2777), Color(0xFFFACC15), Color(0xFFA5B4FC), Color(0xFF0D9488), Color(0xFFB8C5D6)
     )
 
+    // 4 цикла × 7 контрастных семейств для светлой темы (включая глубокий обсидиан/графит)
     private val LIGHT_POOL = listOf(
-        Color(0xFF6D28D9), Color(0xFF0F766E), Color(0xFFDB2777), Color(0xFF4338CA), Color(0xFFA21CAF),
-        Color(0xFF0D9488), Color(0xFFE11D48), Color(0xFF1D4ED8), Color(0xFF7E22CE), Color(0xFF0E7490),
-        Color(0xFFBE185D), Color(0xFF3730A3), Color(0xFF115E59), Color(0xFF86198F), Color(0xFF4F46E5),
-        Color(0xFFBE123C), Color(0xFF5B21B6), Color(0xFF0891B2), Color(0xFF9D174D), Color(0xFF1E40AF),
-        Color(0xFF9333EA), Color(0xFF155E75), Color(0xFF9F1239), Color(0xFF6B21A8), Color(0xFF047857),
-        Color(0xFFC026D3), Color(0xFF312E81), Color(0xFF831843), Color(0xFF134E4A), Color(0xFF7C3AED)
+        // Цикл 1 (0..6)
+        Color(0xFF7C3AED), Color(0xFF0891B2), Color(0xFFDB2777), Color(0xFFA16207), Color(0xFF4338CA), Color(0xFF0F766E), Color(0xFF1E293B),
+        // Цикл 2 (7..13)
+        Color(0xFF5B21B6), Color(0xFF0E7490), Color(0xFFBE185D), Color(0xFF854D0E), Color(0xFF312E81), Color(0xFF115E59), Color(0xFF57534E),
+        // Цикл 3 (14..20)
+        Color(0xFF9333EA), Color(0xFF06B6D4), Color(0xFFEC4899), Color(0xFFCA8A04), Color(0xFF4F46E5), Color(0xFF0D9488), Color(0xFF475569),
+        // Цикл 4 (21..27)
+        Color(0xFF4C1D95), Color(0xFF155E75), Color(0xFF9D174D), Color(0xFF65A30D), Color(0xFF1E3A8A), Color(0xFF134E4A), Color(0xFF7C2D12)
     )
 
     fun reservedColorOrNull(name: String, isDark: Boolean): Color? {
@@ -748,21 +756,38 @@ object DesktopProxyColorPalette {
     ): Map<String, Color> {
         val pool = if (isDark) DARK_POOL else LIGHT_POOL
         val usedSlots = BooleanArray(pool.size)
+        var allocatedCount = 0
         val slotByLower = LinkedHashMap<String, Int>()
         val colorByLower = LinkedHashMap<String, Color>()
         val result = LinkedHashMap<String, Color>()
 
         fun allocateSlot(seedName: String): Int {
-            if (usedSlots.all { it }) usedSlots.fill(false)
-            val base = fnv1aSlot(seedName, pool.size)
-            for (step in 0 until pool.size) {
-                val idx = (base + step) % pool.size
+            val bands = (pool.size / CYCLE_GROUP_SIZE).coerceAtLeast(1)
+            val bandIdx = (allocatedCount / CYCLE_GROUP_SIZE) % bands
+            val bandStart = bandIdx * CYCLE_GROUP_SIZE
+            val bandEnd = (bandStart + CYCLE_GROUP_SIZE).coerceAtMost(pool.size)
+            var hasFreeInBand = false
+            for (i in bandStart until bandEnd) {
+                if (!usedSlots[i]) {
+                    hasFreeInBand = true
+                    break
+                }
+            }
+            if (!hasFreeInBand) {
+                for (i in bandStart until bandEnd) usedSlots[i] = false
+            }
+            val span = (bandEnd - bandStart).coerceAtLeast(1)
+            val offset = fnv1aSlot(seedName, span)
+            for (step in 0 until span) {
+                val idx = bandStart + ((offset + step) % span)
                 if (!usedSlots[idx]) {
                     usedSlots[idx] = true
+                    allocatedCount++
                     return idx
                 }
             }
-            return base
+            allocatedCount++
+            return bandStart + offset
         }
 
         for ((groupName, members) in groups) {
@@ -939,6 +964,228 @@ object DesktopProxyColorPalette {
         reservedColorOrNull(clean, isDark)?.let { return it }
         val pool = if (isDark) DARK_POOL else LIGHT_POOL
         return pool[fnv1aSlot(clean, pool.size)]
+    }
+
+    fun buildColoredSummary(
+        prefix: String = "",
+        entries: List<String>,
+        colorMap: Map<String, Color>,
+        isDark: Boolean,
+        prefixColor: Color,
+        sepColor: Color,
+        separator: String = ", ",
+        suffix: String = "",
+        emptyText: String = ""
+    ): AnnotatedString = buildAnnotatedString {
+        if (prefix.isNotEmpty()) {
+            pushStyle(SpanStyle(color = prefixColor))
+            append(prefix)
+            pop()
+        }
+        if (entries.isEmpty()) {
+            if (emptyText.isNotEmpty()) {
+                pushStyle(SpanStyle(color = sepColor))
+                append(emptyText)
+                pop()
+            }
+            return@buildAnnotatedString
+        }
+        fun appendToken(raw: String) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return
+            val parenIdx = trimmed.indexOf(" (")
+            if (parenIdx > 0) {
+                val head = trimmed.substring(0, parenIdx)
+                val tail = trimmed.substring(parenIdx)
+                pushStyle(SpanStyle(color = colorFor(head, colorMap, isDark), fontWeight = FontWeight.SemiBold))
+                append(head)
+                pop()
+                pushStyle(SpanStyle(color = sepColor))
+                append(tail)
+                pop()
+            } else {
+                pushStyle(SpanStyle(color = colorFor(trimmed, colorMap, isDark), fontWeight = FontWeight.SemiBold))
+                append(trimmed)
+                pop()
+            }
+        }
+        entries.forEachIndexed { idx, item ->
+            if (idx > 0) {
+                pushStyle(SpanStyle(color = sepColor))
+                append(separator)
+                pop()
+            }
+            val arrowIdx = item.indexOf('→')
+            val colonIdx = item.indexOf(": ")
+            when {
+                arrowIdx > 0 -> {
+                    val left = item.substring(0, arrowIdx).trim()
+                    val right = item.substring(arrowIdx + 1).trim()
+                    appendToken(left)
+                    pushStyle(SpanStyle(color = sepColor))
+                    append("→")
+                    pop()
+                    appendToken(right)
+                }
+                colonIdx > 0 -> {
+                    val left = item.substring(0, colonIdx).trim()
+                    val right = item.substring(colonIdx + 2).trim()
+                    if (left.equals("Сейчас", ignoreCase = true) || left.equals("Узлы", ignoreCase = true)) {
+                        pushStyle(SpanStyle(color = prefixColor))
+                        append(left)
+                        pop()
+                    } else {
+                        appendToken(left)
+                    }
+                    pushStyle(SpanStyle(color = sepColor))
+                    append(": ")
+                    pop()
+                    if (right == "—") {
+                        pushStyle(SpanStyle(color = sepColor))
+                        append(right)
+                        pop()
+                    } else {
+                        appendToken(right)
+                    }
+                }
+                else -> appendToken(item)
+            }
+        }
+        if (suffix.isNotEmpty()) {
+            pushStyle(SpanStyle(color = sepColor))
+            append(suffix)
+            pop()
+        }
+    }
+
+    fun normalizeLogLevel(rawLevel: String, message: String = ""): String {
+        val lvl = rawLevel.trim().uppercase(Locale.US)
+        when (lvl) {
+            "ERROR", "ERR", "FATAL", "PANIC", "CRITICAL" -> return "ERROR"
+            "WARN", "WARNING" -> return "WARN"
+            "DEBUG", "DBG", "TRACE" -> return "DEBUG"
+        }
+        if (message.isNotEmpty()) {
+            val m = message.lowercase(Locale.US)
+            if (m.contains("level=error") || m.contains("level=fatal") || m.contains("[error]") || m.contains("[err]")) return "ERROR"
+            if (m.contains("level=warning") || m.contains("level=warn") || m.contains("[warn]") || m.contains("[warning]")) return "WARN"
+            if (m.contains("level=debug") || m.contains("[debug]")) return "DEBUG"
+        }
+        return "INFO"
+    }
+
+    private fun isTokenChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_' || ch == '-'
+
+    fun buildColoredLogLine(
+        time: String,
+        rawLevel: String,
+        tag: String,
+        message: String,
+        colorMap: Map<String, Color>,
+        isDark: Boolean,
+        baseColor: Color,
+        mutedColor: Color,
+        infoColor: Color,
+        warnColor: Color,
+        errorColor: Color,
+        debugColor: Color
+    ): AnnotatedString {
+        val normLevel = normalizeLogLevel(rawLevel, message)
+        val levelColor = when (normLevel) {
+            "ERROR" -> errorColor
+            "WARN" -> warnColor
+            "DEBUG" -> debugColor
+            else -> infoColor
+        }
+        val lineBaseColor = when (normLevel) {
+            "ERROR" -> errorColor.copy(alpha = 0.90f)
+            "WARN" -> warnColor.copy(alpha = 0.90f)
+            else -> baseColor
+        }
+        val builtinNames = listOf(
+            "DIRECT", "REJECT-DROP", "REJECT", "Proxy-ByeDPI", "Proxy-Zapret", "Proxy-TG-WS",
+            "TG-WS-Proxy", "TG-WS", "ByeDPI", "Zapret", "PWDTT"
+        )
+        val candidateNames = (colorMap.keys + builtinNames)
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .distinctBy { it.lowercase(Locale.US) }
+            .sortedByDescending { it.length }
+
+        return buildAnnotatedString {
+            if (time.isNotEmpty()) {
+                pushStyle(SpanStyle(color = mutedColor))
+                append("[$time] ")
+                pop()
+            }
+            pushStyle(SpanStyle(color = levelColor, fontWeight = FontWeight.Bold))
+            append("[$normLevel]")
+            pop()
+            if (tag.isNotEmpty()) {
+                val tagCol = reservedColorOrNull(tag, isDark)
+                    ?: colorMap.entries.firstOrNull { it.key.equals(tag, ignoreCase = true) }?.value
+                    ?: mutedColor
+                pushStyle(SpanStyle(color = tagCol, fontWeight = if (tagCol != mutedColor) FontWeight.SemiBold else FontWeight.Normal))
+                append(" [$tag]")
+                pop()
+            }
+            append(" ")
+
+            val msgStart = length
+            pushStyle(SpanStyle(color = lineBaseColor))
+            append(message)
+            pop()
+
+            val kwPatterns = listOf(
+                "ERROR" to errorColor,
+                "FATAL" to errorColor,
+                "WARNING" to warnColor,
+                "WARN" to warnColor,
+                "DEBUG" to debugColor,
+                "INFO" to infoColor
+            )
+            for ((kw, col) in kwPatterns) {
+                var idx = message.indexOf(kw, startIndex = 0, ignoreCase = true)
+                while (idx >= 0) {
+                    val end = idx + kw.length
+                    val prevOk = idx == 0 || !isTokenChar(message[idx - 1])
+                    val nextOk = end >= message.length || !isTokenChar(message[end])
+                    if (prevOk && nextOk) {
+                        addStyle(SpanStyle(color = col, fontWeight = FontWeight.Bold), msgStart + idx, msgStart + end)
+                    }
+                    idx = message.indexOf(kw, startIndex = end, ignoreCase = true)
+                }
+            }
+
+            val claimed = BooleanArray(message.length)
+            for (name in candidateNames) {
+                val col = colorFor(name, colorMap, isDark)
+                var idx = message.indexOf(name, startIndex = 0, ignoreCase = true)
+                while (idx >= 0) {
+                    val end = idx + name.length
+                    val prevOk = idx == 0 || !isTokenChar(message[idx - 1])
+                    val nextOk = end >= message.length || !isTokenChar(message[end])
+                    if (prevOk && nextOk) {
+                        var overlaps = false
+                        for (k in idx until end) {
+                            if (claimed[k]) {
+                                overlaps = true
+                                break
+                            }
+                        }
+                        if (!overlaps) {
+                            for (k in idx until end) claimed[k] = true
+                            addStyle(
+                                SpanStyle(color = col, fontWeight = FontWeight.SemiBold),
+                                msgStart + idx,
+                                msgStart + end
+                            )
+                        }
+                    }
+                    idx = message.indexOf(name, startIndex = end, ignoreCase = true)
+                }
+            }
+        }
     }
 }
 

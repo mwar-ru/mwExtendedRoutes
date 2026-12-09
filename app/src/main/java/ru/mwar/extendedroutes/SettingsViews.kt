@@ -362,11 +362,18 @@ internal fun LiveProxyGroupsCard(
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary
                 )
+                val liveProxyColors = LocalProxyColors.current
                 Text(
-                    text = visibleGroups.joinToString(" · ") { "${it.name}: ${it.now.ifEmpty { "—" }}" },
+                    text = ProxyColorPalette.buildColoredSummary(
+                        entries = visibleGroups.map { "${it.name}: ${it.now.ifEmpty { "—" }}" },
+                        colorMap = liveProxyColors,
+                        isDark = palette.isDark,
+                        prefixColor = palette.textMuted,
+                        sepColor = palette.textMuted,
+                        separator = " · "
+                    ),
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = palette.textMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1246,6 +1253,9 @@ internal fun SettingsTab(
 
                 1 -> {
                     // Подвкладка «Подписки и Geo-базы»
+                    var showSubHelp by remember { mutableStateOf(false) }
+                    var showGeoHelp by remember { mutableStateOf(false) }
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1260,14 +1270,35 @@ internal fun SettingsTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Подписки (${subscriptions.size})",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(CircleShape)
+                                            .background(if (showSubHelp) palette.primary else palette.editorBg)
+                                            .border(1.dp, if (showSubHelp) palette.primary else palette.border, CircleShape)
+                                            .clickable { showSubHelp = !showSubHelp },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "?",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (showSubHelp) Color.White else palette.primary
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = "Подписки (${subscriptions.size})",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = "Clash YAML и Base64 URI · парсинг трафика",
+                                    text = "Автоимпорт серверов по ссылке провайдера (Clash YAML / Base64)",
                                     fontSize = 11.sp,
                                     color = palette.textMuted
                                 )
@@ -1326,13 +1357,33 @@ internal fun SettingsTab(
                             }
                         }
 
-                        if (subscriptions.isEmpty()) {
-                            Text(
-                                text = "Добавьте ссылку на подписку (Clash YAML или Base64 VLESS/Hy2/Trojan/SS/WG) — узлы и отдельная select-группа «Sub-...» добавятся в конфиг автоматически.",
-                                fontSize = 11.sp,
-                                color = palette.textMuted
-                            )
-                        } else {
+                        if (showSubHelp || subscriptions.isEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                                    .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                    .padding(9.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Зачем нужны подписки и как ими пользоваться:",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primarySoftText
+                                )
+                                Text(
+                                    text = "• Вставьте HTTPS-ссылку подписки от вашего VPN-провайдера (Clash/Mihomo YAML или Base64 со списком vless://, hy2://, trojan://, ss://, wg://) через «+ URL».\n" +
+                                        "• Приложение скачает узлы, добавит их в config.yaml и создаст отдельную группу «Sub-Имя» — её можно сразу выбрать на вкладке Главная или назначить в правилах (rules).\n" +
+                                        "• Когда провайдер обновит серверы или ключи, нажмите «↻» — список обновится автоматически без ручного копирования, а если сервер передаёт заголовок subscription-userinfo, здесь покажется остаток трафика и срок действия.",
+                                    fontSize = 10.5.sp,
+                                    color = palette.textSecondary,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                        }
+
+                        if (subscriptions.isNotEmpty()) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 subscriptions.forEach { sub ->
                                     val isBusy = subBusyId == sub.id
@@ -1476,14 +1527,35 @@ internal fun SettingsTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Базы GeoIP и GeoSite",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(CircleShape)
+                                            .background(if (showGeoHelp) palette.primary else palette.editorBg)
+                                            .border(1.dp, if (showGeoHelp) palette.primary else palette.border, CircleShape)
+                                            .clickable { showGeoHelp = !showGeoHelp },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "?",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (showGeoHelp) Color.White else palette.primary
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = "Базы GeoIP и GeoSite",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = "MetaCubeX/meta-rules-dat (для правил GEOIP / GEOSITE)",
+                                    text = "Словари стран и сервисов для правил GEOIP / GEOSITE",
                                     fontSize = 11.sp,
                                     color = palette.textMuted
                                 )
@@ -1510,6 +1582,35 @@ internal fun SettingsTab(
                                 modifier = Modifier.height(34.dp)
                             ) {
                                 Text(if (geoUpdating) "Загрузка..." else "Обновить", fontSize = 11.sp, color = Color.White)
+                            }
+                        }
+
+                        if (showGeoHelp || geoFiles.none { it.exists }) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                                    .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                    .padding(9.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Зачем нужны Geo-базы и как их использовать в правилах:",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primarySoftText
+                                )
+                                Text(
+                                    text = "• GeoIP (geoip.metadb / country.mmdb) определяет страну по IP-адресу, а GeoSite (geosite.dat) содержит готовые списки доменов популярных сервисов (youtube, google, telegram, ru, category-ads-all и др.).\n" +
+                                        "• Нажмите «Обновить» один раз (и периодически раз в месяц), затем перезапустите VPN — базы загрузятся из MetaCubeX/meta-rules-dat.\n" +
+                                        "• Примеры правил в секции rules: конфига:\n" +
+                                        "  - GEOSITE,youtube,Proxy-One\n" +
+                                        "  - GEOIP,RU,DIRECT\n" +
+                                        "  - GEOSITE,category-ads-all,REJECT",
+                                    fontSize = 10.5.sp,
+                                    color = palette.textSecondary,
+                                    lineHeight = 14.sp
+                                )
                             }
                         }
 

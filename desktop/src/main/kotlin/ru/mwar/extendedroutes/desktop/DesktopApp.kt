@@ -26,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -45,6 +46,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -75,10 +77,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import java.awt.event.KeyEvent as AwtKeyEvent
 import java.io.File
@@ -266,12 +270,13 @@ private fun detectDesktopRuleArgumentContext(text: String, cursor: Int): Desktop
  * при переключении между вкладками Desktop-приложения.
  */
 class DesktopYamlUiState(initialYaml: String) {
-    private val initialSplit = DesktopYamlHelper.splitYamlInto3Parts(initialYaml)
-    var lastSyncedConfig by mutableStateOf(initialYaml)
+    private val normalizedInitial = DesktopYamlHelper.normalizeYaml(initialYaml)
+    private val initialSplit = DesktopYamlHelper.splitYamlInto3Parts(normalizedInitial)
+    var lastSyncedConfig by mutableStateOf(normalizedInitial)
     var field1 by mutableStateOf(TextFieldValue(initialSplit.first))
     var field2 by mutableStateOf(TextFieldValue(initialSplit.second))
     var field3 by mutableStateOf(TextFieldValue(initialSplit.third))
-    var unifiedField by mutableStateOf(TextFieldValue(initialYaml))
+    var unifiedField by mutableStateOf(TextFieldValue(normalizedInitial))
     var focusedSection by mutableIntStateOf(-1)
 
     var part1: String
@@ -324,26 +329,39 @@ class DesktopYamlUiState(initialYaml: String) {
     )
 
     fun setFromFullYaml(fullYaml: String) {
-        val split = DesktopYamlHelper.splitYamlInto3Parts(fullYaml)
+        val norm = DesktopYamlHelper.normalizeYaml(fullYaml)
+        val split = DesktopYamlHelper.splitYamlInto3Parts(norm)
         field1 = TextFieldValue(split.first)
         field2 = TextFieldValue(split.second)
         field3 = TextFieldValue(split.third)
-        unifiedField = TextFieldValue(fullYaml)
+        unifiedField = TextFieldValue(norm)
     }
 
     fun syncFromExternalConfig(configYaml: String) {
-        if (configYaml != lastSyncedConfig) {
-            setFromFullYaml(configYaml)
-            lastSyncedConfig = configYaml
+        val norm = DesktopYamlHelper.normalizeYaml(configYaml)
+        if (norm != lastSyncedConfig) {
+            setFromFullYaml(norm)
+            lastSyncedConfig = norm
         }
     }
 
     fun markSaved(mergedYaml: String) {
-        lastSyncedConfig = mergedYaml
+        lastSyncedConfig = DesktopYamlHelper.normalizeYaml(mergedYaml)
     }
 
     fun composeFullYaml(isSplitMode: Boolean = true): String =
-        if (isSplitMode) DesktopYamlHelper.mergeYaml3Parts(part1, part2, part3) else unifiedField.text
+        if (isSplitMode) DesktopYamlHelper.mergeYaml3Parts(part1, part2, part3) else DesktopYamlHelper.normalizeYaml(unifiedField.text)
+
+    fun hasRealChanges(savedYaml: String, isSplitMode: Boolean): Boolean {
+        return if (isSplitMode) {
+            val savedSplit = DesktopYamlHelper.splitYamlInto3Parts(savedYaml)
+            part1.replace("\r\n", "\n").replace("\r", "\n").trim() != savedSplit.first ||
+                part2.replace("\r\n", "\n").replace("\r", "\n").trim() != savedSplit.second ||
+                part3.replace("\r\n", "\n").replace("\r", "\n").trim() != savedSplit.third
+        } else {
+            DesktopYamlHelper.normalizeYaml(unifiedField.text) != DesktopYamlHelper.normalizeYaml(savedYaml)
+        }
+    }
 }
 
 data class DesktopSyncConflict(
@@ -422,6 +440,7 @@ class DesktopAppController {
         moduleVersionsChecking = true
         controllerScope.launch {
             try {
+                val appUpdateDeferred = async { DesktopUpdateManager.checkLatestRelease() }
                 val effDir = zapretManager.resolveEffectiveDir(settings.resolvedZapretDir())
                 val checked = DesktopModuleVersionChecker.checkAllModules(
                     zapretManager = zapretManager,
@@ -429,6 +448,9 @@ class DesktopAppController {
                     coreInfo = coreInfo
                 )
                 moduleVersions = checked
+                appUpdateDeferred.await().onSuccess { info ->
+                    releaseInfo = info
+                }
             } finally {
                 moduleVersionsChecking = false
             }
@@ -623,7 +645,7 @@ class DesktopAppController {
 
     private fun computeRuntimeFingerprint(s: DesktopSettings = settings, yaml: String = configYaml): String {
         val raw = buildString {
-            append(yaml)
+            append(DesktopYamlHelper.normalizeYaml(yaml))
             append("|rm=").append(s.routingMode.name)
             append("|mpm=").append(s.multiProxyMode.name)
             append("|tm=").append(s.trafficMode.name)
@@ -655,8 +677,8 @@ class DesktopAppController {
     fun computePendingRestartDiff(): DesktopConfigDiffResult {
         val oldYaml = appliedConfigYaml ?: return DesktopConfigDiffResult(emptyList(), 0, 0)
         val oldSet = appliedSettings ?: settings
-        val oldDoc = buildSettingsDiffSummary(oldSet) + "\n" + oldYaml
-        val newDoc = buildSettingsDiffSummary(settings) + "\n" + configYaml
+        val oldDoc = buildSettingsDiffSummary(oldSet) + "\n" + DesktopYamlHelper.normalizeYaml(oldYaml)
+        val newDoc = buildSettingsDiffSummary(settings) + "\n" + DesktopYamlHelper.normalizeYaml(configYaml)
         return computeDesktopConfigDiff(oldDoc, newDoc)
     }
 
@@ -945,9 +967,9 @@ class DesktopAppController {
     private fun loadOrCreateConfig(): String {
         val f = DesktopDirs.configFile
         if (!f.exists()) {
-            f.writeText(DefaultDesktopConfig.defaultYaml, Charsets.UTF_8)
+            f.writeText(DesktopYamlHelper.normalizeYaml(DefaultDesktopConfig.defaultYaml), Charsets.UTF_8)
         }
-        return f.readText(Charsets.UTF_8)
+        return DesktopYamlHelper.normalizeYaml(f.readText(Charsets.UTF_8))
     }
 
     fun addLog(level: String, tag: String, msg: String) {
@@ -966,17 +988,23 @@ class DesktopAppController {
         refreshConfigNeedsRestart()
     }
 
-    fun saveConfigYaml(newYaml: String, label: String = "Сохранение YAML") {
-        configYaml = newYaml
-        DesktopDirs.configFile.writeText(newYaml, Charsets.UTF_8)
-        DesktopStoreManager.recordYamlSnapshot(newYaml, label)
+    fun saveConfigYaml(newYaml: String, label: String = "Сохранение YAML"): Boolean {
+        val normalized = DesktopYamlHelper.normalizeYaml(newYaml)
+        if (normalized == DesktopYamlHelper.normalizeYaml(configYaml)) {
+            refreshConfigNeedsRestart()
+            return false
+        }
+        configYaml = normalized
+        DesktopDirs.configFile.writeText(normalized, Charsets.UTF_8)
+        DesktopStoreManager.recordYamlSnapshot(normalized, label)
         val updatedProfiles = profiles.map { p ->
-            if (p.id == settings.activeProfileId) p.copy(configYaml = newYaml, updatedAt = System.currentTimeMillis()) else p
+            if (p.id == settings.activeProfileId) p.copy(configYaml = normalized, updatedAt = System.currentTimeMillis()) else p
         }
         profiles = updatedProfiles
         DesktopStoreManager.saveProfiles(updatedProfiles)
-        maybeWriteAutoSyncFile(settings, newYaml)
+        maybeWriteAutoSyncFile(settings, normalized)
         refreshConfigNeedsRestart()
+        return true
     }
 
     fun switchProfile(profileId: String) {
@@ -1862,8 +1890,10 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     )
                                 }
                             }
-                            // Компактный блок версий всех модулей (mihomo, tg-ws, byedpi, zapret, pwdtt) с подсветкой обновлений и кнопкой Обновить для Zapret
+                            // Компактный блок версий всех модулей (mihomo, tg-ws, byedpi, zapret, pwdtt) с подсветкой обновлений, проверкой обновлений самой программы и кнопкой Обновить для Zapret
                             val anyModuleUpdate = controller.moduleVersions.any { it.hasUpdate }
+                            val hasAppUpdate = controller.releaseInfo?.isNewer == true
+                            val anyUpdateAvailable = anyModuleUpdate || hasAppUpdate
                             val allModulesChecked = controller.moduleVersions.all { it.checked }
                             Column(
                                 modifier = Modifier
@@ -1872,7 +1902,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     .background(palette.editorBg)
                                     .border(
                                         1.dp,
-                                        if (anyModuleUpdate) palette.warning.copy(alpha = 0.6f) else palette.border,
+                                        if (anyUpdateAvailable) palette.warning.copy(alpha = 0.6f) else palette.border,
                                         RoundedCornerShape(6.dp)
                                     )
                                     .padding(horizontal = 7.dp, vertical = 5.dp),
@@ -1892,16 +1922,16 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     Text(
                                         text = when {
                                             controller.moduleVersionsChecking -> "проверка…"
-                                            anyModuleUpdate -> "↑ есть обновл."
+                                            anyUpdateAvailable -> "↑ есть обновл."
                                             allModulesChecked -> "✓ актуальные"
                                             else -> "встроенные"
                                         },
                                         fontSize = 9.sp,
                                         fontFamily = DesktopMonoFont,
-                                        fontWeight = if (anyModuleUpdate) FontWeight.Bold else FontWeight.Medium,
+                                        fontWeight = if (anyUpdateAvailable) FontWeight.Bold else FontWeight.Medium,
                                         color = when {
                                             controller.moduleVersionsChecking -> palette.textMuted
-                                            anyModuleUpdate -> palette.warning
+                                            anyUpdateAvailable -> palette.warning
                                             allModulesChecked -> palette.success
                                             else -> palette.textMuted
                                         },
@@ -3238,18 +3268,15 @@ private fun DesktopDashboardProxiesCard(
     }
     val activeGroups = remember(parsedGroups) { parsedGroups.filter { !it.commented } }
     val activeProxies = remember(parsedProxies) { parsedProxies.filter { !it.commented } }
-    val activeGroupPreview = remember(activeGroups, liveGroupsByName) {
-        if (activeGroups.isEmpty()) {
-            "нет активных групп"
-        } else {
-            activeGroups.take(4).joinToString(", ") { g ->
-                val liveNow = liveGroupsByName[g.name.lowercase()]?.now?.takeIf { it.isNotBlank() }
-                if (liveNow != null) "${g.name}→$liveNow" else g.name
-            } + if (activeGroups.size > 4) " (+${activeGroups.size - 4})" else ""
+    val activeGroupPreviewItems = remember(activeGroups, liveGroupsByName) {
+        activeGroups.take(4).map { g ->
+            val liveNow = liveGroupsByName[g.name.lowercase()]?.now?.takeIf { it.isNotBlank() }
+            if (liveNow != null) "${g.name}→$liveNow" else g.name
         }
     }
-    val activeProxiesPreview = remember(activeProxies, s) {
-        val list = buildList {
+    val activeGroupOverflowSuffix = if (activeGroups.size > 4) " (+${activeGroups.size - 4})" else ""
+    val activeProxiesPreviewItems = remember(activeProxies, s) {
+        buildList {
             if (s.byeDpiEnabled) add(if (s.isZapretActiveStrategy) "Zapret" else "ByeDPI")
             if (s.tgWsEnabled) add("TG-WS")
             if (s.pwdttEnabled) add("PWDTT")
@@ -3257,9 +3284,10 @@ private fun DesktopDashboardProxiesCard(
                 if (none { it.equals(p.name, ignoreCase = true) }) add(p.name)
             }
         }
-        if (list.isEmpty()) "нет активных подключений"
-        else list.take(5).joinToString(", ") + if (list.size > 5) " (+${list.size - 5})" else ""
     }
+    val activeProxiesVisibleItems = remember(activeProxiesPreviewItems) { activeProxiesPreviewItems.take(5) }
+    val activeProxiesOverflowSuffix = if (activeProxiesPreviewItems.size > 5) " (+${activeProxiesPreviewItems.size - 5})" else ""
+    val homeProxyColors = LocalDesktopProxyColors.current
     val isCompact = LocalCompactMode.current
 
     Column(
@@ -3270,7 +3298,7 @@ private fun DesktopDashboardProxiesCard(
             .padding(if (isCompact) 11.dp else 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Шапка блока «Прокси и подключения» с информативным превью при сворачивании
+        // Шапка блока «Прокси и подключения» с информативным цветным превью при сворачивании
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -3288,19 +3316,37 @@ private fun DesktopDashboardProxiesCard(
                     color = palette.textPrimary
                 )
                 Text(
-                    text = "Группы: $activeGroupPreview",
+                    text = DesktopProxyColorPalette.buildColoredSummary(
+                        prefix = "Группы: ",
+                        entries = activeGroupPreviewItems,
+                        colorMap = homeProxyColors,
+                        isDark = palette.isDark,
+                        prefixColor = palette.textMuted,
+                        sepColor = palette.textMuted,
+                        separator = ", ",
+                        suffix = activeGroupOverflowSuffix,
+                        emptyText = "нет активных групп"
+                    ),
                     fontSize = 10.5.sp,
                     fontFamily = DesktopMonoFont,
-                    color = if (activeGroups.isNotEmpty()) palette.primary else palette.textMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 if (!controller.homeProxiesCardExpanded) {
                     Text(
-                        text = "Подключения: $activeProxiesPreview",
+                        text = DesktopProxyColorPalette.buildColoredSummary(
+                            prefix = "Подключения: ",
+                            entries = activeProxiesVisibleItems,
+                            colorMap = homeProxyColors,
+                            isDark = palette.isDark,
+                            prefixColor = palette.textMuted,
+                            sepColor = palette.textMuted,
+                            separator = ", ",
+                            suffix = activeProxiesOverflowSuffix,
+                            emptyText = "нет активных подключений"
+                        ),
                         fontSize = 10.5.sp,
                         fontFamily = DesktopMonoFont,
-                        color = palette.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -3451,10 +3497,18 @@ private fun DesktopDashboardProxiesCard(
                         )
                         if (!controller.homeGroupsBlockExpanded) {
                             Text(
-                                text = activeGroupPreview,
+                                text = DesktopProxyColorPalette.buildColoredSummary(
+                                    entries = activeGroupPreviewItems,
+                                    colorMap = homeProxyColors,
+                                    isDark = palette.isDark,
+                                    prefixColor = palette.textMuted,
+                                    sepColor = palette.textMuted,
+                                    separator = ", ",
+                                    suffix = activeGroupOverflowSuffix,
+                                    emptyText = "нет активных групп"
+                                ),
                                 fontSize = 10.5.sp,
                                 fontFamily = DesktopMonoFont,
-                                color = palette.primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -3710,12 +3764,18 @@ private fun DesktopDashboardProxiesCard(
                         )
                         if (!controller.homeProxiesListExpanded) {
                             Text(
-                                text = if (activeProxies.isEmpty()) "Нет активных прокси"
-                                else activeProxies.take(5).joinToString(", ") { it.name } +
-                                    if (activeProxies.size > 5) " (+${activeProxies.size - 5})" else "",
+                                text = DesktopProxyColorPalette.buildColoredSummary(
+                                    entries = activeProxies.take(5).map { it.name },
+                                    colorMap = homeProxyColors,
+                                    isDark = palette.isDark,
+                                    prefixColor = palette.textMuted,
+                                    sepColor = palette.textMuted,
+                                    separator = ", ",
+                                    suffix = if (activeProxies.size > 5) " (+${activeProxies.size - 5})" else "",
+                                    emptyText = "Нет активных прокси"
+                                ),
                                 fontSize = 10.5.sp,
                                 fontFamily = DesktopMonoFont,
-                                color = palette.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -3776,12 +3836,20 @@ private fun DesktopDashboardProxiesCard(
                                             }
                                             if (memberOfGroups.isNotEmpty()) {
                                                 Text(
-                                                    text = "Группы: ${memberOfGroups.joinToString(", ")}",
+                                                    text = DesktopProxyColorPalette.buildColoredSummary(
+                                                        prefix = "Группы: ",
+                                                        entries = memberOfGroups,
+                                                        colorMap = proxyColorsList,
+                                                        isDark = palette.isDark,
+                                                        prefixColor = palette.textMuted,
+                                                        sepColor = palette.textMuted,
+                                                        separator = ", "
+                                                    ),
                                                     fontSize = 9.5.sp,
                                                     fontFamily = DesktopMonoFont,
-                                                    color = palette.primarySoftText,
                                                     modifier = Modifier
-                                                        .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                                        .background(palette.editorBg, RoundedCornerShape(4.dp))
+                                                        .border(1.dp, palette.border, RoundedCornerShape(4.dp))
                                                         .padding(horizontal = 5.dp, vertical = 1.dp)
                                                 )
                                             }
@@ -7537,6 +7605,7 @@ private fun DesktopYamlCodeBlock(
     fontSizeSp: Int,
     palette: DesktopPalette,
     visualTransformation: VisualTransformation,
+    yamlScrollState: ScrollState,
     onTextLayout: (TextLayoutResult) -> Unit,
     onFieldPositioned: (LayoutCoordinates) -> Unit
 ) {
@@ -7546,11 +7615,34 @@ private fun DesktopYamlCodeBlock(
     val minHeightDp = remember(fontSizeSp) { (fontSizeSp * 1.35f * 3.5f + 8f).dp }
     val hScroll = rememberScrollState()
     val density = LocalDensity.current
+    val blockScope = rememberCoroutineScope()
     var codeViewportWidthDp by remember { mutableStateOf(480.dp) }
     var localLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     var isFieldFocused by remember { mutableStateOf(false) }
+    var focusScrollGuardJob by remember { mutableStateOf<Job?>(null) }
+    var lastPointerDownMs by remember { mutableStateOf(0L) }
+    var lastPointerDownScroll by remember { mutableIntStateOf(0) }
+    var lastPointerDownOffset by remember { mutableIntStateOf(-1) }
     val latestValue by rememberUpdatedState(value)
     val latestOnValueChange by rememberUpdatedState(onValueChange)
+
+    fun pinScrollDuringFocusTransition(pinnedScroll: Int, frames: Int = 6) {
+        focusScrollGuardJob?.cancel()
+        focusScrollGuardJob = blockScope.launch {
+            repeat(frames) {
+                withFrameNanos { }
+                if (yamlScrollState.value != pinnedScroll) {
+                    yamlScrollState.scrollTo(pinnedScroll)
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            focusScrollGuardJob?.cancel()
+        }
+    }
 
     Row(
         modifier = Modifier
@@ -7615,23 +7707,79 @@ private fun DesktopYamlCodeBlock(
                 modifier = Modifier
                     .defaultMinSize(minWidth = (codeViewportWidthDp - 12.dp).coerceAtLeast(200.dp), minHeight = (minHeightDp - 8.dp).coerceAtLeast(48.dp))
                     .onFocusChanged { st ->
+                        val wasFocused = isFieldFocused
                         isFieldFocused = st.isFocused
+                        if (st.isFocused && !wasFocused) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastPointerDownMs < 450L) {
+                                val targetOffset = lastPointerDownOffset
+                                if (targetOffset >= 0) {
+                                    val cur = latestValue
+                                    val clamped = targetOffset.coerceIn(0, cur.text.length)
+                                    if (cur.selection.start != clamped || cur.selection.end != clamped) {
+                                        latestOnValueChange(cur.copy(selection = TextRange(clamped)))
+                                    }
+                                }
+                                pinScrollDuringFocusTransition(lastPointerDownScroll, frames = 6)
+                            } else {
+                                // Если Compose сам восстановил фокус после смены вкладки/настроек — не прыгаем скроллом
+                                pinScrollDuringFocusTransition(yamlScrollState.value, frames = 5)
+                            }
+                        }
                         onFocusChanged(st.isFocused)
                     }
-                    // При клике по неактивному полю (например, после скролла к найденному совпадению)
-                    // выставляем курсор в точку клика на фазе Initial ДО того, как BasicTextField
-                    // получит фокус и вызовет bringIntoView к старой позиции курсора.
+                    // При клике по полю после возврата со вкладки, смены настроек просмотра или скролла:
+                    // 1) выставляем курсор в точку клика на фазе Initial,
+                    // 2) блокируем отложенный bringIntoView от CoreTextField к старому курсору на время фокусировки,
+                    // 3) немедленно снимаем блокировку при прокрутке колесом или перетаскивании выделения.
                     .pointerInput(Unit) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                            if (!isFieldFocused) {
-                                val layout = localLayout
-                                if (layout != null) {
-                                    val cur = latestValue
-                                    val clickedOffset = layout.getOffsetForPosition(down.position).coerceIn(0, cur.text.length)
-                                    if (cur.selection.start != clickedOffset || cur.selection.end != clickedOffset) {
-                                        latestOnValueChange(cur.copy(selection = TextRange(clickedOffset)))
+                        awaitPointerEventScope {
+                            var pressStartY = 0f
+                            var isPressed = false
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                when (event.type) {
+                                    PointerEventType.Scroll -> {
+                                        focusScrollGuardJob?.cancel()
                                     }
+                                    PointerEventType.Press -> {
+                                        val down = event.changes.firstOrNull { it.pressed }
+                                        if (down != null) {
+                                            isPressed = true
+                                            pressStartY = down.position.y
+                                            val pinnedScroll = yamlScrollState.value
+                                            lastPointerDownMs = System.currentTimeMillis()
+                                            lastPointerDownScroll = pinnedScroll
+                                            val layout = localLayout
+                                            val cur = latestValue
+                                            val clickedOffset = layout?.getOffsetForPosition(down.position)?.coerceIn(0, cur.text.length)
+                                            lastPointerDownOffset = clickedOffset ?: -1
+                                            if (!isFieldFocused) {
+                                                if (clickedOffset != null && (cur.selection.start != clickedOffset || cur.selection.end != clickedOffset)) {
+                                                    latestOnValueChange(cur.copy(selection = TextRange(clickedOffset)))
+                                                }
+                                                pinScrollDuringFocusTransition(pinnedScroll, frames = 6)
+                                            } else if (layout != null && clickedOffset != null) {
+                                                val curLine = layout.getLineForOffset(cur.selection.start.coerceIn(0, cur.text.length))
+                                                val clickLine = layout.getLineForOffset(clickedOffset)
+                                                if (abs(curLine - clickLine) > 4) {
+                                                    pinScrollDuringFocusTransition(pinnedScroll, frames = 3)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    PointerEventType.Move -> {
+                                        if (isPressed) {
+                                            val pos = event.changes.firstOrNull()?.position
+                                            if (pos != null && abs(pos.y - pressStartY) > 12f) {
+                                                focusScrollGuardJob?.cancel()
+                                            }
+                                        }
+                                    }
+                                    PointerEventType.Release -> {
+                                        isPressed = false
+                                    }
+                                    else -> Unit
                                 }
                             }
                         }
@@ -7677,16 +7825,33 @@ private fun DesktopYamlTab(
     val blockLayouts = remember { Array<TextLayoutResult?>(3) { null } }
     var activeScrollJob by remember { mutableStateOf<Job?>(null) }
 
+    fun adjustYamlFontSize(delta: Int, clearEditorFocus: Boolean = false) {
+        if (clearEditorFocus) {
+            focusManager.clearFocus(force = true)
+            yamlState.focusedSection = -1
+        }
+        val cur = controller.settings
+        val nextSize = (cur.yamlFontSizeSp + delta).coerceIn(9, 20)
+        if (nextSize != cur.yamlFontSizeSp) {
+            controller.updateSettings(cur.copy(yamlFontSizeSp = nextSize), writeSync = false)
+        }
+    }
+
     fun toggleSplitMode(nextSplit: Boolean) {
         if (nextSplit == splitBlocks) return
+        focusManager.clearFocus(force = true)
         if (nextSplit) {
             val sp = DesktopYamlHelper.splitYamlInto3Parts(yamlState.unifiedField.text)
             yamlState.field1 = TextFieldValue(sp.first)
             yamlState.field2 = TextFieldValue(sp.second)
             yamlState.field3 = TextFieldValue(sp.third)
         } else {
-            val merged = DesktopYamlHelper.mergeYaml3Parts(yamlState.part1, yamlState.part2, yamlState.part3)
-            yamlState.unifiedField = TextFieldValue(merged)
+            val nextUnified = if (yamlState.hasRealChanges(controller.configYaml, isSplitMode = true)) {
+                DesktopYamlHelper.mergeYaml3Parts(yamlState.part1, yamlState.part2, yamlState.part3)
+            } else {
+                DesktopYamlHelper.normalizeYaml(controller.configYaml)
+            }
+            yamlState.unifiedField = TextFieldValue(nextUnified)
         }
         yamlState.focusedSection = -1
         yamlState.activeMatchIndex = 0
@@ -7694,6 +7859,8 @@ private fun DesktopYamlTab(
     }
 
     fun setSectionExpanded(secIdx: Int, expanded: Boolean) {
+        focusManager.clearFocus(force = true)
+        yamlState.focusedSection = -1
         val cur = controller.settings
         val next = when (secIdx) {
             0 -> cur.copy(yamlExpanded0 = expanded)
@@ -7897,21 +8064,25 @@ private fun DesktopYamlTab(
     }
 
     val performSaveYaml = {
-        val merged = yamlState.composeFullYaml(splitBlocks)
-        if (!splitBlocks) {
-            val sp = DesktopYamlHelper.splitYamlInto3Parts(merged)
-            yamlState.field1 = TextFieldValue(sp.first)
-            yamlState.field2 = TextFieldValue(sp.second)
-            yamlState.field3 = TextFieldValue(sp.third)
+        if (!yamlState.hasRealChanges(controller.configYaml, splitBlocks)) {
+            yamlFeedbackMsg = "Изменений нет — сохранять нечего"
         } else {
-            yamlState.unifiedField = TextFieldValue(merged)
-        }
-        yamlState.markSaved(merged)
-        controller.saveConfigYaml(merged, "Ручное сохранение YAML")
-        yamlFeedbackMsg = if (controller.running) {
-            "Сохранено в config.yaml — нажмите «Перезапустить» для применения"
-        } else {
-            "Сохранено в config.yaml"
+            val merged = yamlState.composeFullYaml(splitBlocks)
+            if (!splitBlocks) {
+                val sp = DesktopYamlHelper.splitYamlInto3Parts(merged)
+                yamlState.field1 = TextFieldValue(sp.first)
+                yamlState.field2 = TextFieldValue(sp.second)
+                yamlState.field3 = TextFieldValue(sp.third)
+            } else {
+                yamlState.unifiedField = TextFieldValue(merged)
+            }
+            yamlState.markSaved(merged)
+            val saved = controller.saveConfigYaml(merged, "Ручное сохранение YAML")
+            yamlFeedbackMsg = when {
+                !saved -> "Изменений нет — сохранять нечего"
+                controller.running -> "Сохранено в config.yaml — нажмите «Перезапустить» для применения"
+                else -> "Сохранено в config.yaml"
+            }
         }
     }
 
@@ -8156,14 +8327,23 @@ private fun DesktopYamlTab(
         }
         val ctrl = ev.isCtrlPressed || ev.isMetaPressed
         val hasGhost = activeGhostCandidates.isNotEmpty() && selectedGhostCandidate != null && yamlState.focusedSection == ghostTargetSection
-        val isCommentShortcut = ctrl && !ev.isAltPressed && run {
-            val k = ev.key
-            val rawCode = (ev.nativeKeyEvent as? AwtKeyEvent)?.keyCode
-            val ch = ev.utf16CodePoint.takeIf { it > 0 }?.toChar()
-            k == Key.Slash || k == Key.Period || k == Key.NumPadDivide ||
-                rawCode == AwtKeyEvent.VK_SLASH || rawCode == AwtKeyEvent.VK_PERIOD ||
-                ch == '/' || ch == '.'
-        }
+        val rawKeyCode = (ev.nativeKeyEvent as? AwtKeyEvent)?.keyCode
+        val keyChar = ev.utf16CodePoint.takeIf { it > 0 }?.toChar()
+        val isCommentShortcut = ctrl && !ev.isAltPressed && (
+            ev.key == Key.Slash || ev.key == Key.Period || ev.key == Key.NumPadDivide ||
+                rawKeyCode == AwtKeyEvent.VK_SLASH || rawKeyCode == AwtKeyEvent.VK_PERIOD ||
+                keyChar == '/' || keyChar == '.'
+        )
+        val isZoomInShortcut = ctrl && !ev.isAltPressed && (
+            ev.key == Key.Plus || ev.key == Key.Equals || ev.key == Key.NumPadAdd ||
+                rawKeyCode == AwtKeyEvent.VK_PLUS || rawKeyCode == AwtKeyEvent.VK_EQUALS || rawKeyCode == AwtKeyEvent.VK_ADD ||
+                keyChar == '+' || keyChar == '='
+        )
+        val isZoomOutShortcut = ctrl && !ev.isAltPressed && (
+            ev.key == Key.Minus || ev.key == Key.NumPadSubtract ||
+                rawKeyCode == AwtKeyEvent.VK_MINUS || rawKeyCode == AwtKeyEvent.VK_SUBTRACT ||
+                keyChar == '-' || keyChar == '_'
+        )
         when {
             // При наличии инлайн-подсказки в правилах: ↑/↓ пролистывают варианты прямо в тексте, Tab/→ принимают, Esc скрывает.
             // Если подсказок нет — стрелки работают как обычно и перемещают курсор по строкам!
@@ -8191,6 +8371,14 @@ private fun DesktopYamlTab(
                 dismissedGhostAnchor = null
                 forceGhostAnchor = currentGhostAnchor
                 ghostSuggestionIdx = 0
+                true
+            }
+            isZoomInShortcut -> {
+                adjustYamlFontSize(1)
+                true
+            }
+            isZoomOutShortcut -> {
+                adjustYamlFontSize(-1)
                 true
             }
             isCommentShortcut && (if (splitBlocks) yamlState.focusedSection in 0..2 else yamlState.focusedSection == 0) -> {
@@ -8228,6 +8416,7 @@ private fun DesktopYamlTab(
         val dispatch: (KeyEvent) -> Boolean = { ev -> windowKeyHandler(ev) }
         DesktopShortcutRegistry.onWindowPreviewKeyEvent = dispatch
         onDispose {
+            yamlState.focusedSection = -1
             if (DesktopShortcutRegistry.onWindowPreviewKeyEvent === dispatch) {
                 DesktopShortcutRegistry.onWindowPreviewKeyEvent = null
             }
@@ -8235,7 +8424,7 @@ private fun DesktopYamlTab(
     }
 
     val isDirty = remember(splitBlocks, yamlState.part1, yamlState.part2, yamlState.part3, yamlState.unifiedText, controller.configYaml) {
-        yamlState.composeFullYaml(splitBlocks) != controller.configYaml
+        yamlState.hasRealChanges(controller.configYaml, splitBlocks)
     }
 
     val toolbarBtnPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp)
@@ -8319,38 +8508,27 @@ private fun DesktopYamlTab(
                 Text(if (isCompact) "🔍 Ctrl+F" else "🔍 Поиск / Замена (Ctrl+F)", fontSize = 10.5.sp)
             }
             OutlinedButton(
-                onClick = {
-                    controller.updateSettings(s.copy(yamlFontSizeSp = (fontSizeSp - 1).coerceAtLeast(9)), writeSync = false)
-                },
+                onClick = { adjustYamlFontSize(-1, clearEditorFocus = true) },
                 contentPadding = toolbarBtnPadding,
                 modifier = Modifier.heightIn(min = 28.dp)
             ) { Text("A-", fontSize = 10.5.sp) }
             OutlinedButton(
-                onClick = {
-                    controller.updateSettings(s.copy(yamlFontSizeSp = (fontSizeSp + 1).coerceAtMost(20)), writeSync = false)
-                },
+                onClick = { adjustYamlFontSize(1, clearEditorFocus = true) },
                 contentPadding = toolbarBtnPadding,
                 modifier = Modifier.heightIn(min = 28.dp)
             ) { Text("A+", fontSize = 10.5.sp) }
             OutlinedButton(
-                onClick = {
-                    namedSnapshotInput = "Версия " + SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date())
-                    showSaveNamedDialog = true
-                },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) { Text("📌 Сохранить версию", fontSize = 10.5.sp) }
-            OutlinedButton(
                 onClick = { showHistoryDialog = true },
                 contentPadding = toolbarBtnPadding,
                 modifier = Modifier.heightIn(min = 28.dp)
-            ) { Text("🕒 История", fontSize = 10.5.sp) }
+            ) { Text("🕒 Версии", fontSize = 10.5.sp) }
             OutlinedButton(
                 onClick = { showChainInsert = true },
                 contentPadding = toolbarBtnPadding,
                 modifier = Modifier.heightIn(min = 28.dp)
             ) { Text("⛓ Цепочка", fontSize = 10.5.sp) }
             Button(
+                enabled = isDirty,
                 onClick = { performSaveYaml() },
                 contentPadding = toolbarBtnPadding,
                 modifier = Modifier.heightIn(min = 28.dp)
@@ -8709,6 +8887,7 @@ private fun DesktopYamlTab(
                         fontSizeSp = fontSizeSp,
                         palette = palette,
                         visualTransformation = vtUnified,
+                        yamlScrollState = yamlScrollState,
                         onTextLayout = { layout -> blockLayouts[0] = layout },
                         onFieldPositioned = { coords -> blockFieldCoords[0] = coords }
                     )
@@ -8892,6 +9071,7 @@ private fun DesktopYamlTab(
                                 fontSizeSp = fontSizeSp,
                                 palette = palette,
                                 visualTransformation = secVt,
+                                yamlScrollState = yamlScrollState,
                                 onTextLayout = { layout -> blockLayouts[secIdx] = layout },
                                 onFieldPositioned = { coords -> blockFieldCoords[secIdx] = coords }
                             )
@@ -9013,12 +9193,12 @@ private fun DesktopYamlTab(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "История версий config.yaml (${visibleHistory.size}/${allHistoryList.size})",
+                                text = "Версии config.yaml (${visibleHistory.size}/${allHistoryList.size})",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.textPrimary
@@ -9028,6 +9208,14 @@ private fun DesktopYamlTab(
                                 fontSize = 10.5.sp,
                                 color = palette.textMuted
                             )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                namedSnapshotInput = "Версия " + SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date())
+                                showSaveNamedDialog = true
+                            }
+                        ) {
+                            Text("📌 Сохранить текущую", fontSize = 11.sp)
                         }
                         TextButton(onClick = { showHistoryDialog = false }) {
                             Text("Закрыть", fontSize = 12.sp)
@@ -9656,9 +9844,6 @@ private fun DesktopLogAndTopologyTab(
                         color = palette.textSecondary,
                         modifier = Modifier.align(Alignment.CenterVertically)
                     )
-                    OutlinedButton(onClick = { controller.coreClient.closeAllConnections() }) {
-                        Text("Закрыть все", fontSize = 10.sp)
-                    }
                 }
             }
         } else {
@@ -9681,9 +9866,6 @@ private fun DesktopLogAndTopologyTab(
                     fontFamily = DesktopMonoFont,
                     color = palette.textSecondary
                 )
-                OutlinedButton(onClick = { controller.coreClient.closeAllConnections() }) {
-                    Text("Закрыть все", fontSize = 10.sp)
-                }
             }
         }
 
@@ -9696,6 +9878,17 @@ private fun DesktopLogAndTopologyTab(
                         controller.logs = controller.logs.take(clamped)
                     }
                 }
+                val logProxyColors = LocalDesktopProxyColors.current
+                val logDebugColor = if (palette.isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
+                val filteredLogs = remember(controller.logs, logFilterText, logLevelFilter) {
+                    val q = logFilterText.trim()
+                    controller.logs.filter { item ->
+                        val normLvl = DesktopProxyColorPalette.normalizeLogLevel(item.level, item.message)
+                        (logLevelFilter == "ALL" || normLvl == logLevelFilter) &&
+                            (q.isEmpty() || item.message.contains(q, true) || item.tag.contains(q, true) || item.level.contains(q, true))
+                    }
+                }
+                val levelChips = listOf("ALL" to "Все", "INFO" to "INFO", "WARN" to "WARN", "ERROR" to "ERROR", "DEBUG" to "DEBUG")
                 if (isCompact) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedTextField(
@@ -9709,7 +9902,7 @@ private fun DesktopLogAndTopologyTab(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf("ALL" to "Все", "INFO" to "INFO", "WARN" to "WARN", "ERROR" to "ERROR").forEach { (lvl, lbl) ->
+                            levelChips.forEach { (lvl, lbl) ->
                                 val act = logLevelFilter == lvl
                                 Box(
                                     modifier = Modifier
@@ -9723,7 +9916,7 @@ private fun DesktopLogAndTopologyTab(
                                 }
                             }
                             OutlinedButton(onClick = {
-                                val text = controller.logs.joinToString("\n") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
+                                val text = filteredLogs.joinToString("\n") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
                                 DesktopTgWsManager.copyLinkToClipboard(text)
                             }) { Text("Копировать", fontSize = 10.sp) }
                             OutlinedButton(onClick = { controller.logs = emptyList() }) { Text("Очистить", fontSize = 10.sp) }
@@ -9756,7 +9949,7 @@ private fun DesktopLogAndTopologyTab(
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
-                            listOf("ALL" to "Все", "INFO" to "INFO", "WARN" to "WARN", "ERROR" to "ERROR").forEach { (lvl, lbl) ->
+                            levelChips.forEach { (lvl, lbl) ->
                                 val act = logLevelFilter == lvl
                                 Box(
                                     modifier = Modifier
@@ -9770,7 +9963,7 @@ private fun DesktopLogAndTopologyTab(
                                 }
                             }
                             OutlinedButton(onClick = {
-                                val text = controller.logs.joinToString("\n") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
+                                val text = filteredLogs.joinToString("\n") { "[${it.time}] [${it.level}] [${it.tag}] ${it.message}" }
                                 DesktopTgWsManager.copyLinkToClipboard(text)
                             }) { Text("Копировать", fontSize = 10.sp) }
                             OutlinedButton(onClick = { controller.logs = emptyList() }) { Text("Очистить", fontSize = 10.sp) }
@@ -9789,31 +9982,37 @@ private fun DesktopLogAndTopologyTab(
                                 ) { Text("$lim", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textPrimary) }
                             }
                             Spacer(modifier = Modifier.weight(1f))
-                            Text("Показано: ${controller.logs.size} / $logMaxLimit", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                            Text("Показано: ${filteredLogs.size} / ${controller.logs.size} (лимит $logMaxLimit)", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
                         }
                     }
                 }
-                val filteredLogs = remember(controller.logs, logFilterText, logLevelFilter) {
-                    controller.logs.filter { item ->
-                        (logLevelFilter == "ALL" || item.level.equals(logLevelFilter, true)) &&
-                            (logFilterText.isBlank() || item.message.contains(logFilterText, true) || item.tag.contains(logFilterText, true))
-                    }
-                }
-                LazyColumn(
-                    modifier = Modifier.weight(1f).fillMaxWidth().background(palette.editorBg, RoundedCornerShape(8.dp)).padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                SelectionContainer(
+                    modifier = Modifier.weight(1f).fillMaxWidth()
                 ) {
-                    items(filteredLogs) { item ->
-                        Text(
-                            text = "[${item.time}] [${item.level}] [${item.tag}] ${item.message}",
-                            fontSize = 11.sp,
-                            fontFamily = DesktopMonoFont,
-                            color = when (item.level) {
-                                "ERROR" -> palette.danger
-                                "WARN" -> palette.warning
-                                else -> palette.textSecondary
-                            }
-                        )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().background(palette.editorBg, RoundedCornerShape(8.dp)).padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        items(filteredLogs) { item ->
+                            Text(
+                                text = DesktopProxyColorPalette.buildColoredLogLine(
+                                    time = item.time,
+                                    rawLevel = item.level,
+                                    tag = item.tag,
+                                    message = item.message,
+                                    colorMap = logProxyColors,
+                                    isDark = palette.isDark,
+                                    baseColor = palette.textSecondary,
+                                    mutedColor = palette.textMuted,
+                                    infoColor = palette.success,
+                                    warnColor = palette.warning,
+                                    errorColor = palette.danger,
+                                    debugColor = logDebugColor
+                                ),
+                                fontSize = 11.sp,
+                                fontFamily = DesktopMonoFont
+                            )
+                        }
                     }
                 }
             }
@@ -10007,6 +10206,16 @@ private fun DesktopLogAndTopologyTab(
                                     Text("Фильтр: $selectedChain ✕", fontSize = 10.sp, color = palette.warning)
                                 }
                             }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.danger.copy(alpha = 0.14f))
+                                    .border(1.dp, palette.danger.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                                    .clickable { controller.coreClient.closeAllConnections() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text("Сбросить соед.", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
+                            }
                         }
 
                         if (isRulesMode) {
@@ -10086,36 +10295,84 @@ private fun DesktopLogAndTopologyTab(
                                     }
                                 }
 
-                                // 1. Существующие связи (если для адреса есть переназначение — старая связь тем же цветом, но пунктиром)
+                                // Определяем заменяемые связи прямо во время перетаскивания (до отпускания мыши)
+                                val activeDragRightIdx: Int? = when (dragFromSide) {
+                                    0 -> dragHoverOppositeIdx
+                                    1 -> dragFromIdx.takeIf { it >= 0 }
+                                    else -> null
+                                }
+                                val activeDragTargetProxy: String? = when (dragFromSide) {
+                                    0 -> exits.getOrNull(dragFromIdx)?.first?.substringBefore(" → ")?.trim()
+                                    1 -> dragHoverOppositeIdx?.let { exits.getOrNull(it)?.first?.substringBefore(" → ")?.trim() }
+                                    else -> null
+                                }
+                                val maxConnWeight = rightItems
+                                    .flatMap { it.third.groupBy { c -> c.chainPath }.values }
+                                    .maxOfOrNull { list ->
+                                        list.sumOf { it.download + it.upload }.coerceAtLeast(1L) + list.count { it.isActive } * 4096L
+                                    }?.coerceAtLeast(1L) ?: 1L
+
+                                // 1. Существующие связи (единая dp-толщина с Android + мерцание и утолщение заменяемой связи во время drag)
                                 rightItems.forEachIndexed { rIdx, (rTitle, _, conns) ->
                                     val rChild = rightCoords[rIdx]?.takeIf { it.isAttached } ?: return@forEachIndexed
                                     val end = parent.localPositionOf(rChild, Offset(0f, rChild.size.height / 2f))
-                                    val hasLive = conns.any { it.isActive }
                                     val rKey = (if (rightMode == 1) "p:" else "h:") + rTitle.trim()
                                     val pending = pendingReroutes[rKey]
-                                    conns.map { it.chainPath }.distinct().forEach { ch ->
+                                    conns.groupBy { it.chainPath }.forEach { (ch, chConns) ->
                                         val lIdx = exitIdx[ch] ?: return@forEach
                                         val lChild = leftCoords[lIdx]?.takeIf { it.isAttached } ?: return@forEach
                                         val start = parent.localPositionOf(lChild, Offset(lChild.size.width.toFloat(), lChild.size.height / 2f))
                                         val path = buildBezier(start, end)
                                         val baseCol = chainPrimaryColor(ch)
+                                        val activeCnt = chConns.count { it.isActive }
+                                        val hasLive = activeCnt > 0
+                                        val linkBytes = chConns.sumOf { it.download + it.upload }
+                                        val weight = ((linkBytes.coerceAtLeast(1L) + activeCnt * 4096L).toFloat() / maxConnWeight.toFloat()).coerceIn(0f, 1f)
+                                        val strokePx = if (hasLive) {
+                                            (1.6f + weight * 1.1f) * density
+                                        } else {
+                                            1.2f * density
+                                        }
+                                        val chProxyRoot = ch.substringBefore(" → ").trim()
+                                        val isBeingReplacedOnDrag = activeDragRightIdx != null &&
+                                            rIdx == activeDragRightIdx &&
+                                            (activeDragTargetProxy == null || !chProxyRoot.equals(activeDragTargetProxy, ignoreCase = true))
                                         val isOldSuperseded = pending != null && (
                                             ch in pending.oldChainPaths ||
-                                                !ch.substringBefore(" → ").trim().equals(pending.newTargetProxy, ignoreCase = true)
+                                                !chProxyRoot.equals(pending.newTargetProxy, ignoreCase = true)
                                             )
-                                        if (isOldSuperseded) {
-                                            drawPath(
-                                                path = path,
-                                                color = baseCol.copy(alpha = 0.85f),
-                                                style = Stroke(
-                                                    width = (if (hasLive) 2.2f else 1.6f) * density,
-                                                    cap = StrokeCap.Round,
-                                                    pathEffect = dashedEffect
+                                        when {
+                                            isBeingReplacedOnDrag -> {
+                                                drawPath(
+                                                    path = path,
+                                                    color = baseCol.copy(alpha = (0.18f + shimmerAlpha * 0.34f).coerceIn(0f, 1f)),
+                                                    style = Stroke(width = 6.2f * density, cap = StrokeCap.Round)
                                                 )
-                                            )
-                                        } else {
-                                            val lineColor = if (hasLive) baseCol.copy(alpha = 0.85f) else baseCol.copy(alpha = 0.35f)
-                                            drawPath(path, lineColor, style = Stroke(width = if (hasLive) 2.4f else 1.4f, cap = StrokeCap.Round))
+                                                drawPath(
+                                                    path = path,
+                                                    color = baseCol.copy(alpha = (0.35f + shimmerAlpha * 0.65f).coerceIn(0f, 1f)),
+                                                    style = Stroke(
+                                                        width = 3.6f * density,
+                                                        cap = StrokeCap.Round,
+                                                        pathEffect = if (isOldSuperseded) dashedEffect else null
+                                                    )
+                                                )
+                                            }
+                                            isOldSuperseded -> {
+                                                drawPath(
+                                                    path = path,
+                                                    color = baseCol.copy(alpha = 0.85f),
+                                                    style = Stroke(
+                                                        width = strokePx.coerceAtMost(2.2f * density),
+                                                        cap = StrokeCap.Round,
+                                                        pathEffect = dashedEffect
+                                                    )
+                                                )
+                                            }
+                                            else -> {
+                                                val lineColor = if (hasLive) baseCol.copy(alpha = 0.82f) else baseCol.copy(alpha = 0.36f)
+                                                drawPath(path, lineColor, style = Stroke(width = strokePx, cap = StrokeCap.Round))
+                                            }
                                         }
                                     }
                                 }
@@ -11201,6 +11458,9 @@ private fun DesktopSettingsTab(
                 }
             }
             1 -> {
+                var showSubHelp by remember { mutableStateOf(false) }
+                var showGeoHelp by remember { mutableStateOf(false) }
+
                 // Подписки Clash YAML / Base64 URI
                 Column(
                     modifier = Modifier
@@ -11210,7 +11470,50 @@ private fun DesktopSettingsTab(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Подписки прокси (Clash YAML / Base64 vless, hy2, trojan, ss)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Подписки прокси (Clash YAML / Base64 vless, hy2, trojan, ss)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(if (showSubHelp) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (showSubHelp) palette.primary else palette.border, CircleShape)
+                                    .clickable { showSubHelp = !showSubHelp },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (showSubHelp) palette.primaryContent else palette.primary)
+                            }
+                        }
+                    }
+                    if (showSubHelp || controller.subscriptions.isEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("Как работают подписки и зачем они нужны:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
+                            Text(
+                                text = "• Подписка — это единая HTTPS-ссылка от вашего VPN-провайдера, по которой загружается актуальный список серверов (форматы Clash/Mihomo YAML или Base64 со строками vless://, hy2://, trojan://, ss://, wg://).\n" +
+                                    "• Введите произвольное название и вставьте URL подписки, затем нажмите «+ Добавить и обновить» — все серверы автоматически добавятся в секцию proxies: конфига и объединятся в отдельную группу «Sub-Имя».\n" +
+                                    "• Эту группу можно выбрать на вкладке Главная или назначить в правилах маршрутизации (rules:). Если провайдер сменит серверы или ключи, достаточно нажать «Обновить» напротив подписки.",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary,
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
                     val addSubAction = {
                         val sub = DesktopSubscriptionEntry(
                             id = "sub-" + System.currentTimeMillis(),
@@ -11372,9 +11675,23 @@ private fun DesktopSettingsTab(
                             geoBusy = false
                         }
                     }
+                    val geoMissing = geoStatus.contains("не загружен", ignoreCase = true) || geoStatus.contains("отсутствует", ignoreCase = true)
                     if (isCompact) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("GeoIP / GeoSite базы данных (MetaCubeX)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("GeoIP / GeoSite базы данных (MetaCubeX)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(if (showGeoHelp) palette.primary else palette.editorBg)
+                                        .border(1.dp, if (showGeoHelp) palette.primary else palette.border, CircleShape)
+                                        .clickable { showGeoHelp = !showGeoHelp },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (showGeoHelp) palette.primaryContent else palette.primary)
+                                }
+                            }
                             Text(geoStatus, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textSecondary)
                             Button(
                                 enabled = !geoBusy,
@@ -11386,8 +11703,21 @@ private fun DesktopSettingsTab(
                         }
                     } else {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("GeoIP / GeoSite базы данных (MetaCubeX)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("GeoIP / GeoSite базы данных (MetaCubeX)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(CircleShape)
+                                            .background(if (showGeoHelp) palette.primary else palette.editorBg)
+                                            .border(1.dp, if (showGeoHelp) palette.primary else palette.border, CircleShape)
+                                            .clickable { showGeoHelp = !showGeoHelp },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (showGeoHelp) palette.primaryContent else palette.primary)
+                                    }
+                                }
                                 Text(geoStatus, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textSecondary)
                             }
                             Button(
@@ -11396,6 +11726,29 @@ private fun DesktopSettingsTab(
                             ) {
                                 Text(if (geoBusy) "Скачивание..." else "Скачать / обновить Geo-базы", fontSize = 11.sp)
                             }
+                        }
+                    }
+                    if (showGeoHelp || geoMissing) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("Зачем нужны Geo-базы и как их использовать в config.yaml:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
+                            Text(
+                                text = "• GeoIP (geoip.metadb / country.mmdb) определяет страну по IP-адресу, а GeoSite (geosite.dat) содержит готовые списки доменов сервисов (youtube, google, telegram, ru, category-ads-all и др.).\n" +
+                                    "• Скачайте их кнопкой «Скачать / обновить Geo-базы» (рекомендуется обновлять примерно раз в месяц), после чего перезапустите VPN, чтобы ядро Mihomo подхватило свежие базы.\n" +
+                                    "• Примеры правил в секции rules: вашего конфига:\n" +
+                                    "  - GEOSITE,youtube,Proxy-One   (весь YouTube и его CDN через Proxy-One)\n" +
+                                    "  - GEOIP,RU,DIRECT             (российские IP-адреса напрямую)\n" +
+                                    "  - GEOSITE,category-ads-all,REJECT   (блокировка рекламы)",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary,
+                                lineHeight = 15.sp
+                            )
                         }
                     }
                 }

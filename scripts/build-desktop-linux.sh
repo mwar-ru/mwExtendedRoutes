@@ -29,11 +29,23 @@ git clone --depth 1 https://github.com/hufrea/byedpi.git "$BUILD_DIR/byedpi"
   cp -f ciadpi "$OUT_DIR/bin/ciadpi"
   chmod +x "$OUT_DIR/bin/ciadpi"
 )
-BYEDPI_VER=$(git -C "$BUILD_DIR/byedpi" describe --tags --abbrev=0 2>/dev/null || echo "0.17.3")
+BYEDPI_VER=$(curl -fsSL "https://api.github.com/repos/hufrea/byedpi/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+if [[ -z "$BYEDPI_VER" ]]; then
+  BYEDPI_VER=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/hufrea/byedpi.git 2>/dev/null | head -n 1 | sed 's|.*/||' || true)
+fi
+if [[ -z "$BYEDPI_VER" ]]; then
+  BYEDPI_VER=$(git -C "$BUILD_DIR/byedpi" describe --tags --abbrev=0 2>/dev/null || echo "0.17.3")
+fi
 
 echo "[3/4] Сборка pwdtt (luminescq/PWDTT + wireguard-go netstack) для linux/amd64..."
 git clone --depth 1 https://github.com/luminescq/PWDTT.git "$BUILD_DIR/pwdtt"
-PWDTT_VER=$(git -C "$BUILD_DIR/pwdtt" describe --tags --abbrev=0 2>/dev/null || echo "1.1.4")
+PWDTT_VER=$(curl -fsSL "https://api.github.com/repos/luminescq/PWDTT/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+if [[ -z "$PWDTT_VER" ]]; then
+  PWDTT_VER=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/luminescq/PWDTT.git 2>/dev/null | head -n 1 | sed 's|.*/||' || true)
+fi
+if [[ -z "$PWDTT_VER" ]]; then
+  PWDTT_VER=$(git -C "$BUILD_DIR/pwdtt" describe --tags --abbrev=0 2>/dev/null || echo "1.6.0")
+fi
 WG_VER="$(grep -E 'golang\.zx2c4\.com/wireguard ' "$BUILD_DIR/pwdtt/go.mod" | awk '{print $2}' | head -n 1 || true)"
 if [[ -z "$WG_VER" ]]; then
   WG_VER="latest"

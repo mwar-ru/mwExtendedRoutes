@@ -1787,7 +1787,7 @@ object DesktopModuleVersionChecker {
     const val DEFAULT_TGWS_VERSION = DesktopTgWsManager.RECOMMENDED_VERSION
     const val DEFAULT_BYEDPI_VERSION = "0.17.3"
     const val DEFAULT_ZAPRET_VERSION = ZapretManager.RECOMMENDED_VERSION
-    const val DEFAULT_PWDTT_VERSION = "1.1.4"
+    const val DEFAULT_PWDTT_VERSION = "1.6.0"
 
     private val REPO_BY_ID = mapOf(
         "mihomo" to "MetaCubeX/mihomo",
@@ -2471,10 +2471,17 @@ object DesktopYamlHelper {
         )
     }
 
+    fun normalizeYaml(yaml: String): String =
+        yaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+
     fun mergeYaml3Parts(part1: String, part2: String, part3: String): String {
-        return listOf(part1.trim(), part2.trim(), part3.trim())
+        return listOf(
+            part1.replace("\r\n", "\n").replace("\r", "\n").trim(),
+            part2.replace("\r\n", "\n").replace("\r", "\n").trim(),
+            part3.replace("\r\n", "\n").replace("\r", "\n").trim()
+        )
             .filter { it.isNotEmpty() }
-            .joinToString("\n\n") + "\n"
+            .joinToString("\n\n")
     }
 
     fun joinYaml3Parts(part1: String, part2: String, part3: String): String =

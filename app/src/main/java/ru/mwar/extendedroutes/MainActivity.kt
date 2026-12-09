@@ -66,6 +66,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -2037,7 +2038,7 @@ private fun MwAppRoot(
         val combined = ConfigParts(baseField.text, proxiesField.text, rulesField.text).combineToConfigYaml()
         if (combined != lastUnifiedSyncedCombined) {
             lastUnifiedSyncedCombined = combined
-            if (!configSplitBlocks && unifiedField.text != combined) {
+            if (unifiedField.text != combined) {
                 val cur = unifiedField.selection.start.coerceIn(0, combined.length)
                 unifiedField = TextFieldValue(combined, TextRange(cur))
             }
@@ -2652,6 +2653,9 @@ private fun MwAppRoot(
         baseField = TextFieldValue(snap.base)
         proxiesField = TextFieldValue(snap.proxies)
         rulesField = TextFieldValue(snap.rules)
+        val comb = snap.combineToConfigYaml()
+        unifiedField = TextFieldValue(comb)
+        lastUnifiedSyncedCombined = comb
         savedParts = snap
         if (CoreState.state.value.multiProxyMode != appliedMultiProxyMode) {
             CoreState.setMultiProxyMode(context, appliedMultiProxyMode)
@@ -2970,6 +2974,9 @@ private fun MwAppRoot(
                 baseField = TextFieldValue(loadedParts.base)
                 proxiesField = TextFieldValue(loadedParts.proxies)
                 rulesField = TextFieldValue(loadedParts.rules)
+                val comb = loadedParts.combineToConfigYaml()
+                unifiedField = TextFieldValue(comb)
+                lastUnifiedSyncedCombined = comb
                 savedParts = loadedParts
                 configVersions = ConfigHistoryManager.listVersions(context.filesDir)
                 ProfileStore.loadCollection(context)?.let { profileCollection = it }
@@ -3526,6 +3533,10 @@ private fun MwAppRoot(
                         savedParts = parts
                         migrationWarning = false
                         configVersions = onSaveParts(parts, true, "Откат: ${version.note}", false)
+                    },
+                    onSaveNamedVersion = { title ->
+                        val parts = currentDraftParts()
+                        configVersions = onSaveParts(parts, false, title.trim(), true)
                     },
                     onRenameVersion = { version, newTitle ->
                         configVersions = onRenameVersion(version, newTitle)
@@ -4448,10 +4459,10 @@ internal fun CompactModalDialog(
                 },
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = title,
@@ -4460,10 +4471,12 @@ internal fun CompactModalDialog(
                         color = palette.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.align(Alignment.CenterVertically)
                     )
                     if (headerAction != null) {
-                        headerAction()
+                        Box(modifier = Modifier.align(Alignment.CenterVertically)) {
+                            headerAction()
+                        }
                     }
                 }
                 HorizontalDivider(color = palette.divider)
@@ -11409,6 +11422,7 @@ private fun ConfigTab(
     onLoadVersionToDraft: (ConfigVersion) -> Unit,
     onLoadReferenceToDraft: () -> Unit,
     onApplyVersionNow: (ConfigVersion) -> Unit,
+    onSaveNamedVersion: (String) -> Unit,
     onRenameVersion: (ConfigVersion, String) -> Unit,
     onDeleteVersion: (ConfigVersion) -> Unit,
     onResetAllToDefault: () -> Unit,
@@ -11466,6 +11480,8 @@ private fun ConfigTab(
 
     var overflowMenuOpen by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
+    var showSaveNamedDialog by remember { mutableStateOf(false) }
+    var namedSnapshotInput by remember { mutableStateOf("") }
     var showResetConfirm by remember { mutableStateOf(false) }
     var renamingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -13605,16 +13621,33 @@ private fun ConfigTab(
         }
 
         CompactModalDialog(
-            title = "Версии (${shownVersions.size}/${allVersions.size})",
+            title = "Версии config.yaml (${shownVersions.size}/${allVersions.size})",
             palette = palette,
             fillHeightFraction = 0.94f,
             onDismiss = { showHistoryDialog = false },
             headerAction = {
-                Text(
-                    text = "📄 Эталон #1 · ★ без лимита · Авто ≤${ConfigHistoryManager.MAX_UNNAMED_VERSIONS}",
-                    fontSize = 10.sp,
-                    color = palette.textMuted
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            namedSnapshotInput = "Версия " + SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date())
+                            showSaveNamedDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text("📌 Сохранить текущую", fontSize = 11.sp, maxLines = 1)
+                    }
+                    TextButton(
+                        onClick = { showHistoryDialog = false },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text("Закрыть", fontSize = 12.sp, maxLines = 1)
+                    }
+                }
             },
             footer = {
                 TextButton(onClick = { showHistoryDialog = false }) { Text("Закрыть") }
@@ -13624,6 +13657,14 @@ private fun ConfigTab(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Text(
+                    text = "📄 Эталон закреплён первым (неудаляемый) · ★ Именованные — без лимита · Авто — последние ${ConfigHistoryManager.MAX_UNNAMED_VERSIONS}",
+                    fontSize = 10.5.sp,
+                    color = palette.textMuted,
+                    lineHeight = 14.sp,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
                 // Вкладки фильтрации
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -13961,6 +14002,46 @@ private fun ConfigTab(
                 }
             }
         }
+    }
+
+    if (showSaveNamedDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveNamedDialog = false },
+            title = { Text("Сохранить именованную версию YAML", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Именованные снимки закрепляются в истории и никогда не вытесняются автоматическими сохранениями.",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = namedSnapshotInput,
+                        onValueChange = { namedSnapshotInput = it.take(48) },
+                        singleLine = true,
+                        label = { Text("Название версии", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = namedSnapshotInput.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    onClick = {
+                        val trimmed = namedSnapshotInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onSaveNamedVersion(trimmed)
+                            showStatusBanner("Сохранена именованная версия «$trimmed»")
+                        }
+                        showSaveNamedDialog = false
+                    }
+                ) { Text("📌 Сохранить", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveNamedDialog = false }) { Text("Отмена") }
+            }
+        )
     }
 
     // Диалог задания / изменения названия версии (ТОЛЬКО из «Истории версий»)
@@ -14509,7 +14590,7 @@ private fun LogsTab(
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             val tabItems = listOf(
-                0 to "Журнал (${state.logs.size})",
+                0 to "Журнал (${state.logs.size}/${state.maxLogs})",
                 1 to if (state.running) "Топология (${monitor.activeConnections.size})" else "Топология",
                 2 to "Использование"
             )
@@ -14700,34 +14781,38 @@ private fun LogsTab(
                     Text(banner, fontSize = 11.sp, color = palette.success)
                 }
 
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(palette.editorBg, RoundedCornerShape(8.dp))
-                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                SelectionContainer(
+                    modifier = Modifier.weight(1f).fillMaxWidth()
                 ) {
-                    items(filteredLogs) { item ->
-                        Text(
-                            text = ProxyColorPalette.buildColoredLogLine(
-                                time = item.time,
-                                rawLevel = item.level,
-                                tag = item.tag,
-                                message = item.message,
-                                colorMap = logProxyColors,
-                                isDark = palette.isDark,
-                                baseColor = palette.textSecondary,
-                                mutedColor = palette.textMuted,
-                                infoColor = palette.success,
-                                warnColor = palette.warning,
-                                errorColor = palette.danger,
-                                debugColor = logDebugColor
-                            ),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp
-                        )
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        items(filteredLogs) { item ->
+                            Text(
+                                text = ProxyColorPalette.buildColoredLogLine(
+                                    time = item.time,
+                                    rawLevel = item.level,
+                                    tag = item.tag,
+                                    message = item.message,
+                                    colorMap = logProxyColors,
+                                    isDark = palette.isDark,
+                                    baseColor = palette.textSecondary,
+                                    mutedColor = palette.textMuted,
+                                    infoColor = palette.success,
+                                    warnColor = palette.warning,
+                                    errorColor = palette.danger,
+                                    debugColor = logDebugColor
+                                ),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
+                        }
                     }
                 }
             }

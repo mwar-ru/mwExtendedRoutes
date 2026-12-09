@@ -531,7 +531,7 @@ object DesktopSettingsStore {
                 autoSyncEnabled = j.optBoolean("autoSyncEnabled", true),
                 syncAutoOverwriteConflicts = j.optBoolean("syncAutoOverwriteConflicts", false),
                 activeProfileId = j.optString("activeProfileId", "desktop-default").ifBlank { "desktop-default" },
-                logMaxLines = j.optInt("logMaxLines", 500).coerceIn(100, 5000),
+                logMaxLines = j.optInt("logMaxLines", 500).coerceIn(50, 20000),
                 yamlExpanded0 = j.optBoolean("yamlExpanded0", true),
                 yamlExpanded1 = j.optBoolean("yamlExpanded1", true),
                 yamlExpanded2 = j.optBoolean("yamlExpanded2", true),

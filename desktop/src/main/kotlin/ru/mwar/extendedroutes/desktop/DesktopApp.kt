@@ -9091,43 +9091,6 @@ private fun DesktopYamlTab(
         }
     }
 
-    if (showSaveNamedDialog) {
-        AlertDialog(
-            onDismissRequest = { showSaveNamedDialog = false },
-            title = { Text("Сохранить именованную версию YAML", fontSize = 14.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        "Именованные снимки закрепляются в истории и никогда не вытесняются автоматическими сохранениями.",
-                        fontSize = 11.sp,
-                        color = palette.textSecondary
-                    )
-                    OutlinedTextField(
-                        value = namedSnapshotInput,
-                        onValueChange = { namedSnapshotInput = it },
-                        label = { Text("Название версии", fontSize = 10.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = { showSaveNamedDialog = false }) { Text("Отмена") }
-                    Button(
-                        enabled = namedSnapshotInput.isNotBlank(),
-                        onClick = {
-                            val merged = yamlState.composeFullYaml(splitBlocks)
-                            DesktopStoreManager.recordYamlSnapshot(merged, namedSnapshotInput.trim(), isNamed = true)
-                            yamlFeedbackMsg = "Сохранена именованная версия «${namedSnapshotInput.trim()}»"
-                            showSaveNamedDialog = false
-                        }
-                    ) { Text("📌 Сохранить") }
-                }
-            }
-        )
-    }
-
     if (showChainInsert) {
         DesktopProxyChainDialog(
             title = "Добавить правило с цепочкой",
@@ -9161,7 +9124,7 @@ private fun DesktopYamlTab(
                 isNamed = true
             )
         }
-        var historyList by remember { mutableStateOf(DesktopStoreManager.loadYamlHistory()) }
+        var historyList by remember(showSaveNamedDialog) { mutableStateOf(DesktopStoreManager.loadYamlHistory()) }
         var historyFilter by remember { mutableIntStateOf(0) } // 0: Все, 1: 📌 Именованные, 2: Авто
         var renamingSnapId by remember { mutableStateOf<String?>(null) }
         var renameSnapInput by remember { mutableStateOf("") }
@@ -9200,35 +9163,49 @@ private fun DesktopYamlTab(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Text(
                                 text = "Версии config.yaml (${visibleHistory.size}/${allHistoryList.size})",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = palette.textPrimary
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.align(Alignment.CenterVertically)
                             )
-                            Text(
-                                text = "📄 Эталон закреплён первым (неудаляемый) · 📌 Именованные — без лимита · Авто — последние изменения",
-                                fontSize = 10.5.sp,
-                                color = palette.textMuted
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                namedSnapshotInput = "Версия " + SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date())
-                                showSaveNamedDialog = true
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        namedSnapshotInput = "Версия " + SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date())
+                                        showSaveNamedDialog = true
+                                    }
+                                ) {
+                                    Text("📌 Сохранить текущую", fontSize = 11.sp, maxLines = 1)
+                                }
+                                TextButton(onClick = { showHistoryDialog = false }) {
+                                    Text("Закрыть", fontSize = 12.sp, maxLines = 1)
+                                }
                             }
-                        ) {
-                            Text("📌 Сохранить текущую", fontSize = 11.sp)
                         }
-                        TextButton(onClick = { showHistoryDialog = false }) {
-                            Text("Закрыть", fontSize = 12.sp)
-                        }
+                        Text(
+                            text = "📄 Эталон закреплён первым (неудаляемый) · 📌 Именованные — без лимита · Авто — последние изменения",
+                            fontSize = 10.5.sp,
+                            color = palette.textMuted,
+                            lineHeight = 14.sp,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
 
                     HorizontalDivider(color = palette.divider)
@@ -9539,27 +9516,37 @@ private fun DesktopYamlTab(
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 Text(
                                     text = "Сравнение: ${activeFullDiff.first}",
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = palette.textPrimary
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
                                 )
-                                Text(
-                                    text = activeFullDiff.second,
-                                    fontSize = 11.sp,
-                                    color = palette.textSecondary
-                                )
+                                TextButton(
+                                    onClick = { fullDiffModal = null },
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                ) {
+                                    Text("Закрыть", fontSize = 12.sp, maxLines = 1)
+                                }
                             }
-                            TextButton(onClick = { fullDiffModal = null }) {
-                                Text("Закрыть", fontSize = 12.sp)
-                            }
+                            Text(
+                                text = activeFullDiff.second,
+                                fontSize = 11.sp,
+                                color = palette.textSecondary,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                         HorizontalDivider(color = palette.divider)
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -9573,6 +9560,43 @@ private fun DesktopYamlTab(
                 }
             }
         }
+    }
+
+    if (showSaveNamedDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveNamedDialog = false },
+            title = { Text("Сохранить именованную версию YAML", fontSize = 14.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Именованные снимки закрепляются в истории и никогда не вытесняются автоматическими сохранениями.",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = namedSnapshotInput,
+                        onValueChange = { namedSnapshotInput = it },
+                        label = { Text("Название версии", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = { showSaveNamedDialog = false }) { Text("Отмена") }
+                    Button(
+                        enabled = namedSnapshotInput.isNotBlank(),
+                        onClick = {
+                            val merged = yamlState.composeFullYaml(splitBlocks)
+                            DesktopStoreManager.recordYamlSnapshot(merged, namedSnapshotInput.trim(), isNamed = true)
+                            yamlFeedbackMsg = "Сохранена именованная версия «${namedSnapshotInput.trim()}»"
+                            showSaveNamedDialog = false
+                        }
+                    ) { Text("📌 Сохранить") }
+                }
+            }
+        )
     }
 }
 
@@ -9821,7 +9845,9 @@ private fun DesktopLogAndTopologyTab(
         if (includeRecentClosed) (snap.connections + snap.closedConnections) else snap.connections
     }
 
-    val logMaxLimit = controller.settings.logMaxLines.coerceIn(100, 5000)
+    val logMaxLimit = controller.settings.logMaxLines.coerceIn(50, 20000)
+    var showCustomLogLimitDialog by remember { mutableStateOf(false) }
+    var customLogLimitInput by remember { mutableStateOf(logMaxLimit.toString()) }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (isCompact) {
@@ -9881,12 +9907,14 @@ private fun DesktopLogAndTopologyTab(
         when (mode) {
             0 -> {
                 val applyLogLimit: (Int) -> Unit = { newLimit ->
-                    val clamped = newLimit.coerceIn(100, 5000)
+                    val clamped = newLimit.coerceIn(50, 20000)
                     controller.updateSettings(controller.settings.copy(logMaxLines = clamped))
                     if (controller.logs.size > clamped) {
                         controller.logs = controller.logs.take(clamped)
                     }
                 }
+                val logLimitPresets = listOf(100, 300, 500, 1000, 3000, 5000)
+                val isCustomLogLimit = logMaxLimit !in logLimitPresets
                 val logProxyColors = LocalDesktopProxyColors.current
                 val logDebugColor = if (palette.isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
                 val filteredLogs = remember(controller.logs, logFilterText, logLevelFilter) {
@@ -9935,7 +9963,7 @@ private fun DesktopLogAndTopologyTab(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text("Лимит строк:", fontSize = 10.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
-                            listOf(200, 500, 1000, 2000, 5000).forEach { lim ->
+                            logLimitPresets.forEach { lim ->
                                 val act = logMaxLimit == lim
                                 Box(
                                     modifier = Modifier
@@ -9945,6 +9973,24 @@ private fun DesktopLogAndTopologyTab(
                                         .clickable { applyLogLimit(lim) }
                                         .padding(horizontal = 7.dp, vertical = 3.dp)
                                 ) { Text("$lim", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textPrimary) }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (isCustomLogLimit) palette.primary else palette.surface)
+                                    .border(1.dp, if (isCustomLogLimit) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .clickable {
+                                        customLogLimitInput = logMaxLimit.toString()
+                                        showCustomLogLimitDialog = true
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = if (isCustomLogLimit) "✎ Свой ($logMaxLimit)" else "✎ Свой...",
+                                    fontSize = 10.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = if (isCustomLogLimit) palette.primaryContent else palette.textPrimary
+                                )
                             }
                         }
                     }
@@ -9977,21 +10023,50 @@ private fun DesktopLogAndTopologyTab(
                             }) { Text("Копировать", fontSize = 10.sp) }
                             OutlinedButton(onClick = { controller.logs = emptyList() }) { Text("Очистить", fontSize = 10.sp) }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Лимит буфера журнала (строк):", fontSize = 10.5.sp, color = palette.textSecondary)
-                            listOf(100, 250, 500, 1000, 2000, 5000).forEach { lim ->
-                                val act = logMaxLimit == lim
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Лимит буфера журнала (строк):", fontSize = 10.5.sp, color = palette.textSecondary)
+                                logLimitPresets.forEach { lim ->
+                                    val act = logMaxLimit == lim
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(if (act) palette.primary else palette.surface)
+                                            .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                            .clickable { applyLogLimit(lim) }
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) { Text("$lim", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textPrimary) }
+                                }
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(5.dp))
-                                        .background(if (act) palette.primary else palette.surface)
-                                        .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                        .clickable { applyLogLimit(lim) }
+                                        .background(if (isCustomLogLimit) palette.primary else palette.surface)
+                                        .border(1.dp, if (isCustomLogLimit) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                        .clickable {
+                                            customLogLimitInput = logMaxLimit.toString()
+                                            showCustomLogLimitDialog = true
+                                        }
                                         .padding(horizontal = 8.dp, vertical = 3.dp)
-                                ) { Text("$lim", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textPrimary) }
+                                ) {
+                                    Text(
+                                        text = if (isCustomLogLimit) "✎ Свой ($logMaxLimit)" else "✎ Свой...",
+                                        fontSize = 10.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = if (isCustomLogLimit) palette.primaryContent else palette.textPrimary
+                                    )
+                                }
                             }
-                            Spacer(modifier = Modifier.weight(1f))
-                            Text("Показано: ${filteredLogs.size} / ${controller.logs.size} (лимит $logMaxLimit)", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                            Text(
+                                text = "Показано: ${filteredLogs.size} / ${controller.logs.size} (лимит $logMaxLimit)",
+                                fontSize = 10.sp,
+                                fontFamily = DesktopMonoFont,
+                                color = palette.textMuted,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
                         }
                     }
                 }
@@ -10023,6 +10098,69 @@ private fun DesktopLogAndTopologyTab(
                             )
                         }
                     }
+                }
+                if (showCustomLogLimitDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showCustomLogLimitDialog = false },
+                        title = { Text("Длина журнала логов", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    text = "Максимальное число хранимых строк (от 50 до 20000, по умолчанию 500):",
+                                    fontSize = 11.5.sp,
+                                    color = palette.textSecondary
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(300, 1000, 3000, 5000, 10000).forEach { preset ->
+                                        val selected = customLogLimitInput == preset.toString()
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (selected) palette.primary else palette.editorBg)
+                                                .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                                .clickable { customLogLimitInput = preset.toString() }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Text(
+                                                text = preset.toString(),
+                                                fontSize = 11.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                color = if (selected) palette.primaryContent else palette.textPrimary
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = customLogLimitInput,
+                                    onValueChange = { next ->
+                                        customLogLimitInput = next.filter { it.isDigit() }.take(5)
+                                    },
+                                    label = { Text("Произвольное число строк (50–20000)", fontSize = 10.5.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { showCustomLogLimitDialog = false }) {
+                                    Text("Отмена")
+                                }
+                                Button(
+                                    onClick = {
+                                        val parsed = customLogLimitInput.toIntOrNull() ?: 500
+                                        applyLogLimit(parsed)
+                                        showCustomLogLimitDialog = false
+                                    }
+                                ) {
+                                    Text("Сохранить")
+                                }
+                            }
+                        }
+                    )
                 }
             }
             1 -> {
@@ -12239,31 +12377,6 @@ private fun DesktopSettingsTab(
                                 onCheckedChange = { controller.updateSettings(s.copy(minimizeToTray = it)) }
                             )
                             Text("Сворачивать в системный трей при закрытии", fontSize = 11.5.sp, color = palette.textPrimary)
-                        }
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "Лимит строк журнала (текущий: ${s.logMaxLines}):",
-                            fontSize = 11.sp,
-                            color = palette.textSecondary,
-                            modifier = Modifier.align(Alignment.CenterVertically)
-                        )
-                        listOf(100, 250, 500, 1000, 2000, 5000).forEach { lim ->
-                            val act = s.logMaxLines == lim
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (act) palette.primary else palette.editorBg)
-                                    .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                    .clickable {
-                                        controller.updateSettings(s.copy(logMaxLines = lim))
-                                        if (controller.logs.size > lim) controller.logs = controller.logs.take(lim)
-                                    }
-                                    .padding(horizontal = 9.dp, vertical = 4.dp)
-                            ) { Text("$lim", fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textPrimary) }
                         }
                     }
                     if (osAutoStartStatus.isNotBlank()) {

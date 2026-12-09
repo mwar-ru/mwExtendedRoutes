@@ -7747,86 +7747,129 @@ internal fun DashboardThemeAndUpdateSection(
             }
         }
 
-        // Масштабирование интерфейса (65% — 150%, стандарт = 100%)
+        // Масштабирование интерфейса (65% — 150%, стандарт = 100%) — крупные кнопки − / + и отдельная кнопка сброса
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.editorBg, RoundedCornerShape(10.dp))
                 .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Масштаб интерфейса",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.textPrimary
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Масштаб интерфейса",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = "Шаг 5% · от 65% до 150%",
+                        fontSize = 10.sp,
+                        color = palette.textMuted
+                    )
+                }
+                val canResetScale = state.uiScalePercent != 100
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (canResetScale) palette.surface else palette.editorBg)
+                        .border(1.dp, if (canResetScale) palette.primary.copy(alpha = 0.6f) else palette.border, RoundedCornerShape(6.dp))
+                        .clickable(enabled = canResetScale) { onSetUiScalePercent(100) }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(palette.surface)
-                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                            .clickable { onSetUiScalePercent((state.uiScalePercent - 5).coerceIn(65, 150)) }
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                    ) {
-                        Text("−", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .background(palette.primarySoftBg, RoundedCornerShape(5.dp))
-                            .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(5.dp))
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = "${state.uiScalePercent}%",
-                            fontSize = 10.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.primarySoftText
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(palette.surface)
-                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                            .clickable { onSetUiScalePercent((state.uiScalePercent + 5).coerceIn(65, 150)) }
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                    ) {
-                        Text("+", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    }
+                    Text(
+                        text = "Сбросить (100%)",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (canResetScale) palette.primary else palette.textMuted
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val canDec = state.uiScalePercent > 65
+                val canInc = state.uiScalePercent < 150
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (canDec) palette.surface else palette.editorBg)
+                        .border(1.dp, if (canDec) palette.primary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
+                        .clickable(enabled = canDec) { onSetUiScalePercent((state.uiScalePercent - 5).coerceIn(65, 150)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "−",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (canDec) palette.primary else palette.textMuted
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.primarySoftBg)
+                        .border(1.dp, palette.primary.copy(alpha = 0.55f), RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "${state.uiScalePercent}%",
+                        fontSize = 16.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.primarySoftText
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (canInc) palette.surface else palette.editorBg)
+                        .border(1.dp, if (canInc) palette.primary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
+                        .clickable(enabled = canInc) { onSetUiScalePercent((state.uiScalePercent + 5).coerceIn(65, 150)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "+",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (canInc) palette.primary else palette.textMuted
+                    )
                 }
             }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 listOf(65, 75, 85, 100, 115, 130, 150).forEach { presetPct ->
                     val isSel = state.uiScalePercent == presetPct
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
+                            .clip(RoundedCornerShape(6.dp))
                             .background(if (isSel) palette.primary else palette.surface)
-                            .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                            .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
                             .clickable { onSetUiScalePercent(presetPct) }
-                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         Text(
                             text = "${presetPct}%",
-                            fontSize = 10.sp,
+                            fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                             color = if (isSel) palette.primaryContent else palette.textSecondary
@@ -7834,19 +7877,6 @@ internal fun DashboardThemeAndUpdateSection(
                     }
                 }
             }
-            Slider(
-                value = state.uiScalePercent.toFloat(),
-                onValueChange = { onSetUiScalePercent(it.roundToInt().coerceIn(65, 150)) },
-                valueRange = 65f..150f,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(26.dp),
-                colors = SliderDefaults.colors(
-                    thumbColor = palette.primary,
-                    activeTrackColor = palette.primary,
-                    inactiveTrackColor = palette.border
-                )
-            )
         }
 
         HorizontalDivider(color = palette.divider)

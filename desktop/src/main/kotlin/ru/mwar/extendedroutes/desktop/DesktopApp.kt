@@ -384,6 +384,8 @@ class DesktopAppController {
     var profiles by mutableStateOf(DesktopStoreManager.loadProfiles(configYaml))
     var subscriptions by mutableStateOf(DesktopStoreManager.loadSubscriptions())
     var proxyPatches by mutableStateOf(DesktopStoreManager.loadProxyPatches())
+    var settingsSubTab by mutableIntStateOf(0) // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
+    var logsSubTab by mutableIntStateOf(1) // 0: Журнал, 1: Топология, 2: Использование
     var running by mutableStateOf(false)
     var restarting by mutableStateOf(false)
     var configNeedsRestart by mutableStateOf(false)
@@ -1557,6 +1559,19 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                 LocalDensity provides scaledDensity,
                 LocalTextStyle provides DesktopTypography.bodyMedium
             ) {
+                val latestTargets by rememberUpdatedState(targetCandidates)
+                val activeTabContent = remember {
+                    movableContentOf {
+                        val curPalette = LocalDesktopPalette.current
+                        when (tab) {
+                            0 -> DesktopDashboardTab(controller, curPalette, latestTargets)
+                            1 -> DesktopProcessesTab(controller, curPalette, latestTargets)
+                            2 -> DesktopYamlTab(controller, curPalette, latestTargets, yamlScrollState, yamlState)
+                            3 -> DesktopLogAndTopologyTab(controller, curPalette)
+                            4 -> DesktopSettingsTab(controller, curPalette)
+                        }
+                    }
+                }
                 val mainContent: @Composable ColumnScope.() -> Unit = {
                     if (controller.bannerText.isNotBlank()) {
                         if (isCompact) {
@@ -1650,13 +1665,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                     DesktopRestartNeededBanner(controller, palette)
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        when (tab) {
-                            0 -> DesktopDashboardTab(controller, palette, targetCandidates)
-                            1 -> DesktopProcessesTab(controller, palette, targetCandidates)
-                            2 -> DesktopYamlTab(controller, palette, targetCandidates, yamlScrollState, yamlState)
-                            3 -> DesktopLogAndTopologyTab(controller, palette)
-                            4 -> DesktopSettingsTab(controller, palette)
-                        }
+                        activeTabContent()
                     }
                 }
 
@@ -9799,7 +9808,7 @@ private fun DesktopLogAndTopologyTab(
     palette: DesktopPalette
 ) {
     val isCompact = LocalCompactMode.current
-    var mode by remember { mutableIntStateOf(1) } // 0: Журнал, 1: Топология, 2: Использование
+    val mode = controller.logsSubTab // 0: Журнал, 1: Топология, 2: Использование
     var rightMode by remember { mutableIntStateOf(0) } // 0: Адреса, 1: Приложения
     var includeRecentClosed by remember { mutableStateOf(true) }
     var selectedChain by remember { mutableStateOf<String?>(null) }
@@ -9828,7 +9837,7 @@ private fun DesktopLogAndTopologyTab(
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(if (active) palette.primary else palette.surface)
                                 .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                .clickable { mode = idx }
+                                .clickable { controller.logsSubTab = idx }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
                     }
@@ -9855,7 +9864,7 @@ private fun DesktopLogAndTopologyTab(
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (active) palette.primary else palette.surface)
                             .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                            .clickable { mode = idx }
+                            .clickable { controller.logsSubTab = idx }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
                 }
@@ -10874,7 +10883,7 @@ private fun DesktopSettingsTab(
     val isCompact = LocalCompactMode.current
     val s = controller.settings
     val scope = rememberCoroutineScope()
-    var subTab by remember { mutableIntStateOf(0) } // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
+    val subTab = controller.settingsSubTab // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
     var hexInput by remember(s.accentColorHex) { mutableStateOf(s.accentColorHex) }
     var syncStatus by remember { mutableStateOf("") }
     var newProfileName by remember { mutableStateOf("") }
@@ -10917,7 +10926,7 @@ private fun DesktopSettingsTab(
                         .clip(RoundedCornerShape(7.dp))
                         .background(if (active) palette.primary else palette.surface)
                         .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(7.dp))
-                        .clickable { subTab = idx }
+                        .clickable { controller.settingsSubTab = idx }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
                     Text(title, fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) palette.primaryContent else palette.textPrimary)
@@ -11480,21 +11489,26 @@ private fun DesktopSettingsTab(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Подписки прокси (Clash YAML / Base64 vless, hy2, trojan, ss)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Text("Подписки прокси (Clash YAML / Base64 vless, hy2, trojan, ss)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary, modifier = Modifier.weight(1f, fill = false))
                             Box(
                                 modifier = Modifier
-                                    .size(20.dp)
-                                    .clip(CircleShape)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(if (showSubHelp) palette.primary else palette.editorBg)
-                                    .border(1.dp, if (showSubHelp) palette.primary else palette.border, CircleShape)
-                                    .clickable { showSubHelp = !showSubHelp },
+                                    .border(1.dp, if (showSubHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
+                                    .clickable { showSubHelp = !showSubHelp }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (showSubHelp) palette.primaryContent else palette.primary)
+                                Text(
+                                    text = if (showSubHelp) "? Скрыть ▴" else "? Подсказка ▾",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (showSubHelp) palette.primaryContent else palette.primary
+                                )
                             }
                         }
                     }
-                    if (showSubHelp || controller.subscriptions.isEmpty()) {
+                    if (showSubHelp) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -11675,21 +11689,25 @@ private fun DesktopSettingsTab(
                             geoBusy = false
                         }
                     }
-                    val geoMissing = geoStatus.contains("не загружен", ignoreCase = true) || geoStatus.contains("отсутствует", ignoreCase = true)
                     if (isCompact) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("GeoIP / GeoSite базы данных (MetaCubeX)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary, modifier = Modifier.weight(1f))
                                 Box(
                                     modifier = Modifier
-                                        .size(20.dp)
-                                        .clip(CircleShape)
+                                        .clip(RoundedCornerShape(10.dp))
                                         .background(if (showGeoHelp) palette.primary else palette.editorBg)
-                                        .border(1.dp, if (showGeoHelp) palette.primary else palette.border, CircleShape)
-                                        .clickable { showGeoHelp = !showGeoHelp },
+                                        .border(1.dp, if (showGeoHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
+                                        .clickable { showGeoHelp = !showGeoHelp }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (showGeoHelp) palette.primaryContent else palette.primary)
+                                    Text(
+                                        text = if (showGeoHelp) "? Скрыть ▴" else "? Подсказка ▾",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (showGeoHelp) palette.primaryContent else palette.primary
+                                    )
                                 }
                             }
                             Text(geoStatus, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textSecondary)
@@ -11708,14 +11726,19 @@ private fun DesktopSettingsTab(
                                     Text("GeoIP / GeoSite базы данных (MetaCubeX)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                                     Box(
                                         modifier = Modifier
-                                            .size(20.dp)
-                                            .clip(CircleShape)
+                                            .clip(RoundedCornerShape(10.dp))
                                             .background(if (showGeoHelp) palette.primary else palette.editorBg)
-                                            .border(1.dp, if (showGeoHelp) palette.primary else palette.border, CircleShape)
-                                            .clickable { showGeoHelp = !showGeoHelp },
+                                            .border(1.dp, if (showGeoHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
+                                            .clickable { showGeoHelp = !showGeoHelp }
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (showGeoHelp) palette.primaryContent else palette.primary)
+                                        Text(
+                                            text = if (showGeoHelp) "? Скрыть ▴" else "? Подсказка ▾",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (showGeoHelp) palette.primaryContent else palette.primary
+                                        )
                                     }
                                 }
                                 Text(geoStatus, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textSecondary)
@@ -11728,26 +11751,372 @@ private fun DesktopSettingsTab(
                             }
                         }
                     }
-                    if (showGeoHelp || geoMissing) {
+                    if (showGeoHelp) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
                                 .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
                                 .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Text("Зачем нужны Geo-базы и как их использовать в config.yaml:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
+                            Text("Зачем нужны Geo-базы и в чём разница GEOSITE / GEOIP:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
                             Text(
-                                text = "• GeoIP (geoip.metadb / country.mmdb) определяет страну по IP-адресу, а GeoSite (geosite.dat) содержит готовые списки доменов сервисов (youtube, google, telegram, ru, category-ads-all и др.).\n" +
-                                    "• Скачайте их кнопкой «Скачать / обновить Geo-базы» (рекомендуется обновлять примерно раз в месяц), после чего перезапустите VPN, чтобы ядро Mihomo подхватило свежие базы.\n" +
-                                    "• Примеры правил в секции rules: вашего конфига:\n" +
-                                    "  - GEOSITE,youtube,Proxy-One   (весь YouTube и его CDN через Proxy-One)\n" +
-                                    "  - GEOIP,RU,DIRECT             (российские IP-адреса напрямую)\n" +
-                                    "  - GEOSITE,category-ads-all,REJECT   (блокировка рекламы)",
+                                text = "• GEOSITE (geosite.dat) — готовые списки доменов целых сервисов и категорий. Одно правило GEOSITE,youtube заменяет сотни вручную прописанных доменов YouTube, googlevideo и CDN.\n" +
+                                    "• GEOIP (geoip.metadb / country.mmdb) — определяет страну или сеть по IP-адресу. Например, GEOIP,RU,DIRECT пустит все российские IP-адреса напрямую, а GEOIP,PRIVATE,DIRECT не тронет локальную сеть (роутер, NAS).\n" +
+                                    "• Опция no-resolve для GEOIP: пропускает DNS-запрос для доменных подключений (срабатывает только когда клиент уже подключается по IP), что ускоряет загрузку сайтов.\n" +
+                                    "• Нажмите «Скачать / обновить Geo-базы» (раз в месяц достаточно), затем перезапустите маршрутизатор и соберите правило в конструкторе ниже.",
                                 fontSize = 11.sp,
                                 color = palette.textSecondary,
                                 lineHeight = 15.sp
+                            )
+                        }
+                    }
+
+                    // Интерактивный конструктор Geo-правил (GEOSITE / GEOIP)
+                    val geoProxyColors = LocalDesktopProxyColors.current
+                    val geoTargets = remember(controller.configYaml) {
+                        val parsed = DesktopYamlHelper.extractAllTargetsForPicker(controller.configYaml)
+                        (parsed + listOf("DIRECT", "REJECT")).distinct()
+                    }
+                    val geositePresets = remember {
+                        listOf(
+                            "youtube" to "YouTube + CDN",
+                            "google" to "Сервисы Google",
+                            "openai" to "ChatGPT / OpenAI",
+                            "telegram" to "Домены Telegram",
+                            "discord" to "Discord",
+                            "instagram" to "Instagram / Meta",
+                            "twitter" to "X / Twitter",
+                            "category-ads-all" to "Реклама и трекеры",
+                            "ru" to "Сайты РФ",
+                            "cn" to "Сайты Китая"
+                        )
+                    }
+                    val geoipPresets = remember {
+                        listOf(
+                            "RU" to "IP России",
+                            "PRIVATE" to "Локальная сеть (LAN)",
+                            "US" to "IP США",
+                            "DE" to "IP Германии",
+                            "NL" to "IP Нидерландов",
+                            "TELEGRAM" to "IP-сети Telegram",
+                            "GOOGLE" to "IP-сети Google"
+                        )
+                    }
+                    var geoRuleType by remember { mutableStateOf("GEOSITE") }
+                    var geoTagInput by remember { mutableStateOf("youtube") }
+                    var geoNoResolve by remember { mutableStateOf(false) }
+                    var geoSelectedTarget by remember(geoTargets) {
+                        mutableStateOf(
+                            geoTargets.firstOrNull { !it.equals("DIRECT", true) && !it.equals("REJECT", true) }
+                                ?: geoTargets.firstOrNull()
+                                ?: "DIRECT"
+                        )
+                    }
+                    var geoBuilderFeedback by remember { mutableStateOf("") }
+                    var geoBuilderFeedbackIsError by remember { mutableStateOf(false) }
+
+                    val currentGeoPresets = if (geoRuleType == "GEOSITE") geositePresets else geoipPresets
+                    val cleanGeoTag = geoTagInput.trim().let { if (geoRuleType == "GEOIP") it.uppercase(Locale.US) else it.lowercase(Locale.US) }
+                    val effectiveTag = cleanGeoTag.ifBlank { if (geoRuleType == "GEOSITE") "youtube" else "RU" }
+                    val noResolveSuffix = if (geoRuleType == "GEOIP" && geoNoResolve) ",no-resolve" else ""
+                    val previewGeoRule = "- $geoRuleType,$effectiveTag,$geoSelectedTarget$noResolveSuffix"
+                    val presetHumanHint = currentGeoPresets.firstOrNull { it.first.equals(effectiveTag, ignoreCase = true) }?.second
+                    val targetHumanText = when (geoSelectedTarget.uppercase(Locale.US)) {
+                        "DIRECT" -> "пойдут напрямую (DIRECT), минуя прокси"
+                        "REJECT" -> "будут заблокированы (REJECT)"
+                        else -> "пойдут через «$geoSelectedTarget»"
+                    }
+                    val previewExplanation = if (geoRuleType == "GEOSITE") {
+                        val what = if (presetHumanHint != null) "категории «$effectiveTag» ($presetHumanHint)" else "категории «$effectiveTag»"
+                        "Все домены $what $targetHumanText."
+                    } else {
+                        val what = if (presetHumanHint != null) "«$effectiveTag» ($presetHumanHint)" else "«$effectiveTag»"
+                        val nr = if (geoNoResolve) " (без DNS-резолва доменов)" else ""
+                        "Все IP-адреса $what$nr $targetHumanText."
+                    }
+
+                    HorizontalDivider(color = palette.divider)
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(10.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                            .padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Конструктор Geo-правила",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "Соберите правило, скопируйте или сразу добавьте в config.yaml",
+                                fontSize = 10.sp,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        // Шаг 1: Тип правила (GEOSITE / GEOIP)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "GEOSITE" to "GEOSITE · Сервисы и домены",
+                                "GEOIP" to "GEOIP · Страны и IP-сети"
+                            ).forEach { (typeKey, typeLabel) ->
+                                val active = geoRuleType == typeKey
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) palette.primary else palette.surface)
+                                        .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (geoRuleType != typeKey) {
+                                                geoRuleType = typeKey
+                                                geoTagInput = if (typeKey == "GEOSITE") "youtube" else "RU"
+                                                if (typeKey == "GEOIP" && geoSelectedTarget != "DIRECT" && geoTagInput == "RU") {
+                                                    geoSelectedTarget = "DIRECT"
+                                                }
+                                                geoBuilderFeedback = ""
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = typeLabel,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (active) palette.primaryContent else palette.textPrimary
+                                    )
+                                }
+                            }
+                        }
+
+                        // Шаг 2: Популярные пресеты + ручной ввод тега
+                        Text(
+                            text = if (geoRuleType == "GEOSITE") "1. Выберите сервис / категорию (или введите своё имя из geosite.dat):" else "1. Выберите страну / сеть (или введите 2-буквенный код страны):",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textSecondary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            currentGeoPresets.forEach { (code, caption) ->
+                                val isSel = cleanGeoTag.equals(code, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isSel) palette.primarySoftBg else palette.surface)
+                                        .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            geoTagInput = code
+                                            if (code == "category-ads-all") geoSelectedTarget = "REJECT"
+                                            else if (code == "RU" || code == "PRIVATE" || code == "ru") geoSelectedTarget = "DIRECT"
+                                            geoBuilderFeedback = ""
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = code,
+                                            fontSize = 10.5.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isSel) palette.primary else palette.textPrimary
+                                        )
+                                        Text(
+                                            text = caption,
+                                            fontSize = 10.sp,
+                                            color = palette.textMuted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = geoTagInput,
+                                onValueChange = {
+                                    geoTagInput = it.filter { ch -> ch.isLetterOrDigit() || ch == '-' || ch == '_' || ch == '@' || ch == '!' }
+                                    geoBuilderFeedback = ""
+                                },
+                                label = { Text(if (geoRuleType == "GEOSITE") "Категория GEOSITE" else "Код страны / сети GEOIP", fontSize = 10.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (geoRuleType == "GEOIP") {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { geoNoResolve = !geoNoResolve }
+                                        .padding(end = 4.dp)
+                                ) {
+                                    Checkbox(checked = geoNoResolve, onCheckedChange = { geoNoResolve = it })
+                                    Text("no-resolve", fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary)
+                                }
+                            }
+                        }
+
+                        // Шаг 3: Выбор целевого подключения / группы
+                        Text(
+                            text = "2. Куда направить трафик:",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textSecondary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            geoTargets.forEach { targetName ->
+                                val isSel = geoSelectedTarget == targetName
+                                val tColor = DesktopProxyColorPalette.colorFor(targetName, geoProxyColors, palette.isDark)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isSel) tColor.copy(alpha = 0.22f) else palette.surface)
+                                        .border(if (isSel) 1.5.dp else 1.dp, if (isSel) tColor else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            geoSelectedTarget = targetName
+                                            geoBuilderFeedback = ""
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = when (targetName) {
+                                            "DIRECT" -> "DIRECT (напрямую)"
+                                            "REJECT" -> "REJECT (блокировать)"
+                                            else -> targetName
+                                        },
+                                        fontSize = 10.5.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                        color = tColor
+                                    )
+                                }
+                            }
+                        }
+
+                        // Предпросмотр собранного YAML-правила + понятное описание на русском
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = previewGeoRule,
+                                fontSize = 12.sp,
+                                fontFamily = DesktopMonoFont,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primary
+                            )
+                            Text(
+                                text = previewExplanation,
+                                fontSize = 11.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(
+                                enabled = cleanGeoTag.isNotBlank(),
+                                onClick = {
+                                    DesktopTgWsManager.copyLinkToClipboard(previewGeoRule)
+                                    geoBuilderFeedbackIsError = false
+                                    geoBuilderFeedback = "Скопировано в буфер: $previewGeoRule"
+                                }
+                            ) {
+                                Text("📋 Скопировать правило", fontSize = 11.sp)
+                            }
+                            Button(
+                                enabled = cleanGeoTag.isNotBlank(),
+                                onClick = {
+                                    val normalizedTargetLine = previewGeoRule.removePrefix("-").trim()
+                                    val alreadyExists = controller.configYaml.lineSequence().any { ln ->
+                                        val tr = ln.trim()
+                                        tr.startsWith("-") && tr.removePrefix("-").trim().equals(normalizedTargetLine, ignoreCase = true)
+                                    }
+                                    if (alreadyExists) {
+                                        geoBuilderFeedbackIsError = true
+                                        geoBuilderFeedback = "Такое правило уже есть в секции rules: вашего конфига"
+                                    } else {
+                                        val nextYaml = if (geoRuleType == "GEOIP" && geoNoResolve) {
+                                            val rawLines = controller.configYaml.replace("\r\n", "\n").split("\n").toMutableList()
+                                            var rulesIdx = -1
+                                            var matchIdx = -1
+                                            var inRules = false
+                                            for (i in rawLines.indices) {
+                                                val line = rawLines[i]
+                                                val t = line.trim()
+                                                if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                                                    inRules = t.startsWith("rules:")
+                                                    if (inRules) rulesIdx = i
+                                                    continue
+                                                }
+                                                if (inRules && t.startsWith("-") && t.removePrefix("-").trim().substringBefore(",").trim().equals("MATCH", true)) {
+                                                    matchIdx = i
+                                                }
+                                            }
+                                            val inserted = "  $previewGeoRule"
+                                            when {
+                                                matchIdx >= 0 -> rawLines.add(matchIdx, inserted)
+                                                rulesIdx >= 0 -> rawLines.add(rulesIdx + 1, inserted)
+                                                else -> {
+                                                    rawLines.add("rules:")
+                                                    rawLines.add(inserted)
+                                                    rawLines.add("  - MATCH,DIRECT")
+                                                }
+                                            }
+                                            rawLines.joinToString("\n")
+                                        } else {
+                                            DesktopYamlHelper.addRuleForTarget(controller.configYaml, geoRuleType, effectiveTag, geoSelectedTarget)
+                                        }
+                                        controller.saveConfigYaml(nextYaml, "Geo-правило: $geoRuleType,$effectiveTag → $geoSelectedTarget")
+                                        geoBuilderFeedbackIsError = false
+                                        geoBuilderFeedback = if (controller.running) {
+                                            "Добавлено в rules: перед MATCH (нажмите «Перезапустить» в верхнем баннере для применения)"
+                                        } else {
+                                            "Добавлено в rules: перед MATCH и сохранено в config.yaml"
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("+ Вставить в конфиг", fontSize = 11.sp)
+                            }
+                        }
+
+                        if (geoBuilderFeedback.isNotBlank()) {
+                            Text(
+                                text = geoBuilderFeedback,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (geoBuilderFeedbackIsError) palette.warning else palette.success
                             )
                         }
                     }
@@ -11912,18 +12281,7 @@ private fun DesktopSettingsTab(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Оформление и акцентные цвета", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                        OutlinedButton(onClick = {
-                            controller.updateSettings(s.copy(accentButtonsStrength = 85, accentSurfacesStrength = 55))
-                        }) {
-                            Text("Сбросить (85% / 55%)", fontSize = 10.5.sp)
-                        }
-                    }
+                    Text("Оформление и акцентные цвета", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
 
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -11942,75 +12300,151 @@ private fun DesktopSettingsTab(
                         }
                     }
 
-                    // Масштабирование интерфейса (65% — 150%, стандарт = 100%)
+                    // Масштабирование интерфейса (65% — 150%, стандарт = 100%) — крупные кнопки − / + без срывающегося ползунка + отдельная кнопка сброса
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(palette.editorBg, RoundedCornerShape(8.dp))
                             .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = "Масштаб интерфейса",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "Шаг 5% (от 65% до 150%, стандарт — 100%)",
+                                    fontSize = 10.sp,
+                                    color = palette.textMuted
+                                )
+                            }
+                            OutlinedButton(
+                                enabled = s.uiScalePercent != 100,
+                                onClick = { controller.updateSettings(s.copy(uiScalePercent = 100)) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Сбросить масштаб (100%)", fontSize = 10.5.sp)
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val canDec = s.uiScalePercent > 65
+                            val canInc = s.uiScalePercent < 150
+                            Box(
+                                modifier = Modifier
+                                    .width(56.dp)
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (canDec) palette.surface else palette.editorBg)
+                                    .border(1.dp, if (canDec) palette.primary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
+                                    .clickable(enabled = canDec) {
+                                        controller.updateSettings(s.copy(uiScalePercent = (s.uiScalePercent - 5).coerceIn(65, 150)))
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "−",
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (canDec) palette.primary else palette.textMuted
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(min = 84.dp)
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(palette.primarySoftBg)
+                                    .border(1.dp, palette.primary.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${s.uiScalePercent}%",
+                                    fontSize = 16.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.primarySoftText
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(56.dp)
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (canInc) palette.surface else palette.editorBg)
+                                    .border(1.dp, if (canInc) palette.primary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
+                                    .clickable(enabled = canInc) {
+                                        controller.updateSettings(s.copy(uiScalePercent = (s.uiScalePercent + 5).coerceIn(65, 150)))
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "+",
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (canInc) palette.primary else palette.textMuted
+                                )
+                            }
+                        }
+
                         FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Text(
-                                text = "Масштаб интерфейса (${s.uiScalePercent}%):",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                modifier = Modifier.align(Alignment.CenterVertically)
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterVertically)
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                    .clickable { controller.updateSettings(s.copy(uiScalePercent = (s.uiScalePercent - 5).coerceIn(65, 150))) }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
-                            ) {
-                                Text("−", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                            }
                             listOf(65, 75, 85, 100, 115, 130, 150).forEach { presetPct ->
                                 val isSel = s.uiScalePercent == presetPct
                                 Box(
                                     modifier = Modifier
-                                        .align(Alignment.CenterVertically)
-                                        .clip(RoundedCornerShape(5.dp))
+                                        .clip(RoundedCornerShape(6.dp))
                                         .background(if (isSel) palette.primary else palette.surface)
-                                        .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                        .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
                                         .clickable { controller.updateSettings(s.copy(uiScalePercent = presetPct)) }
-                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
                                 ) {
                                     Text(
                                         text = "${presetPct}%",
-                                        fontSize = 10.5.sp,
+                                        fontSize = 11.sp,
                                         fontFamily = DesktopMonoFont,
                                         fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                                         color = if (isSel) palette.primaryContent else palette.textPrimary
                                     )
                                 }
                             }
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterVertically)
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                                    .clickable { controller.updateSettings(s.copy(uiScalePercent = (s.uiScalePercent + 5).coerceIn(65, 150))) }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
-                            ) {
-                                Text("+", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                            }
                         }
-                        Slider(
-                            value = s.uiScalePercent.toFloat(),
-                            onValueChange = { controller.updateSettings(s.copy(uiScalePercent = it.roundToInt().coerceIn(65, 150))) },
-                            valueRange = 65f..150f
-                        )
+                    }
+
+                    HorizontalDivider(color = palette.divider)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Акцентный цвет и насыщенность", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        OutlinedButton(
+                            enabled = s.accentButtonsStrength != 85 || s.accentSurfacesStrength != 55,
+                            onClick = {
+                                controller.updateSettings(s.copy(accentButtonsStrength = 85, accentSurfacesStrength = 55))
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Сбросить цвета (85% / 55%)", fontSize = 10.5.sp)
+                        }
                     }
 
                     FlowRow(

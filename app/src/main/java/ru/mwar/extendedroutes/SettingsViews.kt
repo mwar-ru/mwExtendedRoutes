@@ -1282,17 +1282,17 @@ internal fun SettingsTab(
                                     )
                                     Box(
                                         modifier = Modifier
-                                            .size(20.dp)
-                                            .clip(CircleShape)
+                                            .clip(RoundedCornerShape(10.dp))
                                             .background(if (showSubHelp) palette.primary else palette.editorBg)
-                                            .border(1.dp, if (showSubHelp) palette.primary else palette.border, CircleShape)
-                                            .clickable { showSubHelp = !showSubHelp },
+                                            .border(1.dp, if (showSubHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
+                                            .clickable { showSubHelp = !showSubHelp }
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
-                                            text = "?",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
+                                            text = if (showSubHelp) "? Скрыть ▴" else "? Подсказка ▾",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
                                             color = if (showSubHelp) Color.White else palette.primary
                                         )
                                     }
@@ -1357,7 +1357,7 @@ internal fun SettingsTab(
                             }
                         }
 
-                        if (showSubHelp || subscriptions.isEmpty()) {
+                        if (showSubHelp) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1539,17 +1539,17 @@ internal fun SettingsTab(
                                     )
                                     Box(
                                         modifier = Modifier
-                                            .size(20.dp)
-                                            .clip(CircleShape)
+                                            .clip(RoundedCornerShape(10.dp))
                                             .background(if (showGeoHelp) palette.primary else palette.editorBg)
-                                            .border(1.dp, if (showGeoHelp) palette.primary else palette.border, CircleShape)
-                                            .clickable { showGeoHelp = !showGeoHelp },
+                                            .border(1.dp, if (showGeoHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
+                                            .clickable { showGeoHelp = !showGeoHelp }
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
-                                            text = "?",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
+                                            text = if (showGeoHelp) "? Скрыть ▴" else "? Подсказка ▾",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
                                             color = if (showGeoHelp) Color.White else palette.primary
                                         )
                                     }
@@ -1585,7 +1585,7 @@ internal fun SettingsTab(
                             }
                         }
 
-                        if (showGeoHelp || geoFiles.none { it.exists }) {
+                        if (showGeoHelp) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1595,18 +1595,16 @@ internal fun SettingsTab(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = "Зачем нужны Geo-базы и как их использовать в правилах:",
+                                    text = "Зачем нужны Geo-базы и в чём разница GEOSITE / GEOIP:",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = palette.primarySoftText
                                 )
                                 Text(
-                                    text = "• GeoIP (geoip.metadb / country.mmdb) определяет страну по IP-адресу, а GeoSite (geosite.dat) содержит готовые списки доменов популярных сервисов (youtube, google, telegram, ru, category-ads-all и др.).\n" +
-                                        "• Нажмите «Обновить» один раз (и периодически раз в месяц), затем перезапустите VPN — базы загрузятся из MetaCubeX/meta-rules-dat.\n" +
-                                        "• Примеры правил в секции rules: конфига:\n" +
-                                        "  - GEOSITE,youtube,Proxy-One\n" +
-                                        "  - GEOIP,RU,DIRECT\n" +
-                                        "  - GEOSITE,category-ads-all,REJECT",
+                                    text = "• GEOSITE (geosite.dat) — готовые списки доменов сервисов и категорий. Одно правило GEOSITE,youtube заменяет сотни доменов YouTube, googlevideo и CDN.\n" +
+                                        "• GEOIP (geoip.metadb / country.mmdb) — определяет страну или сеть по IP-адресу. Например, GEOIP,RU,DIRECT пустит все российские IP напрямую, а GEOIP,PRIVATE,DIRECT не тронет локальную сеть.\n" +
+                                        "• Опция no-resolve для GEOIP пропускает DNS-запрос для доменных подключений и ускоряет работу.\n" +
+                                        "• Нажмите «Обновить» (достаточно раз в месяц), перезапустите VPN и соберите готовое правило в конструкторе ниже.",
                                     fontSize = 10.5.sp,
                                     color = palette.textSecondary,
                                     lineHeight = 14.sp
@@ -1646,6 +1644,348 @@ internal fun SettingsTab(
 
                         if (geoStatusMsg.isNotBlank()) {
                             Text(geoStatusMsg, fontSize = 11.sp, color = palette.primarySoftText)
+                        }
+
+                        // Интерактивный конструктор Geo-правил (GEOSITE / GEOIP)
+                        val geoProxyColors = LocalProxyColors.current
+                        val geoTargets = remember(proxiesYaml, rulesYaml) {
+                            val groupNames = ProxyLinkParser.extractProxyGroupsDetailed(rulesYaml).map { it.name }
+                            val proxyNames = ProxyLinkParser.extractProxiesFromYaml(proxiesYaml).map { it.name }
+                            (groupNames + proxyNames + listOf("DIRECT", "REJECT")).distinct()
+                        }
+                        val geositePresets = remember {
+                            listOf(
+                                "youtube" to "YouTube + CDN",
+                                "google" to "Google",
+                                "openai" to "ChatGPT",
+                                "telegram" to "Telegram",
+                                "discord" to "Discord",
+                                "instagram" to "Instagram",
+                                "twitter" to "X / Twitter",
+                                "category-ads-all" to "Реклама",
+                                "ru" to "Сайты РФ",
+                                "cn" to "Сайты CN"
+                            )
+                        }
+                        val geoipPresets = remember {
+                            listOf(
+                                "RU" to "Россия",
+                                "PRIVATE" to "Локальная сеть",
+                                "US" to "США",
+                                "DE" to "Германия",
+                                "NL" to "Нидерланды",
+                                "TELEGRAM" to "IP Telegram",
+                                "GOOGLE" to "IP Google"
+                            )
+                        }
+                        var geoRuleType by remember { mutableStateOf("GEOSITE") }
+                        var geoTagInput by remember { mutableStateOf("youtube") }
+                        var geoNoResolve by remember { mutableStateOf(false) }
+                        var geoSelectedTarget by remember(geoTargets) {
+                            mutableStateOf(
+                                geoTargets.firstOrNull { !it.equals("DIRECT", true) && !it.equals("REJECT", true) }
+                                    ?: geoTargets.firstOrNull()
+                                    ?: "DIRECT"
+                            )
+                        }
+                        var geoBuilderFeedback by remember { mutableStateOf("") }
+                        var geoBuilderFeedbackIsError by remember { mutableStateOf(false) }
+
+                        val currentGeoPresets = if (geoRuleType == "GEOSITE") geositePresets else geoipPresets
+                        val cleanGeoTag = geoTagInput.trim().let { if (geoRuleType == "GEOIP") it.uppercase(Locale.US) else it.lowercase(Locale.US) }
+                        val effectiveTag = cleanGeoTag.ifBlank { if (geoRuleType == "GEOSITE") "youtube" else "RU" }
+                        val noResolveSuffix = if (geoRuleType == "GEOIP" && geoNoResolve) ",no-resolve" else ""
+                        val previewGeoRule = "- $geoRuleType,$effectiveTag,$geoSelectedTarget$noResolveSuffix"
+                        val presetHumanHint = currentGeoPresets.firstOrNull { it.first.equals(effectiveTag, ignoreCase = true) }?.second
+                        val targetHumanText = when (geoSelectedTarget.uppercase(Locale.US)) {
+                            "DIRECT" -> "пойдут напрямую (DIRECT)"
+                            "REJECT" -> "будут заблокированы (REJECT)"
+                            else -> "пойдут через «$geoSelectedTarget»"
+                        }
+                        val previewExplanation = if (geoRuleType == "GEOSITE") {
+                            val what = if (presetHumanHint != null) "категории «$effectiveTag» ($presetHumanHint)" else "категории «$effectiveTag»"
+                            "Все домены $what $targetHumanText."
+                        } else {
+                            val what = if (presetHumanHint != null) "«$effectiveTag» ($presetHumanHint)" else "«$effectiveTag»"
+                            val nr = if (geoNoResolve) " (без DNS-резолва)" else ""
+                            "Все IP-адреса $what$nr $targetHumanText."
+                        }
+
+                        HorizontalDivider(color = palette.divider)
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(10.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Конструктор Geo-правила",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+
+                            // Переключатель GEOSITE / GEOIP
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    "GEOSITE" to "GEOSITE (сервисы)",
+                                    "GEOIP" to "GEOIP (страны/IP)"
+                                ).forEach { (typeKey, typeLabel) ->
+                                    val active = geoRuleType == typeKey
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (active) palette.primary else palette.surface)
+                                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                if (geoRuleType != typeKey) {
+                                                    geoRuleType = typeKey
+                                                    geoTagInput = if (typeKey == "GEOSITE") "youtube" else "RU"
+                                                    if (typeKey == "GEOIP") geoSelectedTarget = "DIRECT"
+                                                    geoBuilderFeedback = ""
+                                                }
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = typeLabel,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (active) palette.primaryContent else palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = if (geoRuleType == "GEOSITE") "1. Сервис / категория доменов:" else "1. Страна / IP-сеть:",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textSecondary
+                            )
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                currentGeoPresets.forEach { (code, caption) ->
+                                    val isSel = cleanGeoTag.equals(code, ignoreCase = true)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (isSel) palette.primarySoftBg else palette.surface)
+                                            .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                geoTagInput = code
+                                                if (code == "category-ads-all") geoSelectedTarget = "REJECT"
+                                                else if (code == "RU" || code == "PRIVATE" || code == "ru") geoSelectedTarget = "DIRECT"
+                                                geoBuilderFeedback = ""
+                                            }
+                                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                                    ) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = code,
+                                                fontSize = 10.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSel) palette.primary else palette.textPrimary
+                                            )
+                                            Text(
+                                                text = caption,
+                                                fontSize = 9.5.sp,
+                                                color = palette.textMuted
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = geoTagInput,
+                                    onValueChange = {
+                                        geoTagInput = it.filter { ch -> ch.isLetterOrDigit() || ch == '-' || ch == '_' || ch == '@' || ch == '!' }
+                                        geoBuilderFeedback = ""
+                                    },
+                                    singleLine = true,
+                                    label = { Text(if (geoRuleType == "GEOSITE") "Категория GEOSITE" else "Код GEOIP", fontSize = 10.sp) },
+                                    textStyle = TextStyle(fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (geoRuleType == "GEOIP") {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable { geoNoResolve = !geoNoResolve }
+                                    ) {
+                                        Checkbox(
+                                            checked = geoNoResolve,
+                                            onCheckedChange = { geoNoResolve = it },
+                                            colors = CheckboxDefaults.colors(checkedColor = palette.primary)
+                                        )
+                                        Text("no-resolve", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary)
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = "2. Куда направить трафик:",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textSecondary
+                            )
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                geoTargets.forEach { targetName ->
+                                    val isSel = geoSelectedTarget == targetName
+                                    val tColor = ProxyColorPalette.colorFor(targetName, geoProxyColors, palette.isDark)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (isSel) tColor.copy(alpha = 0.22f) else palette.surface)
+                                            .border(if (isSel) 1.5.dp else 1.dp, if (isSel) tColor else palette.border, RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                geoSelectedTarget = targetName
+                                                geoBuilderFeedback = ""
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = when (targetName) {
+                                                "DIRECT" -> "DIRECT (напрямую)"
+                                                "REJECT" -> "REJECT (блок)"
+                                                else -> targetName
+                                            },
+                                            fontSize = 10.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                            color = tColor
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Предпросмотр собранного правила + понятное описание
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.surface, RoundedCornerShape(8.dp))
+                                    .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = previewGeoRule,
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.primary
+                                )
+                                Text(
+                                    text = previewExplanation,
+                                    fontSize = 10.5.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    enabled = cleanGeoTag.isNotBlank(),
+                                    onClick = {
+                                        onCopyText("Geo-правило", previewGeoRule)
+                                        geoBuilderFeedbackIsError = false
+                                        geoBuilderFeedback = "Скопировано: $previewGeoRule"
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
+                                ) {
+                                    Text("Скопировать", fontSize = 11.sp, color = palette.textPrimary)
+                                }
+                                Button(
+                                    enabled = cleanGeoTag.isNotBlank(),
+                                    onClick = {
+                                        val normTarget = previewGeoRule.removePrefix("-").trim()
+                                        val exists = rulesYaml.lineSequence().any { ln ->
+                                            val tr = ln.trim()
+                                            tr.startsWith("-") && tr.removePrefix("-").trim().equals(normTarget, ignoreCase = true)
+                                        }
+                                        if (exists) {
+                                            geoBuilderFeedbackIsError = true
+                                            geoBuilderFeedback = "Такое правило уже есть в rules:"
+                                        } else {
+                                            val rawLines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
+                                            var rulesIdx = -1
+                                            var matchIdx = -1
+                                            var inRules = false
+                                            for (i in rawLines.indices) {
+                                                val line = rawLines[i]
+                                                val t = line.trim()
+                                                if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                                                    inRules = t.startsWith("rules:")
+                                                    if (inRules) rulesIdx = i
+                                                    continue
+                                                }
+                                                if (inRules && t.startsWith("-") && t.removePrefix("-").trim().substringBefore(",").trim().equals("MATCH", true)) {
+                                                    matchIdx = i
+                                                }
+                                            }
+                                            val inserted = "  $previewGeoRule"
+                                            when {
+                                                matchIdx >= 0 -> rawLines.add(matchIdx, inserted)
+                                                rulesIdx >= 0 -> rawLines.add(rulesIdx + 1, inserted)
+                                                else -> {
+                                                    rawLines.add("rules:")
+                                                    rawLines.add(inserted)
+                                                    rawLines.add("  - MATCH,DIRECT")
+                                                }
+                                            }
+                                            onApplySubscriptionYaml(
+                                                proxiesYaml,
+                                                rawLines.joinToString("\n"),
+                                                "Geo-правило: $geoRuleType,$effectiveTag → $geoSelectedTarget"
+                                            )
+                                            geoBuilderFeedbackIsError = false
+                                            geoBuilderFeedback = "Правило вставлено в rules: перед MATCH"
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1.2f).height(34.dp)
+                                ) {
+                                    Text("+ Вставить в конфиг", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                }
+                            }
+
+                            if (geoBuilderFeedback.isNotBlank()) {
+                                Text(
+                                    text = geoBuilderFeedback,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (geoBuilderFeedbackIsError) palette.warning else palette.success
+                                )
+                            }
                         }
                     }
                 }

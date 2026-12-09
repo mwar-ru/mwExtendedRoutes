@@ -307,7 +307,7 @@ class DesktopYamlUiState(initialYaml: String) {
         lastSyncedConfig = mergedYaml
     }
 
-    fun composeFullYaml(): String = DesktopYamlHelper.joinYaml3Parts(part1, part2, part3)
+    fun composeFullYaml(): String = DesktopYamlHelper.mergeYaml3Parts(part1, part2, part3)
 }
 
 data class DesktopSyncConflict(

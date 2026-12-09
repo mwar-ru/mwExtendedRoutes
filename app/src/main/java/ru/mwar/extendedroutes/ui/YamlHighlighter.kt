@@ -21,7 +21,9 @@ data class ConfigDiffResult(
     val lines: List<ConfigDiffLine>,
     val addedCount: Int,
     val removedCount: Int
-)
+) {
+    val hasChanges: Boolean get() = addedCount > 0 || removedCount > 0
+}
 
 fun computeConfigLineDiff(oldText: String, newText: String, contextLines: Int = 2): ConfigDiffResult {
     val a = oldText.replace("\r\n", "\n").split('\n')

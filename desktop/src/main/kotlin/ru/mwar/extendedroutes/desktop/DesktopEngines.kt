@@ -2462,6 +2462,9 @@ object DesktopYamlHelper {
             .joinToString("\n\n") + "\n"
     }
 
+    fun joinYaml3Parts(part1: String, part2: String, part3: String): String =
+        mergeYaml3Parts(part1, part2, part3)
+
     fun exportModularYaml(
         yaml: String,
         includePart1: Boolean = true,

@@ -84,7 +84,8 @@ data class SyncConfig(
     val syncAutoOverwriteConflicts: Boolean,
     val autoSwitchByNetwork: Boolean,
     val lastSyncMs: Long,
-    val lastSyncStatus: String
+    val lastSyncStatus: String,
+    val lastSyncError: String = ""
 )
 
 data class AndroidSyncConflict(
@@ -100,6 +101,7 @@ sealed class ExternalSyncCheckResult {
     data object NoChange : ExternalSyncCheckResult()
     data class PullClean(val rawJson: String, val externalYaml: String, val externalHash: String) : ExternalSyncCheckResult()
     data class Conflict(val conflict: AndroidSyncConflict) : ExternalSyncCheckResult()
+    data class Error(val message: String) : ExternalSyncCheckResult()
 }
 
 data class ImportBundleResult(
@@ -124,6 +126,7 @@ object ProfileStore {
     private const val KEY_AUTO_SWITCH_NETWORK = "auto_switch_by_network"
     private const val KEY_LAST_SYNC_MS = "last_sync_ms"
     private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
+    private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
 
     private val timeFmt = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault())
 
@@ -153,7 +156,8 @@ object ProfileStore {
             syncAutoOverwriteConflicts = sp.getBoolean(KEY_SYNC_AUTO_OVERWRITE_CONFLICTS, false),
             autoSwitchByNetwork = sp.getBoolean(KEY_AUTO_SWITCH_NETWORK, false),
             lastSyncMs = sp.getLong(KEY_LAST_SYNC_MS, 0L),
-            lastSyncStatus = sp.getString(KEY_LAST_SYNC_STATUS, "").orEmpty()
+            lastSyncStatus = sp.getString(KEY_LAST_SYNC_STATUS, "").orEmpty(),
+            lastSyncError = sp.getString(KEY_LAST_SYNC_ERROR, "").orEmpty()
         )
     }
 
@@ -170,6 +174,7 @@ object ProfileStore {
             .putBoolean(KEY_AUTO_SYNC_ON_SAVE, true)
             .remove(KEY_LAST_SYNCED_FILE_HASH)
             .remove(KEY_LAST_SYNCED_LOCAL_FP)
+            .remove(KEY_LAST_SYNC_ERROR)
             .apply()
         return loadSyncConfig(context)
     }
@@ -180,14 +185,70 @@ object ProfileStore {
             .remove(KEY_SYNC_DISPLAY_NAME)
             .remove(KEY_LAST_SYNCED_FILE_HASH)
             .remove(KEY_LAST_SYNCED_LOCAL_FP)
+            .remove(KEY_LAST_SYNC_ERROR)
             .putBoolean(KEY_AUTO_SYNC_ON_SAVE, false)
             .apply()
         return loadSyncConfig(context)
     }
 
     fun setAutoSyncOnSave(context: Context, enabled: Boolean): SyncConfig {
-        prefs(context).edit().putBoolean(KEY_AUTO_SYNC_ON_SAVE, enabled).apply()
+        val ed = prefs(context).edit()
+            .putBoolean(KEY_AUTO_SYNC_ON_SAVE, enabled)
+            .remove(KEY_LAST_SYNC_ERROR)
+        if (enabled) {
+            ed.remove(KEY_LAST_SYNCED_FILE_HASH)
+        }
+        ed.apply()
         return loadSyncConfig(context)
+    }
+
+    fun recordSyncError(context: Context, errorMsg: String): SyncConfig {
+        prefs(context).edit()
+            .putString(KEY_LAST_SYNC_ERROR, errorMsg.trim())
+            .apply()
+        return loadSyncConfig(context)
+    }
+
+    fun clearSyncError(context: Context): SyncConfig {
+        prefs(context).edit()
+            .remove(KEY_LAST_SYNC_ERROR)
+            .apply()
+        return loadSyncConfig(context)
+    }
+
+    fun formatReadableSyncPath(uriOrPath: String, displayName: String = ""): String {
+        val trimmed = uriOrPath.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("/")) return trimmed
+        val decoded = runCatching { Uri.decode(trimmed) }.getOrDefault(trimmed)
+        val primaryMarker = "/document/primary:"
+        val pIdx = decoded.indexOf(primaryMarker)
+        if (pIdx >= 0) {
+            val rel = decoded.substring(pIdx + primaryMarker.length).trimStart('/')
+            return if (rel.isNotEmpty()) "/storage/emulated/0/$rel" else "/storage/emulated/0"
+        }
+        val docMarker = "/document/"
+        val dIdx = decoded.indexOf(docMarker)
+        if (dIdx >= 0) {
+            val docId = decoded.substring(dIdx + docMarker.length)
+            if (docId.contains("/") || docId.contains(":")) {
+                val colonIdx = docId.indexOf(':')
+                if (colonIdx > 0 && colonIdx < docId.length - 1) {
+                    val vol = docId.substring(0, colonIdx)
+                    val rel = docId.substring(colonIdx + 1).trimStart('/')
+                    return when {
+                        vol.equals("home", ignoreCase = true) -> "/storage/emulated/0/Documents/$rel"
+                        vol.equals("raw", ignoreCase = true) -> "/$rel"
+                        else -> "/storage/$vol/$rel"
+                    }
+                }
+            }
+        }
+        return if (displayName.isNotBlank() && !decoded.contains(displayName)) {
+            "$displayName ($decoded)"
+        } else {
+            decoded
+        }
     }
 
     fun setSyncAutoOverwriteConflicts(context: Context, enabled: Boolean): SyncConfig {
@@ -237,9 +298,17 @@ object ProfileStore {
 
     fun checkExternalSync(context: Context, currentParts: ConfigParts): ExternalSyncCheckResult {
         val sync = loadSyncConfig(context)
-        if (sync.syncUri.isBlank()) return ExternalSyncCheckResult.NoChange
-        val raw = readFromTarget(context, sync.syncUri).getOrNull()?.takeIf { it.isNotBlank() }
-            ?: return ExternalSyncCheckResult.NoChange
+        if (!sync.autoSyncOnSave || sync.syncUri.isBlank()) return ExternalSyncCheckResult.NoChange
+        val readRes = readFromTarget(context, sync.syncUri)
+        if (readRes.isFailure) {
+            return ExternalSyncCheckResult.Error(
+                readRes.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "файл недоступен"
+            )
+        }
+        val raw = readRes.getOrNull().orEmpty()
+        if (raw.isBlank()) return ExternalSyncCheckResult.Error("файл пуст")
+        val validJson = runCatching { JSONObject(raw) }.isSuccess
+        if (!validJson) return ExternalSyncCheckResult.Error("некорректный JSON-файл")
         val extHash = sha256Hex(raw)
         val sp = prefs(context)
         val prevFileHash = sp.getString(KEY_LAST_SYNCED_FILE_HASH, null)
@@ -303,11 +372,21 @@ object ProfileStore {
         }
     }
 
-    fun recordSyncStatus(context: Context, status: String, timestampMs: Long = System.currentTimeMillis()): SyncConfig {
-        prefs(context).edit()
+    fun recordSyncStatus(
+        context: Context,
+        status: String,
+        timestampMs: Long = System.currentTimeMillis(),
+        errorMsg: String = ""
+    ): SyncConfig {
+        val ed = prefs(context).edit()
             .putLong(KEY_LAST_SYNC_MS, timestampMs)
             .putString(KEY_LAST_SYNC_STATUS, status)
-            .apply()
+        if (errorMsg.isBlank()) {
+            ed.remove(KEY_LAST_SYNC_ERROR)
+        } else {
+            ed.putString(KEY_LAST_SYNC_ERROR, errorMsg.trim())
+        }
+        ed.apply()
         return loadSyncConfig(context)
     }
 
@@ -427,15 +506,19 @@ object ProfileStore {
         }
         val next = col.copy(profiles = updatedProfiles, updatedAtMs = now)
         saveCollection(context, next)
-        if (triggerAutoSync && sync.syncUri.isNotBlank()) {
+        if (triggerAutoSync && sync.autoSyncOnSave && sync.syncUri.isNotBlank()) {
             runCatching {
                 val payload = exportSharedBundleJson(context, includeFullBackup = true)
                 writeToTarget(context, sync.syncUri, payload).onSuccess {
                     markSyncedState(context, sha256Hex(payload), computeLocalFingerprint(context, parts))
-                    recordSyncStatus(context, "Автосохранено", now)
+                    recordSyncStatus(context, "Автосохранено", now, errorMsg = "")
                 }.onFailure { err ->
-                    recordSyncStatus(context, "Ошибка автозаписи: ${err.message ?: "IO"}", now)
+                    val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
+                    recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
                 }
+            }.onFailure { err ->
+                val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
+                recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
             }
         }
         return next
@@ -943,15 +1026,21 @@ object ProfileStore {
 
     private fun maybeAutoWriteSharedFile(context: Context) {
         val sync = loadSyncConfig(context)
-        if (sync.syncUri.isBlank()) return
+        if (!sync.autoSyncOnSave || sync.syncUri.isBlank()) return
         val now = System.currentTimeMillis()
         runCatching {
             val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
             val payload = exportSharedBundleJson(context, includeFullBackup = true)
             writeToTarget(context, sync.syncUri, payload).onSuccess {
                 markSyncedState(context, sha256Hex(payload), computeLocalFingerprint(context, currentParts))
-                recordSyncStatus(context, "Автосохранено", now)
+                recordSyncStatus(context, "Автосохранено", now, errorMsg = "")
+            }.onFailure { err ->
+                val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
+                recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
             }
+        }.onFailure { err ->
+            val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
+            recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
         }
     }
 

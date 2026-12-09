@@ -5,6 +5,7 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
+import java.util.Locale
 
 data class RuleRedirectBackup(
     val disabledGroup: String,
@@ -114,6 +115,16 @@ data class ProxyChainExpandResult(
     val expandedChainsCount: Int,
     val warnings: List<String> = emptyList(),
     val errorMessage: String? = null
+)
+
+data class TopologyRerouteResult(
+    val rulesYaml: String,
+    val changed: Boolean,
+    val modifiedExisting: Boolean,
+    val ruleType: String,
+    val ruleValue: String,
+    val targetProxy: String,
+    val summary: String
 )
 
 object ProxyLinkParser {
@@ -2300,5 +2311,189 @@ object ProxyLinkParser {
     private fun yamlQuote(value: String): String {
         val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
         return "\"$escaped\""
+    }
+
+    /**
+     * Обновляет или добавляет правило маршрутизации для перетащенной в Топологии связи:
+     * 1) Если уже есть активное конкретное правило, затрагивающее ТОЛЬКО этот адрес/процесс — меняет в нём прокси.
+     * 2) Иначе добавляет новое правило (PROCESS-NAME / IP-CIDR / IP-CIDR6 / DOMAIN-SUFFIX / DOMAIN-KEYWORD)
+     *    в следующую строку сразу после последнего активного правила (кроме MATCH) для выбранного прокси/группы.
+     */
+    fun applyTopologyRerouteRule(
+        rulesYaml: String,
+        targetValue: String,
+        isProcess: Boolean,
+        newProxyTarget: String
+    ): TopologyRerouteResult {
+        val cleanProxy = newProxyTarget.trim()
+        val cleanVal = targetValue.trim()
+        if (cleanProxy.isEmpty() || cleanVal.isEmpty()) {
+            return TopologyRerouteResult(rulesYaml, false, false, "", cleanVal, cleanProxy, "")
+        }
+
+        val hostNorm = cleanVal.lowercase(Locale.US).removeSuffix(".")
+        val ipv4Regex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        val isIpv4 = !isProcess && ipv4Regex.matches(hostNorm)
+        val isIpv6 = !isProcess && !isIpv4 && hostNorm.contains(":")
+
+        val (autoType, autoVal, autoMods) = when {
+            isProcess -> Triple("PROCESS-NAME", cleanVal, "")
+            isIpv4 -> Triple("IP-CIDR", "$hostNorm/32", ",no-resolve")
+            isIpv6 -> Triple("IP-CIDR6", "$hostNorm/128", ",no-resolve")
+            hostNorm.contains(".") -> Triple("DOMAIN-SUFFIX", hostNorm, "")
+            else -> Triple("DOMAIN-KEYWORD", hostNorm, "")
+        }
+
+        val normalized = rulesYaml.replace("\r\n", "\n")
+        val lines = normalized.lines().toMutableList()
+
+        var inRules = false
+        var rulesHeaderIdx = -1
+        var rulesEndIdx = lines.size
+        var firstMatchIdx = -1
+        var lastForProxyIdx = -1
+        var lastForProxyIndent = "  "
+
+        var specificRuleIdx = -1
+        var specificIndent = "  "
+        var specificType = ""
+        var specificVal = ""
+        var specificTrailingMods = emptyList<String>()
+        var specificInlineComment = ""
+        var specificCurrentTarget = ""
+
+        val trailingModSet = setOf("no-resolve", "src")
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                if (inRules) {
+                    rulesEndIdx = i
+                    inRules = false
+                }
+                if (trimmed.startsWith("rules:")) {
+                    inRules = true
+                    rulesHeaderIdx = i
+                    rulesEndIdx = lines.size
+                }
+                continue
+            }
+            if (!inRules) continue
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || !trimmed.startsWith("-")) continue
+
+            val hashPos = line.indexOf('#')
+            val codePart = if (hashPos >= 0) line.substring(0, hashPos) else line
+            val inlineComment = if (hashPos >= 0) line.substring(hashPos).trimEnd() else ""
+            val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+            val rawRule = codePart.trim().removePrefix("-").trim()
+            if (rawRule.isEmpty()) continue
+
+            val parts = rawRule.split(",").map { it.trim() }
+            if (parts.size < 2) continue
+            val rType = parts[0].uppercase(Locale.US)
+
+            if (rType == "MATCH") {
+                if (firstMatchIdx < 0) firstMatchIdx = i
+                continue
+            }
+
+            val targets = when {
+                rType in setOf("AND", "OR", "NOT", "SUB-RULE") -> {
+                    val afterParen = rawRule.substringAfterLast(')', "")
+                    if (afterParen.isNotBlank()) {
+                        afterParen.split(",").map { it.trim() }.filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+                    } else emptyList()
+                }
+                parts.size >= 3 -> {
+                    parts.drop(2).filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+                }
+                else -> emptyList()
+            }
+
+            if (targets.any { it.equals(cleanProxy, ignoreCase = true) }) {
+                lastForProxyIdx = i
+                lastForProxyIndent = indent
+            }
+
+            if (specificRuleIdx < 0 && parts.size >= 3) {
+                val rVal = parts[1].trim()
+                val isExactSingleTarget = when {
+                    isProcess -> rType == "PROCESS-NAME" && rVal.equals(cleanVal, ignoreCase = true)
+                    isIpv4 -> rType == "IP-CIDR" && (rVal.equals(hostNorm, ignoreCase = true) || rVal.equals("$hostNorm/32", ignoreCase = true))
+                    isIpv6 -> rType == "IP-CIDR6" && (rVal.equals(hostNorm, ignoreCase = true) || rVal.equals("$hostNorm/128", ignoreCase = true))
+                    else -> (rType == "DOMAIN" || rType == "DOMAIN-SUFFIX" || rType == "DOMAIN-KEYWORD") &&
+                        rVal.equals(hostNorm, ignoreCase = true)
+                }
+                if (isExactSingleTarget) {
+                    specificRuleIdx = i
+                    specificIndent = indent
+                    specificType = rType
+                    specificVal = rVal
+                    specificTrailingMods = parts.drop(2).filter { it.lowercase(Locale.US) in trailingModSet }
+                    specificInlineComment = inlineComment
+                    specificCurrentTarget = targets.joinToString(",")
+                }
+            }
+        }
+
+        if (specificRuleIdx >= 0) {
+            if (specificCurrentTarget.equals(cleanProxy, ignoreCase = true)) {
+                return TopologyRerouteResult(
+                    rulesYaml = rulesYaml,
+                    changed = false,
+                    modifiedExisting = true,
+                    ruleType = specificType,
+                    ruleValue = specificVal,
+                    targetProxy = cleanProxy,
+                    summary = "Уже настроено: $specificType,$specificVal → $cleanProxy"
+                )
+            }
+            val modsStr = if (specificTrailingMods.isNotEmpty()) "," + specificTrailingMods.joinToString(",") else ""
+            val commentStr = if (specificInlineComment.isNotEmpty()) " $specificInlineComment" else ""
+            lines[specificRuleIdx] = "$specificIndent- $specificType,$specificVal,$cleanProxy$modsStr$commentStr"
+            return TopologyRerouteResult(
+                rulesYaml = lines.joinToString("\n"),
+                changed = true,
+                modifiedExisting = true,
+                ruleType = specificType,
+                ruleValue = specificVal,
+                targetProxy = cleanProxy,
+                summary = "Изменено правило: $specificType,$specificVal → $cleanProxy"
+            )
+        }
+
+        val newLine = "$lastForProxyIndent- $autoType,$autoVal,$cleanProxy$autoMods"
+        when {
+            lastForProxyIdx >= 0 -> {
+                lines.add(lastForProxyIdx + 1, newLine)
+            }
+            firstMatchIdx >= 0 -> {
+                lines.add(firstMatchIdx, newLine)
+            }
+            rulesHeaderIdx >= 0 -> {
+                var insertAt = rulesEndIdx.coerceAtMost(lines.size)
+                while (insertAt > rulesHeaderIdx + 1 && lines[insertAt - 1].isBlank()) {
+                    insertAt--
+                }
+                lines.add(insertAt, newLine)
+            }
+            else -> {
+                if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
+                lines.add("rules:")
+                lines.add(newLine)
+            }
+        }
+
+        return TopologyRerouteResult(
+            rulesYaml = lines.joinToString("\n"),
+            changed = true,
+            modifiedExisting = false,
+            ruleType = autoType,
+            ruleValue = autoVal,
+            targetProxy = cleanProxy,
+            summary = "Добавлено правило: $autoType,$autoVal,$cleanProxy"
+        )
     }
 }

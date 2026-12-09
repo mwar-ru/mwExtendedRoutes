@@ -201,7 +201,7 @@ internal fun ActiveProfileTopBar(
                         append(activeNetworkLabel)
                     }
                     if (syncConfig.syncUri.isNotBlank()) {
-                        append(" · ⇄")
+                        append(if (syncConfig.autoSyncOnSave) " · ⇄" else " · ⏸")
                     }
                 },
                 fontSize = 10.sp,
@@ -587,11 +587,11 @@ internal fun SettingsTab(
                         val parts = ConfigParts(baseYaml, proxiesYaml, rulesYaml)
                         ProfileStore.markSyncedState(context, ProfileStore.sha256Hex(json), ProfileStore.computeLocalFingerprint(context, parts))
                         syncMessage = "Создан и записан общий файл: $name"
-                        ProfileStore.recordSyncStatus(context, "Записан $name")
+                        ProfileStore.recordSyncStatus(context, "Записан $name", errorMsg = "")
                     },
                     onFailure = { err ->
                         syncMessage = "Ошибка записи: ${err.message}"
-                        ProfileStore.recordSyncStatus(context, "Ошибка записи")
+                        ProfileStore.recordSyncStatus(context, "Ошибка записи", errorMsg = err.message ?: "ошибка записи")
                     }
                 )
                 onCollectionChanged(collection, recorded)
@@ -956,42 +956,106 @@ internal fun SettingsTab(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = "Синхронизация и экспорт (JSON)",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Синхронизация и экспорт (JSON)",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "Переключатель включает или останавливает чтение/запись файла без удаления пути.",
+                                    fontSize = 10.sp,
+                                    color = palette.textMuted
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = if (syncConfig.autoSyncOnSave) "Вкл" else "Остановлена",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = when {
+                                        syncConfig.syncUri.isBlank() -> palette.textMuted
+                                        !syncConfig.autoSyncOnSave -> palette.warning
+                                        syncConfig.lastSyncError.isNotBlank() -> palette.danger
+                                        else -> palette.success
+                                    }
+                                )
+                                Switch(
+                                    checked = syncConfig.autoSyncOnSave,
+                                    onCheckedChange = { enabled ->
+                                        val updated = ProfileStore.setAutoSyncOnSave(context, enabled)
+                                        onCollectionChanged(collection, updated)
+                                        syncMessage = if (enabled) {
+                                            if (updated.syncUri.isNotBlank()) "Синхронизация включена" else "Синхронизация включена — выберите файл"
+                                        } else {
+                                            "Синхронизация остановлена (путь к файлу сохранён)"
+                                        }
+                                    }
+                                )
+                            }
+                        }
                         Text(
                             text = "Укажите общий JSON-файл (Syncthing, Nextcloud, облачная папка) — все изменения сохраняются туда автоматически, а внешние правки подтягиваются на лету без автоперезапуска VPN.",
                             fontSize = 11.sp,
                             color = palette.textSecondary
                         )
 
-                        if (syncConfig.syncUri.isNotBlank()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                    .border(1.dp, palette.primary.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                                    .padding(9.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                        val readableSyncPath = remember(syncConfig.syncUri, syncConfig.syncDisplayName) {
+                            ProfileStore.formatReadableSyncPath(syncConfig.syncUri, syncConfig.syncDisplayName)
+                        }
+                        val (syncStatusText, syncStatusColor) = when {
+                            syncConfig.syncUri.isBlank() -> {
+                                "Файл синхронизации не подключён" to palette.textMuted
+                            }
+                            !syncConfig.autoSyncOnSave -> {
+                                "Синхронизация остановлена: $readableSyncPath" to palette.warning
+                            }
+                            syncConfig.lastSyncError.isNotBlank() -> {
+                                "Ошибка синхронизации (${syncConfig.lastSyncError}): $readableSyncPath" to palette.danger
+                            }
+                            else -> {
+                                "Синхронизация подключена: $readableSyncPath" to palette.success
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (syncConfig.syncUri.isBlank()) palette.editorBg else syncStatusColor.copy(alpha = 0.12f),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (syncConfig.syncUri.isBlank()) palette.border else syncStatusColor.copy(alpha = 0.55f),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .padding(9.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = syncConfig.syncDisplayName.ifBlank { syncConfig.syncUri },
-                                        fontSize = 12.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                Text(
+                                    text = syncStatusText,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = syncStatusColor,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (syncConfig.syncUri.isNotBlank()) {
                                     Text(
                                         text = "Отвязать",
                                         fontSize = 11.sp,
@@ -1005,6 +1069,8 @@ internal fun SettingsTab(
                                             .padding(start = 8.dp)
                                     )
                                 }
+                            }
+                            if (syncConfig.syncUri.isNotBlank()) {
                                 Text(
                                     text = "Последняя синхр.: ${ProfileStore.formatTimestamp(syncConfig.lastSyncMs)}" +
                                         if (syncConfig.lastSyncStatus.isNotBlank()) " · ${syncConfig.lastSyncStatus}" else "",
@@ -1012,13 +1078,15 @@ internal fun SettingsTab(
                                     color = palette.textMuted
                                 )
                             }
+                        }
 
+                        if (syncConfig.syncUri.isNotBlank()) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Button(
-                                    enabled = !syncBusy,
+                                    enabled = !syncBusy && syncConfig.autoSyncOnSave,
                                     onClick = {
                                         scope.launch {
                                             syncBusy = true
@@ -1032,11 +1100,11 @@ internal fun SettingsTab(
                                                     val parts = ConfigParts(baseYaml, proxiesYaml, rulesYaml)
                                                     ProfileStore.markSyncedState(context, ProfileStore.sha256Hex(json), ProfileStore.computeLocalFingerprint(context, parts))
                                                     syncMessage = "Данные записаны в файл синхронизации"
-                                                    ProfileStore.recordSyncStatus(context, "Записано")
+                                                    ProfileStore.recordSyncStatus(context, "Записано", errorMsg = "")
                                                 },
                                                 onFailure = { err ->
                                                     syncMessage = "Ошибка записи: ${err.message}"
-                                                    ProfileStore.recordSyncStatus(context, "Ошибка записи")
+                                                    ProfileStore.recordSyncStatus(context, "Ошибка записи", errorMsg = err.message ?: "ошибка записи")
                                                 }
                                             )
                                             onCollectionChanged(collection, rec)
@@ -1049,7 +1117,7 @@ internal fun SettingsTab(
                                     Text("↑ Записать", fontSize = 11.sp, color = Color.White)
                                 }
                                 OutlinedButton(
-                                    enabled = !syncBusy,
+                                    enabled = !syncBusy && syncConfig.autoSyncOnSave,
                                     onClick = {
                                         scope.launch {
                                             syncBusy = true
@@ -1062,12 +1130,12 @@ internal fun SettingsTab(
                                             res.onSuccess { (rawText, imported) ->
                                                 val nextParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
                                                 ProfileStore.markSyncedState(context, ProfileStore.sha256Hex(rawText), ProfileStore.computeLocalFingerprint(context, nextParts))
-                                                val rec = ProfileStore.recordSyncStatus(context, "Загружено (${imported.importedProfilesCount})")
+                                                val rec = ProfileStore.recordSyncStatus(context, "Загружено (${imported.importedProfilesCount})", errorMsg = "")
                                                 onCollectionChanged(imported.collection, rec)
                                                 onAfterFullRestore()
                                                 syncMessage = "Синхронизировано: ${imported.importedProfilesCount} профилей · активен «${imported.selectedProfile.name}»"
                                             }.onFailure { err ->
-                                                val rec = ProfileStore.recordSyncStatus(context, "Ошибка чтения")
+                                                val rec = ProfileStore.recordSyncStatus(context, "Ошибка чтения", errorMsg = err.message ?: "ошибка чтения")
                                                 onCollectionChanged(collection, rec)
                                                 syncMessage = "Ошибка чтения: ${err.message}"
                                             }
@@ -1076,7 +1144,7 @@ internal fun SettingsTab(
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                     modifier = Modifier.weight(1f).height(34.dp)
                                 ) {
-                                    Text("↓ Загрузить", fontSize = 11.sp, color = palette.primary)
+                                    Text("↓ Загрузить", fontSize = 11.sp, color = if (syncConfig.autoSyncOnSave) palette.primary else palette.textMuted)
                                 }
                             }
                         }

@@ -1,10 +1,18 @@
 package ru.mwar.extendedroutes
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +46,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,8 +58,10 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +72,7 @@ import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.MihomoConnection
 import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.MihomoMonitorState
+import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.data.SpeedSample
 import ru.mwar.extendedroutes.data.TopologyExitNode
 import ru.mwar.extendedroutes.data.TopologyFlowLink
@@ -68,6 +80,17 @@ import ru.mwar.extendedroutes.data.TopologySourceNode
 import ru.mwar.extendedroutes.data.UsageBucket
 import ru.mwar.extendedroutes.ui.ProxyColorPalette
 import java.util.Locale
+import kotlin.math.abs
+
+internal data class AndroidTopologyPendingReroute(
+    val rightKey: String,
+    val targetValue: String,
+    val isProcess: Boolean,
+    val oldChainPaths: Set<String>,
+    val newTargetProxy: String,
+    val newLeftChainHint: String,
+    val summary: String
+)
 
 private fun nodeAccentColor(
     nodeName: String,
@@ -92,6 +115,11 @@ internal fun NetworkTopologyView(
     listState: LazyListState,
     paused: Boolean,
     graphExpanded: Boolean,
+    configuredTargets: List<String> = emptyList(),
+    pendingReroutes: Map<String, AndroidTopologyPendingReroute> = emptyMap(),
+    rerouteNotice: String = "",
+    onClearRerouteNotice: () -> Unit = {},
+    onRerouteConnection: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String) -> Unit = { _, _, _, _, _ -> },
     onTogglePaused: () -> Unit,
     onToggleGraphExpanded: () -> Unit,
     onStartVpn: () -> Unit,
@@ -291,7 +319,7 @@ internal fun NetworkTopologyView(
                 }
 
                 if (graphExpanded) {
-                    if (monitor.topologyExits.isEmpty()) {
+                    if (monitor.topologyExits.isEmpty() && configuredTargets.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -314,6 +342,12 @@ internal fun NetworkTopologyView(
                         LiveTopologyCanvasCard(
                             activeConnections = monitor.activeConnections,
                             exits = monitor.topologyExits,
+                            configuredTargets = configuredTargets,
+                            isRulesMode = coreState.routingMode == RoutingMode.RULE,
+                            pendingReroutes = pendingReroutes,
+                            rerouteNotice = rerouteNotice,
+                            onClearRerouteNotice = onClearRerouteNotice,
+                            onRerouteConnection = onRerouteConnection,
                             selectedChain = selectedChainFilter,
                             currentSearch = search,
                             palette = palette,
@@ -741,16 +775,19 @@ internal fun NetworkTopologyView(
 private data class TopologyRightItem(
     val key: String,
     val title: String,
+    val rawValue: String,
     val subtitle: String,
     val filterQuery: String,
     val activeCount: Int,
     val speedBps: Long,
-    val totalBytes: Long
+    val totalBytes: Long,
+    val chainPaths: Set<String>
 )
 
 private data class TopologyDirectLink(
     val leftIdx: Int,
     val rightIdx: Int,
+    val chainPath: String,
     val activeCount: Int,
     val speedBps: Long
 )
@@ -759,6 +796,12 @@ private data class TopologyDirectLink(
 private fun LiveTopologyCanvasCard(
     activeConnections: List<MihomoConnection>,
     exits: List<TopologyExitNode>,
+    configuredTargets: List<String>,
+    isRulesMode: Boolean,
+    pendingReroutes: Map<String, AndroidTopologyPendingReroute>,
+    rerouteNotice: String,
+    onClearRerouteNotice: () -> Unit,
+    onRerouteConnection: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String) -> Unit,
     selectedChain: String?,
     currentSearch: String,
     palette: MwPalette,
@@ -769,8 +812,35 @@ private fun LiveTopologyCanvasCard(
     var rightMode by remember { mutableIntStateOf(0) }
     var showAllTargets by remember { mutableStateOf(false) }
 
-    val (rightItems, totalRightCount, directLinks) = remember(activeConnections, exits, rightMode, showAllTargets, selectedChain) {
-        val exitIdxByChain = exits.mapIndexed { idx, node -> node.chainPath to idx }.toMap()
+    // Объединяем активные маршруты и настроенные в конфиге прокси/группы (чтобы в Rules можно было перетаскивать на любой прокси)
+    val displayExits = remember(exits, configuredTargets) {
+        val existingChains = exits.map { it.chainPath }.toSet()
+        val existingEntries = exits.map { it.chainPath.substringBefore(" → ").trim().lowercase(Locale.US) }.toSet()
+        val idle = configuredTargets
+            .filter { t ->
+                val clean = t.trim()
+                clean.isNotEmpty() &&
+                    clean !in existingChains &&
+                    clean.lowercase(Locale.US) !in existingEntries
+            }
+            .take(12)
+            .map { t ->
+                TopologyExitNode(
+                    chainPath = t,
+                    finalNode = t,
+                    activeCount = 0,
+                    downSpeed = 0L,
+                    upSpeed = 0L,
+                    totalBytes = 0L,
+                    topHosts = emptyList(),
+                    topProcesses = emptyList()
+                )
+            }
+        exits + idle
+    }
+
+    val (rightItems, totalRightCount, directLinks) = remember(activeConnections, displayExits, rightMode, showAllTargets, selectedChain) {
+        val exitIdxByChain = displayExits.mapIndexed { idx, node -> node.chainPath to idx }.toMap()
         val connsForGraph = if (selectedChain != null) {
             activeConnections.filter { it.chainPath == selectedChain }
         } else {
@@ -788,11 +858,13 @@ private fun LiveTopologyCanvasCard(
                 TopologyRightItem(
                     key = "h:$host",
                     title = host,
+                    rawValue = host,
                     subtitle = "$procText · ${list.size}" + if (speed > 0L) " · ${MihomoMonitor.formatSpeed(speed)}" else "",
                     filterQuery = host,
                     activeCount = list.size,
                     speedBps = speed,
-                    totalBytes = list.sumOf { it.totalBytes }
+                    totalBytes = list.sumOf { it.totalBytes },
+                    chainPaths = list.map { it.chainPath }.toSet()
                 ) to list
             }
         } else {
@@ -810,11 +882,13 @@ private fun LiveTopologyCanvasCard(
                 TopologyRightItem(
                     key = "p:$proc",
                     title = shortProcessLabel(proc),
+                    rawValue = if (proc == "Система / DNS") "" else proc,
                     subtitle = "$hostsPreview · ${list.size}" + if (speed > 0L) " · ${MihomoMonitor.formatSpeed(speed)}" else "",
                     filterQuery = if (proc == "Система / DNS") "" else proc,
                     activeCount = list.size,
                     speedBps = speed,
-                    totalBytes = list.sumOf { it.totalBytes }
+                    totalBytes = list.sumOf { it.totalBytes },
+                    chainPaths = list.map { it.chainPath }.toSet()
                 ) to list
             }
         }.sortedWith(
@@ -836,6 +910,7 @@ private fun LiveTopologyCanvasCard(
                         TopologyDirectLink(
                             leftIdx = lIdx,
                             rightIdx = rIdx,
+                            chainPath = chainPath,
                             activeCount = sub.size,
                             speedBps = sub.sumOf { it.totalSpeed }
                         )
@@ -851,8 +926,74 @@ private fun LiveTopologyCanvasCard(
     }
 
     var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    val leftCoords = remember(exits.size) { mutableStateMapOf<Int, LayoutCoordinates>() }
+    val leftCoords = remember(displayExits.size) { mutableStateMapOf<Int, LayoutCoordinates>() }
     val rightCoords = remember(rightItems.size, rightMode) { mutableStateMapOf<Int, LayoutCoordinates>() }
+
+    val shimmerTransition = rememberInfiniteTransition(label = "android_topo_shimmer")
+    val shimmerAlpha by shimmerTransition.animateFloat(
+        initialValue = 0.30f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 820, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "android_topo_shimmer_alpha"
+    )
+
+    var dragFromSide by remember { mutableIntStateOf(-1) } // -1 none, 0 left, 1 right
+    var dragFromIdx by remember { mutableIntStateOf(-1) }
+    var dragStartPos by remember { mutableStateOf(Offset.Zero) }
+    var dragCurPos by remember { mutableStateOf(Offset.Zero) }
+    var dragHoverOppositeIdx by remember { mutableStateOf<Int?>(null) }
+
+    val latestExits by rememberUpdatedState(displayExits)
+    val latestRightItems by rememberUpdatedState(rightItems)
+    val latestBoxCoords by rememberUpdatedState(boxCoords)
+    val latestRightMode by rememberUpdatedState(rightMode)
+    val latestOnReroute by rememberUpdatedState(onRerouteConnection)
+    val densityPx = LocalDensity.current.density
+
+    fun findOppositeHit(fromSide: Int, pointerInBox: Offset): Int? {
+        val parent = latestBoxCoords?.takeIf { it.isAttached } ?: return null
+        val map = if (fromSide == 0) rightCoords else leftCoords
+        val pad = 12f * densityPx
+        var bestIdx: Int? = null
+        var bestDist = Float.MAX_VALUE
+        map.forEach { (idx, c) ->
+            if (!c.isAttached) return@forEach
+            val tl = parent.localPositionOf(c, Offset.Zero)
+            val w = c.size.width.toFloat()
+            val h = c.size.height.toFloat()
+            if (pointerInBox.x in (tl.x - pad * 2.2f)..(tl.x + w + pad * 2.2f) &&
+                pointerInBox.y in (tl.y - pad)..(tl.y + h + pad)
+            ) {
+                val cy = tl.y + h / 2f
+                val d = abs(pointerInBox.y - cy)
+                if (d < bestDist) {
+                    bestDist = d
+                    bestIdx = idx
+                }
+            }
+        }
+        return bestIdx
+    }
+
+    fun commitTopologyDrop(fromSide: Int, fromIdx: Int, toIdx: Int) {
+        val lIdx = if (fromSide == 0) fromIdx else toIdx
+        val rIdx = if (fromSide == 0) toIdx else fromIdx
+        val leftNode = latestExits.getOrNull(lIdx) ?: return
+        val rightNode = latestRightItems.getOrNull(rIdx) ?: return
+        val isProc = latestRightMode == 1
+        val rawVal = rightNode.rawValue.trim()
+        if (rawVal.isEmpty()) return
+        latestOnReroute(
+            rightNode.key,
+            rawVal,
+            isProc,
+            rightNode.chainPaths,
+            leftNode.chainPath
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -869,7 +1010,7 @@ private fun LiveTopologyCanvasCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Прокси (${exits.size}) →",
+                text = "Прокси (${displayExits.size}) →",
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = palette.textSecondary
@@ -899,6 +1040,50 @@ private fun LiveTopologyCanvasCard(
             }
         }
 
+        if (isRulesMode) {
+            val dragPreviewText = if (dragFromSide != -1) {
+                val srcLabel = if (dragFromSide == 0) {
+                    displayExits.getOrNull(dragFromIdx)?.chainPath?.substringBefore(" → ")?.trim().orEmpty()
+                } else {
+                    rightItems.getOrNull(dragFromIdx)?.title.orEmpty()
+                }
+                val dstLabel = dragHoverOppositeIdx?.let { hIdx ->
+                    if (dragFromSide == 0) rightItems.getOrNull(hIdx)?.title
+                    else displayExits.getOrNull(hIdx)?.chainPath?.substringBefore(" → ")?.trim()
+                }
+                if (!dstLabel.isNullOrBlank()) "⇄ Назначить: $srcLabel ↔ $dstLabel"
+                else "⇄ Тяните к противоположному узлу: $srcLabel → …"
+            } else null
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = dragPreviewText
+                        ?: rerouteNotice.takeIf { it.isNotBlank() }?.let { "✓ $it" }
+                        ?: "⇄ Rules: потяните за точку • (или зажмите узел) и перетащите прокси ↔ цель",
+                    fontSize = 9.sp,
+                    color = when {
+                        dragPreviewText != null -> palette.primary
+                        rerouteNotice.isNotBlank() -> palette.success
+                        else -> palette.textMuted
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (rerouteNotice.isNotBlank() && dragPreviewText == null) {
+                    Text(
+                        text = "✕",
+                        fontSize = 10.sp,
+                        color = palette.textMuted,
+                        modifier = Modifier.clickable { onClearRerouteNotice() }.padding(start = 6.dp)
+                    )
+                }
+            }
+        }
+
         val topoProxyColors = LocalProxyColors.current
 
         // Авто-расширяемый контейнер схемы (без фиксированной высоты — ничего не обрезается)
@@ -913,6 +1098,7 @@ private fun LiveTopologyCanvasCard(
                 val fallbackLeftX = w * 0.40f
                 val fallbackRightX = w * 0.56f
                 val parent = boxCoords?.takeIf { it.isAttached }
+                val dashedEffect = PathEffect.dashPathEffect(floatArrayOf(9f * density, 7f * density), 0f)
 
                 fun fallbackY(index: Int, count: Int): Float {
                     if (count <= 1) return h * 0.5f
@@ -921,8 +1107,23 @@ private fun LiveTopologyCanvasCard(
                     return pad + span * (index.toFloat() / (count - 1).toFloat())
                 }
 
+                fun buildBezier(start: Offset, end: Offset): Path {
+                    val dx = abs(end.x - start.x).coerceAtLeast(14f * density)
+                    val dir = if (end.x >= start.x) 1f else -1f
+                    return Path().apply {
+                        moveTo(start.x, start.y)
+                        cubicTo(
+                            start.x + dir * dx * 0.48f, start.y,
+                            end.x - dir * dx * 0.48f, end.y,
+                            end.x, end.y
+                        )
+                    }
+                }
+
+                // 1. Существующие связи (для переназначенного адреса старая связь — тем же цветом, но пунктиром)
                 directLinks.forEach { link ->
-                    val exit = exits.getOrNull(link.leftIdx) ?: return@forEach
+                    val exit = displayExits.getOrNull(link.leftIdx) ?: return@forEach
+                    val rItem = rightItems.getOrNull(link.rightIdx) ?: return@forEach
                     val accent = nodeAccentColor(exit.finalNode, palette, topoProxyColors)
                     val isHighlighted = selectedChain == null || selectedChain == exit.chainPath
                     val lChild = leftCoords[link.leftIdx]?.takeIf { it.isAttached }
@@ -930,7 +1131,7 @@ private fun LiveTopologyCanvasCard(
                     val start = if (parent != null && lChild != null) {
                         parent.localPositionOf(lChild, Offset(lChild.size.width.toFloat(), lChild.size.height / 2f))
                     } else {
-                        Offset(fallbackLeftX, fallbackY(link.leftIdx, exits.size))
+                        Offset(fallbackLeftX, fallbackY(link.leftIdx, displayExits.size))
                     }
                     val end = if (parent != null && rChild != null) {
                         parent.localPositionOf(rChild, Offset(0f, rChild.size.height / 2f))
@@ -939,20 +1140,70 @@ private fun LiveTopologyCanvasCard(
                     }
                     val weight = (link.speedBps.coerceAtLeast(1L) + link.activeCount * 4096L).toFloat() / maxLinkWeight.toFloat()
                     val strokePx = (1.5f + weight.coerceIn(0f, 1f) * 3.0f) * density
-                    val dx = (end.x - start.x).coerceAtLeast(12f)
-                    val path = Path().apply {
-                        moveTo(start.x, start.y)
-                        cubicTo(
-                            start.x + dx * 0.48f, start.y,
-                            end.x - dx * 0.48f, end.y,
-                            end.x, end.y
+                    val path = buildBezier(start, end)
+                    val pending = pendingReroutes[rItem.key]
+                    val isOldSuperseded = pending != null && (
+                        link.chainPath in pending.oldChainPaths ||
+                            !link.chainPath.substringBefore(" → ").trim().equals(pending.newTargetProxy, ignoreCase = true)
+                        )
+                    if (isOldSuperseded) {
+                        drawPath(
+                            path = path,
+                            color = accent.copy(alpha = 0.85f),
+                            style = Stroke(width = strokePx.coerceAtMost(2.5f * density), cap = StrokeCap.Round, pathEffect = dashedEffect)
+                        )
+                    } else {
+                        drawPath(
+                            path = path,
+                            color = accent.copy(alpha = if (isHighlighted) 0.72f else 0.16f),
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
                         )
                     }
-                    drawPath(
-                        path = path,
-                        color = accent.copy(alpha = if (isHighlighted) 0.72f else 0.16f),
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                    )
+                }
+
+                // 2. Новые неприменённые связи (белый мерцающий цвет до перезагрузки или отмены)
+                if (pendingReroutes.isNotEmpty() && parent != null) {
+                    rightItems.forEachIndexed { rIdx, item ->
+                        val pending = pendingReroutes[item.key] ?: return@forEachIndexed
+                        val rChild = rightCoords[rIdx]?.takeIf { it.isAttached } ?: return@forEachIndexed
+                        val lIdx = displayExits.indexOfFirst { it.chainPath == pending.newLeftChainHint }
+                            .takeIf { it >= 0 }
+                            ?: displayExits.indexOfFirst {
+                                it.chainPath.substringBefore(" → ").trim().equals(pending.newTargetProxy, ignoreCase = true)
+                            }
+                        if (lIdx < 0) return@forEachIndexed
+                        val lChild = leftCoords[lIdx]?.takeIf { it.isAttached } ?: return@forEachIndexed
+                        val start = parent.localPositionOf(lChild, Offset(lChild.size.width.toFloat(), lChild.size.height / 2f))
+                        val end = parent.localPositionOf(rChild, Offset(0f, rChild.size.height / 2f))
+                        val path = buildBezier(start, end)
+                        val haloColor = if (palette.isDark) {
+                            Color.White.copy(alpha = shimmerAlpha * 0.32f)
+                        } else {
+                            palette.primary.copy(alpha = shimmerAlpha * 0.55f)
+                        }
+                        drawPath(path, haloColor, style = Stroke(width = 5.0f * density, cap = StrokeCap.Round))
+                        drawPath(path, Color.White.copy(alpha = shimmerAlpha), style = Stroke(width = 2.5f * density, cap = StrokeCap.Round))
+                        drawCircle(Color.White.copy(alpha = shimmerAlpha), radius = 3.5f * density, center = start)
+                        drawCircle(Color.White.copy(alpha = shimmerAlpha), radius = 3.5f * density, center = end)
+                    }
+                }
+
+                // 3. Интерактивная превью-линия при перетаскивании
+                if (dragFromSide != -1 && parent != null) {
+                    val snappedEnd = dragHoverOppositeIdx?.let { hIdx ->
+                        val oppMap = if (dragFromSide == 0) rightCoords else leftCoords
+                        val oppChild = oppMap[hIdx]?.takeIf { it.isAttached }
+                        if (oppChild != null) {
+                            val portX = if (dragFromSide == 0) 0f else oppChild.size.width.toFloat()
+                            parent.localPositionOf(oppChild, Offset(portX, oppChild.size.height / 2f))
+                        } else null
+                    } ?: dragCurPos
+                    val previewPath = buildBezier(dragStartPos, snappedEnd)
+                    val haloCol = if (palette.isDark) Color.White.copy(alpha = 0.35f) else palette.primary.copy(alpha = 0.55f)
+                    drawPath(previewPath, haloCol, style = Stroke(width = 5.2f * density, cap = StrokeCap.Round))
+                    drawPath(previewPath, Color.White.copy(alpha = 0.96f), style = Stroke(width = 2.6f * density, cap = StrokeCap.Round))
+                    drawCircle(Color.White, radius = 4.2f * density, center = dragStartPos)
+                    drawCircle(Color.White, radius = 4.6f * density, center = snappedEnd)
                 }
             }
 
@@ -965,42 +1216,158 @@ private fun LiveTopologyCanvasCard(
                     modifier = Modifier.weight(0.40f),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    exits.forEachIndexed { idx, exit ->
+                    displayExits.forEachIndexed { idx, exit ->
                         val accent = nodeAccentColor(exit.finalNode, palette, topoProxyColors)
                         val isSelected = selectedChain == exit.chainPath
+                        val isDragSource = dragFromSide == 0 && dragFromIdx == idx
+                        val isDragHovered = dragFromSide == 1 && dragHoverOppositeIdx == idx
                         val hasChainArrow = exit.chainPath.contains("→")
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .onGloballyPositioned { coords ->
                                     leftCoords[idx] = coords
                                 }
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (isSelected) accent.copy(alpha = 0.22f) else palette.surface.copy(alpha = 0.95f))
+                                .background(
+                                    when {
+                                        isDragHovered -> palette.primarySoftBg
+                                        isDragSource -> accent.copy(alpha = 0.28f)
+                                        isSelected -> accent.copy(alpha = 0.22f)
+                                        else -> palette.surface.copy(alpha = 0.95f)
+                                    }
+                                )
                                 .border(
-                                    width = if (isSelected) 1.5.dp else 1.dp,
-                                    color = if (isSelected || selectedChain == null) accent else palette.border.copy(alpha = 0.6f),
+                                    width = if (isSelected || isDragHovered || isDragSource) 1.8.dp else 1.dp,
+                                    color = when {
+                                        isDragHovered -> if (palette.isDark) Color.White else palette.primary
+                                        isDragSource -> Color.White.copy(alpha = 0.9f)
+                                        isSelected || selectedChain == null -> if (exit.activeCount > 0) accent else accent.copy(alpha = 0.45f)
+                                        else -> palette.border.copy(alpha = 0.6f)
+                                    },
                                     shape = RoundedCornerShape(6.dp)
                                 )
+                                .then(
+                                    if (isRulesMode) {
+                                        Modifier.pointerInput(isRulesMode, exit.chainPath) {
+                                            detectDragGesturesAfterLongPress(
+                                                onDragStart = { localOff ->
+                                                    val parent = latestBoxCoords?.takeIf { it.isAttached }
+                                                    val curIdx = latestExits.indexOfFirst { it.chainPath == exit.chainPath }.takeIf { it >= 0 } ?: idx
+                                                    val selfCoord = leftCoords[curIdx]?.takeIf { it.isAttached }
+                                                    if (parent != null && selfCoord != null) {
+                                                        dragFromSide = 0
+                                                        dragFromIdx = curIdx
+                                                        dragStartPos = parent.localPositionOf(selfCoord, Offset(selfCoord.size.width.toFloat(), selfCoord.size.height / 2f))
+                                                        dragCurPos = parent.localPositionOf(selfCoord, localOff)
+                                                        dragHoverOppositeIdx = findOppositeHit(0, dragCurPos)
+                                                    }
+                                                },
+                                                onDrag = { change, dragAmount ->
+                                                    if (dragFromSide == 0) {
+                                                        change.consume()
+                                                        dragCurPos = dragCurPos + dragAmount
+                                                        dragHoverOppositeIdx = findOppositeHit(0, dragCurPos)
+                                                    }
+                                                },
+                                                onDragEnd = {
+                                                    val sIdx = dragFromIdx
+                                                    val hIdx = dragHoverOppositeIdx
+                                                    dragFromSide = -1
+                                                    dragFromIdx = -1
+                                                    dragHoverOppositeIdx = null
+                                                    if (sIdx >= 0 && hIdx != null) {
+                                                        commitTopologyDrop(0, sIdx, hIdx)
+                                                    }
+                                                },
+                                                onDragCancel = {
+                                                    dragFromSide = -1
+                                                    dragFromIdx = -1
+                                                    dragHoverOppositeIdx = null
+                                                }
+                                            )
+                                        }
+                                    } else Modifier
+                                )
                                 .clickable { onSelectChain(exit.chainPath) }
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                .padding(start = 6.dp, end = if (isRulesMode) 2.dp else 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = if (hasChainArrow) exit.chainPath else exit.finalNode,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = accent,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${exit.activeCount} соед. · ${MihomoMonitor.formatSpeed(exit.downSpeed + exit.upSpeed)}",
-                                fontSize = 8.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = palette.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (hasChainArrow) exit.chainPath else exit.finalNode,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (exit.activeCount > 0) {
+                                        "${exit.activeCount} соед. · ${MihomoMonitor.formatSpeed(exit.downSpeed + exit.upSpeed)}"
+                                    } else {
+                                        "0 соед."
+                                    },
+                                    fontSize = 8.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (exit.activeCount > 0) palette.textSecondary else palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (isRulesMode) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 18.dp, height = 24.dp)
+                                        .pointerInput(isRulesMode, exit.chainPath) {
+                                            detectDragGestures(
+                                                onDragStart = { _ ->
+                                                    val parent = latestBoxCoords?.takeIf { it.isAttached }
+                                                    val curIdx = latestExits.indexOfFirst { it.chainPath == exit.chainPath }.takeIf { it >= 0 } ?: idx
+                                                    val selfCoord = leftCoords[curIdx]?.takeIf { it.isAttached }
+                                                    if (parent != null && selfCoord != null) {
+                                                        val port = parent.localPositionOf(selfCoord, Offset(selfCoord.size.width.toFloat(), selfCoord.size.height / 2f))
+                                                        dragFromSide = 0
+                                                        dragFromIdx = curIdx
+                                                        dragStartPos = port
+                                                        dragCurPos = port
+                                                        dragHoverOppositeIdx = findOppositeHit(0, dragCurPos)
+                                                    }
+                                                },
+                                                onDrag = { change, dragAmount ->
+                                                    if (dragFromSide == 0) {
+                                                        change.consume()
+                                                        dragCurPos = dragCurPos + dragAmount
+                                                        dragHoverOppositeIdx = findOppositeHit(0, dragCurPos)
+                                                    }
+                                                },
+                                                onDragEnd = {
+                                                    val sIdx = dragFromIdx
+                                                    val hIdx = dragHoverOppositeIdx
+                                                    dragFromSide = -1
+                                                    dragFromIdx = -1
+                                                    dragHoverOppositeIdx = null
+                                                    if (sIdx >= 0 && hIdx != null) {
+                                                        commitTopologyDrop(0, sIdx, hIdx)
+                                                    }
+                                                },
+                                                onDragCancel = {
+                                                    dragFromSide = -1
+                                                    dragFromIdx = -1
+                                                    dragHoverOppositeIdx = null
+                                                }
+                                            )
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isDragSource || isDragHovered) Color.White else accent.copy(alpha = 0.85f))
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1027,41 +1394,160 @@ private fun LiveTopologyCanvasCard(
                         rightItems.forEachIndexed { idx, item ->
                             val isFiltered = item.filterQuery.isNotBlank() &&
                                 currentSearch.equals(item.filterQuery, ignoreCase = true)
-                            Column(
+                            val canDragThis = isRulesMode && item.rawValue.isNotBlank()
+                            val pending = pendingReroutes[item.key]
+                            val hasPending = pending != null
+                            val isDragSource = dragFromSide == 1 && dragFromIdx == idx
+                            val isDragHovered = dragFromSide == 0 && dragHoverOppositeIdx == idx
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .onGloballyPositioned { coords ->
                                         rightCoords[idx] = coords
                                     }
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (isFiltered) palette.primarySoftBg else palette.surface.copy(alpha = 0.95f))
+                                    .background(
+                                        when {
+                                            isDragHovered -> palette.primarySoftBg
+                                            hasPending -> palette.warningSoftBg
+                                            isFiltered -> palette.primarySoftBg
+                                            else -> palette.surface.copy(alpha = 0.95f)
+                                        }
+                                    )
                                     .border(
-                                        width = if (isFiltered) 1.5.dp else 1.dp,
-                                        color = if (isFiltered) palette.primary else palette.border,
+                                        width = if (isFiltered || isDragHovered || isDragSource || hasPending) 1.6.dp else 1.dp,
+                                        color = when {
+                                            isDragHovered -> if (palette.isDark) Color.White else palette.primary
+                                            isDragSource -> Color.White.copy(alpha = 0.9f)
+                                            hasPending -> Color.White.copy(alpha = shimmerAlpha.coerceAtLeast(0.55f))
+                                            isFiltered -> palette.primary
+                                            else -> palette.border
+                                        },
                                         shape = RoundedCornerShape(6.dp)
+                                    )
+                                    .then(
+                                        if (canDragThis) {
+                                            Modifier.pointerInput(canDragThis, rightMode, item.key) {
+                                                detectDragGesturesAfterLongPress(
+                                                    onDragStart = { localOff ->
+                                                        val parent = latestBoxCoords?.takeIf { it.isAttached }
+                                                        val curIdx = latestRightItems.indexOfFirst { it.key == item.key }.takeIf { it >= 0 } ?: idx
+                                                        val selfCoord = rightCoords[curIdx]?.takeIf { it.isAttached }
+                                                        if (parent != null && selfCoord != null) {
+                                                            dragFromSide = 1
+                                                            dragFromIdx = curIdx
+                                                            dragStartPos = parent.localPositionOf(selfCoord, Offset(0f, selfCoord.size.height / 2f))
+                                                            dragCurPos = parent.localPositionOf(selfCoord, localOff)
+                                                            dragHoverOppositeIdx = findOppositeHit(1, dragCurPos)
+                                                        }
+                                                    },
+                                                    onDrag = { change, dragAmount ->
+                                                        if (dragFromSide == 1) {
+                                                            change.consume()
+                                                            dragCurPos = dragCurPos + dragAmount
+                                                            dragHoverOppositeIdx = findOppositeHit(1, dragCurPos)
+                                                        }
+                                                    },
+                                                    onDragEnd = {
+                                                        val sIdx = dragFromIdx
+                                                        val hIdx = dragHoverOppositeIdx
+                                                        dragFromSide = -1
+                                                        dragFromIdx = -1
+                                                        dragHoverOppositeIdx = null
+                                                        if (sIdx >= 0 && hIdx != null) {
+                                                            commitTopologyDrop(1, sIdx, hIdx)
+                                                        }
+                                                    },
+                                                    onDragCancel = {
+                                                        dragFromSide = -1
+                                                        dragFromIdx = -1
+                                                        dragHoverOppositeIdx = null
+                                                    }
+                                                )
+                                            }
+                                        } else Modifier
                                     )
                                     .clickable(enabled = item.filterQuery.isNotBlank()) {
                                         onSelectTargetFilter(item.filterQuery)
                                     }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    .padding(start = if (canDragThis) 2.dp else 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = item.title,
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = if (rightMode == 0) FontFamily.Monospace else FontFamily.Default,
-                                    color = if (isFiltered) palette.primary else palette.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = item.subtitle,
-                                    fontSize = 8.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = palette.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                if (canDragThis) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 18.dp, height = 24.dp)
+                                            .pointerInput(canDragThis, rightMode, item.key) {
+                                                detectDragGestures(
+                                                    onDragStart = { _ ->
+                                                        val parent = latestBoxCoords?.takeIf { it.isAttached }
+                                                        val curIdx = latestRightItems.indexOfFirst { it.key == item.key }.takeIf { it >= 0 } ?: idx
+                                                        val selfCoord = rightCoords[curIdx]?.takeIf { it.isAttached }
+                                                        if (parent != null && selfCoord != null) {
+                                                            val port = parent.localPositionOf(selfCoord, Offset(0f, selfCoord.size.height / 2f))
+                                                            dragFromSide = 1
+                                                            dragFromIdx = curIdx
+                                                            dragStartPos = port
+                                                            dragCurPos = port
+                                                            dragHoverOppositeIdx = findOppositeHit(1, dragCurPos)
+                                                        }
+                                                    },
+                                                    onDrag = { change, dragAmount ->
+                                                        if (dragFromSide == 1) {
+                                                            change.consume()
+                                                            dragCurPos = dragCurPos + dragAmount
+                                                            dragHoverOppositeIdx = findOppositeHit(1, dragCurPos)
+                                                        }
+                                                    },
+                                                    onDragEnd = {
+                                                        val sIdx = dragFromIdx
+                                                        val hIdx = dragHoverOppositeIdx
+                                                        dragFromSide = -1
+                                                        dragFromIdx = -1
+                                                        dragHoverOppositeIdx = null
+                                                        if (sIdx >= 0 && hIdx != null) {
+                                                            commitTopologyDrop(1, sIdx, hIdx)
+                                                        }
+                                                    },
+                                                    onDragCancel = {
+                                                        dragFromSide = -1
+                                                        dragFromIdx = -1
+                                                        dragHoverOppositeIdx = null
+                                                    }
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (isDragSource || isDragHovered || hasPending) Color.White
+                                                    else palette.primary.copy(alpha = 0.78f)
+                                                )
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.title,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = if (rightMode == 0) FontFamily.Monospace else FontFamily.Default,
+                                        color = if (isFiltered) palette.primary else palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = pending?.let { "→ ${it.newTargetProxy} (ожидает перезап.)" } ?: item.subtitle,
+                                        fontSize = 8.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (hasPending) palette.warning else palette.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }

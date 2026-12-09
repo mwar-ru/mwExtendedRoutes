@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.7.0"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.7.1"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -388,6 +388,7 @@ data class DesktopSettings(
     val startMinimizedToTray: Boolean = true,
     val autoStartRouter: Boolean = false,
     val autoSyncFilePath: String = "",
+    val autoSyncEnabled: Boolean = true,
     val syncAutoOverwriteConflicts: Boolean = false,
     val activeProfileId: String = "desktop-default",
     val logMaxLines: Int = 500,
@@ -395,7 +396,8 @@ data class DesktopSettings(
     val yamlExpanded1: Boolean = true,
     val yamlExpanded2: Boolean = true,
     val yamlSearchExpandedOnly: Boolean = true,
-    val yamlFontSizeSp: Int = 12
+    val yamlFontSizeSp: Int = 12,
+    val yamlSplitBlocks: Boolean = true
 ) {
     val isZapretActiveStrategy: Boolean
         get() = dpiActiveEngine.equals("ZAPRET", ignoreCase = true)
@@ -526,6 +528,7 @@ object DesktopSettingsStore {
                 startMinimizedToTray = j.optBoolean("startMinimizedToTray", true),
                 autoStartRouter = j.optBoolean("autoStartRouter", false),
                 autoSyncFilePath = j.optString("autoSyncFilePath", ""),
+                autoSyncEnabled = j.optBoolean("autoSyncEnabled", true),
                 syncAutoOverwriteConflicts = j.optBoolean("syncAutoOverwriteConflicts", false),
                 activeProfileId = j.optString("activeProfileId", "desktop-default").ifBlank { "desktop-default" },
                 logMaxLines = j.optInt("logMaxLines", 500).coerceIn(100, 5000),
@@ -533,7 +536,8 @@ object DesktopSettingsStore {
                 yamlExpanded1 = j.optBoolean("yamlExpanded1", true),
                 yamlExpanded2 = j.optBoolean("yamlExpanded2", true),
                 yamlSearchExpandedOnly = j.optBoolean("yamlSearchExpandedOnly", true),
-                yamlFontSizeSp = j.optInt("yamlFontSizeSp", 12).coerceIn(9, 20)
+                yamlFontSizeSp = j.optInt("yamlFontSizeSp", 12).coerceIn(9, 20),
+                yamlSplitBlocks = j.optBoolean("yamlSplitBlocks", true)
             )
         }.getOrDefault(DesktopSettings())
     }
@@ -592,6 +596,7 @@ object DesktopSettingsStore {
             put("startMinimizedToTray", s.startMinimizedToTray)
             put("autoStartRouter", s.autoStartRouter)
             put("autoSyncFilePath", s.autoSyncFilePath)
+            put("autoSyncEnabled", s.autoSyncEnabled)
             put("syncAutoOverwriteConflicts", s.syncAutoOverwriteConflicts)
             put("activeProfileId", s.activeProfileId)
             put("logMaxLines", s.logMaxLines)
@@ -600,6 +605,7 @@ object DesktopSettingsStore {
             put("yamlExpanded2", s.yamlExpanded2)
             put("yamlSearchExpandedOnly", s.yamlSearchExpandedOnly)
             put("yamlFontSizeSp", s.yamlFontSizeSp)
+            put("yamlSplitBlocks", s.yamlSplitBlocks)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
     }

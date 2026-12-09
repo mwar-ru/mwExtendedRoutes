@@ -195,7 +195,7 @@ jobs:
           if ("${{ github.ref }}" -like "refs/tags/v*") {
             $env:DESKTOP_VERSION_NAME = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            $env:DESKTOP_VERSION_NAME = "0.7.0"
+            $env:DESKTOP_VERSION_NAME = "0.7.1"
           }
           ./scripts/ci-run.ps1 -StepName "Compose Desktop (Windows x64)" -Command "gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none '-Pkotlin.incremental=false' '-Pkotlin.compiler.execution.strategy=in-process'"
 
@@ -210,7 +210,7 @@ jobs:
           Copy-Item -Force -Recurse "desktop\runtime-bin\windows-x64\bin\*" (Join-Path $DistRoot "bin")
           Copy-Item -Force -Recurse "desktop\runtime-bin\windows-x64\zapret\*" (Join-Path $DistRoot "zapret")
           New-Item -ItemType Directory -Force -Path "dist-windows" | Out-Null
-          $Ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}" } else { "v0.7.0" }
+          $Ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}" } else { "v0.7.1" }
           $ZipPath = "dist-windows\mwExtendedRoutes-windows-x64-$Ver.zip"
           Compress-Archive -Path "$DistRoot\*" -DestinationPath $ZipPath -Force
           Get-ChildItem "dist-windows"
@@ -270,7 +270,7 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             export DESKTOP_VERSION_NAME="${GITHUB_REF_NAME#v}"
           else
-            export DESKTOP_VERSION_NAME="0.7.0"
+            export DESKTOP_VERSION_NAME="0.7.1"
           fi
           chmod +x scripts/ci-run.sh
           ./scripts/ci-run.sh "Compose Desktop (Linux x64)" gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none -Pkotlin.incremental=false -Pkotlin.compiler.execution.strategy=in-process
@@ -283,7 +283,7 @@ jobs:
           cp -af desktop/runtime-bin/linux-x64/zapret/. "$DIST_ROOT/zapret/"
           mkdir -p dist-linux
           VER="${GITHUB_REF_NAME}"
-          [[ "$VER" == v* ]] || VER="v0.7.0"
+          [[ "$VER" == v* ]] || VER="v0.7.1"
           tar -czf "dist-linux/mwExtendedRoutes-linux-x64-${VER}.tar.gz" -C "$(dirname "$DIST_ROOT")" "$(basename "$DIST_ROOT")"
           ls -lh dist-linux/
 

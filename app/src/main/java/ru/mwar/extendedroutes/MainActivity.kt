@@ -264,7 +264,9 @@ private data class ConfigDraftSnapshot(
     val base: TextFieldValue,
     val proxies: TextFieldValue,
     val rules: TextFieldValue,
-    val activeSection: Int
+    val activeSection: Int,
+    val unified: TextFieldValue = TextFieldValue(""),
+    val isSplitMode: Boolean = true
 )
 
 private data class GlobalMatch(
@@ -707,6 +709,13 @@ private fun findChangedSectionHighlight(
     newSnap: ConfigDraftSnapshot,
     seq: Long
 ): HighlightedChange? {
+    if (!oldSnap.isSplitMode && !newSnap.isSplitMode) {
+        if (oldSnap.unified.text != newSnap.unified.text) {
+            val range = computeDiffHighlight(oldSnap.unified.text, newSnap.unified.text)
+            if (range != null) return HighlightedChange(0, range, seq)
+        }
+        return null
+    }
     val order = listOf(newSnap.activeSection.coerceIn(0, 2), 0, 1, 2).distinct()
     for (sec in order) {
         val oldT = when (sec) {
@@ -1614,6 +1623,7 @@ internal object UiPersistPrefs {
     const val KEY_CONFIG_SEC0_EXPANDED = "config_sec0_expanded"
     const val KEY_CONFIG_SEC1_EXPANDED = "config_sec1_expanded"
     const val KEY_CONFIG_SEC2_EXPANDED = "config_sec2_expanded"
+    const val KEY_CONFIG_SPLIT_BLOCKS = "config_split_blocks"
     const val KEY_LOGS_SUB_TAB = "logs_sub_tab"
     const val KEY_TOPOLOGY_GRAPH_EXPANDED = "topology_graph_expanded"
     const val KEY_SETTINGS_SUB_TAB = "settings_sub_tab"
@@ -2017,6 +2027,39 @@ private fun MwAppRoot(
     var baseField by remember { mutableStateOf(TextFieldValue(initialParts.base)) }
     var proxiesField by remember { mutableStateOf(TextFieldValue(initialParts.proxies)) }
     var rulesField by remember { mutableStateOf(TextFieldValue(initialParts.rules)) }
+    var configSplitBlocks by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_CONFIG_SPLIT_BLOCKS, true))
+    }
+    var unifiedField by remember { mutableStateOf(TextFieldValue(initialParts.combineToConfigYaml())) }
+    var lastUnifiedSyncedCombined by remember { mutableStateOf(initialParts.combineToConfigYaml()) }
+
+    LaunchedEffect(baseField.text, proxiesField.text, rulesField.text) {
+        val combined = ConfigParts(baseField.text, proxiesField.text, rulesField.text).combineToConfigYaml()
+        if (combined != lastUnifiedSyncedCombined) {
+            lastUnifiedSyncedCombined = combined
+            if (!configSplitBlocks && unifiedField.text != combined) {
+                val cur = unifiedField.selection.start.coerceIn(0, combined.length)
+                unifiedField = TextFieldValue(combined, TextRange(cur))
+            }
+        }
+    }
+
+    fun setConfigSplitBlocks(nextSplit: Boolean) {
+        if (nextSplit == configSplitBlocks) return
+        if (nextSplit) {
+            val split = ConfigParts.splitFromConfigYaml(unifiedField.text)
+            baseField = TextFieldValue(split.base)
+            proxiesField = TextFieldValue(split.proxies)
+            rulesField = TextFieldValue(split.rules)
+            lastUnifiedSyncedCombined = split.combineToConfigYaml()
+        } else {
+            val combined = ConfigParts(baseField.text, proxiesField.text, rulesField.text).combineToConfigYaml()
+            lastUnifiedSyncedCombined = combined
+            unifiedField = TextFieldValue(combined)
+        }
+        configSplitBlocks = nextSplit
+        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_CONFIG_SPLIT_BLOCKS, nextSplit)
+    }
 
     // Состояния сворачивания блоков конфига сохраняются навсегда (по умолчанию развёрнут только блок 3)
     var section0Expanded by remember {
@@ -2243,22 +2286,32 @@ private fun MwAppRoot(
         base = baseField,
         proxies = proxiesField,
         rules = rulesField,
-        activeSection = lastActiveSection
+        activeSection = lastActiveSection,
+        unified = unifiedField,
+        isSplitMode = configSplitBlocks
     )
 
-    fun currentDraftParts(): ConfigParts = ConfigParts(
-        base = baseField.text,
-        proxies = proxiesField.text,
-        rules = rulesField.text
-    )
+    fun currentDraftParts(): ConfigParts = if (configSplitBlocks) {
+        ConfigParts(
+            base = baseField.text,
+            proxies = proxiesField.text,
+            rules = rulesField.text
+        )
+    } else {
+        ConfigParts.splitFromConfigYaml(unifiedField.text)
+    }
 
     fun pushUndoSnapshot(snap: ConfigDraftSnapshot) {
         val last = undoStack.lastOrNull()
-        if (last != null &&
-            last.base.text == snap.base.text &&
-            last.proxies.text == snap.proxies.text &&
-            last.rules.text == snap.rules.text
-        ) {
+        val same = if (snap.isSplitMode) {
+            last != null && last.isSplitMode &&
+                last.base.text == snap.base.text &&
+                last.proxies.text == snap.proxies.text &&
+                last.rules.text == snap.rules.text
+        } else {
+            last != null && !last.isSplitMode && last.unified.text == snap.unified.text
+        }
+        if (same) {
             return
         }
         undoStack = (undoStack + snap).takeLast(MAX_HISTORY_STEPS)
@@ -2292,7 +2345,38 @@ private fun MwAppRoot(
         }
     }
 
+    fun applyUnifiedUpdate(next: TextFieldValue, forceUndoSnapshot: Boolean = false) {
+        val prev = unifiedField
+        lastActiveSection = 0
+        lastCursorOffset = next.selection.start
+
+        if (next.text != prev.text) {
+            undoRedoHighlight = null
+            val now = System.currentTimeMillis()
+            val delta = abs(next.text.length - prev.text.length)
+            val bigChange = forceUndoSnapshot || delta > 1 || next.text.count { it == '\n' } != prev.text.count { it == '\n' }
+            val pauseElapsed = (now - lastEditTimestampMs) > 1200L
+            if (bigChange || pauseElapsed || undoStack.isEmpty()) {
+                pushUndoSnapshot(currentSnapshot())
+            }
+            lastEditTimestampMs = now
+        }
+        unifiedField = next
+    }
+
     fun performToggleComment() {
+        if (!configSplitBlocks) {
+            val cur = unifiedField
+            val toggled = toggleCommentOnSelection(cur)
+            if (toggled.text != cur.text) {
+                pushUndoSnapshot(currentSnapshot())
+                undoRedoHighlight = null
+                unifiedField = toggled
+                lastActiveSection = 0
+                lastCursorOffset = toggled.selection.start
+            }
+            return
+        }
         val sec = lastActiveSection.coerceIn(0, 2)
         setSectionExpanded(sec, true)
         val cur = when (sec) {
@@ -2314,6 +2398,30 @@ private fun MwAppRoot(
         }
     }
 
+    fun restoreDraftSnapshot(target: ConfigDraftSnapshot) {
+        if (target.isSplitMode == configSplitBlocks) {
+            baseField = target.base
+            proxiesField = target.proxies
+            rulesField = target.rules
+            unifiedField = target.unified
+            lastUnifiedSyncedCombined = ConfigParts(target.base.text, target.proxies.text, target.rules.text).combineToConfigYaml()
+        } else if (configSplitBlocks) {
+            val sp = ConfigParts.splitFromConfigYaml(target.unified.text)
+            baseField = TextFieldValue(sp.base)
+            proxiesField = TextFieldValue(sp.proxies)
+            rulesField = TextFieldValue(sp.rules)
+            unifiedField = target.unified
+            lastUnifiedSyncedCombined = sp.combineToConfigYaml()
+        } else {
+            baseField = target.base
+            proxiesField = target.proxies
+            rulesField = target.rules
+            val comb = ConfigParts(target.base.text, target.proxies.text, target.rules.text).combineToConfigYaml()
+            unifiedField = TextFieldValue(comb)
+            lastUnifiedSyncedCombined = comb
+        }
+    }
+
     fun performUndo() {
         if (undoStack.isEmpty()) return
         val prev = undoStack.last()
@@ -2322,20 +2430,22 @@ private fun MwAppRoot(
         val allowedRedo = (MAX_HISTORY_STEPS - nextUndo.size).coerceAtLeast(0)
         undoStack = nextUndo
         redoStack = (redoStack + current).takeLast(allowedRedo)
-        baseField = prev.base
-        proxiesField = prev.proxies
-        rulesField = prev.rules
+        restoreDraftSnapshot(prev)
         val diff = findChangedSectionHighlight(current, prev, ++highlightSeq)
         if (diff != null) {
             undoRedoHighlight = diff
-            lastActiveSection = diff.section
+            lastActiveSection = if (configSplitBlocks) diff.section else 0
             lastCursorOffset = diff.range.start
         } else {
-            lastActiveSection = prev.activeSection
-            lastCursorOffset = when (prev.activeSection) {
-                0 -> prev.base.selection.start
-                1 -> prev.proxies.selection.start
-                else -> prev.rules.selection.start
+            lastActiveSection = if (configSplitBlocks) prev.activeSection else 0
+            lastCursorOffset = if (!configSplitBlocks) {
+                unifiedField.selection.start
+            } else {
+                when (prev.activeSection) {
+                    0 -> prev.base.selection.start
+                    1 -> prev.proxies.selection.start
+                    else -> prev.rules.selection.start
+                }
             }
         }
     }
@@ -2348,28 +2458,33 @@ private fun MwAppRoot(
         val allowedUndo = (MAX_HISTORY_STEPS - nextRedo.size).coerceAtLeast(0)
         redoStack = nextRedo
         undoStack = (undoStack + current).takeLast(allowedUndo)
-        baseField = nextSnap.base
-        proxiesField = nextSnap.proxies
-        rulesField = nextSnap.rules
+        restoreDraftSnapshot(nextSnap)
         val diff = findChangedSectionHighlight(current, nextSnap, ++highlightSeq)
         if (diff != null) {
             undoRedoHighlight = diff
-            lastActiveSection = diff.section
+            lastActiveSection = if (configSplitBlocks) diff.section else 0
             lastCursorOffset = diff.range.start
         } else {
-            lastActiveSection = nextSnap.activeSection
-            lastCursorOffset = when (nextSnap.activeSection) {
-                0 -> nextSnap.base.selection.start
-                1 -> nextSnap.proxies.selection.start
-                else -> nextSnap.rules.selection.start
+            lastActiveSection = if (configSplitBlocks) nextSnap.activeSection else 0
+            lastCursorOffset = if (!configSplitBlocks) {
+                unifiedField.selection.start
+            } else {
+                when (nextSnap.activeSection) {
+                    0 -> nextSnap.base.selection.start
+                    1 -> nextSnap.proxies.selection.start
+                    else -> nextSnap.rules.selection.start
+                }
             }
         }
     }
 
-    val anySectionDirty =
+    val anySectionDirty = if (configSplitBlocks) {
         baseField.text != savedParts.base ||
             proxiesField.text != savedParts.proxies ||
             rulesField.text != savedParts.rules
+    } else {
+        unifiedField.text != savedParts.combineToConfigYaml()
+    }
 
     val proxyGroupEntries = remember(baseField.text, proxiesField.text, rulesField.text) {
         extractProxyGroupEntriesFromParts(baseField.text, proxiesField.text, rulesField.text)
@@ -2455,30 +2570,51 @@ private fun MwAppRoot(
     }
     val monitorState by MihomoMonitor.state.collectAsState()
 
+    var pendingTopologyReroutes by remember { mutableStateOf<Map<String, AndroidTopologyPendingReroute>>(emptyMap()) }
+    var topologyRerouteNotice by remember { mutableStateOf("") }
+
     // Фиксируем рабочий снапшот, когда VPN запущен и конфиг синхронизирован с работающим ядром
     LaunchedEffect(coreState.running, coreState.configNeedsRestart, savedParts, coreState.multiProxyMode) {
-        if (!coreState.running || !coreState.configNeedsRestart) {
+        val liveCore = CoreState.state.value
+        if (!liveCore.running || !liveCore.configNeedsRestart) {
             appliedParts = savedParts
-            appliedMultiProxyMode = coreState.multiProxyMode
+            appliedMultiProxyMode = liveCore.multiProxyMode
+            pendingTopologyReroutes = emptyMap()
+            topologyRerouteNotice = ""
         }
     }
 
     // Живой опрос внешнего файла синхронизации (JSON) на лету без автоперезапуска VPN
-    LaunchedEffect(syncConfig.syncUri) {
-        if (syncConfig.syncUri.isBlank()) return@LaunchedEffect
+    LaunchedEffect(syncConfig.syncUri, syncConfig.autoSyncOnSave) {
+        if (!syncConfig.autoSyncOnSave || syncConfig.syncUri.isBlank()) return@LaunchedEffect
         while (true) {
             if (pendingSyncConflict == null) {
                 val res = withContext(Dispatchers.IO) {
                     ProfileStore.checkExternalSync(context, savedParts)
                 }
                 when (res) {
-                    is ExternalSyncCheckResult.NoChange -> Unit
+                    is ExternalSyncCheckResult.NoChange -> {
+                        if (syncConfig.lastSyncError.isNotBlank()) {
+                            syncConfig = ProfileStore.clearSyncError(context)
+                        }
+                    }
+                    is ExternalSyncCheckResult.Error -> {
+                        if (syncConfig.lastSyncError != res.message) {
+                            syncConfig = ProfileStore.recordSyncError(context, res.message)
+                        }
+                    }
                     is ExternalSyncCheckResult.PullClean -> {
                         val imported = withContext(Dispatchers.IO) {
                             ProfileStore.importSharedBundleJson(context, res.rawJson, mergeProfiles = true)
                         }
                         imported.onSuccess { imp ->
                             val loadedParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+                            if (CoreState.state.value.running) {
+                                CoreState.setConfigNeedsRestart(true)
+                                externalSyncBanner = "Подтянуты внешние изменения из JSON — проверьте и перезапустите VPN"
+                            } else {
+                                externalSyncBanner = "Подтянуты внешние изменения из JSON"
+                            }
                             baseField = TextFieldValue(loadedParts.base)
                             proxiesField = TextFieldValue(loadedParts.proxies)
                             rulesField = TextFieldValue(loadedParts.rules)
@@ -2490,15 +2626,18 @@ private fun MwAppRoot(
                                 res.externalHash,
                                 ProfileStore.computeLocalFingerprint(context, loadedParts)
                             )
-                            syncConfig = ProfileStore.recordSyncStatus(context, "Подтянуто из файла")
-                            if (CoreState.state.value.running) {
-                                CoreState.setConfigNeedsRestart(true)
-                            }
-                            externalSyncBanner = "Подтянуты внешние изменения из JSON"
-                            CoreState.appendLog("INFO", "Sync", "Автоматически подтянуты внешние изменения из файла синхронизации")
+                            syncConfig = ProfileStore.recordSyncStatus(context, "Подтянуто из файла", errorMsg = "")
+                            pendingTopologyReroutes = emptyMap()
+                            topologyRerouteNotice = ""
+                            CoreState.appendLog("INFO", "Sync", "Автоматически подтянуты внешние изменения из файла синхронизации (без автоперезапуска)")
+                        }.onFailure { err ->
+                            syncConfig = ProfileStore.recordSyncError(context, err.message ?: "ошибка разбора JSON")
                         }
                     }
                     is ExternalSyncCheckResult.Conflict -> {
+                        if (syncConfig.lastSyncError.isNotBlank()) {
+                            syncConfig = ProfileStore.clearSyncError(context)
+                        }
                         pendingSyncConflict = res.conflict
                     }
                 }
@@ -2519,6 +2658,8 @@ private fun MwAppRoot(
         configVersions = onSaveParts(snap, false, "Отмена неприменённых изменений", false)
         CoreState.setConfigNeedsRestart(false)
         externalSyncBanner = ""
+        pendingTopologyReroutes = emptyMap()
+        topologyRerouteNotice = ""
         CoreState.appendLog("INFO", "UI", "Неприменённые изменения конфига отменены")
     }
 
@@ -2527,30 +2668,127 @@ private fun MwAppRoot(
         coreState.byeDpiRunning,
         coreState.pwdttRunning,
         coreState.tgWsRunning,
-        monitorState.activeConnections
+        coreState.routingMode,
+        coreState.globalProxyGroup,
+        coreState.globalProxyChain,
+        coreState.appsOnlyBlacklist,
+        coreState.appsOnlyProxyTarget,
+        appliedParts
     ) {
-        buildList {
-            if (coreState.byeDpiRunning) add("ByeDPI")
-            if (coreState.tgWsRunning) add("TG-WS")
-            if (coreState.pwdttRunning) add("PWDTT")
-            if (coreState.running) {
-                monitorState.activeConnections
-                    .map { it.finalNode.trim() }
-                    .filter { n ->
-                        n.isNotBlank() &&
-                            !n.equals("DIRECT", ignoreCase = true) &&
-                            !n.equals("REJECT", ignoreCase = true) &&
-                            !n.equals("REJECT-DROP", ignoreCase = true) &&
-                            !n.equals("ByeDPI", ignoreCase = true) &&
-                            !n.equals("TG-WS", ignoreCase = true) &&
-                            !n.equals("TG-WS-Proxy", ignoreCase = true) &&
-                            !n.contains("PWDTT", ignoreCase = true)
-                    }
-                    .distinct()
-                    .take(6)
-                    .forEach { add(it) }
+        val result = LinkedHashSet<String>()
+        val seenLower = HashSet<String>()
+        fun addUnique(name: String) {
+            val clean = name.trim()
+            if (clean.isNotEmpty() && seenLower.add(clean.lowercase(Locale.US))) {
+                result.add(clean)
             }
         }
+        if (coreState.tgWsRunning) addUnique("TG-WS")
+
+        val builtinsSkip = setOf(
+            "DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "COMPATIBLE",
+            "BYEDPI", "ZAPRET", "TG-WS", "TG-WS-PROXY", "PWDTT"
+        )
+        var byeDpiCoveredByGroup = false
+        var pwdttCoveredByGroup = false
+        var byeDpiDirectInRules = false
+        var pwdttDirectInRules = false
+
+        if (coreState.running) {
+            val activeGroupsByLower = ProxyLinkParser.extractProxyGroupsDetailed(appliedParts.rules)
+                .filter { it.enabled }
+                .associateBy { it.name.trim().lowercase(Locale.US) }
+            val activeProxiesByLower = ProxyLinkParser.extractProxiesFromYaml(appliedParts.proxies)
+                .filter { it.enabled }
+                .associateBy { it.name.trim().lowercase(Locale.US) }
+
+            val ruleTargets: List<String> = when (coreState.routingMode) {
+                RoutingMode.GLOBAL -> {
+                    if (coreState.globalProxyChain.isNotEmpty()) coreState.globalProxyChain
+                    else listOfNotNull(coreState.globalProxyGroup.takeIf { it.isNotBlank() })
+                }
+                RoutingMode.APPS_ONLY -> {
+                    if (coreState.appsOnlyBlacklist) {
+                        coreState.appsOnlyProxyTarget.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    } else {
+                        extractAppRuleStatuses(appliedParts.rules).values
+                            .filter { it.enabled }
+                            .flatMap { st -> st.target.split(",").map { it.trim() } }
+                            .filter { it.isNotEmpty() }
+                    }
+                }
+                RoutingMode.RULE -> {
+                    val out = LinkedHashSet<String>()
+                    var inRules = false
+                    for (line in appliedParts.rules.replace("\r\n", "\n").lines()) {
+                        val t = line.trim()
+                        if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                            inRules = t.startsWith("rules:")
+                            continue
+                        }
+                        if (!inRules || t.isEmpty() || t.startsWith("#") || !t.startsWith("-")) continue
+                        val rawRule = t.removePrefix("-").substringBefore("#").trim()
+                        if (rawRule.isEmpty()) continue
+                        val parts = rawRule.split(",").map { it.trim() }
+                        if (parts.size < 2) continue
+                        val ruleType = parts[0].uppercase(Locale.US)
+                        val targets = when {
+                            ruleType in setOf("AND", "OR", "NOT", "SUB-RULE") -> {
+                                val afterParen = rawRule.substringAfterLast(')', "")
+                                if (afterParen.isNotBlank()) afterParen.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                                else emptyList()
+                            }
+                            ruleType == "MATCH" -> parts.drop(1)
+                            else -> parts.drop(2)
+                        }
+                        targets
+                            .filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                            .filter { it.isNotEmpty() }
+                            .forEach { out.add(it) }
+                    }
+                    out.toList()
+                }
+                RoutingMode.DIRECT -> emptyList()
+            }
+
+            ruleTargets.forEach { rawTarget ->
+                val clean = rawTarget.trim()
+                val upper = clean.uppercase(Locale.US)
+                if (clean.isEmpty() || clean.startsWith("__mw_")) return@forEach
+                if (upper == "BYEDPI") {
+                    byeDpiDirectInRules = true
+                    return@forEach
+                }
+                if (upper == "PWDTT") {
+                    pwdttDirectInRules = true
+                    return@forEach
+                }
+                if (upper in builtinsSkip) return@forEach
+                val lower = clean.lowercase(Locale.US)
+                val grp = activeGroupsByLower[lower]
+                if (grp != null) {
+                    addUnique(grp.name.trim())
+                    if (grp.members.any { it.equals("ByeDPI", true) }) {
+                        byeDpiCoveredByGroup = true
+                    }
+                    if (grp.members.any { it.equals("PWDTT", true) }) {
+                        pwdttCoveredByGroup = true
+                    }
+                } else {
+                    val proxy = activeProxiesByLower[lower]
+                    if (proxy != null) {
+                        addUnique(proxy.name.trim())
+                    }
+                }
+            }
+        }
+        if (coreState.byeDpiRunning && (byeDpiDirectInRules || !byeDpiCoveredByGroup)) {
+            addUnique("ByeDPI")
+        }
+        if (coreState.pwdttRunning && (pwdttDirectInRules || !pwdttCoveredByGroup)) {
+            addUnique("PWDTT")
+        }
+        result.take(6)
     }
     val topProfileName = remember(profileCollection, syncConfig.activeProfileId) {
         profileCollection.profiles.firstOrNull { it.id == syncConfig.activeProfileId }?.name.orEmpty()
@@ -2644,7 +2882,7 @@ private fun MwAppRoot(
                     )
                 }
             }
-            if (tab in 0..2 && coreState.running && coreState.configNeedsRestart) {
+            if (coreState.running && coreState.configNeedsRestart) {
                 val appliedYamlText = remember(appliedParts) { appliedParts.combineToConfigYaml() }
                 val currentSavedYamlText = remember(savedParts) { savedParts.combineToConfigYaml() }
                 AndroidRestartNeededBanner(
@@ -3134,6 +3372,20 @@ private fun MwAppRoot(
                     baseField = baseField,
                     proxiesField = proxiesField,
                     rulesField = rulesField,
+                    splitBlocks = configSplitBlocks,
+                    onSplitBlocksChange = { setConfigSplitBlocks(it) },
+                    unifiedField = unifiedField,
+                    onUnifiedFieldChange = { value, forceUndo -> applyUnifiedUpdate(value, forceUndo) },
+                    onBatchReplaceUnified = { newUnified, focusOffset ->
+                        pushUndoSnapshot(currentSnapshot())
+                        undoRedoHighlight = null
+                        unifiedField = TextFieldValue(
+                            newUnified,
+                            TextRange(focusOffset.coerceIn(0, newUnified.length))
+                        )
+                        lastActiveSection = 0
+                        lastCursorOffset = focusOffset
+                    },
                     allProxyGroupNames = remember(proxyGroupEntries, activeProxyNames) {
                         (proxyGroupEntries.map { it.name } + activeProxyNames + listOf(TgWsSettings.PROXY_NAME, "DIRECT", "REJECT")).distinct()
                     },
@@ -3210,10 +3462,25 @@ private fun MwAppRoot(
                             baseField = TextFieldValue(savedParts.base)
                             proxiesField = TextFieldValue(savedParts.proxies)
                             rulesField = TextFieldValue(savedParts.rules)
+                            val comb = savedParts.combineToConfigYaml()
+                            unifiedField = TextFieldValue(comb)
+                            lastUnifiedSyncedCombined = comb
                         }
                     },
                     onSaveNow = {
                         val parts = currentDraftParts()
+                        if (!configSplitBlocks) {
+                            baseField = TextFieldValue(parts.base)
+                            proxiesField = TextFieldValue(parts.proxies)
+                            rulesField = TextFieldValue(parts.rules)
+                            val comb = parts.combineToConfigYaml()
+                            unifiedField = TextFieldValue(comb, TextRange(unifiedField.selection.start.coerceIn(0, comb.length)))
+                            lastUnifiedSyncedCombined = comb
+                        } else {
+                            val comb = parts.combineToConfigYaml()
+                            unifiedField = TextFieldValue(comb)
+                            lastUnifiedSyncedCombined = comb
+                        }
                         savedParts = parts
                         migrationWarning = false
                         configVersions = onSaveParts(parts, true, "Сохранено", false)
@@ -3224,6 +3491,23 @@ private fun MwAppRoot(
                         baseField = TextFieldValue(parts.base)
                         proxiesField = TextFieldValue(parts.proxies)
                         rulesField = TextFieldValue(parts.rules)
+                        val comb = parts.combineToConfigYaml()
+                        unifiedField = TextFieldValue(comb)
+                        lastUnifiedSyncedCombined = comb
+                    },
+                    onLoadReferenceToDraft = {
+                        val def = ConfigParts(
+                            base = CoreState.defaultBaseConfigYaml,
+                            proxies = CoreState.defaultProxiesConfigYaml,
+                            rules = CoreState.defaultRulesConfigYaml
+                        )
+                        pushUndoSnapshot(currentSnapshot())
+                        baseField = TextFieldValue(def.base)
+                        proxiesField = TextFieldValue(def.proxies)
+                        rulesField = TextFieldValue(def.rules)
+                        val comb = def.combineToConfigYaml()
+                        unifiedField = TextFieldValue(comb)
+                        lastUnifiedSyncedCombined = comb
                     },
                     onApplyVersionNow = { version ->
                         val parts = ConfigHistoryManager.readVersionParts(version)
@@ -3231,6 +3515,9 @@ private fun MwAppRoot(
                         baseField = TextFieldValue(parts.base)
                         proxiesField = TextFieldValue(parts.proxies)
                         rulesField = TextFieldValue(parts.rules)
+                        val comb = parts.combineToConfigYaml()
+                        unifiedField = TextFieldValue(comb)
+                        lastUnifiedSyncedCombined = comb
                         savedParts = parts
                         migrationWarning = false
                         configVersions = onSaveParts(parts, true, "Откат: ${version.note}", false)
@@ -3252,6 +3539,9 @@ private fun MwAppRoot(
                         baseField = TextFieldValue(def.base)
                         proxiesField = TextFieldValue(def.proxies)
                         rulesField = TextFieldValue(def.rules)
+                        val comb = def.combineToConfigYaml()
+                        unifiedField = TextFieldValue(comb)
+                        lastUnifiedSyncedCombined = comb
                         savedParts = def
                         migrationWarning = false
                         configVersions = onSaveParts(def, true, "Сброс всех", false)
@@ -3264,7 +3554,10 @@ private fun MwAppRoot(
                             1 -> proxiesField = TextFieldValue(CoreState.defaultProxiesConfigYaml)
                             else -> rulesField = TextFieldValue(CoreState.defaultRulesConfigYaml)
                         }
-                        val next = currentDraftParts()
+                        val next = ConfigParts(baseField.text, proxiesField.text, rulesField.text)
+                        val comb = next.combineToConfigYaml()
+                        unifiedField = TextFieldValue(comb)
+                        lastUnifiedSyncedCombined = comb
                         savedParts = next
                         migrationWarning = false
                         configVersions = onSaveParts(next, true, "Сброс раздела", false)
@@ -3274,28 +3567,84 @@ private fun MwAppRoot(
                         onDismissMigration()
                     }
                 )
-                3 -> LogsTab(
-                    palette = palette,
-                    logsSubTab = logsSubTab,
-                    onLogsSubTabChange = { next ->
-                        logsSubTab = next
-                        UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_LOGS_SUB_TAB, next)
-                    },
-                    listState = logsListState,
-                    topologyListState = topologyListState,
-                    usageScrollState = usageScrollState,
-                    topologyGraphExpanded = topologyGraphExpanded,
-                    onToggleTopologyGraphExpanded = {
-                        val next = !topologyGraphExpanded
-                        topologyGraphExpanded = next
-                        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_TOPOLOGY_GRAPH_EXPANDED, next)
-                    },
-                    monitorPaused = monitorPaused,
-                    onToggleMonitorPaused = { monitorPaused = !monitorPaused },
-                    onStartVpn = { onToggleVpn(false) },
-                    onCopyText = onCopyText,
-                    onCopyLogs = { onCopyText("mwExtendedRoutes.log", it) }
-                )
+                3 -> {
+                    val configuredTopologyTargets = remember(rulesField.text, proxiesField.text) {
+                        val groups = ProxyLinkParser.extractProxyGroupsDetailed(rulesField.text)
+                            .filter { it.enabled }
+                            .map { it.name.trim() }
+                        val proxies = ProxyLinkParser.extractProxiesFromYaml(proxiesField.text)
+                            .filter { it.enabled }
+                            .map { it.name.trim() }
+                        (groups + proxies + listOf("DIRECT")).filter { it.isNotEmpty() }.distinct()
+                    }
+                    LogsTab(
+                        palette = palette,
+                        logsSubTab = logsSubTab,
+                        onLogsSubTabChange = { next ->
+                            logsSubTab = next
+                            UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_LOGS_SUB_TAB, next)
+                        },
+                        listState = logsListState,
+                        topologyListState = topologyListState,
+                        usageScrollState = usageScrollState,
+                        topologyGraphExpanded = topologyGraphExpanded,
+                        configuredTopologyTargets = configuredTopologyTargets,
+                        pendingTopologyReroutes = pendingTopologyReroutes,
+                        topologyRerouteNotice = topologyRerouteNotice,
+                        onClearTopologyRerouteNotice = { topologyRerouteNotice = "" },
+                        onTopologyReroute = { rightKey, targetValue, isProcess, oldChainPaths, newLeftChain ->
+                            val newTargetProxy = newLeftChain.substringBefore(" → ").trim().ifBlank { "DIRECT" }
+                            val res = ProxyLinkParser.applyTopologyRerouteRule(
+                                rulesYaml = rulesField.text,
+                                targetValue = targetValue,
+                                isProcess = isProcess,
+                                newProxyTarget = newTargetProxy
+                            )
+                            if (res.changed) {
+                                pushUndoSnapshot(currentSnapshot())
+                                val updatedParts = ConfigParts(baseField.text, proxiesField.text, res.rulesYaml)
+                                configVersions = onSaveParts(
+                                    updatedParts,
+                                    true,
+                                    "Топология: ${res.ruleType},${res.ruleValue} → ${res.targetProxy}",
+                                    false
+                                )
+                                rulesField = TextFieldValue(res.rulesYaml, TextRange(res.rulesYaml.length))
+                                savedParts = updatedParts
+                                val baseOldChains = pendingTopologyReroutes[rightKey]?.oldChainPaths ?: oldChainPaths
+                                val revertedToOriginal = baseOldChains.isNotEmpty() &&
+                                    baseOldChains.all { it.substringBefore(" → ").trim().equals(newTargetProxy, ignoreCase = true) }
+                                pendingTopologyReroutes = if (revertedToOriginal) {
+                                    pendingTopologyReroutes - rightKey
+                                } else {
+                                    pendingTopologyReroutes + (rightKey to AndroidTopologyPendingReroute(
+                                        rightKey = rightKey,
+                                        targetValue = targetValue,
+                                        isProcess = isProcess,
+                                        oldChainPaths = baseOldChains,
+                                        newTargetProxy = newTargetProxy,
+                                        newLeftChainHint = newLeftChain,
+                                        summary = res.summary
+                                    ))
+                                }
+                                topologyRerouteNotice = res.summary
+                                CoreState.appendLog("INFO", "Topology", res.summary)
+                            } else if (res.summary.isNotBlank()) {
+                                topologyRerouteNotice = res.summary
+                            }
+                        },
+                        onToggleTopologyGraphExpanded = {
+                            val next = !topologyGraphExpanded
+                            topologyGraphExpanded = next
+                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_TOPOLOGY_GRAPH_EXPANDED, next)
+                        },
+                        monitorPaused = monitorPaused,
+                        onToggleMonitorPaused = { monitorPaused = !monitorPaused },
+                        onStartVpn = { onToggleVpn(false) },
+                        onCopyText = onCopyText,
+                        onCopyLogs = { onCopyText("mwExtendedRoutes.log", it) }
+                    )
+                }
                 else -> SettingsTab(
                     palette = palette,
                     settingsSubTab = settingsSubTab,
@@ -3348,10 +3697,13 @@ private fun MwAppRoot(
                         configVersions = onSaveParts(nextParts, true, logNote, false)
                     },
                     onAfterFullRestore = {
-                        reloadFieldsFromDisk()
                         if (CoreState.state.value.running) {
-                            onRestartVpn()
+                            CoreState.setConfigNeedsRestart(true)
+                            externalSyncBanner = "Подтянуты внешние изменения из JSON — проверьте и перезапустите VPN"
                         }
+                        reloadFieldsFromDisk()
+                        pendingTopologyReroutes = emptyMap()
+                        topologyRerouteNotice = ""
                     }
                 )
                 }
@@ -3402,6 +3754,12 @@ private fun MwAppRoot(
                         }
                         res.onSuccess { imp ->
                             val loadedParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+                            if (CoreState.state.value.running) {
+                                CoreState.setConfigNeedsRestart(true)
+                                externalSyncBanner = "Принята внешняя версия из JSON — проверьте и перезапустите VPN"
+                            } else {
+                                externalSyncBanner = "Принята внешняя версия из JSON"
+                            }
                             baseField = TextFieldValue(loadedParts.base)
                             proxiesField = TextFieldValue(loadedParts.proxies)
                             rulesField = TextFieldValue(loadedParts.rules)
@@ -3414,10 +3772,8 @@ private fun MwAppRoot(
                                 ProfileStore.computeLocalFingerprint(context, loadedParts)
                             )
                             syncConfig = ProfileStore.recordSyncStatus(context, "Принято из файла")
-                            if (CoreState.state.value.running) {
-                                CoreState.setConfigNeedsRestart(true)
-                            }
-                            externalSyncBanner = "Принята внешняя версия из JSON"
+                            pendingTopologyReroutes = emptyMap()
+                            topologyRerouteNotice = ""
                         }
                     }
                 },
@@ -7213,7 +7569,15 @@ private fun DashboardVpnRoutingCard(
                                     OutlinedTextField(
                                         value = appSearch,
                                         onValueChange = { appSearch = it },
-                                        placeholder = { Text("Поиск приложения или пакета...", fontSize = 11.sp) },
+                                        placeholder = {
+                                            Text(
+                                                "Поиск приложения или пакета...",
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
                                     )
@@ -10506,7 +10870,7 @@ private fun AppsTab(
                     contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
                     modifier = Modifier.height(32.dp)
                 ) {
-                    Text(sortLabel, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1)
+                    Text(sortLabel, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, softWrap = false)
                 }
                 OutlinedButton(
                     onClick = {
@@ -10520,7 +10884,8 @@ private fun AppsTab(
                         if (showSystem) "Сист.: да" else "Сист.: нет",
                         fontSize = 11.sp,
                         color = palette.textPrimary,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -10537,7 +10902,14 @@ private fun AppsTab(
             contentAlignment = Alignment.CenterStart
         ) {
             if (search.isEmpty()) {
-                Text("Поиск по названию, пакету или UID...", fontSize = 12.sp, color = palette.textMuted)
+                Text(
+                    "Поиск по названию, пакету или UID...",
+                    fontSize = 12.sp,
+                    color = palette.textMuted,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             BasicTextField(
                 value = search,
@@ -10946,6 +11318,11 @@ private fun ConfigTab(
     baseField: TextFieldValue,
     proxiesField: TextFieldValue,
     rulesField: TextFieldValue,
+    splitBlocks: Boolean,
+    onSplitBlocksChange: (Boolean) -> Unit,
+    unifiedField: TextFieldValue,
+    onUnifiedFieldChange: (TextFieldValue, Boolean) -> Unit,
+    onBatchReplaceUnified: (String, Int) -> Unit,
     allProxyGroupNames: List<String>,
     onStartVpn: () -> Unit,
     onRestartVpn: () -> Unit,
@@ -10986,6 +11363,7 @@ private fun ConfigTab(
     onDiscardChanges: () -> Unit,
     onSaveNow: () -> Unit,
     onLoadVersionToDraft: (ConfigVersion) -> Unit,
+    onLoadReferenceToDraft: () -> Unit,
     onApplyVersionNow: (ConfigVersion) -> Unit,
     onRenameVersion: (ConfigVersion, String) -> Unit,
     onDeleteVersion: (ConfigVersion) -> Unit,
@@ -11299,17 +11677,24 @@ private fun ConfigTab(
 
     // Точная прокрутка к символу в нужном блоке на базе живых LayoutCoordinates (без кривых смещений)
     suspend fun scrollToOffsetInSection(section: Int, charOffset: Int) {
-        ensureEffectiveSectionExpanded(section)
+        val targetSec = if (!splitBlocks && !isViewingDefault) 0 else section
+        if (splitBlocks || isViewingDefault) {
+            ensureEffectiveSectionExpanded(targetSec)
+        }
         for (attempt in 0 until 14) {
             delay(25)
             val vp = viewportCoords ?: continue
-            val fc = blockFieldCoords[section] ?: continue
+            val fc = blockFieldCoords[targetSec] ?: continue
             if (!vp.isAttached || !fc.isAttached) continue
-            val layout = blockLayouts[section] ?: continue
-            val text = when (section) {
-                0 -> effBaseField.text
-                1 -> effProxiesField.text
-                else -> effRulesField.text
+            val layout = blockLayouts[targetSec] ?: continue
+            val text = if (!splitBlocks && !isViewingDefault) {
+                unifiedField.text
+            } else {
+                when (targetSec) {
+                    0 -> effBaseField.text
+                    1 -> effProxiesField.text
+                    else -> effRulesField.text
+                }
             }
             val fieldTopInViewport = vp.localPositionOf(fc, Offset.Zero).y
             val desiredYInViewport = (editorViewportHeightPx * 0.30f).coerceAtLeast(16f)
@@ -11346,12 +11731,17 @@ private fun ConfigTab(
     val isDirty0 = !isViewingDefault && baseField.text != savedParts.base
     val isDirty1 = !isViewingDefault && proxiesField.text != savedParts.proxies
     val isDirty2 = !isViewingDefault && rulesField.text != savedParts.rules
-    val anyDirty = !isViewingDefault && (baseField.text != savedParts.base || proxiesField.text != savedParts.proxies || rulesField.text != savedParts.rules)
+    val anyDirty = !isViewingDefault && if (splitBlocks) {
+        baseField.text != savedParts.base || proxiesField.text != savedParts.proxies || rulesField.text != savedParts.rules
+    } else {
+        unifiedField.text != savedParts.combineToConfigYaml()
+    }
     val canSave = !isViewingDefault && anyDirty
     val canUndo = !isViewingDefault && undoCount > 0
     val canRedo = !isViewingDefault && redoCount > 0
 
     fun isSectionSearchable(sec: Int): Boolean {
+        if (!splitBlocks && !isViewingDefault) return sec == 0
         if (!searchExpandedOnly) return true
         return when (sec) {
             0 -> effExpanded0
@@ -11360,11 +11750,14 @@ private fun ConfigTab(
         }
     }
 
-    // Глобальный поиск по блокам (с учётом галочки «Только развёрн.» и режима просмотра шаблона)
+    // Глобальный поиск по блокам (с учётом галочки «Только развёрн.» и режима сплошного YAML)
     val globalMatches = remember(
+        splitBlocks,
+        isViewingDefault,
         effBaseField.text,
         effProxiesField.text,
         effRulesField.text,
+        unifiedField.text,
         searchQuery,
         searchExpandedOnly,
         effExpanded0,
@@ -11373,6 +11766,8 @@ private fun ConfigTab(
     ) {
         if (searchQuery.isBlank()) {
             emptyList()
+        } else if (!splitBlocks && !isViewingDefault) {
+            findAllMatches(unifiedField.text, searchQuery).map { GlobalMatch(0, it) }
         } else {
             buildList {
                 if (!searchExpandedOnly || effExpanded0) {
@@ -11401,18 +11796,23 @@ private fun ConfigTab(
     fun handleSearchQueryTyped(q: String) {
         onSearchQueryChange(q)
         if (q.isNotBlank()) {
-            val nextMatches = buildList {
-                if (isSectionSearchable(0)) findAllMatches(effBaseField.text, q).forEach { add(GlobalMatch(0, it)) }
-                if (isSectionSearchable(1)) findAllMatches(effProxiesField.text, q).forEach { add(GlobalMatch(1, it)) }
-                if (isSectionSearchable(2)) findAllMatches(effRulesField.text, q).forEach { add(GlobalMatch(2, it)) }
+            val nextMatches = if (!splitBlocks && !isViewingDefault) {
+                findAllMatches(unifiedField.text, q).map { GlobalMatch(0, it) }
+            } else {
+                buildList {
+                    if (isSectionSearchable(0)) findAllMatches(effBaseField.text, q).forEach { add(GlobalMatch(0, it)) }
+                    if (isSectionSearchable(1)) findAllMatches(effProxiesField.text, q).forEach { add(GlobalMatch(1, it)) }
+                    if (isSectionSearchable(2)) findAllMatches(effRulesField.text, q).forEach { add(GlobalMatch(2, it)) }
+                }
             }
             if (nextMatches.isNotEmpty()) {
                 val idx = if (isViewingDefault) {
                     0
                 } else {
+                    val activeSec = if (splitBlocks) lastActiveSection else 0
                     nextMatches.indexOfFirst { m ->
-                        m.section > lastActiveSection ||
-                            (m.section == lastActiveSection && m.range.start >= lastCursorOffset)
+                        m.section > activeSec ||
+                            (m.section == activeSec && m.range.start >= lastCursorOffset)
                     }.let { if (it >= 0) it else 0 }
                 }
                 onActiveMatchIndexChange(idx)
@@ -11434,8 +11834,8 @@ private fun ConfigTab(
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.hideSoftInputFromWindow(view.windowToken, 0)
         } else if (!isViewingDefault) {
-            val sec = lastActiveSection.coerceIn(0, 2)
-            onEnsureSectionExpanded(sec)
+            val sec = if (splitBlocks) lastActiveSection.coerceIn(0, 2) else 0
+            if (splitBlocks) onEnsureSectionExpanded(sec)
             scope.launch {
                 delay(30)
                 runCatching { focusRequesters[sec].requestFocus() }
@@ -11450,9 +11850,10 @@ private fun ConfigTab(
     fun findFromCursor(): Int {
         if (globalMatches.isEmpty()) return 0
         if (isViewingDefault) return 0
+        val activeSec = if (splitBlocks) lastActiveSection else 0
         val idx = globalMatches.indexOfFirst { m ->
-            m.section > lastActiveSection ||
-                (m.section == lastActiveSection && m.range.start >= lastCursorOffset)
+            m.section > activeSec ||
+                (m.section == activeSec && m.range.start >= lastCursorOffset)
         }
         return if (idx >= 0) idx else 0
     }
@@ -11460,6 +11861,27 @@ private fun ConfigTab(
     fun replaceActiveAndMove(direction: Int) {
         if (isViewingDefault) return
         val m = activeMatch ?: return
+        if (!splitBlocks) {
+            val src = unifiedField.text
+            if (m.range.start < 0 || m.range.end > src.length) return
+            val replaced = src.substring(0, m.range.start) + replaceQuery + src.substring(m.range.end)
+            val newOffset = m.range.start + replaceQuery.length
+            onBatchReplaceUnified(replaced, newOffset)
+            val nextList = findAllMatches(replaced, searchQuery).map { GlobalMatch(0, it) }
+            if (nextList.isEmpty()) {
+                onActiveMatchIndexChange(0)
+                showStatusBanner("Заменено, совпадений больше нет")
+                return
+            }
+            val nextIdx = if (direction >= 0) {
+                nextList.indexOfFirst { it.range.start >= newOffset }.let { if (it >= 0) it else 0 }
+            } else {
+                nextList.indexOfLast { it.range.start < m.range.start }.let { if (it >= 0) it else nextList.lastIndex }
+            }
+            onActiveMatchIndexChange(nextIdx)
+            scrollToMatch(nextList[nextIdx])
+            return
+        }
         val curTexts = arrayOf(baseField.text, proxiesField.text, rulesField.text)
         val src = curTexts[m.section]
         if (m.range.start < 0 || m.range.end > src.length) return
@@ -11498,10 +11920,15 @@ private fun ConfigTab(
         if (searchQuery.isBlank() || globalMatches.isEmpty()) return
         val regex = Regex(Regex.escape(searchQuery), RegexOption.IGNORE_CASE)
         val count = globalMatches.size
-        val b = if (isSectionSearchable(0)) regex.replace(baseField.text, Regex.escapeReplacement(replaceQuery)) else baseField.text
-        val p = if (isSectionSearchable(1)) regex.replace(proxiesField.text, Regex.escapeReplacement(replaceQuery)) else proxiesField.text
-        val r = if (isSectionSearchable(2)) regex.replace(rulesField.text, Regex.escapeReplacement(replaceQuery)) else rulesField.text
-        onBatchReplaceParts(b, p, r, lastActiveSection, lastCursorOffset)
+        if (!splitBlocks) {
+            val nextUnified = regex.replace(unifiedField.text, Regex.escapeReplacement(replaceQuery))
+            onBatchReplaceUnified(nextUnified, lastCursorOffset.coerceIn(0, nextUnified.length))
+        } else {
+            val b = if (isSectionSearchable(0)) regex.replace(baseField.text, Regex.escapeReplacement(replaceQuery)) else baseField.text
+            val p = if (isSectionSearchable(1)) regex.replace(proxiesField.text, Regex.escapeReplacement(replaceQuery)) else proxiesField.text
+            val r = if (isSectionSearchable(2)) regex.replace(rulesField.text, Regex.escapeReplacement(replaceQuery)) else rulesField.text
+            onBatchReplaceParts(b, p, r, lastActiveSection, lastCursorOffset)
+        }
         onActiveMatchIndexChange(0)
         showStatusBanner("Заменено совпадений: $count")
     }
@@ -11537,6 +11964,15 @@ private fun ConfigTab(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 2) activeMatch.range else null,
             changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 2) undoRedoHighlight.range else null,
+            isDark = palette.isDark,
+            proxyColors = configProxyColors
+        )
+    }
+    val vtUnified = remember(searchQuery, activeMatch, searchHighlightsActive, undoRedoHighlight, isViewingDefault, palette.isDark, configProxyColors) {
+        YamlSyntaxVisualTransformation(
+            searchQuery = if (searchHighlightsActive) searchQuery else "",
+            activeMatchRange = if (searchHighlightsActive && activeMatch?.section == 0) activeMatch.range else null,
+            changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 0) undoRedoHighlight.range else null,
             isDark = palette.isDark,
             proxyColors = configProxyColors
         )
@@ -11827,13 +12263,64 @@ private fun ConfigTab(
                                 }
                             )
                         } else {
-                            DropdownMenuItem(
-                                text = { Text("Посмотреть стандартный конфиг", fontSize = 13.sp) },
-                                onClick = {
-                                    overflowMenuOpen = false
-                                    enterDefaultPreview()
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text("Режим редактора", fontSize = 12.sp, color = palette.textSecondary)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surfaceAlt)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .padding(2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (splitBlocks) palette.primary else Color.Transparent)
+                                            .clickable {
+                                                onSplitBlocksChange(true)
+                                                overflowMenuOpen = false
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "1·2·3 Блоки",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (splitBlocks) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (splitBlocks) Color.White else palette.textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (!splitBlocks) palette.primary else Color.Transparent)
+                                            .clickable {
+                                                onSplitBlocksChange(false)
+                                                overflowMenuOpen = false
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "Сплошной",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (!splitBlocks) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (!splitBlocks) Color.White else palette.textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
-                            )
+                            }
                         }
                         HorizontalDivider(color = palette.divider)
                         Row(
@@ -11897,7 +12384,7 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "История версий (${versions.size})",
+                                    "История версий (${versions.size + 1})",
                                     fontSize = 13.sp,
                                     color = if (!isViewingDefault) palette.textPrimary else palette.textMuted
                                 )
@@ -12075,13 +12562,64 @@ private fun ConfigTab(
                                 }
                             )
                         } else {
-                            DropdownMenuItem(
-                                text = { Text("Посмотреть стандартный конфиг", fontSize = 13.sp) },
-                                onClick = {
-                                    overflowMenuOpen = false
-                                    enterDefaultPreview()
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text("Режим редактора", fontSize = 12.sp, color = palette.textSecondary)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surfaceAlt)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .padding(2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (splitBlocks) palette.primary else Color.Transparent)
+                                            .clickable {
+                                                onSplitBlocksChange(true)
+                                                overflowMenuOpen = false
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "1·2·3 Блоки",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (splitBlocks) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (splitBlocks) Color.White else palette.textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (!splitBlocks) palette.primary else Color.Transparent)
+                                            .clickable {
+                                                onSplitBlocksChange(false)
+                                                overflowMenuOpen = false
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "Сплошной",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (!splitBlocks) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (!splitBlocks) Color.White else palette.textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
-                            )
+                            }
                         }
                         HorizontalDivider(color = palette.divider)
                         Row(
@@ -12145,7 +12683,7 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "История версий (${versions.size})",
+                                    "История версий (${versions.size + 1})",
                                     fontSize = 13.sp,
                                     color = if (!isViewingDefault) palette.textPrimary else palette.textMuted
                                 )
@@ -12597,77 +13135,22 @@ private fun ConfigTab(
                         .fillMaxSize()
                         .verticalScroll(activeScroll)
                 ) {
-                    AccordionConfigBlock(
-                        title = "1. Основной (DNS, sniffer, режим)",
-                        field = effBaseField,
-                        expanded = effExpanded0,
-                        isDirty = isDirty0,
-                        readOnly = isViewingDefault,
-                        fontSizeSp = editorFontSizeSp,
-                        palette = palette,
-                        visualTransformation = vt0,
-                        focusRequester = focusRequesters[0],
-                        onToggle = { toggleEffectiveSection(0) },
-                        onValueChange = { next ->
-                            if (isViewingDefault) {
-                                previewBaseField = next.copy(text = previewBaseField.text)
-                            } else {
-                                if (statusBannerReadyToDismiss && next.text != baseField.text) clearStatusBanner()
-                                onFieldChange(0, next, false)
-                            }
-                        },
-                        onFocusChanged = { focused ->
-                            if (focused && !isViewingDefault) onCursorMoved(0, baseField.selection.start)
-                        },
-                        onFieldCoords = { blockFieldCoords[0] = it },
-                        onLayoutResult = { blockLayouts[0] = it }
-                    )
-
-                    HorizontalDivider(thickness = 1.dp, color = palette.divider)
-
-                    AccordionConfigBlock(
-                        title = "2. Прокси (proxies)",
-                        field = effProxiesField,
-                        expanded = effExpanded1,
-                        isDirty = isDirty1,
-                        readOnly = isViewingDefault,
-                        fontSizeSp = editorFontSizeSp,
-                        palette = palette,
-                        visualTransformation = vt1,
-                        focusRequester = focusRequesters[1],
-                        onToggle = { toggleEffectiveSection(1) },
-                        onValueChange = { next ->
-                            if (isViewingDefault) {
-                                previewProxiesField = next.copy(text = previewProxiesField.text)
-                            } else {
-                                if (statusBannerReadyToDismiss && next.text != proxiesField.text) clearStatusBanner()
-                                onFieldChange(1, next, false)
-                            }
-                        },
-                        onFocusChanged = { focused ->
-                            if (focused && !isViewingDefault) onCursorMoved(1, proxiesField.selection.start)
-                        },
-                        onFieldCoords = { blockFieldCoords[1] = it },
-                        onLayoutResult = { blockLayouts[1] = it }
-                    )
-
-                    HorizontalDivider(thickness = 1.dp, color = palette.divider)
-
-                    AccordionConfigBlock(
-                        title = "3. Группы и правила (proxy-groups, rules)",
-                        field = effRulesField,
-                        expanded = effExpanded2,
-                        isDirty = isDirty2,
-                        readOnly = isViewingDefault,
-                        fontSizeSp = editorFontSizeSp,
-                        palette = palette,
-                        visualTransformation = vt2,
-                        focusRequester = focusRequesters[2],
-                        headerActionLabel = if (!isViewingDefault) "⛓ Цепочка" else null,
-                        onHeaderAction = if (!isViewingDefault) {
-                            {
-                                val text = rulesField.text
-                                val cursor = rulesField.selection.start.coerceIn(0, text.length)
+                    if (!splitBlocks && !isViewingDefault) {
+                        AccordionConfigBlock(
+                            title = "Сплошной config.yaml",
+                            field = unifiedField,
+                            expanded = true,
+                            collapsible = false,
+                            isDirty = anyDirty,
+                            readOnly = false,
+                            fontSizeSp = editorFontSizeSp,
+                            palette = palette,
+                            visualTransformation = vtUnified,
+                            focusRequester = focusRequesters[0],
+                            headerActionLabel = "⛓ Цепочка",
+                            onHeaderAction = {
+                                val text = unifiedField.text
+                                val cursor = unifiedField.selection.start.coerceIn(0, text.length)
                                 val lines = text.split('\n')
                                 val curLineIdx = text.substring(0, cursor).count { it == '\n' }.coerceIn(0, lines.lastIndex.coerceAtLeast(0))
                                 val parsed = lines.getOrNull(curLineIdx)?.let { ProxyLinkParser.parseRuleLineAny(it, curLineIdx) }
@@ -12681,47 +13164,160 @@ private fun ConfigTab(
                                     configChainSubtitle = "Вставка цепочки в позицию курсора (стр. ${curLineIdx + 1})"
                                 }
                                 showConfigChainDialog = true
-                            }
-                        } else null,
-                        onToggle = { toggleEffectiveSection(2) },
-                        onValueChange = { next ->
-                            if (isViewingDefault) {
-                                previewRulesField = next.copy(text = previewRulesField.text)
-                            } else {
-                                if (statusBannerReadyToDismiss && next.text != rulesField.text) clearStatusBanner()
-                                if (next.text != rulesField.text || next.selection != rulesField.selection) {
+                            },
+                            onToggle = {},
+                            onValueChange = { next ->
+                                if (statusBannerReadyToDismiss && next.text != unifiedField.text) clearStatusBanner()
+                                if (next.text != unifiedField.text || next.selection != unifiedField.selection) {
                                     dismissedRuleAnchorKey = null
                                 }
-                                onFieldChange(2, next, false)
+                                onUnifiedFieldChange(next, false)
+                            },
+                            onFocusChanged = { focused ->
+                                rulesFieldFocused = focused
+                                if (focused) {
+                                    dismissedRuleAnchorKey = null
+                                    onCursorMoved(0, unifiedField.selection.start)
+                                }
+                            },
+                            onFieldCoords = {
+                                blockFieldCoords[0] = it
+                                rulesFieldCoordsState = it
+                            },
+                            onLayoutResult = {
+                                blockLayouts[0] = it
+                                rulesTextLayoutState = it
                             }
-                        },
-                        onFocusChanged = { focused ->
-                            rulesFieldFocused = focused
-                            if (focused && !isViewingDefault) {
-                                dismissedRuleAnchorKey = null
-                                onCursorMoved(2, rulesField.selection.start)
+                        )
+                    } else {
+                        AccordionConfigBlock(
+                            title = "1. Основной (DNS, sniffer, режим)",
+                            field = effBaseField,
+                            expanded = effExpanded0,
+                            isDirty = isDirty0,
+                            readOnly = isViewingDefault,
+                            fontSizeSp = editorFontSizeSp,
+                            palette = palette,
+                            visualTransformation = vt0,
+                            focusRequester = focusRequesters[0],
+                            onToggle = { toggleEffectiveSection(0) },
+                            onValueChange = { next ->
+                                if (isViewingDefault) {
+                                    previewBaseField = next.copy(text = previewBaseField.text)
+                                } else {
+                                    if (statusBannerReadyToDismiss && next.text != baseField.text) clearStatusBanner()
+                                    onFieldChange(0, next, false)
+                                }
+                            },
+                            onFocusChanged = { focused ->
+                                if (focused && !isViewingDefault) onCursorMoved(0, baseField.selection.start)
+                            },
+                            onFieldCoords = { blockFieldCoords[0] = it },
+                            onLayoutResult = { blockLayouts[0] = it }
+                        )
+
+                        HorizontalDivider(thickness = 1.dp, color = palette.divider)
+
+                        AccordionConfigBlock(
+                            title = "2. Прокси (proxies)",
+                            field = effProxiesField,
+                            expanded = effExpanded1,
+                            isDirty = isDirty1,
+                            readOnly = isViewingDefault,
+                            fontSizeSp = editorFontSizeSp,
+                            palette = palette,
+                            visualTransformation = vt1,
+                            focusRequester = focusRequesters[1],
+                            onToggle = { toggleEffectiveSection(1) },
+                            onValueChange = { next ->
+                                if (isViewingDefault) {
+                                    previewProxiesField = next.copy(text = previewProxiesField.text)
+                                } else {
+                                    if (statusBannerReadyToDismiss && next.text != proxiesField.text) clearStatusBanner()
+                                    onFieldChange(1, next, false)
+                                }
+                            },
+                            onFocusChanged = { focused ->
+                                if (focused && !isViewingDefault) onCursorMoved(1, proxiesField.selection.start)
+                            },
+                            onFieldCoords = { blockFieldCoords[1] = it },
+                            onLayoutResult = { blockLayouts[1] = it }
+                        )
+
+                        HorizontalDivider(thickness = 1.dp, color = palette.divider)
+
+                        AccordionConfigBlock(
+                            title = "3. Группы и правила (proxy-groups, rules)",
+                            field = effRulesField,
+                            expanded = effExpanded2,
+                            isDirty = isDirty2,
+                            readOnly = isViewingDefault,
+                            fontSizeSp = editorFontSizeSp,
+                            palette = palette,
+                            visualTransformation = vt2,
+                            focusRequester = focusRequesters[2],
+                            headerActionLabel = if (!isViewingDefault) "⛓ Цепочка" else null,
+                            onHeaderAction = if (!isViewingDefault) {
+                                {
+                                    val text = rulesField.text
+                                    val cursor = rulesField.selection.start.coerceIn(0, text.length)
+                                    val lines = text.split('\n')
+                                    val curLineIdx = text.substring(0, cursor).count { it == '\n' }.coerceIn(0, lines.lastIndex.coerceAtLeast(0))
+                                    val parsed = lines.getOrNull(curLineIdx)?.let { ProxyLinkParser.parseRuleLineAny(it, curLineIdx) }
+                                    if (parsed != null) {
+                                        configChainRuleLineIdx = curLineIdx
+                                        configChainInitialTarget = parsed.target
+                                        configChainSubtitle = if (parsed.ruleType == "MATCH") "Стр. ${curLineIdx + 1}: MATCH" else "Стр. ${curLineIdx + 1}: ${parsed.ruleType}, ${parsed.value}"
+                                    } else {
+                                        configChainRuleLineIdx = null
+                                        configChainInitialTarget = ""
+                                        configChainSubtitle = "Вставка цепочки в позицию курсора (стр. ${curLineIdx + 1})"
+                                    }
+                                    showConfigChainDialog = true
+                                }
+                            } else null,
+                            onToggle = { toggleEffectiveSection(2) },
+                            onValueChange = { next ->
+                                if (isViewingDefault) {
+                                    previewRulesField = next.copy(text = previewRulesField.text)
+                                } else {
+                                    if (statusBannerReadyToDismiss && next.text != rulesField.text) clearStatusBanner()
+                                    if (next.text != rulesField.text || next.selection != rulesField.selection) {
+                                        dismissedRuleAnchorKey = null
+                                    }
+                                    onFieldChange(2, next, false)
+                                }
+                            },
+                            onFocusChanged = { focused ->
+                                rulesFieldFocused = focused
+                                if (focused && !isViewingDefault) {
+                                    dismissedRuleAnchorKey = null
+                                    onCursorMoved(2, rulesField.selection.start)
+                                }
+                            },
+                            onFieldCoords = {
+                                blockFieldCoords[2] = it
+                                rulesFieldCoordsState = it
+                            },
+                            onLayoutResult = {
+                                blockLayouts[2] = it
+                                rulesTextLayoutState = it
                             }
-                        },
-                        onFieldCoords = {
-                            blockFieldCoords[2] = it
-                            rulesFieldCoordsState = it
-                        },
-                        onLayoutResult = {
-                            blockLayouts[2] = it
-                            rulesTextLayoutState = it
-                        }
-                    )
+                        )
+                    }
 
                     Spacer(modifier = Modifier.height(28.dp))
                 }
             }
 
-            // Инлайн-подсказка вариантов для 1-го и 3-го аргументов правил в секции «3. Группы и правила»
-            val activeRuleArg = remember(isViewingDefault, rulesFieldFocused, effExpanded2, rulesField) {
-                if (isViewingDefault || !rulesFieldFocused || !effExpanded2 || !rulesField.selection.collapsed) {
+            // Инлайн-подсказка вариантов для 1-го и 3-го аргументов правил (в блоке «3. Группы и правила» или в секции rules: сплошного YAML)
+            val activeRuleField = if (!splitBlocks && !isViewingDefault) unifiedField else rulesField
+            val activeRuleArg = remember(isViewingDefault, splitBlocks, rulesFieldFocused, effExpanded2, activeRuleField) {
+                val allowed = !isViewingDefault && rulesFieldFocused && (!splitBlocks || effExpanded2) && activeRuleField.selection.collapsed
+                if (!allowed) {
                     null
                 } else {
-                    detectRuleArgumentContext(rulesField.text, rulesField.selection.start)
+                    detectRuleArgumentContext(activeRuleField.text, activeRuleField.selection.start)
                 }
             }
             val activeRuleSuggestions = remember(activeRuleArg, allProxyGroupNames) {
@@ -12732,7 +13328,7 @@ private fun ConfigTab(
                 }
             }
             val currentRuleAnchorKey = activeRuleArg?.let {
-                "${rulesField.selection.start}:${it.lineStart}:${it.argIndex}:${it.currentToken}"
+                "${activeRuleField.selection.start}:${it.lineStart}:${it.argIndex}:${it.currentToken}"
             }
             val rulesCoords = rulesFieldCoordsState
             val rulesLayout = rulesTextLayoutState
@@ -12741,8 +13337,8 @@ private fun ConfigTab(
 
             val cursorWindowMetrics = remember(
                 activeRuleArg,
-                rulesField.selection.start,
-                rulesField.text.length,
+                activeRuleField.selection.start,
+                activeRuleField.text.length,
                 rulesCoords,
                 rulesLayout,
                 vpCoords,
@@ -12750,10 +13346,10 @@ private fun ConfigTab(
             ) {
                 if (activeRuleArg == null || rulesCoords == null || !rulesCoords.isAttached || rulesLayout == null) {
                     null
-                } else if (rulesLayout.layoutInput.text.length != rulesField.text.length) {
+                } else if (rulesLayout.layoutInput.text.length != activeRuleField.text.length) {
                     null
                 } else {
-                    val safeCursor = rulesField.selection.start.coerceIn(0, rulesField.text.length)
+                    val safeCursor = activeRuleField.selection.start.coerceIn(0, activeRuleField.text.length)
                     val cursorRect = rulesLayout.getCursorRect(safeCursor)
                     val fieldOrigin = rulesCoords.positionInWindow()
                     val cursorX = fieldOrigin.x + cursorRect.left
@@ -12839,7 +13435,7 @@ private fun ConfigTab(
                         palette = palette,
                         onDismiss = { dismissedRuleAnchorKey = currentRuleAnchorKey },
                         onApplyReplacement = { replacement ->
-                            val src = rulesField.text
+                            val src = activeRuleField.text
                             if (activeRuleArg.tokenStart in 0..src.length &&
                                 activeRuleArg.tokenEnd in activeRuleArg.tokenStart..src.length
                             ) {
@@ -12848,11 +13444,15 @@ private fun ConfigTab(
                                     src.substring(activeRuleArg.tokenEnd)
                                 val nextCursor = activeRuleArg.tokenStart + replacement.length
                                 dismissedRuleAnchorKey = "$nextCursor:${activeRuleArg.lineStart}:${activeRuleArg.argIndex}:$replacement"
-                                onFieldChange(
-                                    2,
-                                    TextFieldValue(nextText, TextRange(nextCursor)),
-                                    true
-                                )
+                                if (!splitBlocks) {
+                                    onUnifiedFieldChange(TextFieldValue(nextText, TextRange(nextCursor)), true)
+                                } else {
+                                    onFieldChange(
+                                        2,
+                                        TextFieldValue(nextText, TextRange(nextCursor)),
+                                        true
+                                    )
+                                }
                             }
                         }
                     )
@@ -12872,7 +13472,8 @@ private fun ConfigTab(
             onConfirm = { selectedTarget ->
                 showConfigChainDialog = false
                 val targetLineIdx = configChainRuleLineIdx
-                val src = rulesField.text
+                val srcField = if (!splitBlocks) unifiedField else rulesField
+                val src = srcField.text
                 if (targetLineIdx != null) {
                     val lines = src.split('\n')
                     val parsed = lines.getOrNull(targetLineIdx)?.let { ProxyLinkParser.parseRuleLineAny(it, targetLineIdx) }
@@ -12888,49 +13489,85 @@ private fun ConfigTab(
                             inlineComment = parsed.inlineComment
                         )
                         val newCursor = updated.split('\n').take(targetLineIdx + 1).joinToString("\n").length
-                        onFieldChange(2, TextFieldValue(updated, TextRange(newCursor)), true)
+                        if (!splitBlocks) {
+                            onUnifiedFieldChange(TextFieldValue(updated, TextRange(newCursor)), true)
+                        } else {
+                            onFieldChange(2, TextFieldValue(updated, TextRange(newCursor)), true)
+                        }
                         showStatusBanner("Правило обновлено: ${formatProxyChainDisplay(selectedTarget)}")
                     }
                 } else {
-                    val safeCursor = rulesField.selection.start.coerceIn(0, src.length)
+                    val safeCursor = srcField.selection.start.coerceIn(0, src.length)
                     val nextText = src.substring(0, safeCursor) + selectedTarget + src.substring(safeCursor)
                     val nextCursor = safeCursor + selectedTarget.length
-                    onFieldChange(2, TextFieldValue(nextText, TextRange(nextCursor)), true)
+                    if (!splitBlocks) {
+                        onUnifiedFieldChange(TextFieldValue(nextText, TextRange(nextCursor)), true)
+                    } else {
+                        onFieldChange(2, TextFieldValue(nextText, TextRange(nextCursor)), true)
+                    }
                     showStatusBanner("Вставлено: ${formatProxyChainDisplay(selectedTarget)}")
                 }
             }
         )
     }
 
-    // Обновлённый полноразмерный диалог «История версий» с git-diff и превью изменений версии
+    // Обновлённый полноразмерный диалог «История версий» с закреплённым первым неудаляемым эталоном и git-diff
     if (showHistoryDialog) {
+        val referenceVersionId = "__reference_default__"
+        val defaultYaml = remember {
+            ConfigParts(
+                CoreState.defaultBaseConfigYaml,
+                CoreState.defaultProxiesConfigYaml,
+                CoreState.defaultRulesConfigYaml
+            ).combineToConfigYaml()
+        }
+        val referenceVersion = remember(defaultYaml) {
+            ConfigVersion(
+                id = referenceVersionId,
+                timestampMs = Long.MAX_VALUE,
+                formattedTime = "Встроенный",
+                sizeBytes = defaultYaml.toByteArray(Charsets.UTF_8).size,
+                lineCount = if (defaultYaml.isEmpty()) 0 else defaultYaml.count { it == '\n' } + 1,
+                note = "Эталон (стандартный config.yaml)",
+                isNamed = true,
+                file = java.io.File("")
+            )
+        }
         var historyFilter by remember { mutableIntStateOf(0) } // 0: Все, 1: ★ Именованные, 2: Авто
         var previewState by remember { mutableStateOf<Pair<String, Int>?>(null) } // version.id to mode (1 = vs Current, 2 = vs Previous version)
         var fullDiffModal by remember { mutableStateOf<Triple<String, String, ConfigDiffResult>?>(null) }
-        val namedCount = versions.count { it.isNamed }
-        val unnamedCount = versions.size - namedCount
+        val allVersions = remember(versions, referenceVersion) { listOf(referenceVersion) + versions }
+        val namedCount = allVersions.count { it.isNamed }
+        val unnamedCount = versions.count { !it.isNamed }
         val shownVersions = when (historyFilter) {
-            1 -> versions.filter { it.isNamed }
+            1 -> allVersions.filter { it.isNamed }
             2 -> versions.filter { !it.isNamed }
-            else -> versions
+            else -> allVersions
         }
-        val currentEditorYaml = remember(baseField.text, proxiesField.text, rulesField.text) {
-            ConfigParts(baseField.text, proxiesField.text, rulesField.text).combineToConfigYaml()
+        val currentEditorYaml = remember(splitBlocks, baseField.text, proxiesField.text, rulesField.text, unifiedField.text) {
+            if (splitBlocks) {
+                ConfigParts(baseField.text, proxiesField.text, rulesField.text).combineToConfigYaml()
+            } else {
+                unifiedField.text
+            }
         }
-        val versionYamls = remember(versions) {
-            versions.associate { v ->
-                v.id to ConfigHistoryManager.readVersionParts(v).combineToConfigYaml()
+        val versionYamls = remember(versions, defaultYaml) {
+            buildMap {
+                put(referenceVersionId, defaultYaml)
+                versions.forEach { v ->
+                    put(v.id, ConfigHistoryManager.readVersionParts(v).combineToConfigYaml())
+                }
             }
         }
 
         CompactModalDialog(
-            title = "История версий (${shownVersions.size}/${versions.size})",
+            title = "История версий (${shownVersions.size}/${allVersions.size})",
             palette = palette,
             fillHeightFraction = 0.94f,
             onDismiss = { showHistoryDialog = false },
             headerAction = {
                 Text(
-                    text = "★ без лимита · Авто ≤${ConfigHistoryManager.MAX_UNNAMED_VERSIONS}",
+                    text = "📄 Эталон #1 · ★ без лимита · Авто ≤${ConfigHistoryManager.MAX_UNNAMED_VERSIONS}",
                     fontSize = 10.sp,
                     color = palette.textMuted
                 )
@@ -12949,7 +13586,7 @@ private fun ConfigTab(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     val tabs = listOf(
-                        0 to "Все (${versions.size})",
+                        0 to "Все (${allVersions.size})",
                         1 to "★ Именованные ($namedCount)",
                         2 to "Авто ($unnamedCount)"
                     )
@@ -12991,8 +13628,9 @@ private fun ConfigTab(
                         verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         shownVersions.forEach { version ->
-                            val fullIdx = versions.indexOfFirst { it.id == version.id }
-                            val prevVersion = if (fullIdx >= 0 && fullIdx + 1 < versions.size) versions[fullIdx + 1] else null
+                            val isReference = version.id == referenceVersionId
+                            val userIdx = if (isReference) -1 else versions.indexOfFirst { it.id == version.id }
+                            val prevVersion = if (!isReference && userIdx >= 0 && userIdx + 1 < versions.size) versions[userIdx + 1] else null
                             val snapYaml = versionYamls[version.id].orEmpty()
                             val prevYaml = prevVersion?.let { versionYamls[it.id] }.orEmpty()
                             val diffVsCurrent = remember(snapYaml, currentEditorYaml) {
@@ -13009,7 +13647,7 @@ private fun ConfigTab(
                                     .background(palette.editorBg, RoundedCornerShape(8.dp))
                                     .border(
                                         1.dp,
-                                        if (version.isNamed) palette.primary.copy(alpha = 0.6f) else palette.border,
+                                        if (isReference) palette.success.copy(alpha = 0.65f) else if (version.isNamed) palette.primary.copy(alpha = 0.6f) else palette.border,
                                         RoundedCornerShape(8.dp)
                                     )
                                     .padding(9.dp),
@@ -13022,18 +13660,26 @@ private fun ConfigTab(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = if (version.isNamed) "★ ${version.note}" else version.formattedTime,
+                                            text = when {
+                                                isReference -> "📄 ${version.note}"
+                                                version.isNamed -> "★ ${version.note}"
+                                                else -> version.formattedTime
+                                            },
                                             fontSize = 12.5.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = if (version.isNamed) palette.primary else palette.textPrimary,
+                                            color = when {
+                                                isReference -> palette.success
+                                                version.isNamed -> palette.primary
+                                                else -> palette.textPrimary
+                                            },
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = if (version.isNamed) {
-                                                "${version.formattedTime} · ${version.lineCount} стр. · ${version.sizeBytes / 1024} КБ"
-                                            } else {
-                                                "${version.note} · ${version.lineCount} стр. · ${version.sizeBytes / 1024} КБ"
+                                            text = when {
+                                                isReference -> "Встроенный · неудаляемый · ${version.lineCount} стр. · ${version.sizeBytes / 1024} КБ"
+                                                version.isNamed -> "${version.formattedTime} · ${version.lineCount} стр. · ${version.sizeBytes / 1024} КБ"
+                                                else -> "${version.note} · ${version.lineCount} стр. · ${version.sizeBytes / 1024} КБ"
                                             },
                                             fontSize = 10.5.sp,
                                             color = palette.textMuted
@@ -13058,16 +13704,18 @@ private fun ConfigTab(
                                                 color = palette.success
                                             )
                                         }
-                                        Text(
-                                            text = "✕",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = palette.danger,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .clickable { deletingVersion = version }
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
+                                        if (!isReference) {
+                                            Text(
+                                                text = "✕",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = palette.danger,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .clickable { deletingVersion = version }
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
                                 }
 
@@ -13108,7 +13756,9 @@ private fun ConfigTab(
                                             .padding(horizontal = 8.dp, vertical = 4.dp)
                                     ) {
                                         Text(
-                                            text = if (prevVersion != null) {
+                                            text = if (isReference) {
+                                                "Δ Содержимое эталона (${version.lineCount} стр.)"
+                                            } else if (prevVersion != null) {
                                                 "Δ Изменения версии (+${diffVsPrev.addedCount}/-${diffVsPrev.removedCount})"
                                             } else {
                                                 "Δ Содержимое версии (${version.lineCount} стр.)"
@@ -13119,18 +13769,20 @@ private fun ConfigTab(
                                         )
                                     }
 
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(palette.surface)
-                                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                renamingVersion = version
-                                                renameDraft = if (version.isNamed) version.note else ""
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    ) {
-                                        Text("✎ Имя", fontSize = 10.5.sp, color = palette.textPrimary)
+                                    if (!isReference) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(palette.surface)
+                                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    renamingVersion = version
+                                                    renameDraft = if (version.isNamed) version.note else ""
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("✎ Имя", fontSize = 10.5.sp, color = palette.textPrimary)
+                                        }
                                     }
 
                                     Box(
@@ -13139,9 +13791,14 @@ private fun ConfigTab(
                                             .background(palette.surface)
                                             .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                                             .clickable {
-                                                onLoadVersionToDraft(version)
+                                                if (isReference) {
+                                                    onLoadReferenceToDraft()
+                                                    showStatusBanner("Эталон загружен в редактор (не забудьте сохранить)")
+                                                } else {
+                                                    onLoadVersionToDraft(version)
+                                                    showStatusBanner("Загружено в редактор: ${version.note}")
+                                                }
                                                 showHistoryDialog = false
-                                                showStatusBanner("Загружено в редактор: ${version.note}")
                                             }
                                             .padding(horizontal = 8.dp, vertical = 4.dp)
                                     ) {
@@ -13153,9 +13810,14 @@ private fun ConfigTab(
                                             .clip(RoundedCornerShape(6.dp))
                                             .background(palette.primary)
                                             .clickable {
-                                                onApplyVersionNow(version)
+                                                if (isReference) {
+                                                    onResetAllToDefault()
+                                                    showStatusBanner("Применён эталонный config.yaml")
+                                                } else {
+                                                    onApplyVersionNow(version)
+                                                    showStatusBanner("Применена версия: ${version.note}")
+                                                }
                                                 showHistoryDialog = false
-                                                showStatusBanner("Применена версия: ${version.note}")
                                             }
                                             .padding(horizontal = 9.dp, vertical = 4.dp)
                                     ) {
@@ -13168,6 +13830,8 @@ private fun ConfigTab(
                                     val previewDiff = if (activePreviewMode == 1) diffVsCurrent else diffVsPrev
                                     val previewTitle = if (activePreviewMode == 1) {
                                         "Отличия текущей версии от «${version.note}» (− сохранённая, + текущая)"
+                                    } else if (isReference) {
+                                        "Полное содержимое эталонного шаблона config.yaml"
                                     } else if (prevVersion != null) {
                                         "Что изменилось в «${version.note}» относительно «${prevVersion.note}» (${prevVersion.formattedTime})"
                                     } else {
@@ -13568,6 +14232,7 @@ private fun AccordionConfigBlock(
     field: TextFieldValue,
     expanded: Boolean,
     isDirty: Boolean,
+    collapsible: Boolean = true,
     readOnly: Boolean = false,
     fontSizeSp: Int,
     palette: MwPalette,
@@ -13638,13 +14303,13 @@ private fun AccordionConfigBlock(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.surface)
-                .clickable(onClick = onToggle)
+                .then(if (collapsible) Modifier.clickable(onClick = onToggle) else Modifier)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = (if (expanded) "▼ " else "▶ ") + title + (if (isDirty) " *" else ""),
+                text = (if (!collapsible) "" else if (expanded) "▼ " else "▶ ") + title + (if (isDirty) " *" else ""),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (isDirty) palette.primary else palette.textPrimary,
@@ -13750,6 +14415,11 @@ private fun LogsTab(
     topologyListState: LazyListState,
     usageScrollState: ScrollState,
     topologyGraphExpanded: Boolean,
+    configuredTopologyTargets: List<String> = emptyList(),
+    pendingTopologyReroutes: Map<String, AndroidTopologyPendingReroute> = emptyMap(),
+    topologyRerouteNotice: String = "",
+    onClearTopologyRerouteNotice: () -> Unit = {},
+    onTopologyReroute: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String) -> Unit = { _, _, _, _, _ -> },
     onToggleTopologyGraphExpanded: () -> Unit,
     monitorPaused: Boolean,
     onToggleMonitorPaused: () -> Unit,
@@ -13919,6 +14589,11 @@ private fun LogsTab(
                     listState = topologyListState,
                     paused = monitorPaused,
                     graphExpanded = topologyGraphExpanded,
+                    configuredTargets = configuredTopologyTargets,
+                    pendingReroutes = pendingTopologyReroutes,
+                    rerouteNotice = topologyRerouteNotice,
+                    onClearRerouteNotice = onClearTopologyRerouteNotice,
+                    onRerouteConnection = onTopologyReroute,
                     onTogglePaused = onToggleMonitorPaused,
                     onToggleGraphExpanded = onToggleTopologyGraphExpanded,
                     onStartVpn = onStartVpn,

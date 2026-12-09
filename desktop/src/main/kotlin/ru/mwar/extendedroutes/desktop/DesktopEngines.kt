@@ -1778,7 +1778,8 @@ data class DesktopModuleVersionItem(
     val latestVersion: String = "",
     val hasUpdate: Boolean = false,
     val canSelfUpdate: Boolean = false,
-    val checked: Boolean = false
+    val checked: Boolean = false,
+    val releaseUrl: String = ""
 )
 
 object DesktopModuleVersionChecker {
@@ -1787,6 +1788,20 @@ object DesktopModuleVersionChecker {
     const val DEFAULT_BYEDPI_VERSION = "0.17.3"
     const val DEFAULT_ZAPRET_VERSION = ZapretManager.RECOMMENDED_VERSION
     const val DEFAULT_PWDTT_VERSION = "1.1.4"
+
+    private val REPO_BY_ID = mapOf(
+        "mihomo" to "MetaCubeX/mihomo",
+        "tgws" to "Flowseal/tg-ws-proxy",
+        "byedpi" to "hufrea/byedpi",
+        "zapret" to "Flowseal/zapret-discord-youtube",
+        "pwdtt" to "luminescq/PWDTT"
+    )
+
+    private fun releasesUrlFor(id: String, latest: Boolean = false): String {
+        val repo = REPO_BY_ID[id].orEmpty()
+        if (repo.isBlank()) return ""
+        return if (latest) "https://github.com/$repo/releases/latest" else "https://github.com/$repo/releases"
+    }
 
     private fun readBundledManifest(): Map<String, String> {
         val candidates = listOf(
@@ -1822,15 +1837,15 @@ object DesktopModuleVersionChecker {
         val pwdttCur = cleanVer(manifest["pwdtt"].orEmpty(), DEFAULT_PWDTT_VERSION)
 
         return listOf(
-            DesktopModuleVersionItem(id = "mihomo", title = "mihomo", currentVersion = mihomoCur),
-            DesktopModuleVersionItem(id = "tgws", title = "tg-ws", currentVersion = tgwsCur),
-            DesktopModuleVersionItem(id = "byedpi", title = "byedpi", currentVersion = byedpiCur),
-            DesktopModuleVersionItem(id = "zapret", title = "zapret", currentVersion = zapretCur, canSelfUpdate = true),
-            DesktopModuleVersionItem(id = "pwdtt", title = "pwdtt", currentVersion = pwdttCur)
+            DesktopModuleVersionItem(id = "mihomo", title = "mihomo", currentVersion = mihomoCur, releaseUrl = releasesUrlFor("mihomo")),
+            DesktopModuleVersionItem(id = "tgws", title = "tg-ws", currentVersion = tgwsCur, releaseUrl = releasesUrlFor("tgws")),
+            DesktopModuleVersionItem(id = "byedpi", title = "byedpi", currentVersion = byedpiCur, releaseUrl = releasesUrlFor("byedpi")),
+            DesktopModuleVersionItem(id = "zapret", title = "zapret", currentVersion = zapretCur, canSelfUpdate = true, releaseUrl = releasesUrlFor("zapret")),
+            DesktopModuleVersionItem(id = "pwdtt", title = "pwdtt", currentVersion = pwdttCur, releaseUrl = releasesUrlFor("pwdtt"))
         )
     }
 
-    private fun fetchLatestReleaseTag(repoPath: String): String {
+    private fun fetchLatestReleaseTag(repoPath: String): Pair<String, String> {
         return try {
             val conn = (URL("https://api.github.com/repos/$repoPath/releases/latest").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -1844,10 +1859,13 @@ object DesktopModuleVersionChecker {
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             conn.disconnect()
             if (code in 200..299) {
-                JSONObject(body).optString("tag_name", "").trim().removePrefix("v").removePrefix("V")
-            } else ""
+                val obj = JSONObject(body)
+                val tag = obj.optString("tag_name", "").trim().removePrefix("v").removePrefix("V")
+                val htmlUrl = obj.optString("html_url", "").trim()
+                tag to htmlUrl
+            } else "" to ""
         } catch (_: Throwable) {
-            ""
+            "" to ""
         }
     }
 
@@ -1864,12 +1882,6 @@ object DesktopModuleVersionChecker {
 
     fun checkAllModules(zapretManager: ZapretManager, zapretDir: File, coreInfo: String = ""): List<DesktopModuleVersionItem> {
         val base = initialModules(zapretManager, zapretDir, coreInfo)
-        val repoById = mapOf(
-            "mihomo" to "MetaCubeX/mihomo",
-            "tgws" to "Flowseal/tg-ws-proxy",
-            "byedpi" to "hufrea/byedpi",
-            "pwdtt" to "luminescq/PWDTT"
-        )
         return base.map { item ->
             if (item.id == "zapret") {
                 val zInfo = zapretManager.checkLatestVersion(zapretDir)
@@ -1877,22 +1889,25 @@ object DesktopModuleVersionChecker {
                     cleanVer(zInfo.installedVersion, item.currentVersion)
                 } else item.currentVersion
                 val latestClean = zInfo.latestVersion.removePrefix("v").removePrefix("V").ifBlank { instClean }
+                val hasUpd = zInfo.hasUpdate && latestClean.isNotBlank() && latestClean != instClean
                 item.copy(
                     currentVersion = instClean,
                     latestVersion = latestClean,
-                    hasUpdate = zInfo.hasUpdate && latestClean.isNotBlank() && latestClean != instClean,
+                    hasUpdate = hasUpd,
                     canSelfUpdate = true,
-                    checked = true
+                    checked = true,
+                    releaseUrl = releasesUrlFor("zapret", latest = hasUpd)
                 )
             } else {
-                val repo = repoById[item.id].orEmpty()
-                val tag = if (repo.isNotBlank()) fetchLatestReleaseTag(repo) else ""
+                val repo = REPO_BY_ID[item.id].orEmpty()
+                val (tag, htmlUrl) = if (repo.isNotBlank()) fetchLatestReleaseTag(repo) else ("" to "")
                 val latestClean = if (tag.isNotBlank()) cleanVer(tag, item.currentVersion) else item.currentVersion
                 val newer = tag.isNotBlank() && compareSemver(latestClean, item.currentVersion) > 0
                 item.copy(
                     latestVersion = latestClean,
                     hasUpdate = newer,
-                    checked = true
+                    checked = true,
+                    releaseUrl = htmlUrl.ifBlank { releasesUrlFor(item.id, latest = newer) }
                 )
             }
         }
@@ -3188,6 +3203,233 @@ object DesktopYamlHelper {
         val name = extractProxyBlockName(block)
         if (name.isBlank()) return null
         return insertRawProxyBlock(yaml, name, block) to name
+    }
+
+    fun extractActiveRuleTargets(yaml: String): List<String> {
+        val out = LinkedHashSet<String>()
+        var inRules = false
+        for (line in yaml.replace("\r\n", "\n").lines()) {
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules || t.isEmpty() || t.startsWith("#") || !t.startsWith("-")) continue
+            val rawRule = t.removePrefix("-").substringBefore("#").trim()
+            if (rawRule.isEmpty()) continue
+            val parts = rawRule.split(",").map { it.trim() }
+            if (parts.size < 2) continue
+            val ruleType = parts[0].uppercase(Locale.US)
+            val targets = when {
+                ruleType in setOf("AND", "OR", "NOT", "SUB-RULE") -> {
+                    val afterParen = rawRule.substringAfterLast(')', "")
+                    if (afterParen.isNotBlank()) {
+                        afterParen.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    } else emptyList()
+                }
+                ruleType == "MATCH" -> parts.drop(1)
+                else -> parts.drop(2)
+            }
+            targets
+                .filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                .filter { it.isNotEmpty() }
+                .forEach { out.add(it) }
+        }
+        return out.toList()
+    }
+
+    data class DesktopTopologyRerouteResult(
+        val yaml: String,
+        val changed: Boolean,
+        val modifiedExisting: Boolean,
+        val ruleType: String,
+        val ruleValue: String,
+        val targetProxy: String,
+        val summary: String
+    )
+
+    /**
+     * Обновляет или добавляет правило маршрутизации для перетащенной в Топологии связи:
+     * 1) Если уже есть активное конкретное правило, затрагивающее ТОЛЬКО этот адрес/процесс — меняет в нём прокси.
+     * 2) Иначе добавляет новое правило (PROCESS-NAME / IP-CIDR / IP-CIDR6 / DOMAIN-SUFFIX / DOMAIN-KEYWORD)
+     *    в следующую строку сразу после последнего активного правила (кроме MATCH) для выбранного прокси/группы.
+     */
+    fun applyTopologyRerouteRule(
+        yaml: String,
+        targetValue: String,
+        isProcess: Boolean,
+        newProxyTarget: String
+    ): DesktopTopologyRerouteResult {
+        val cleanProxy = newProxyTarget.trim()
+        val cleanVal = targetValue.trim()
+        if (cleanProxy.isEmpty() || cleanVal.isEmpty()) {
+            return DesktopTopologyRerouteResult(yaml, false, false, "", cleanVal, cleanProxy, "")
+        }
+
+        val hostNorm = cleanVal.lowercase(Locale.US).removeSuffix(".")
+        val ipv4Regex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        val isIpv4 = !isProcess && ipv4Regex.matches(hostNorm)
+        val isIpv6 = !isProcess && !isIpv4 && hostNorm.contains(":")
+
+        val (autoType, autoVal, autoMods) = when {
+            isProcess -> Triple("PROCESS-NAME", cleanVal, "")
+            isIpv4 -> Triple("IP-CIDR", "$hostNorm/32", ",no-resolve")
+            isIpv6 -> Triple("IP-CIDR6", "$hostNorm/128", ",no-resolve")
+            hostNorm.contains(".") -> Triple("DOMAIN-SUFFIX", hostNorm, "")
+            else -> Triple("DOMAIN-KEYWORD", hostNorm, "")
+        }
+
+        val normalized = yaml.replace("\r\n", "\n")
+        val lines = normalized.lines().toMutableList()
+
+        var inRules = false
+        var rulesHeaderIdx = -1
+        var rulesEndIdx = lines.size
+        var firstMatchIdx = -1
+        var lastForProxyIdx = -1
+        var lastForProxyIndent = "  "
+
+        var specificRuleIdx = -1
+        var specificIndent = "  "
+        var specificType = ""
+        var specificVal = ""
+        var specificTrailingMods = emptyList<String>()
+        var specificInlineComment = ""
+        var specificCurrentTarget = ""
+
+        val trailingModSet = setOf("no-resolve", "src")
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                if (inRules) {
+                    rulesEndIdx = i
+                    inRules = false
+                }
+                if (trimmed.startsWith("rules:")) {
+                    inRules = true
+                    rulesHeaderIdx = i
+                    rulesEndIdx = lines.size
+                }
+                continue
+            }
+            if (!inRules) continue
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || !trimmed.startsWith("-")) continue
+
+            val hashPos = line.indexOf('#')
+            val codePart = if (hashPos >= 0) line.substring(0, hashPos) else line
+            val inlineComment = if (hashPos >= 0) line.substring(hashPos).trimEnd() else ""
+            val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+            val rawRule = codePart.trim().removePrefix("-").trim()
+            if (rawRule.isEmpty()) continue
+
+            val parts = rawRule.split(",").map { it.trim() }
+            if (parts.size < 2) continue
+            val rType = parts[0].uppercase(Locale.US)
+
+            if (rType == "MATCH") {
+                if (firstMatchIdx < 0) firstMatchIdx = i
+                continue
+            }
+
+            val targets = when {
+                rType in setOf("AND", "OR", "NOT", "SUB-RULE") -> {
+                    val afterParen = rawRule.substringAfterLast(')', "")
+                    if (afterParen.isNotBlank()) {
+                        afterParen.split(",").map { it.trim() }.filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+                    } else emptyList()
+                }
+                parts.size >= 3 -> {
+                    parts.drop(2).filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+                }
+                else -> emptyList()
+            }
+
+            if (targets.any { it.equals(cleanProxy, ignoreCase = true) }) {
+                lastForProxyIdx = i
+                lastForProxyIndent = indent
+            }
+
+            if (specificRuleIdx < 0 && parts.size >= 3) {
+                val rVal = parts[1].trim()
+                val isExactSingleTarget = when {
+                    isProcess -> rType == "PROCESS-NAME" && rVal.equals(cleanVal, ignoreCase = true)
+                    isIpv4 -> rType == "IP-CIDR" && (rVal.equals(hostNorm, ignoreCase = true) || rVal.equals("$hostNorm/32", ignoreCase = true))
+                    isIpv6 -> rType == "IP-CIDR6" && (rVal.equals(hostNorm, ignoreCase = true) || rVal.equals("$hostNorm/128", ignoreCase = true))
+                    else -> (rType == "DOMAIN" || rType == "DOMAIN-SUFFIX" || rType == "DOMAIN-KEYWORD") &&
+                        rVal.equals(hostNorm, ignoreCase = true)
+                }
+                if (isExactSingleTarget) {
+                    specificRuleIdx = i
+                    specificIndent = indent
+                    specificType = rType
+                    specificVal = rVal
+                    specificTrailingMods = parts.drop(2).filter { it.lowercase(Locale.US) in trailingModSet }
+                    specificInlineComment = inlineComment
+                    specificCurrentTarget = targets.joinToString(",")
+                }
+            }
+        }
+
+        if (specificRuleIdx >= 0) {
+            if (specificCurrentTarget.equals(cleanProxy, ignoreCase = true)) {
+                return DesktopTopologyRerouteResult(
+                    yaml = yaml,
+                    changed = false,
+                    modifiedExisting = true,
+                    ruleType = specificType,
+                    ruleValue = specificVal,
+                    targetProxy = cleanProxy,
+                    summary = "Уже настроено: $specificType,$specificVal → $cleanProxy"
+                )
+            }
+            val modsStr = if (specificTrailingMods.isNotEmpty()) "," + specificTrailingMods.joinToString(",") else ""
+            val commentStr = if (specificInlineComment.isNotEmpty()) " $specificInlineComment" else ""
+            lines[specificRuleIdx] = "$specificIndent- $specificType,$specificVal,$cleanProxy$modsStr$commentStr"
+            return DesktopTopologyRerouteResult(
+                yaml = lines.joinToString("\n"),
+                changed = true,
+                modifiedExisting = true,
+                ruleType = specificType,
+                ruleValue = specificVal,
+                targetProxy = cleanProxy,
+                summary = "Изменено правило: $specificType,$specificVal → $cleanProxy"
+            )
+        }
+
+        val newLine = "$lastForProxyIndent- $autoType,$autoVal,$cleanProxy$autoMods"
+        when {
+            lastForProxyIdx >= 0 -> {
+                lines.add(lastForProxyIdx + 1, newLine)
+            }
+            firstMatchIdx >= 0 -> {
+                lines.add(firstMatchIdx, newLine)
+            }
+            rulesHeaderIdx >= 0 -> {
+                var insertAt = rulesEndIdx.coerceAtMost(lines.size)
+                while (insertAt > rulesHeaderIdx + 1 && lines[insertAt - 1].isBlank()) {
+                    insertAt--
+                }
+                lines.add(insertAt, newLine)
+            }
+            else -> {
+                if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
+                lines.add("rules:")
+                lines.add(newLine)
+            }
+        }
+
+        return DesktopTopologyRerouteResult(
+            yaml = lines.joinToString("\n"),
+            changed = true,
+            modifiedExisting = false,
+            ruleType = autoType,
+            ruleValue = autoVal,
+            targetProxy = cleanProxy,
+            summary = "Добавлено правило: $autoType,$autoVal,$cleanProxy"
+        )
     }
 
     fun extractRulesForTarget(yaml: String, targetName: String): List<DesktopTargetRuleItem> {

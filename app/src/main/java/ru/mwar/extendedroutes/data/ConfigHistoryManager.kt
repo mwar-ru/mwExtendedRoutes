@@ -16,6 +16,46 @@ data class ConfigParts(
             .filter { it.isNotEmpty() }
             .joinToString("\n\n") + "\n"
     }
+
+    companion object {
+        fun splitFromConfigYaml(yaml: String): ConfigParts {
+            val normalized = yaml.replace("\r\n", "\n")
+            val lines = normalized.lines()
+            val p1 = mutableListOf<String>()
+            val p2 = mutableListOf<String>()
+            val p3 = mutableListOf<String>()
+            var section = 1
+            for (line in lines) {
+                val t = line.trim()
+                if (t == "### === MW_PART_1_BASE ===") { section = 1; continue }
+                if (t == "### === MW_PART_2_PROXIES ===") { section = 2; continue }
+                if (t == "### === MW_PART_3_RULES ===") { section = 3; continue }
+                val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+                if (isTop) {
+                    val key = t.substringBefore(":").trim()
+                    section = when (key) {
+                        "proxies", "proxy-providers" -> 2
+                        "proxy-groups", "rules", "rule-providers" -> 3
+                        else -> if (section == 1) 1 else section
+                    }
+                } else if (t.startsWith("# Прокси (подключения)")) {
+                    section = 2
+                } else if (t.startsWith("# Группы прокси")) {
+                    section = 3
+                }
+                when (section) {
+                    1 -> p1.add(line)
+                    2 -> p2.add(line)
+                    else -> p3.add(line)
+                }
+            }
+            return ConfigParts(
+                base = p1.joinToString("\n").trim(),
+                proxies = p2.joinToString("\n").trim(),
+                rules = p3.joinToString("\n").trim()
+            )
+        }
+    }
 }
 
 data class ConfigLoadResult(

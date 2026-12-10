@@ -27,7 +27,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.8.0"
+val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.8.1"
 val jpackageVersion = run {
     val parts = appVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
     val maj = (parts.getOrNull(0) ?: 1).coerceAtLeast(1)
@@ -522,6 +522,7 @@ compose.desktop {
         jvmArgs += listOf(
             "-Dfile.encoding=UTF-8",
             "-Dsun.java2d.dpiaware=true",
+            "-Dsun.java2d.uiScale.enabled=true",
             "-Dawt.useSystemAAFontSettings=lcd",
             "-Dswing.aatext=true",
             "-Dskiko.vsync.enabled=true",

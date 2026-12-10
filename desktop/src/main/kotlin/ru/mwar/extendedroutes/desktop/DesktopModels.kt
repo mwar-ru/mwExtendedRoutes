@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.0"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.1"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -523,7 +523,8 @@ data class DesktopSettings(
     val topologySimTargets: List<String> = emptyList(),
     val topologySimEnabled: Boolean = true,
     val geoAutoUpdateDays: Int = 0,
-    val geoLastUpdatedMs: Long = 0L
+    val geoLastUpdatedMs: Long = 0L,
+    val renderApi: String = "AUTO"
 ) {
     val isZapretActiveStrategy: Boolean
         get() = dpiActiveEngine.equals("ZAPRET", ignoreCase = true)
@@ -676,7 +677,10 @@ object DesktopSettingsStore {
                 } ?: emptyList(),
                 topologySimEnabled = j.optBoolean("topologySimEnabled", true),
                 geoAutoUpdateDays = j.optInt("geoAutoUpdateDays", 0).coerceIn(0, 90),
-                geoLastUpdatedMs = j.optLong("geoLastUpdatedMs", 0L).coerceAtLeast(0L)
+                geoLastUpdatedMs = j.optLong("geoLastUpdatedMs", 0L).coerceAtLeast(0L),
+                renderApi = j.optString("renderApi", "AUTO").uppercase(Locale.US).takeIf {
+                    it in setOf("AUTO", "DIRECT3D", "OPENGL", "SOFTWARE_FAST")
+                } ?: "AUTO"
             )
         }.getOrDefault(DesktopSettings())
     }
@@ -751,6 +755,7 @@ object DesktopSettingsStore {
             put("topologySimEnabled", s.topologySimEnabled)
             put("geoAutoUpdateDays", s.geoAutoUpdateDays)
             put("geoLastUpdatedMs", s.geoLastUpdatedMs)
+            put("renderApi", s.renderApi)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
     }
@@ -906,7 +911,7 @@ object DesktopSettingsStore {
             byeDpiFavoritePresetKeys = mergedFavKeys,
             lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", current.lanBypassEnabled) ?: current.lanBypassEnabled,
             themeMode = DesktopThemeMode.fromKey(sys?.optString("themeMode", current.themeMode.key)),
-            accentColorHex = sys?.optString("accentColorHex", current.accentColorHex) ?: current.accentColorHex,
+            accentColorHex = sys?.optString("accentColorHex", current.accentColorHex)?.ifBlank { current.accentColorHex } ?: current.accentColorHex,
             accentColorHex2 = sys?.optString("accentColorHex2", current.accentColorHex2) ?: current.accentColorHex2,
             accentGradientEnabled = sys?.optBoolean("accentGradientEnabled", current.accentGradientEnabled) ?: current.accentGradientEnabled,
             accentButtonsStrength = sys?.optInt("accentButtonsStrength", current.accentButtonsStrength)?.coerceIn(0, 100) ?: current.accentButtonsStrength,

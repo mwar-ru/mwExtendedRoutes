@@ -1722,7 +1722,7 @@ fun DesktopTooltipIconButton(
             ) {
                 Text(icon, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
                 if (label.isNotBlank()) {
-                    Text(label, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = fg, maxLines = 1)
+                    Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = fg, maxLines = 1)
                 }
             }
         }
@@ -2034,12 +2034,12 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         withStyle(SpanStyle(
                                             fontWeight = FontWeight.SemiBold,
                                             color = if (controller.running) palette.success else palette.textMuted,
-                                            fontSize = 10.5.sp
+                                            fontSize = 11.sp
                                         )) {
                                             append(if (controller.running) "● Подкл." else "○ Выкл")
                                         }
                                         withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
-                                        withStyle(SpanStyle(color = palette.primarySoftText, fontWeight = FontWeight.Medium, fontSize = 10.5.sp)) {
+                                        withStyle(SpanStyle(color = palette.primarySoftText, fontWeight = FontWeight.Medium, fontSize = 11.sp)) {
                                             append(activeProfNameGlobal)
                                         }
                                     },
@@ -2222,7 +2222,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                 if (controller.dpiTesting || controller.dpiSpeedTestingKey != null) {
                                     Text(
                                         text = if (controller.dpiTesting) "⚡ ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}" else "⚡ Скор.",
-                                        fontSize = 9.5.sp,
+                                        fontSize = 10.sp,
                                         fontFamily = DesktopMonoFont,
                                         fontWeight = FontWeight.Bold,
                                         color = palette.primary,
@@ -2264,7 +2264,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                 ) {
                                     Text(
                                         text = "Модули",
-                                        fontSize = 9.5.sp,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = palette.textSecondary
                                     )
@@ -2305,7 +2305,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     ) {
                                         Text(
                                             text = "${mod.title} v${mod.currentVersion}",
-                                            fontSize = 9.5.sp,
+                                            fontSize = 10.sp,
                                             fontFamily = DesktopMonoFont,
                                             fontWeight = if (mod.hasUpdate) FontWeight.SemiBold else FontWeight.Normal,
                                             color = if (mod.hasUpdate) palette.warning else palette.textMuted,
@@ -2345,7 +2345,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                                     ) {
                                                         Text(
                                                             text = "Обновить",
-                                                            fontSize = 8.5.sp,
+                                                            fontSize = 9.sp,
                                                             fontWeight = FontWeight.Bold,
                                                             color = palette.warning
                                                         )
@@ -2363,7 +2363,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                                     ) {
                                                         Text(
                                                             text = "↑v${mod.latestVersion} ↗",
-                                                            fontSize = 8.5.sp,
+                                                            fontSize = 9.sp,
                                                             fontFamily = DesktopMonoFont,
                                                             fontWeight = FontWeight.Bold,
                                                             color = palette.warning
@@ -2384,7 +2384,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                 if (controller.zapretUpdateInlineMsg.isNotBlank()) {
                                     Text(
                                         text = controller.zapretUpdateInlineMsg,
-                                        fontSize = 8.5.sp,
+                                        fontSize = 9.sp,
                                         fontFamily = DesktopMonoFont,
                                         color = palette.primary,
                                         maxLines = 1,
@@ -2403,7 +2403,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             ) {
                                 Text(
                                     text = "Профиль: $activeProfName",
-                                    fontSize = 10.5.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = palette.primarySoftText,
                                     maxLines = 1,
@@ -2511,7 +2511,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                                 controller.dpiSpeedPhase -> "⚡ Скорость ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
                                                 else -> "⚡ Тест ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
                                             },
-                                            fontSize = 10.5.sp,
+                                            fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = palette.primary
                                         )
@@ -2540,7 +2540,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     if (controller.dpiBusyMsg.isNotBlank()) {
                                         Text(
                                             text = controller.dpiBusyMsg,
-                                            fontSize = 9.5.sp,
+                                            fontSize = 10.sp,
                                             fontFamily = DesktopMonoFont,
                                             color = palette.textSecondary,
                                             maxLines = 2,
@@ -2589,7 +2589,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     if (sidebarEntries.isEmpty()) {
                                         Text(
                                             text = "Нет активных подключений",
-                                            fontSize = 9.5.sp,
+                                            fontSize = 10.sp,
                                             fontFamily = DesktopMonoFont,
                                             color = palette.textMuted
                                         )
@@ -2859,9 +2859,9 @@ private fun DesktopDashboardRoutingCard(
                         }
                     }
                     if (controller.dnsFlushNotice.isNotBlank()) {
-                        Text(controller.dnsFlushNotice, fontSize = 10.5.sp, color = palette.primary)
+                        Text(controller.dnsFlushNotice, fontSize = 11.sp, color = palette.primary)
                     } else if (controller.hasHotReloadChanges && controller.hotReloadNotice.isNotBlank()) {
-                        Text("⚡ ${controller.hotReloadNotice} (можно откатить кнопкой ↩ до остановки VPN)", fontSize = 10.5.sp, color = palette.textSecondary)
+                        Text("⚡ ${controller.hotReloadNotice} (можно откатить кнопкой ↩ до остановки VPN)", fontSize = 11.sp, color = palette.textSecondary)
                     }
                 }
             } else {
@@ -2874,9 +2874,9 @@ private fun DesktopDashboardRoutingCard(
                         Text(controller.statusText, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                         Text(controller.coreInfo, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
                         if (controller.dnsFlushNotice.isNotBlank()) {
-                            Text(controller.dnsFlushNotice, fontSize = 10.5.sp, color = palette.primary)
+                            Text(controller.dnsFlushNotice, fontSize = 11.sp, color = palette.primary)
                         } else if (controller.hasHotReloadChanges && controller.hotReloadNotice.isNotBlank()) {
-                            Text("⚡ ${controller.hotReloadNotice}", fontSize = 10.5.sp, color = palette.textSecondary)
+                            Text("⚡ ${controller.hotReloadNotice}", fontSize = 11.sp, color = palette.textSecondary)
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -3061,7 +3061,7 @@ private fun DesktopDashboardRoutingCard(
                 } else {
                     "Цепочка (dialer-proxy): трафик проходит последовательно каскадом через все указанные узлы (A → B → C)."
                 },
-                fontSize = 10.5.sp,
+                fontSize = 11.sp,
                 color = palette.textSecondary
             )
             if (showMultiProxyTooltip) {
@@ -3540,7 +3540,7 @@ private fun DesktopTargetRulesInlinePanel(
         if (rules.isEmpty()) {
             Text(
                 text = "Нет правил rules, напрямую указывающих на «$targetName». Можно добавить правило ниже:",
-                fontSize = 10.5.sp,
+                fontSize = 11.sp,
                 color = palette.textMuted
             )
         } else {
@@ -3571,7 +3571,7 @@ private fun DesktopTargetRulesInlinePanel(
                     ) {
                         Text(
                             text = "→ ${r.target}",
-                            fontSize = 9.5.sp,
+                            fontSize = 10.sp,
                             fontFamily = DesktopMonoFont,
                             color = palette.primarySoftText
                         )
@@ -3720,7 +3720,7 @@ private fun DesktopDashboardProxiesCard(
                         suffix = activeGroupOverflowSuffix,
                         emptyText = "нет активных групп"
                     ),
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -3738,7 +3738,7 @@ private fun DesktopDashboardProxiesCard(
                             suffix = activeProxiesOverflowSuffix,
                             emptyText = "нет активных подключений"
                         ),
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         fontFamily = DesktopMonoFont,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -3764,16 +3764,16 @@ private fun DesktopDashboardProxiesCard(
                             }
                         }
                     ) {
-                        Text(if (pingingAll) "Пинг..." else "⚡ Пинг всех", fontSize = 10.5.sp)
+                        Text(if (pingingAll) "Пинг..." else "⚡ Пинг всех", fontSize = 11.sp)
                     }
                 }
                 if (controller.homeProxiesCardExpanded) {
                     OutlinedButton(onClick = { controller.homeAddProxyExpanded = !controller.homeAddProxyExpanded }) {
-                        Text(if (controller.homeAddProxyExpanded) "Скрыть доб. ▴" else "+ Добавить ▾", fontSize = 10.5.sp)
+                        Text(if (controller.homeAddProxyExpanded) "Скрыть доб. ▴" else "+ Добавить ▾", fontSize = 11.sp)
                     }
                 }
                 OutlinedButton(onClick = { controller.homeProxiesCardExpanded = !controller.homeProxiesCardExpanded }) {
-                    Text(if (controller.homeProxiesCardExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.5.sp)
+                    Text(if (controller.homeProxiesCardExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 11.sp)
                 }
             }
         }
@@ -3848,13 +3848,13 @@ private fun DesktopDashboardProxiesCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         OutlinedButton(onClick = { showAddRawProxyDialog = true }) {
-                            Text("+ YAML-блок прокси", fontSize = 10.5.sp)
+                            Text("+ YAML-блок прокси", fontSize = 11.sp)
                         }
                         OutlinedButton(onClick = {
                             editingGroupYamlName = ""
                             editingGroupYamlBlock = "  - name: \"New-Group\"\n    type: select\n    proxies:\n      - DIRECT"
                         }) {
-                            Text("+ Новая группа прокси", fontSize = 10.5.sp)
+                            Text("+ Новая группа прокси", fontSize = 11.sp)
                         }
                     }
                     if (proxyImportFeedback.isNotBlank()) {
@@ -3900,7 +3900,7 @@ private fun DesktopDashboardProxiesCard(
                                     suffix = activeGroupOverflowSuffix,
                                     emptyText = "нет активных групп"
                                 ),
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 fontFamily = DesktopMonoFont,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -3980,7 +3980,7 @@ private fun DesktopDashboardProxiesCard(
                                             )
                                             Text(
                                                 text = grp.type,
-                                                fontSize = 9.5.sp,
+                                                fontSize = 10.sp,
                                                 fontFamily = DesktopMonoFont,
                                                 color = palette.textSecondary,
                                                 modifier = Modifier
@@ -4167,7 +4167,7 @@ private fun DesktopDashboardProxiesCard(
                                     suffix = if (activeProxies.size > 5) " (+${activeProxies.size - 5})" else "",
                                     emptyText = "Нет активных прокси"
                                 ),
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 fontFamily = DesktopMonoFont,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -4238,7 +4238,7 @@ private fun DesktopDashboardProxiesCard(
                                                         sepColor = palette.textMuted,
                                                         separator = ", "
                                                     ),
-                                                    fontSize = 9.5.sp,
+                                                    fontSize = 10.sp,
                                                     fontFamily = DesktopMonoFont,
                                                     modifier = Modifier
                                                         .background(palette.editorBg, RoundedCornerShape(4.dp))
@@ -4378,7 +4378,7 @@ private fun DesktopDashboardProxiesCard(
                     OutlinedTextField(
                         value = editingProxyYamlText,
                         onValueChange = { editingProxyYamlText = it },
-                        textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 11.5.sp, color = palette.textPrimary),
+                        textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 12.sp, color = palette.textPrimary),
                         minLines = 6,
                         maxLines = 14,
                         modifier = Modifier.fillMaxWidth()
@@ -4420,7 +4420,7 @@ private fun DesktopDashboardProxiesCard(
                     OutlinedTextField(
                         value = rawProxyBlockInput,
                         onValueChange = { rawProxyBlockInput = it },
-                        textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 11.5.sp, color = palette.textPrimary),
+                        textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 12.sp, color = palette.textPrimary),
                         minLines = 6,
                         maxLines = 14,
                         modifier = Modifier.fillMaxWidth()
@@ -4455,7 +4455,7 @@ private fun DesktopDashboardProxiesCard(
                 OutlinedTextField(
                     value = editingGroupYamlBlock,
                     onValueChange = { editingGroupYamlBlock = it },
-                    textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 11.5.sp, color = palette.textPrimary),
+                    textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 12.sp, color = palette.textPrimary),
                     minLines = 6,
                     maxLines = 12,
                     modifier = Modifier.fillMaxWidth()
@@ -5011,7 +5011,7 @@ private fun DesktopDashboardByeDpiCard(
                         } else {
                             "[ByeDPI :${s.byeDpiPort}] $activePresetTitle"
                         },
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         color = if (s.isZapretActiveStrategy) palette.warning else palette.primary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -5025,7 +5025,7 @@ private fun DesktopDashboardByeDpiCard(
                     if (!s.isZapretActiveStrategy) {
                         Text(
                             text = "SNI: ${s.byeDpiSni}",
-                            fontSize = 10.5.sp,
+                            fontSize = 11.sp,
                             fontFamily = DesktopMonoFont,
                             color = palette.textSecondary
                         )
@@ -5033,7 +5033,7 @@ private fun DesktopDashboardByeDpiCard(
                     if (controller.dpiTesting) {
                         Text(
                             text = "⚡ Тест ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}",
-                            fontSize = 9.5.sp,
+                            fontSize = 10.sp,
                             fontFamily = DesktopMonoFont,
                             fontWeight = FontWeight.Bold,
                             color = palette.primary,
@@ -5045,7 +5045,7 @@ private fun DesktopDashboardByeDpiCard(
                     if (DesktopPlatform.isWindows && !controller.isAdmin) {
                         Text(
                             text = "Zapret: UAC по запросу",
-                            fontSize = 9.5.sp,
+                            fontSize = 10.sp,
                             fontFamily = DesktopMonoFont,
                             color = palette.warning,
                             modifier = Modifier
@@ -5056,7 +5056,7 @@ private fun DesktopDashboardByeDpiCard(
                 }
                 Text(
                     text = unifiedStatusText,
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
                     color = if (isEngineRunning) palette.success else palette.textMuted,
                     maxLines = 1,
@@ -5159,24 +5159,24 @@ private fun DesktopDashboardByeDpiCard(
                                 }
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
-                            Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary)
+                            Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary)
                         }
                     }
                 }
                 OutlinedButton(onClick = { showManualArgsPanel = !showManualArgsPanel }) {
-                    Text(if (showManualArgsPanel) "✎ Аргументы ByeDPI ▴" else "✎ Аргументы ByeDPI ▾", fontSize = 10.5.sp)
+                    Text(if (showManualArgsPanel) "✎ Аргументы ByeDPI ▴" else "✎ Аргументы ByeDPI ▾", fontSize = 11.sp)
                 }
                 OutlinedButton(onClick = { showZapretFolderPanel = !showZapretFolderPanel }) {
                     Text(
                         if (showZapretFolderPanel) "⚙ Zapret v${zapretVersionInfo.installedVersion} ▴"
                         else "⚙ Папка Zapret (v${zapretVersionInfo.installedVersion}) ▾",
-                        fontSize = 10.5.sp
+                        fontSize = 11.sp
                     )
                 }
             }
 
             if (localActionMsg.isNotBlank()) {
-                Text(localActionMsg, fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.primary)
+                Text(localActionMsg, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.primary)
             }
 
             if (showManualArgsPanel) {
@@ -5202,8 +5202,8 @@ private fun DesktopDashboardByeDpiCard(
                     OutlinedTextField(
                         value = customArgsInput,
                         onValueChange = { customArgsInput = it },
-                        label = { Text("Аргументы ByeDPI (поддерживается {sni})", fontSize = 10.5.sp) },
-                        textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 11.5.sp, color = palette.textPrimary),
+                        label = { Text("Аргументы ByeDPI (поддерживается {sni})", fontSize = 11.sp) },
+                        textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 12.sp, color = palette.textPrimary),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -5211,11 +5211,11 @@ private fun DesktopDashboardByeDpiCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Button(onClick = { applyArgsAction() }) { Text("Применить аргументы", fontSize = 10.5.sp) }
+                        Button(onClick = { applyArgsAction() }) { Text("Применить аргументы", fontSize = 11.sp) }
                         OutlinedButton(onClick = {
                             savePresetName = "Мой пресет ${s.byeDpiCustomPresets.size + 1}"
                             showSavePresetDialog = true
-                        }) { Text("💾 Сохранить как пресет", fontSize = 10.5.sp) }
+                        }) { Text("💾 Сохранить как пресет", fontSize = 11.sp) }
                     }
                 }
             }
@@ -5267,8 +5267,8 @@ private fun DesktopDashboardByeDpiCard(
                             textStyle = TextStyle(fontFamily = DesktopMonoFont, fontSize = 11.sp, color = palette.textPrimary),
                             modifier = Modifier.weight(1f)
                         )
-                        OutlinedButton(onClick = browseZapretAction) { Text("Обзор…", fontSize = 10.5.sp) }
-                        Button(onClick = applyZapretPathAction) { Text("ОК", fontSize = 10.5.sp) }
+                        OutlinedButton(onClick = browseZapretAction) { Text("Обзор…", fontSize = 11.sp) }
+                        Button(onClick = applyZapretPathAction) { Text("ОК", fontSize = 11.sp) }
                     }
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -5285,7 +5285,7 @@ private fun DesktopDashboardByeDpiCard(
                                     localActionMsg = ""
                                 }
                             }
-                        ) { Text("Проверить версии", fontSize = 10.5.sp) }
+                        ) { Text("Проверить версии", fontSize = 11.sp) }
                         Button(
                             enabled = !controller.dpiTesting,
                             onClick = {
@@ -5297,7 +5297,7 @@ private fun DesktopDashboardByeDpiCard(
                                     localActionMsg = ""
                                 }
                             }
-                        ) { Text("Обновить Zapret", fontSize = 10.5.sp) }
+                        ) { Text("Обновить Zapret", fontSize = 11.sp) }
                         OutlinedButton(
                             enabled = !controller.dpiTesting,
                             onClick = {
@@ -5313,10 +5313,10 @@ private fun DesktopDashboardByeDpiCard(
                                     localActionMsg = ""
                                 }
                             }
-                        ) { Text("Рек. v${ZapretManager.RECOMMENDED_VERSION}", fontSize = 10.5.sp) }
+                        ) { Text("Рек. v${ZapretManager.RECOMMENDED_VERSION}", fontSize = 11.sp) }
                     }
                     if (zapretVersionInfo.message.isNotBlank()) {
-                        Text(zapretVersionInfo.message, fontSize = 10.5.sp, color = if (zapretVersionInfo.hasUpdate) palette.warning else palette.textSecondary)
+                        Text(zapretVersionInfo.message, fontSize = 11.sp, color = if (zapretVersionInfo.hasUpdate) palette.warning else palette.textSecondary)
                     }
                 }
             }
@@ -5411,7 +5411,7 @@ private fun DesktopDashboardByeDpiCard(
                     )
                     Text(
                         customArgsInput.trim(),
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         fontFamily = DesktopMonoFont,
                         color = palette.textMuted
                     )
@@ -5484,7 +5484,7 @@ private fun DesktopByeDpiStrategiesSection(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "Список стратегий ($totalCount · Вкл: $enabledCount)",
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
@@ -5583,7 +5583,7 @@ private fun DesktopByeDpiStrategiesSection(
             }
 
             if (visibleBye.isEmpty() && visibleZap.isEmpty()) {
-                Text("По выбранному фильтру стратегий нет.", fontSize = 10.5.sp, color = palette.textMuted)
+                Text("По выбранному фильтру стратегий нет.", fontSize = 11.sp, color = palette.textMuted)
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     visibleBye.forEach { preset ->
@@ -5601,7 +5601,7 @@ private fun DesktopByeDpiStrategiesSection(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("[ByeDPI]", fontSize = 9.5.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.primary)
+                            Text("[ByeDPI]", fontSize = 10.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.primary)
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = preset.title,
@@ -5611,7 +5611,7 @@ private fun DesktopByeDpiStrategiesSection(
                                 )
                                 Text(
                                     text = preset.args,
-                                    fontSize = 9.5.sp,
+                                    fontSize = 10.sp,
                                     fontFamily = DesktopMonoFont,
                                     color = palette.textMuted,
                                     maxLines = 1,
@@ -5665,7 +5665,7 @@ private fun DesktopByeDpiStrategiesSection(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("[Zapret]", fontSize = 9.5.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.warning)
+                            Text("[Zapret]", fontSize = 10.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.warning)
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = st.displayName,
@@ -5675,7 +5675,7 @@ private fun DesktopByeDpiStrategiesSection(
                                 )
                                 Text(
                                     text = st.fileName,
-                                    fontSize = 9.5.sp,
+                                    fontSize = 10.sp,
                                     fontFamily = DesktopMonoFont,
                                     color = palette.textMuted,
                                     maxLines = 1,
@@ -5741,7 +5741,7 @@ private fun DesktopByeDpiSniSection(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "Список Fake SNI (${allSnis.size} · Вкл: $enabledCount)",
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
@@ -5790,7 +5790,7 @@ private fun DesktopByeDpiSniSection(
                     modifier = Modifier.widthIn(min = 210.dp).weight(1f, fill = false)
                 )
                 OutlinedButton(enabled = customSniInput.isNotBlank(), onClick = { addSniAction() }) {
-                    Text("+ SNI", fontSize = 10.5.sp)
+                    Text("+ SNI", fontSize = 11.sp)
                 }
                 OutlinedButton(onClick = { controller.updateSettings(s.copy(byeDpiFavoriteSnis = allSnis.distinct())) }) {
                     Text("Вкл все", fontSize = 10.sp)
@@ -5821,7 +5821,7 @@ private fun DesktopByeDpiSniSection(
                             ) {
                                 Text(
                                     text = (if (score != null) "[$score/$totalSitesCount] " else "") + sniItem,
-                                    fontSize = 10.5.sp,
+                                    fontSize = 11.sp,
                                     fontFamily = DesktopMonoFont,
                                     color = if (isCurrent) palette.primary else palette.textPrimary,
                                     maxLines = 1,
@@ -5920,7 +5920,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "⚡ Единый интерфейс тестирования (Стратегии + SNI)",
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
@@ -5969,7 +5969,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                             Text(
                                 text = activeTestSites.take(4).joinToString(", ") { ZapretManager.displaySiteName(it) } +
                                     if (activeTestSites.size > 4) " (+${activeTestSites.size - 4})" else "",
-                                fontSize = 9.5.sp,
+                                fontSize = 10.sp,
                                 fontFamily = DesktopMonoFont,
                                 color = palette.textMuted,
                                 maxLines = 1,
@@ -6026,7 +6026,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                 if (activeTestSites.size > 1 && !byeDpiTesting) {
                                     Text(
                                         text = "✕",
-                                        fontSize = 9.5.sp,
+                                        fontSize = 10.sp,
                                         color = palette.danger,
                                         modifier = Modifier.clickable {
                                             controller.updateSettings(s.copy(dpiTestSites = activeTestSites.filterNot { it == site }))
@@ -6062,7 +6062,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                             .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
                             .clickable(enabled = !byeDpiTesting) { controller.dpiTestScope = sc }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                    ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
                 }
             }
 
@@ -6087,7 +6087,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                 .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
                                 .clickable(enabled = !byeDpiTesting) { controller.dpiSniMode = sm }
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                        ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
                     }
                 }
             }
@@ -6109,7 +6109,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                 .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(5.dp))
                                 .clickable(enabled = !byeDpiTesting) { controller.dpiSpeedTop = cnt }
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) { Text(lbl, fontSize = 10.5.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                        ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
                     }
                 }
                 if (byeDpiTesting) {
@@ -6201,7 +6201,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                 )
             }
             if (controller.dpiBusyMsg.isNotBlank()) {
-                Text(controller.dpiBusyMsg, fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.primary)
+                Text(controller.dpiBusyMsg, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.primary)
             }
 
             // Подблок В2: Детальные результаты тестирования (Стратегии + раскрываемый Рейтинг SNI)
@@ -6265,7 +6265,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                             )
                             Text(
                                 text = lastTestPreviewText,
-                                fontSize = 9.5.sp,
+                                fontSize = 10.sp,
                                 fontFamily = DesktopMonoFont,
                                 color = palette.textSecondary,
                                 maxLines = 1,
@@ -6307,7 +6307,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                         .clickable { controller.dpiResultsTab = tabIdx }
                                         .padding(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
-                                    Text(lbl, fontSize = 10.5.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) palette.primary else palette.textSecondary)
+                                    Text(lbl, fontSize = 11.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) palette.primary else palette.textSecondary)
                                 }
                             }
                         }
@@ -6451,7 +6451,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                 if (sniSummaries.isEmpty()) {
                                     Text(
                                         "Нет результатов SNI. Запустите тестирование с охватом «Только SNI» или режимом SNI «Включённые» / «Все».",
-                                        fontSize = 10.5.sp,
+                                        fontSize = 11.sp,
                                         color = palette.textMuted
                                     )
                                 }
@@ -6551,7 +6551,7 @@ private fun DesktopDpiResultCard(
                             )
                             .padding(horizontal = 5.dp, vertical = 1.dp)
                     )
-                    Text(res.title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                    Text(res.title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                     if (res.usesSni && res.sni.isNotBlank()) {
                         Text(
                             res.sni,
@@ -6569,7 +6569,7 @@ private fun DesktopDpiResultCard(
                         append("${res.passed}/${res.total} (${res.scorePercent}%) · ${res.avgLatencyForSites(controller.dpiRequiredSites)}ms")
                         if (res.speedMbps != null) append(" · " + String.format(Locale.US, "%.1f Mbps", res.speedMbps))
                     },
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
                     color = scoreColor
                 )
@@ -6642,7 +6642,7 @@ private fun DesktopDpiResultCard(
                     }
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
-                Text(if (isCurrentlyActive) "Активна" else "Выбрать", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.primaryContent)
+                Text(if (isCurrentlyActive) "Активна" else "Выбрать", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.primaryContent)
             }
         }
         if (isRowExpanded) {
@@ -6729,7 +6729,7 @@ private fun DesktopSniSummaryCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = summary.sni,
-                        fontSize = 11.5.sp,
+                        fontSize = 12.sp,
                         fontFamily = DesktopMonoFont,
                         fontWeight = FontWeight.SemiBold,
                         color = if (isCurrentSni) palette.primary else palette.textPrimary
@@ -6737,7 +6737,7 @@ private fun DesktopSniSummaryCard(
                     if (summary.runs.isNotEmpty()) {
                         Text(
                             text = "тестов: ${summary.runs.size}",
-                            fontSize = 9.5.sp,
+                            fontSize = 10.sp,
                             fontFamily = DesktopMonoFont,
                             color = palette.textMuted,
                             modifier = Modifier
@@ -6790,7 +6790,7 @@ private fun DesktopSniSummaryCard(
                     .clickable { onSelectSni() }
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
-                Text(if (isCurrentSni) "Активен" else "Выбрать", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.primaryContent)
+                Text(if (isCurrentSni) "Активен" else "Выбрать", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.primaryContent)
             }
         }
 
@@ -6827,7 +6827,7 @@ private fun DesktopSniSummaryCard(
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                     Text(
                                         text = "[${run.engine.badge}] ${run.title}",
-                                        fontSize = 10.5.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = palette.textPrimary
                                     )
@@ -6890,7 +6890,7 @@ private fun DesktopSniSummaryCard(
                                     run.siteChecks.forEach { chk ->
                                         Text(
                                             text = if (chk.ok) "✓ ${chk.domain} ${chk.latencyMs}ms" else "✗ ${chk.domain}",
-                                            fontSize = 9.5.sp,
+                                            fontSize = 10.sp,
                                             fontFamily = DesktopMonoFont,
                                             color = if (chk.ok) palette.success else palette.danger,
                                             modifier = Modifier
@@ -7024,7 +7024,7 @@ private fun DesktopDashboardPwdttCard(
                             }
                             .padding(horizontal = 9.dp, vertical = 5.dp)
                     ) {
-                        Text(modeLabel, fontSize = 10.5.sp, color = if (act) palette.primaryContent else palette.textPrimary)
+                        Text(modeLabel, fontSize = 11.sp, color = if (act) palette.primaryContent else palette.textPrimary)
                     }
                 }
                 Row(
@@ -7278,7 +7278,7 @@ private fun DesktopMarkdownReleaseNotesText(
                     ) {
                         Text(
                             text = parseDesktopInlineMarkdown(trimmed.removePrefix("> ").trim(), palette),
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                             lineHeight = 16.sp,
                             color = palette.textSecondary
                         )
@@ -7302,7 +7302,7 @@ private fun DesktopMarkdownReleaseNotesText(
                         )
                         Text(
                             text = parseDesktopInlineMarkdown(body, palette),
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                             lineHeight = 16.sp,
                             color = palette.textSecondary,
                             modifier = Modifier.weight(1f)
@@ -7319,13 +7319,13 @@ private fun DesktopMarkdownReleaseNotesText(
                     ) {
                         Text(
                             text = numberedMatch.groupValues[1],
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.primary
                         )
                         Text(
                             text = parseDesktopInlineMarkdown(numberedMatch.groupValues[2].trim(), palette),
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                             lineHeight = 16.sp,
                             color = palette.textSecondary,
                             modifier = Modifier.weight(1f)
@@ -7335,7 +7335,7 @@ private fun DesktopMarkdownReleaseNotesText(
                 else -> {
                     Text(
                         text = parseDesktopInlineMarkdown(trimmed, palette),
-                        fontSize = 11.5.sp,
+                        fontSize = 12.sp,
                         lineHeight = 16.sp,
                         color = palette.textSecondary
                     )
@@ -7507,7 +7507,7 @@ private fun DesktopConfigDiffView(
                 val prefix = if (line.kind == ' ') "  " else "${line.kind} "
                 Text(
                     text = prefix + line.text,
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
                     color = fg,
                     modifier = Modifier
@@ -7545,7 +7545,7 @@ private fun DesktopSyncConflictDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "Файл синхронизации изменился извне, но есть и несохранённые локальные правки. Зелёным показаны строки из файла, красным — локальные:",
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     color = palette.textSecondary
                 )
                 DesktopConfigDiffView(diff, palette)
@@ -8941,7 +8941,7 @@ private fun DesktopYamlTab(
             ) {
                 Text(
                     if (isDirty) "config.yaml ●" else "config.yaml",
-                    fontSize = 12.5.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (isDirty) palette.warning else palette.textPrimary,
                     modifier = Modifier.align(Alignment.CenterVertically).padding(end = 2.dp)
@@ -8985,7 +8985,7 @@ private fun DesktopYamlTab(
                         ) {
                             Text(
                                 "1·2·3",
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 fontWeight = if (splitBlocks) FontWeight.Bold else FontWeight.Medium,
                                 color = if (splitBlocks) palette.primaryContent else palette.textSecondary
                             )
@@ -9086,7 +9086,7 @@ private fun DesktopYamlTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Text("Aa", fontSize = 9.5.sp, color = palette.textMuted)
+                        Text("Aa", fontSize = 10.sp, color = palette.textMuted)
                         BasicTextField(
                             value = fontSizeInput,
                             onValueChange = { raw ->
@@ -9102,7 +9102,7 @@ private fun DesktopYamlTab(
                             },
                             singleLine = true,
                             textStyle = TextStyle(
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 fontFamily = FontFamily.Monospace,
                                 color = palette.textPrimary
@@ -9246,7 +9246,7 @@ private fun DesktopYamlTab(
                     ) {
                         Text(
                             valLabel,
-                            fontSize = 10.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = valColor
                         )
@@ -9305,7 +9305,7 @@ private fun DesktopYamlTab(
                     ) {
                         Text(
                             "Проверка YAML (${yamlValidationIssues.size}) — кликните для перехода к строке",
-                            fontSize = 10.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary
                         )
@@ -9345,7 +9345,7 @@ private fun DesktopYamlTab(
                             )
                             Text(
                                 issue.message,
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 color = palette.textPrimary,
                                 modifier = Modifier.weight(1f)
                             )
@@ -9355,7 +9355,7 @@ private fun DesktopYamlTab(
             }
         }
         if (yamlFeedbackMsg.isNotBlank()) {
-            Text(yamlFeedbackMsg, fontSize = 10.5.sp, color = palette.primary)
+            Text(yamlFeedbackMsg, fontSize = 11.sp, color = palette.primary)
         }
         if (showSaveErrorConfirm) {
             AlertDialog(
@@ -9376,12 +9376,12 @@ private fun DesktopYamlTab(
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White)
                     ) {
-                        Text("Сохранить всё равно", fontSize = 11.5.sp)
+                        Text("Сохранить всё равно", fontSize = 12.sp)
                     }
                 },
                 dismissButton = {
                     OutlinedButton(onClick = { showSaveErrorConfirm = false }) {
-                        Text("Исправить", fontSize = 11.5.sp)
+                        Text("Исправить", fontSize = 12.sp)
                     }
                 }
             )
@@ -9436,7 +9436,7 @@ private fun DesktopYamlTab(
                     ) {
                         Text(
                             text = if (searchExpandedOnly) "✓ Только развёрн." else "Все блоки",
-                            fontSize = 10.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = if (searchExpandedOnly) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (searchExpandedOnly) palette.primary else palette.textSecondary
                         )
@@ -9629,7 +9629,7 @@ private fun DesktopYamlTab(
                     ) {
                         Text(
                             text = "Сплошной config.yaml",
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = palette.primary,
                             maxLines = 1,
@@ -9776,7 +9776,7 @@ private fun DesktopYamlTab(
                             ) {
                                 Text(
                                     text = title,
-                                    fontSize = 11.5.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = palette.primary,
                                     maxLines = 1,
@@ -10040,7 +10040,7 @@ private fun DesktopYamlTab(
                         }
                         Text(
                             text = "📄 Эталон закреплён первым (неудаляемый) · 📌 Именованные — без лимита · Авто — последние изменения",
-                            fontSize = 10.5.sp,
+                            fontSize = 11.sp,
                             color = palette.textMuted,
                             lineHeight = 14.sp,
                             modifier = Modifier.fillMaxWidth()
@@ -10113,14 +10113,14 @@ private fun DesktopYamlTab(
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = (if (isReference) "📄 " else if (snap.isNamed) "📌 " else "") + snap.label,
-                                                fontSize = 12.5.sp,
+                                                fontSize = 13.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = if (isReference) palette.success else if (snap.isNamed) palette.primary else palette.textPrimary
                                             )
                                             Text(
                                                 text = (if (isReference) "Встроенный · неудаляемый" else snap.timestamp) +
                                                     " · $snapLineCount стр. · ${snap.yaml.length} байт",
-                                                fontSize = 10.5.sp,
+                                                fontSize = 11.sp,
                                                 fontFamily = DesktopMonoFont,
                                                 color = palette.textMuted
                                             )
@@ -10160,7 +10160,7 @@ private fun DesktopYamlTab(
                                         ) {
                                             Text(
                                                 text = "± С текущей (+${diffVsCurrent.addedCount}/-${diffVsCurrent.removedCount})",
-                                                fontSize = 10.5.sp,
+                                                fontSize = 11.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 color = if (isMode1) palette.primaryContent else palette.textPrimary
                                             )
@@ -10185,7 +10185,7 @@ private fun DesktopYamlTab(
                                                 } else {
                                                     "Δ Содержимое версии ($snapLineCount стр.)"
                                                 },
-                                                fontSize = 10.5.sp,
+                                                fontSize = 11.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 color = if (isMode2) palette.primaryContent else palette.textPrimary
                                             )
@@ -10203,7 +10203,7 @@ private fun DesktopYamlTab(
                                                     }
                                                     .padding(horizontal = 9.dp, vertical = 5.dp)
                                             ) {
-                                                Text("✎ Имя", fontSize = 10.5.sp, color = palette.textPrimary)
+                                                Text("✎ Имя", fontSize = 11.sp, color = palette.textPrimary)
                                             }
                                         }
 
@@ -10219,7 +10219,7 @@ private fun DesktopYamlTab(
                                                 }
                                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                                         ) {
-                                            Text("В редактор", fontSize = 10.5.sp, color = palette.textPrimary)
+                                            Text("В редактор", fontSize = 11.sp, color = palette.textPrimary)
                                         }
 
                                         Box(
@@ -10235,7 +10235,7 @@ private fun DesktopYamlTab(
                                                 }
                                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                                         ) {
-                                            Text("Применить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryContent)
+                                            Text("Применить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryContent)
                                         }
 
                                         if (!isReference) {
@@ -10250,7 +10250,7 @@ private fun DesktopYamlTab(
                                                     }
                                                     .padding(horizontal = 8.dp, vertical = 5.dp)
                                             ) {
-                                                Text("✕", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                                                Text("✕", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.danger)
                                             }
                                         }
                                     }
@@ -10260,7 +10260,7 @@ private fun DesktopYamlTab(
                                             OutlinedTextField(
                                                 value = renameSnapInput,
                                                 onValueChange = { renameSnapInput = it },
-                                                label = { Text("Новое название снимка", fontSize = 9.5.sp) },
+                                                label = { Text("Новое название снимка", fontSize = 10.sp) },
                                                 singleLine = true,
                                                 modifier = Modifier.weight(1f)
                                             )
@@ -10301,14 +10301,14 @@ private fun DesktopYamlTab(
                                             ) {
                                                 Text(
                                                     text = previewTitle,
-                                                    fontSize = 10.5.sp,
+                                                    fontSize = 11.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = palette.textSecondary,
                                                     modifier = Modifier.weight(1f)
                                                 )
                                                 Text(
                                                     text = "Развернуть на всё окно ↗",
-                                                    fontSize = 10.5.sp,
+                                                    fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = palette.primary,
                                                     modifier = Modifier
@@ -10484,7 +10484,7 @@ private fun DesktopLiveSpeedChartCard(
         ) {
             Text(
                 "Скорость (60 сек)",
-                fontSize = 11.5.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = palette.textPrimary,
                 modifier = Modifier.align(Alignment.CenterVertically)
@@ -10868,7 +10868,7 @@ private fun DesktopLogAndTopologyTab(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("Лимит буфера журнала (строк):", fontSize = 10.5.sp, color = palette.textSecondary)
+                                Text("Лимит буфера журнала (строк):", fontSize = 11.sp, color = palette.textSecondary)
                                 logLimitPresets.forEach { lim ->
                                     val act = logMaxLimit == lim
                                     Box(
@@ -10946,7 +10946,7 @@ private fun DesktopLogAndTopologyTab(
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
                                     text = "Максимальное число хранимых строк (от 50 до 20000, по умолчанию 500):",
-                                    fontSize = 11.5.sp,
+                                    fontSize = 12.sp,
                                     color = palette.textSecondary
                                 )
                                 FlowRow(
@@ -10977,7 +10977,7 @@ private fun DesktopLogAndTopologyTab(
                                     onValueChange = { next ->
                                         customLogLimitInput = next.filter { it.isDigit() }.take(5)
                                     },
-                                    label = { Text("Произвольное число строк (50–20000)", fontSize = 10.5.sp) },
+                                    label = { Text("Произвольное число строк (50–20000)", fontSize = 11.sp) },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
@@ -11798,7 +11798,7 @@ private fun DesktopLogAndTopologyTab(
                                                         if (isSim) {
                                                             Text(
                                                                 "◎ СИМ",
-                                                                fontSize = 8.5.sp,
+                                                                fontSize = 9.sp,
                                                                 fontWeight = FontWeight.Bold,
                                                                 color = Color.White,
                                                                 modifier = Modifier
@@ -11915,7 +11915,7 @@ private fun DesktopLogAndTopologyTab(
                                 ) {
                                     Text(
                                         if (simEnabled) "Показ: Вкл" else "Показ: Выкл",
-                                        fontSize = 10.5.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (simEnabled) palette.success else palette.textMuted
                                     )
@@ -11988,16 +11988,16 @@ private fun DesktopLogAndTopologyTab(
                                             ) {
                                                 Text(
                                                     "${idx + 1}.",
-                                                    fontSize = 10.5.sp,
+                                                    fontSize = 11.sp,
                                                     fontFamily = DesktopMonoFont,
                                                     color = palette.textMuted
                                                 )
                                                 Column(modifier = Modifier.weight(1f)) {
-                                                    Text(addr, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                                    Text(addr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                                                     if (simRes != null) {
                                                         Text(
                                                             "→ ${simRes.resolvedChain.joinToString(" → ")} · ${simRes.ruleText}",
-                                                            fontSize = 9.5.sp,
+                                                            fontSize = 10.sp,
                                                             fontFamily = DesktopMonoFont,
                                                             color = palette.primary,
                                                             maxLines = 1,
@@ -12055,11 +12055,11 @@ private fun DesktopLogAndTopologyTab(
                                             controller.updateSettings(controller.settings.copy(topologySimTargets = emptyList()))
                                         }
                                     ) {
-                                        Text("Сбросить всё", fontSize = 11.5.sp, color = palette.danger)
+                                        Text("Сбросить всё", fontSize = 12.sp, color = palette.danger)
                                     }
                                 }
                                 Button(onClick = { showSimManagerDialog = false }) {
-                                    Text("Закрыть", fontSize = 11.5.sp)
+                                    Text("Закрыть", fontSize = 12.sp)
                                 }
                             }
                         }
@@ -12238,7 +12238,7 @@ private fun DesktopLogAndTopologyTab(
                                             Text("✕", fontSize = 11.sp, color = palette.danger)
                                         }
                                     } else {
-                                        Text("завершено", fontSize = 9.5.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, modifier = Modifier.padding(horizontal = 6.dp))
+                                        Text("завершено", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, modifier = Modifier.padding(horizontal = 6.dp))
                                     }
                                 }
                             }
@@ -12523,7 +12523,7 @@ private fun DesktopSettingsTab(
                                                     .clickable { metaTriggerChoice = k }
                                                     .padding(horizontal = 9.dp, vertical = 5.dp)
                                             ) {
-                                                Text(lbl, fontSize = 10.5.sp, color = if (act) palette.primaryContent else palette.textPrimary)
+                                                Text(lbl, fontSize = 11.sp, color = if (act) palette.primaryContent else palette.textPrimary)
                                             }
                                         }
                                     }
@@ -12585,7 +12585,7 @@ private fun DesktopSettingsTab(
                             Text("Синхронизация и бэкап (JSON)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                             Text(
                                 text = "Включите или остановите синхронизацию без удаления пути к файлу. Когда выключено — файл не читается и не перезаписывается.",
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 color = palette.textMuted
                             )
                         }
@@ -12787,7 +12787,7 @@ private fun DesktopSettingsTab(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Автоматически перезаписывать конфликтующие изменения",
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.textPrimary
                             )
@@ -12852,7 +12852,7 @@ private fun DesktopSettingsTab(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = "Локальные файлы конфигурации (открыть в программе по умолчанию)",
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary
                         )
@@ -12918,7 +12918,7 @@ private fun DesktopSettingsTab(
                             ) {
                                 Text(
                                     text = if (showSubHelp) "? Скрыть ▴" else "? Подсказка ▾",
-                                    fontSize = 10.5.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = if (showSubHelp) palette.primaryContent else palette.primary
                                 )
@@ -12934,7 +12934,7 @@ private fun DesktopSettingsTab(
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Text("Как работают подписки и зачем они нужны:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
+                            Text("Как работают подписки и зачем они нужны:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
                             Text(
                                 text = "• Подписка — это единая HTTPS-ссылка от вашего VPN-провайдера, по которой загружается актуальный список серверов (форматы Clash/Mihomo YAML или Base64 со строками vless://, hy2://, trojan://, ss://, wg://).\n" +
                                     "• Введите произвольное название и вставьте URL подписки, затем нажмите «+ Добавить и обновить» — все серверы автоматически добавятся в секцию proxies: конфига и объединятся в отдельную группу «Sub-Имя».\n" +
@@ -13124,7 +13124,7 @@ private fun DesktopSettingsTab(
                                 ) {
                                     Text(
                                         text = if (showGeoHelp) "? Скрыть ▴" else "? Подсказка ▾",
-                                        fontSize = 10.5.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (showGeoHelp) palette.primaryContent else palette.primary
                                     )
@@ -13155,7 +13155,7 @@ private fun DesktopSettingsTab(
                                     ) {
                                         Text(
                                             text = if (showGeoHelp) "? Скрыть ▴" else "? Подсказка ▾",
-                                            fontSize = 10.5.sp,
+                                            fontSize = 11.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = if (showGeoHelp) palette.primaryContent else palette.primary
                                         )
@@ -13180,7 +13180,7 @@ private fun DesktopSettingsTab(
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Text("Зачем нужны Geo-базы и в чём разница GEOSITE / GEOIP:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
+                            Text("Зачем нужны Geo-базы и в чём разница GEOSITE / GEOIP:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
                             Text(
                                 text = "• GEOSITE (geosite.dat) — готовые списки доменов целых сервисов и категорий. Одно правило GEOSITE,youtube заменяет сотни вручную прописанных доменов YouTube, googlevideo и CDN.\n" +
                                     "• GEOIP (geoip.metadb / country.mmdb) — определяет страну или сеть по IP-адресу. Например, GEOIP,RU,DIRECT пустит все российские IP-адреса напрямую, а GEOIP,PRIVATE,DIRECT не тронет локальную сеть (роутер, NAS).\n" +
@@ -13215,8 +13215,8 @@ private fun DesktopSettingsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Автообновление Geo-баз", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                            Text(lastGeoLabel, fontSize = 10.5.sp, color = palette.textMuted)
+                            Text("Автообновление Geo-баз", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text(lastGeoLabel, fontSize = 11.sp, color = palette.textMuted)
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -13328,7 +13328,7 @@ private fun DesktopSettingsTab(
                         ) {
                             Text(
                                 text = "Конструктор Geo-правила",
-                                fontSize = 12.5.sp,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.textPrimary
                             )
@@ -13381,7 +13381,7 @@ private fun DesktopSettingsTab(
                         // Шаг 2: Популярные пресеты + ручной ввод тега
                         Text(
                             text = if (geoRuleType == "GEOSITE") "1. Выберите сервис / категорию (или введите своё имя из geosite.dat):" else "1. Выберите страну / сеть (или введите 2-буквенный код страны):",
-                            fontSize = 10.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textSecondary
                         )
@@ -13407,7 +13407,7 @@ private fun DesktopSettingsTab(
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Text(
                                             text = code,
-                                            fontSize = 10.5.sp,
+                                            fontSize = 11.sp,
                                             fontFamily = DesktopMonoFont,
                                             fontWeight = FontWeight.Bold,
                                             color = if (isSel) palette.primary else palette.textPrimary
@@ -13454,7 +13454,7 @@ private fun DesktopSettingsTab(
                         // Шаг 3: Выбор целевого подключения / группы
                         Text(
                             text = "2. Куда направить трафик:",
-                            fontSize = 10.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textSecondary
                         )
@@ -13482,7 +13482,7 @@ private fun DesktopSettingsTab(
                                             "REJECT" -> "REJECT (блокировать)"
                                             else -> targetName
                                         },
-                                        fontSize = 10.5.sp,
+                                        fontSize = 11.sp,
                                         fontFamily = DesktopMonoFont,
                                         fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                                         color = tColor
@@ -13675,7 +13675,7 @@ private fun DesktopSettingsTab(
                             )
                             Text(
                                 if (DesktopPlatform.isWindows) "Автозапуск с системой (Windows: Планировщик с правами админа — без UAC)" else "Автозапуск с системой (Linux)",
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 color = palette.textPrimary
                             )
                         }
@@ -13698,21 +13698,21 @@ private fun DesktopSettingsTab(
                                     }
                                 }
                             )
-                            Text("При автозапуске стартовать свёрнутым в трей", fontSize = 11.5.sp, color = palette.textPrimary)
+                            Text("При автозапуске стартовать свёрнутым в трей", fontSize = 12.sp, color = palette.textPrimary)
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
                                 checked = s.autoStartRouter,
                                 onCheckedChange = { controller.updateSettings(s.copy(autoStartRouter = it)) }
                             )
-                            Text("Автозапуск маршрутизатора при открытии", fontSize = 11.5.sp, color = palette.textPrimary)
+                            Text("Автозапуск маршрутизатора при открытии", fontSize = 12.sp, color = palette.textPrimary)
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
                                 checked = s.minimizeToTray,
                                 onCheckedChange = { controller.updateSettings(s.copy(minimizeToTray = it)) }
                             )
-                            Text("Сворачивать в системный трей при закрытии", fontSize = 11.5.sp, color = palette.textPrimary)
+                            Text("Сворачивать в системный трей при закрытии", fontSize = 12.sp, color = palette.textPrimary)
                         }
                     }
                     if (osAutoStartStatus.isNotBlank()) {
@@ -13782,7 +13782,7 @@ private fun DesktopSettingsTab(
                                 onClick = { controller.updateSettings(s.copy(uiScalePercent = 100)) },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             ) {
-                                Text("Сбросить масштаб (100%)", fontSize = 10.5.sp)
+                                Text("Сбросить масштаб (100%)", fontSize = 11.sp)
                             }
                         }
 
@@ -13878,6 +13878,56 @@ private fun DesktopSettingsTab(
                         }
                     }
 
+                    // Рендеринг окна и чёткость шрифтов (обход размытия FXAA драйверов NVIDIA/AMD на Direct3D)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Рендеринг окна и чёткость шрифтов (Skiko API)",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "Если на вашем ПК драйвер видеокарты (NVIDIA FXAA / AMD Radeon) размывает шрифты в режиме Direct3D, переключите на OpenGL или Программный (CPU) и перезапустите программу.",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            listOf(
+                                "AUTO" to "Авто (по умолчанию)",
+                                "OPENGL" to "OpenGL (без FXAA драйвера)",
+                                "SOFTWARE_FAST" to "Программный (CPU · макс. чёткость)",
+                                "DIRECT3D" to "Direct3D"
+                            ).forEach { (apiKey, apiLabel) ->
+                                val isSel = s.renderApi.equals(apiKey, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isSel) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (isSel) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                        .clickable { controller.updateSettings(s.copy(renderApi = apiKey)) }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = apiLabel,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isSel) palette.secondaryActionContent else palette.textPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     HorizontalDivider(color = palette.divider)
 
                     Row(
@@ -13885,7 +13935,7 @@ private fun DesktopSettingsTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Два акцентных цвета и градиент", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Text("Два акцентных цвета и градиент", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                         OutlinedButton(
                             enabled = s.accentButtonsStrength != 85 || s.accentSurfacesStrength != 55 || s.accentColorHex2.isNotBlank() || !s.accentGradientEnabled,
                             onClick = {
@@ -13901,7 +13951,7 @@ private fun DesktopSettingsTab(
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            Text("Сбросить цвета", fontSize = 10.5.sp)
+                            Text("Сбросить цвета", fontSize = 11.sp)
                         }
                     }
 
@@ -14069,7 +14119,7 @@ private fun DesktopSettingsTab(
                             ) {
                                 Text(
                                     text = if (s.accentGradientEnabled) "↙ → ↗ Главные кнопки" else "Цвет 1 · Главные",
-                                    fontSize = 10.5.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = palette.primaryContent,
                                     maxLines = 1,
@@ -14087,7 +14137,7 @@ private fun DesktopSettingsTab(
                             ) {
                                 Text(
                                     text = if (s.accentGradientEnabled) "↖ → ↘ Подвкладки и чипы" else "Цвет 2 · Подвкладки",
-                                    fontSize = 10.5.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = palette.secondaryActionContent,
                                     maxLines = 1,
@@ -14150,7 +14200,7 @@ private fun DesktopSettingsTab(
                                     )
                                     Column {
                                         Text("Выбранный цвет: $currentHex", fontSize = 12.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                                        Text("H: ${hue.toInt()}° · S: ${sat.toInt()}% · V: ${bri.toInt()}%", fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                                        Text("H: ${hue.toInt()}° · S: ${sat.toInt()}% · V: ${bri.toInt()}%", fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
                                     }
                                 }
                                 Text("Оттенок (Hue): ${hue.toInt()}°", fontSize = 11.sp, color = palette.textSecondary)
@@ -14366,7 +14416,7 @@ private fun DesktopByeDpiPresetsDialog(
                                 .clickable { filterTab = idx }
                                 .padding(horizontal = 9.dp, vertical = 4.dp)
                         ) {
-                            Text(lbl, fontSize = 10.5.sp, color = if (act) palette.primaryContent else palette.textPrimary)
+                            Text(lbl, fontSize = 11.sp, color = if (act) palette.primaryContent else palette.textPrimary)
                         }
                     }
                 }
@@ -14575,7 +14625,7 @@ private fun DesktopByeDpiPresetRow(
             }
             Text(
                 text = preset.args,
-                fontSize = 10.5.sp,
+                fontSize = 11.sp,
                 fontFamily = DesktopMonoFont,
                 color = palette.textSecondary,
                 maxLines = 2,
@@ -14635,7 +14685,7 @@ private fun DesktopTestSitesDialog(
             ) {
                 Text(
                     "Общий список сайтов для тестеров Zapret и ByeDPI. Можно указывать домены (instagram.com) или полные URL.",
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     color = palette.textSecondary
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -14677,7 +14727,7 @@ private fun DesktopTestSitesDialog(
                         ) {
                             Text(
                                 text = "${idx + 1}. ${ZapretManager.displaySiteName(site)}",
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 fontFamily = DesktopMonoFont,
                                 color = palette.textPrimary,
                                 maxLines = 1,

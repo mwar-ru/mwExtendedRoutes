@@ -93,12 +93,14 @@ val DesktopSansFont: FontFamily by lazy {
         ?.let { "$it/Fonts" } ?: "C:/Windows/Fonts"
     loadDesktopFontFamily(
         candidates = listOf(
-            // Windows native Segoe UI (Regular + Semibold + Bold — чёткий хинтинг без синтетического мыла)
+            // Windows native Segoe UI: Normal и Medium используют чёткий segoeui.ttf (400) с 1-пиксельным хинтингом,
+            // SemiBold — seguisb.ttf (600), Bold и ExtraBold — segoeuib.ttf (700) без синтетического размытия
             listOf(
                 "$winFonts/segoeui.ttf" to FontWeight.Normal,
-                "$winFonts/seguisb.ttf" to FontWeight.Medium,
+                "$winFonts/segoeui.ttf" to FontWeight.Medium,
                 "$winFonts/seguisb.ttf" to FontWeight.SemiBold,
-                "$winFonts/segoeuib.ttf" to FontWeight.Bold
+                "$winFonts/segoeuib.ttf" to FontWeight.Bold,
+                "$winFonts/segoeuib.ttf" to FontWeight.ExtraBold
             ),
             // Linux Inter / Ubuntu / Noto Sans / DejaVu Sans
             listOf(
@@ -134,15 +136,16 @@ val DesktopMonoFont: FontFamily by lazy {
         ?.let { "$it/Fonts" } ?: "C:/Windows/Fonts"
     loadDesktopFontFamily(
         candidates = listOf(
-            listOf(
-                "$winFonts/CascadiaMono.ttf" to FontWeight.Normal,
-                "$winFonts/CascadiaMono.ttf" to FontWeight.Medium
-            ),
+            // Consolas даёт максимально чёткий целочисленный GDI/ClearType хинтинг на Windows 10/11
             listOf(
                 "$winFonts/consola.ttf" to FontWeight.Normal,
                 "$winFonts/consola.ttf" to FontWeight.Medium,
                 "$winFonts/consolab.ttf" to FontWeight.SemiBold,
                 "$winFonts/consolab.ttf" to FontWeight.Bold
+            ),
+            listOf(
+                "$winFonts/CascadiaMono.ttf" to FontWeight.Normal,
+                "$winFonts/CascadiaMono.ttf" to FontWeight.Medium
             ),
             listOf(
                 "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf" to FontWeight.Normal,
@@ -174,10 +177,10 @@ val DesktopTypography: Typography by lazy {
         titleLarge = base.titleLarge.withSans(),
         titleMedium = base.titleMedium.withSans(),
         titleSmall = base.titleSmall.withSans(),
-        bodyLarge = base.bodyLarge.withSans().copy(fontSize = 13.5.sp, lineHeight = 19.sp),
-        bodyMedium = base.bodyMedium.withSans().copy(fontSize = 12.5.sp, lineHeight = 17.sp),
-        bodySmall = base.bodySmall.withSans().copy(fontSize = 11.5.sp, lineHeight = 15.sp),
-        labelLarge = base.labelLarge.withSans().copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+        bodyLarge = base.bodyLarge.withSans().copy(fontSize = 14.sp, lineHeight = 20.sp),
+        bodyMedium = base.bodyMedium.withSans().copy(fontSize = 13.sp, lineHeight = 18.sp),
+        bodySmall = base.bodySmall.withSans().copy(fontSize = 12.sp, lineHeight = 16.sp),
+        labelLarge = base.labelLarge.withSans().copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
         labelMedium = base.labelMedium.withSans().copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
         labelSmall = base.labelSmall.withSans().copy(fontSize = 10.sp, fontWeight = FontWeight.Medium)
     )
@@ -743,7 +746,7 @@ fun OutlinedTextField(
     val resolvedStyle = textStyle.merge(
         TextStyle(
             color = if (enabled) palette.textPrimary else palette.textMuted,
-            fontSize = if (textStyle.fontSize == TextUnit.Unspecified) 11.5.sp else textStyle.fontSize,
+            fontSize = if (textStyle.fontSize == TextUnit.Unspecified) 12.sp else textStyle.fontSize,
             fontFamily = textStyle.fontFamily ?: DesktopSansFont
         )
     )
@@ -775,8 +778,8 @@ fun OutlinedTextField(
                         CompositionLocalProvider(
                             LocalContentColor provides palette.textMuted,
                             LocalTextStyle provides DesktopTypography.labelSmall.copy(
-                                fontSize = 9.5.sp,
-                                lineHeight = 11.sp,
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
                                 color = palette.textMuted,
                                 fontWeight = FontWeight.Medium
                             )

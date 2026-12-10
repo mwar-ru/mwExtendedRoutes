@@ -516,6 +516,19 @@ private fun buildTrayPaintersByState(
 }
 
 fun main(args: Array<String>) {
+    // Гарантируем честный Per-Monitor HiDPI и субпиксельное сглаживание шрифтов ДО инициализации AWT/Skiko
+    System.setProperty("sun.java2d.dpiaware", "true")
+    System.setProperty("sun.java2d.uiScale.enabled", "true")
+    System.setProperty("awt.useSystemAAFontSettings", "lcd")
+    System.setProperty("swing.aatext", "true")
+    runCatching {
+        val earlySettings = DesktopSettingsStore.load()
+        val api = earlySettings.renderApi.uppercase(Locale.US)
+        if (api in setOf("OPENGL", "SOFTWARE_FAST", "DIRECT3D") && System.getProperty("skiko.renderApi").isNullOrBlank()) {
+            System.setProperty("skiko.renderApi", api)
+        }
+    }
+
     // На Linux задаём WM_CLASS до инициализации AWT/Swing окна для корректной привязки к .desktop ярлыку
     DesktopLinuxMenuIntegration.initWmClass()
 

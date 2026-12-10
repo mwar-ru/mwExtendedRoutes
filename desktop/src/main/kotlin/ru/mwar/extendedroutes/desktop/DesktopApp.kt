@@ -9243,9 +9243,10 @@ private fun DesktopYamlTab(
                 tooltip = "Открыть локальный config.yaml в системной программе",
                 palette = palette,
                 onClick = {
-                    DesktopUpdateManager.openFileInDefaultApp(DesktopDirs.configFile).onFailure { err ->
-                        saveFeedback = "Не удалось открыть файл: ${err.message}"
-                    }
+                    DesktopUpdateManager.openFileInDefaultApp(DesktopDirs.configFile).fold(
+                        onSuccess = { yamlFeedbackMsg = "Открыт локальный config.yaml" },
+                        onFailure = { err -> yamlFeedbackMsg = "Не удалось открыть файл: ${err.message}" }
+                    )
                 }
             )
             DesktopTooltipIconButton(

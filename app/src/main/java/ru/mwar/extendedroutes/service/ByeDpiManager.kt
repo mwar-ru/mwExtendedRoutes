@@ -308,7 +308,11 @@ data class ByeDpiSettings(
                 }
             }
             return if (injectIfMissing) {
-                if (trimmed.isEmpty()) "-n $cleanSni -Qr -f-1 -a1" else "$trimmed -n $cleanSni"
+                when {
+                    trimmed.isEmpty() -> "-n $cleanSni -Qr -f-1 -a1"
+                    Regex("(^|\\s)-f").containsMatchIn(trimmed) -> "-n $cleanSni $trimmed"
+                    else -> "-n $cleanSni -Qr -f-1 $trimmed"
+                }
             } else {
                 trimmed
             }
@@ -1559,67 +1563,104 @@ object ByeDpiTester {
         if (cancelFlag?.get() == true) return StreamMeasure(false, 0L, 0L, 0.0, false)
         var conn: HttpURLConnection? = null
         var assetPath: String? = null
-        var pageConnected = false
         var pageBytes = 0L
+        var pageStartNs = System.nanoTime()
+        var pageElapsedMs = 1L
         try {
             val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort))
-            conn = (URL("https://www.youtube.com/").openConnection(proxy) as HttpURLConnection).apply {
+            conn = (URL("https://www.youtube.com/?hl=ru").openConnection(proxy) as HttpURLConnection).apply {
                 requestMethod = "GET"
-                instanceFollowRedirects = false
+                instanceFollowRedirects = true
                 connectTimeout = 3000
                 readTimeout = 2800
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36")
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
                 setRequestProperty("Accept-Encoding", "identity")
                 setRequestProperty("Connection", "close")
             }
             val code = conn.responseCode
             if (code in 200..399) {
-                pageConnected = true
+                pageStartNs = System.nanoTime()
                 val sb = StringBuilder()
                 val buf = ByteArray(8192)
-                val maxHtml = 420_000L
-                val deadline = System.nanoTime() + 3_200_000_000L
-                conn.inputStream.use { input ->
-                    while (pageBytes < maxHtml && System.nanoTime() < deadline && cancelFlag?.get() != true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        pageBytes += n
-                        sb.append(String(buf, 0, n, Charsets.UTF_8))
-                        if (pageBytes >= 65_536L && sb.indexOf("base.js") >= 0) {
-                            assetPath = extractYouTubePlayerAssetPath(sb.toString())
-                            if (assetPath != null) break
+                val maxHtml = 520_000L
+                val deadline = pageStartNs + 3_200_000_000L
+                runCatching {
+                    conn.inputStream.use { input ->
+                        while (pageBytes < maxHtml && System.nanoTime() < deadline && cancelFlag?.get() != true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            pageBytes += n
+                            if (sb.length < 220_000) {
+                                sb.append(String(buf, 0, n, Charsets.UTF_8))
+                            }
+                            if (pageBytes >= 65_536L && sb.indexOf("base.js") >= 0) {
+                                assetPath = extractYouTubePlayerAssetPath(sb.toString())
+                                if (assetPath != null && pageBytes >= 131_072L) break
+                            }
                         }
                     }
                 }
+                pageElapsedMs = ((System.nanoTime() - pageStartNs) / 1_000_000L).coerceAtLeast(1L)
                 if (assetPath == null) {
                     assetPath = extractYouTubePlayerAssetPath(sb.toString())
                 }
             }
         } catch (_: Throwable) {
-            if (pageConnected && pageBytes in 1L..SPEED_STALL_THRESHOLD_BYTES) {
-                return StreamMeasure(false, pageBytes, 2800L, 0.0, true)
-            }
+            pageElapsedMs = ((System.nanoTime() - pageStartNs) / 1_000_000L).coerceAtLeast(1L)
         } finally {
             runCatching { conn?.disconnect() }
         }
 
         if (cancelFlag?.get() == true) return StreamMeasure(false, 0L, 0L, 0.0, false)
 
-        val targetUrl = if (!assetPath.isNullOrBlank()) {
-            "https://www.youtube.com$assetPath"
+        val pageMeasure = if (pageBytes >= 16_384L) {
+            val pageMbps = (pageBytes * 8.0) / (pageElapsedMs * 1000.0)
+            StreamMeasure(true, pageBytes, pageElapsedMs, pageMbps, false)
         } else {
-            "https://i.ytimg.com/vi/aqz-KE-bpKQ/maxresdefault.jpg"
+            StreamMeasure(false, pageBytes, pageElapsedMs, 0.0, pageBytes in 1L..16_383L)
         }
-        return downloadStreamMeasure(
-            urlStr = targetUrl,
+
+        if (!assetPath.isNullOrBlank()) {
+            val assetMeasure = downloadStreamMeasure(
+                urlStr = "https://www.youtube.com$assetPath",
+                socksHost = socksHost,
+                socksPort = socksPort,
+                maxBytes = SPEED_MAX_YT_BYTES,
+                connectTimeoutMs = 3000,
+                readTimeoutMs = 2800,
+                maxDurationMs = SPEED_MAX_DURATION_MS,
+                cancelFlag = cancelFlag
+            )
+            if (assetMeasure.ok && assetMeasure.mbps >= pageMeasure.mbps) return assetMeasure
+            if (pageMeasure.ok) return pageMeasure
+        }
+
+        val googleCdnMeasure = downloadStreamMeasure(
+            urlStr = "https://ajax.googleapis.com/ajax/libs/threejs/r128/three.min.js",
             socksHost = socksHost,
             socksPort = socksPort,
             maxBytes = SPEED_MAX_YT_BYTES,
-            connectTimeoutMs = 3000,
+            connectTimeoutMs = 2800,
             readTimeoutMs = 2800,
-            maxDurationMs = SPEED_MAX_DURATION_MS,
+            maxDurationMs = 3400L,
             cancelFlag = cancelFlag
         )
+        if (googleCdnMeasure.ok && googleCdnMeasure.mbps >= pageMeasure.mbps) return googleCdnMeasure
+
+        val ytImgMeasure = downloadStreamMeasure(
+            urlStr = "https://i.ytimg.com/vi/aqz-KE-bpKQ/maxresdefault.jpg",
+            socksHost = socksHost,
+            socksPort = socksPort,
+            maxBytes = SPEED_MAX_YT_BYTES,
+            connectTimeoutMs = 2800,
+            readTimeoutMs = 2800,
+            maxDurationMs = 3000L,
+            cancelFlag = cancelFlag
+        )
+        return listOf(pageMeasure, googleCdnMeasure, ytImgMeasure)
+            .filter { it.ok }
+            .maxByOrNull { it.mbps }
+            ?: ytImgMeasure
     }
 
     private fun measureCdnSpeedThroughSocks(
@@ -1627,29 +1668,31 @@ object ByeDpiTester {
         socksPort: Int,
         cancelFlag: AtomicBoolean?
     ): StreamMeasure {
-        val primary = downloadStreamMeasure(
-            urlStr = "https://speed.cloudflare.com/__down?bytes=2097152",
-            socksHost = socksHost,
-            socksPort = socksPort,
-            maxBytes = SPEED_MAX_CDN_BYTES,
-            connectTimeoutMs = 3000,
-            readTimeoutMs = 2800,
-            maxDurationMs = SPEED_MAX_DURATION_MS,
-            cancelFlag = cancelFlag
-        )
-        if (primary.ok || primary.stalled || cancelFlag?.get() == true) {
-            return primary
-        }
-        return downloadStreamMeasure(
+        val jsDelivr = downloadStreamMeasure(
             urlStr = "https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js",
             socksHost = socksHost,
             socksPort = socksPort,
             maxBytes = SPEED_MAX_CDN_BYTES,
-            connectTimeoutMs = 3000,
+            connectTimeoutMs = 2800,
             readTimeoutMs = 2800,
             maxDurationMs = SPEED_MAX_DURATION_MS,
             cancelFlag = cancelFlag
         )
+        if ((jsDelivr.ok && !jsDelivr.stalled && jsDelivr.mbps > 0.0) || cancelFlag?.get() == true) {
+            return jsDelivr
+        }
+        val cf = downloadStreamMeasure(
+            urlStr = "https://speed.cloudflare.com/__down?bytes=2097152",
+            socksHost = socksHost,
+            socksPort = socksPort,
+            maxBytes = SPEED_MAX_CDN_BYTES,
+            connectTimeoutMs = 2800,
+            readTimeoutMs = 2800,
+            maxDurationMs = SPEED_MAX_DURATION_MS,
+            cancelFlag = cancelFlag
+        )
+        if (cf.ok && cf.mbps >= jsDelivr.mbps) return cf
+        return if (jsDelivr.ok) jsDelivr else cf
     }
 
     private fun downloadStreamMeasure(
@@ -1664,13 +1707,13 @@ object ByeDpiTester {
     ): StreamMeasure {
         var currentUrl = urlStr
         var redirects = 0
-        while (redirects <= 2) {
+        while (redirects <= 3) {
             if (cancelFlag?.get() == true) return StreamMeasure(false, 0L, 0L, 0.0, false)
             var conn: HttpURLConnection? = null
             var bytesRead = 0L
             var connectedOk = false
             var reachedEof = false
-            val startTransferNs: Long
+            var startTransferNs = System.nanoTime()
             try {
                 val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort))
                 conn = (URL(currentUrl).openConnection(proxy) as HttpURLConnection).apply {
@@ -1678,9 +1721,14 @@ object ByeDpiTester {
                     instanceFollowRedirects = false
                     connectTimeout = connectTimeoutMs
                     readTimeout = readTimeoutMs
-                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36")
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+                    setRequestProperty("Accept", "*/*")
                     setRequestProperty("Accept-Encoding", "identity")
                     setRequestProperty("Connection", "close")
+                    if (currentUrl.contains("cloudflare.com", ignoreCase = true)) {
+                        setRequestProperty("Referer", "https://speed.cloudflare.com/")
+                        setRequestProperty("Origin", "https://speed.cloudflare.com")
+                    }
                 }
                 val code = conn.responseCode
                 if (code in listOf(301, 302, 303, 307, 308)) {
@@ -1698,20 +1746,22 @@ object ByeDpiTester {
                 startTransferNs = System.nanoTime()
                 val deadlineNs = startTransferNs + maxDurationMs * 1_000_000L
                 val buf = ByteArray(8192)
-                conn.inputStream.use { input ->
-                    while (bytesRead < maxBytes && System.nanoTime() < deadlineNs && cancelFlag?.get() != true) {
-                        val n = input.read(buf)
-                        if (n <= 0) {
-                            reachedEof = true
-                            break
+                runCatching {
+                    conn.inputStream.use { input ->
+                        while (bytesRead < maxBytes && System.nanoTime() < deadlineNs && cancelFlag?.get() != true) {
+                            val n = input.read(buf)
+                            if (n <= 0) {
+                                reachedEof = true
+                                break
+                            }
+                            bytesRead += n
                         }
-                        bytesRead += n
                     }
                 }
                 val elapsedMs = ((System.nanoTime() - startTransferNs) / 1_000_000L).coerceAtLeast(1L)
                 val mbps = if (bytesRead > 0L) (bytesRead * 8.0) / (elapsedMs * 1000.0) else 0.0
-                val stalled = !reachedEof && bytesRead <= SPEED_STALL_THRESHOLD_BYTES
-                val ok = bytesRead >= 16_384L && !stalled
+                val stalled = !reachedEof && bytesRead in 1L..8_191L
+                val ok = bytesRead >= 8_192L && !stalled
                 return StreamMeasure(
                     ok = ok,
                     bytesRead = bytesRead,
@@ -1720,8 +1770,13 @@ object ByeDpiTester {
                     stalled = stalled
                 )
             } catch (_: Throwable) {
-                val stalled = connectedOk && bytesRead in 0L..SPEED_STALL_THRESHOLD_BYTES
-                return StreamMeasure(false, bytesRead, readTimeoutMs.toLong(), 0.0, stalled)
+                val elapsedMs = ((System.nanoTime() - startTransferNs) / 1_000_000L).coerceAtLeast(1L)
+                if (connectedOk && bytesRead >= 8_192L) {
+                    val mbps = (bytesRead * 8.0) / (elapsedMs * 1000.0)
+                    return StreamMeasure(true, bytesRead, elapsedMs, mbps, false)
+                }
+                val stalled = connectedOk && bytesRead in 0L..8_191L
+                return StreamMeasure(false, bytesRead, elapsedMs, 0.0, stalled)
             } finally {
                 runCatching { conn?.disconnect() }
             }

@@ -619,23 +619,29 @@ class DesktopAppController {
         dpiSpeedTestingKey = rowKey
         dpiBusyMsg = "Замер скорости [${res.engine.badge}] ${res.title}" + (if (res.sni.isNotBlank()) " · ${res.sni}" else "") + "..."
         controllerScope.launch(Dispatchers.IO) {
-            val s = settings
-            val spd = when (res.engine) {
-                DesktopDpiEngineType.BYEDPI -> byeDpiManager.testSingleStrategySpeed(
-                    res.resolvedArgs,
-                    res.sni.ifBlank { s.byeDpiSni }
-                )
-                DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
-                    zapretManager.testSingleStrategySpeed(s.resolvedZapretDir(), it) { lvl, m -> addLog(lvl, "DpiTest", m) }
-                } ?: 0.0
+            var spd = 0.0
+            try {
+                val s = settings
+                byeDpiManager.stop()
+                zapretManager.stop(silent = true)
+                spd = when (res.engine) {
+                    DesktopDpiEngineType.BYEDPI -> byeDpiManager.testSingleStrategySpeed(
+                        res.resolvedArgs.ifBlank { res.byeDpiPreset?.args.orEmpty() },
+                        res.sni.ifBlank { s.byeDpiSni }
+                    )
+                    DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
+                        zapretManager.testSingleStrategySpeed(s.resolvedZapretDir(), it) { lvl, m -> addLog(lvl, "DpiTest", m) }
+                    } ?: 0.0
+                }
+                val updatedList = lastDpiTestResults.map { item ->
+                    if (item.key == rowKey) item.copy(speedMbps = spd, speedTested = true) else item
+                }
+                saveDpiTestCache(updatedList, lastDpiSniScores)
+            } finally {
+                syncDpiEngine(settings)
+                dpiSpeedTestingKey = null
+                dpiBusyMsg = "Скорость [${res.engine.badge}] ${res.title}: ${String.format(Locale.US, "%.1f Mbps", spd)}"
             }
-            syncDpiEngine(settings)
-            val updatedList = lastDpiTestResults.map { item ->
-                if (item.key == rowKey) item.copy(speedMbps = spd, speedTested = true) else item
-            }
-            saveDpiTestCache(updatedList, lastDpiSniScores)
-            dpiSpeedTestingKey = null
-            dpiBusyMsg = "Скорость [${res.engine.badge}] ${res.title}: ${String.format(Locale.US, "%.1f Mbps", spd)}"
         }
     }
 
@@ -1189,7 +1195,7 @@ class DesktopAppController {
         pendingTopologyReroutes = emptyMap()
         topologyRerouteNotice = ""
         refreshConfigNeedsRestart()
-        syncBannerMsg = if (running) {
+        syncBannerMsg = if (running && configNeedsRestart) {
             "Подтянуты внешние изменения из JSON — проверьте и перезапустите роутер"
         } else {
             "Подтянуты изменения из файла синхронизации"
@@ -1636,6 +1642,13 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                     }
 
                     if (controller.syncBannerMsg.isNotBlank()) {
+                        LaunchedEffect(controller.syncBannerMsg) {
+                            val currentMsg = controller.syncBannerMsg
+                            delay(5_000L)
+                            if (controller.syncBannerMsg == currentMsg) {
+                                controller.syncBannerMsg = ""
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -6210,17 +6223,31 @@ private fun DesktopDpiResultCard(
                     color = if (isEnabled) palette.primary else palette.textMuted
                 )
             }
+            val hasMeasuredSpeed = (res.speedMbps ?: 0.0) > 0.0
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(5.dp))
-                    .background(palette.editorBg)
-                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                    .background(if (hasMeasuredSpeed) palette.success.copy(alpha = 0.14f) else palette.editorBg)
+                    .border(
+                        1.dp,
+                        if (hasMeasuredSpeed) palette.success.copy(alpha = 0.55f) else palette.border,
+                        RoundedCornerShape(5.dp)
+                    )
                     .clickable(enabled = !isSpeedBusy && !controller.dpiTesting && controller.dpiSpeedTestingKey == null) {
                         controller.runSingleDpiSpeedTest(res)
                     }
                     .padding(horizontal = 7.dp, vertical = 4.dp)
             ) {
-                Text(if (isSpeedBusy) "…" else "⚡", fontSize = 11.sp, color = palette.primary)
+                Text(
+                    text = when {
+                        isSpeedBusy -> "⚡ Замер…"
+                        res.speedMbps != null -> "⚡ Скорость ↻"
+                        else -> "⚡ Скорость"
+                    },
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (hasMeasuredSpeed) palette.success else palette.primary
+                )
             }
             Box(
                 modifier = Modifier
@@ -6443,17 +6470,31 @@ private fun DesktopSniSummaryCard(
                                         color = runColor
                                     )
                                 }
+                                val hasRunSpeed = (run.speedMbps ?: 0.0) > 0.0
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(4.dp))
-                                        .background(palette.surface)
-                                        .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+                                        .background(if (hasRunSpeed) palette.success.copy(alpha = 0.14f) else palette.surface)
+                                        .border(
+                                            1.dp,
+                                            if (hasRunSpeed) palette.success.copy(alpha = 0.55f) else palette.border,
+                                            RoundedCornerShape(4.dp)
+                                        )
                                         .clickable(enabled = !isRunSpeedBusy && !controller.dpiTesting && controller.dpiSpeedTestingKey == null) {
                                             controller.runSingleDpiSpeedTest(run)
                                         }
                                         .padding(horizontal = 6.dp, vertical = 3.dp)
                                 ) {
-                                    Text(if (isRunSpeedBusy) "…" else "⚡", fontSize = 10.5.sp, color = palette.primary)
+                                    Text(
+                                        text = when {
+                                            isRunSpeedBusy -> "⚡ Замер…"
+                                            run.speedMbps != null -> "⚡ Скорость ↻"
+                                            else -> "⚡ Скорость"
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (hasRunSpeed) palette.success else palette.primary
+                                    )
                                 }
                                 Box(
                                     modifier = Modifier
@@ -11590,8 +11631,9 @@ private fun DesktopSettingsTab(
                                     if (importedYaml != null) {
                                         controller.saveConfigYaml(importedYaml, "Импорт JSON")
                                     }
-                                    controller.pendingChangesFromExternalSync = true
-                                    controller.syncBannerMsg = if (controller.running) {
+                                    controller.refreshConfigNeedsRestart()
+                                    controller.pendingChangesFromExternalSync = controller.configNeedsRestart
+                                    controller.syncBannerMsg = if (controller.running && controller.configNeedsRestart) {
                                         "Импортированы изменения из JSON (${chooser.selectedFile.name}) — проверьте и перезапустите роутер"
                                     } else {
                                         "Импортировано: ${chooser.selectedFile.name}"

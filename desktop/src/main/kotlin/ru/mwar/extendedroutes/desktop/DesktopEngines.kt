@@ -276,12 +276,35 @@ object DesktopUpdateManager {
         } else {
             val shScript = File(updatesDir, "apply-update.sh")
             val binCandidate = File(targetAppDir, "bin/mwExtendedRoutes")
+            val desktopFile = DesktopLinuxMenuIntegration.desktopEntryFile()
+            val iconFile = DesktopLinuxMenuIntegration.ensureIconsExtracted()
+            val iconVal = iconFile?.absolutePath ?: File(targetAppDir, "mwextendedroutes.png").absolutePath
             shScript.writeText(
                 """
                 #!/usr/bin/env sh
                 sleep 2
                 cp -rf "${unpackedRoot.absolutePath}/." "${targetAppDir.absolutePath}/"
                 chmod +x "${binCandidate.absolutePath}" "${targetAppDir.absolutePath}/bin/"* 2>/dev/null || true
+                mkdir -p "${desktopFile.parentFile.absolutePath}" 2>/dev/null || true
+                cat > "${desktopFile.absolutePath}" << 'EOF_DESKTOP'
+                [Desktop Entry]
+                Type=Application
+                Version=1.0
+                Name=mwExtendedRoutes
+                GenericName=Proxy & DPI Router
+                Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + PWDTT
+                Exec="${binCandidate.absolutePath}"
+                TryExec=${binCandidate.absolutePath}
+                Path=${targetAppDir.absolutePath}
+                Icon=$iconVal
+                Terminal=false
+                Categories=Network;Security;Utility;
+                Keywords=proxy;vpn;mihomo;byedpi;zapret;routing;mwextendedroutes;
+                StartupNotify=true
+                StartupWMClass=${DesktopLinuxMenuIntegration.resolvedWmClass}
+                EOF_DESKTOP
+                chmod +x "${desktopFile.absolutePath}" 2>/dev/null || true
+                update-desktop-database "${desktopFile.parentFile.absolutePath}" 2>/dev/null || true
                 if [ -x "${binCandidate.absolutePath}" ]; then
                     nohup "${binCandidate.absolutePath}" --replace-instance >/dev/null 2>&1 &
                 fi
@@ -795,15 +818,25 @@ class DesktopByeDpiManager {
                 }
             }
             return if (injectIfMissing) {
-                if (trimmed.isEmpty()) "-n $cleanSni -Qr -f-1 --ttl 8 -a1" else "$trimmed -n $cleanSni"
+                when {
+                    trimmed.isEmpty() -> "-n $cleanSni -Qr -f-1 --ttl 8 -a1"
+                    Regex("(^|\\s)-f").containsMatchIn(trimmed) -> "-n $cleanSni $trimmed"
+                    else -> "-n $cleanSni -Qr -f-1 $trimmed"
+                }
             } else {
                 trimmed
             }
         }
 
         private fun ensureTtlGuard(rawArgs: String): String {
-            return if (Regex("(^|\\s)-f").containsMatchIn(rawArgs) && !Regex("(^|\\s)(--ttl|-t)(\\s|=)").containsMatchIn(rawArgs)) {
-                "$rawArgs --ttl 8"
+            val hasFake = Regex("(^|\\s)-f").containsMatchIn(rawArgs)
+            val hasFooling = Regex("(^|\\s)(--ttl|-t\\d*|-Qr|-S|--md5sig|--fake-seq|--auto-ttl)(\\s|=|$)").containsMatchIn(rawArgs)
+            return if (hasFake && !hasFooling) {
+                if (rawArgs.trimEnd().endsWith("-a1")) {
+                    rawArgs.trimEnd().removeSuffix("-a1").trimEnd() + " --ttl 8 -a1"
+                } else {
+                    "$rawArgs --ttl 8"
+                }
             } else {
                 rawArgs
             }
@@ -1017,29 +1050,26 @@ class DesktopByeDpiManager {
         }
     }
 
-    private fun measureSpeedViaProxy(proxy: Proxy, cancelFlag: AtomicBoolean? = null): Double {
-        return runCatching {
-            if (cancelFlag?.get() == true) return 0.0
-            val t0 = System.nanoTime()
-            val c = (URL("https://speed.cloudflare.com/__down?bytes=2500000").openConnection(proxy) as HttpURLConnection).apply {
-                connectTimeout = 4000
-                readTimeout = 5500
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-            }
-            var bytes = 0L
-            val buf = ByteArray(16384)
-            c.inputStream.use { inp ->
-                while (cancelFlag?.get() != true) {
-                    val n = inp.read(buf)
-                    if (n <= 0) break
-                    bytes += n
-                    if (System.nanoTime() - t0 > 3_500_000_000L) break
+    private val speedPortSeq = AtomicInteger(0)
+
+    private fun waitForLocalPort(port: Int, proc: Process, maxWaitMs: Long = 750L): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!proc.isAlive) return false
+            val ok = runCatching {
+                java.net.Socket().use { s ->
+                    s.connect(InetSocketAddress("127.0.0.1", port), 90)
+                    true
                 }
-            }
-            c.disconnect()
-            val sec = ((System.nanoTime() - t0) / 1e9).coerceAtLeast(0.05)
-            ((bytes * 8.0) / 1e6) / sec
-        }.getOrDefault(0.0)
+            }.getOrDefault(false)
+            if (ok) return true
+            Thread.sleep(35)
+        }
+        return false
+    }
+
+    private fun measureSpeedViaProxy(proxy: Proxy, cancelFlag: AtomicBoolean? = null): Double {
+        return ZapretManager.measureResilientSpeedMbps(proxy, cancelFlag)
     }
 
     fun testSingleStrategySpeed(
@@ -1050,7 +1080,7 @@ class DesktopByeDpiManager {
         val bin = DesktopDirs.resolveBin("ciadpi")
         if (!bin.exists()) return 0.0
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
-        val testPort = TEST_PORT_BASE + 9
+        val testPort = TEST_PORT_BASE + 10 + (speedPortSeq.getAndIncrement() and 0x7)
         val resolved = ensureTtlGuard(applySniToArgs(rawArgs, sni, injectIfMissing = false))
         val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         val p = runCatching {
@@ -1059,12 +1089,18 @@ class DesktopByeDpiManager {
         }.getOrNull() ?: return 0.0
         return try {
             Thread { runCatching { p.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
-            Thread.sleep(200)
-            if (!p.isAlive || cancelFlag.get()) return 0.0
+            val ready = waitForLocalPort(testPort, p, maxWaitMs = 750L)
+            if (!ready || !p.isAlive || cancelFlag.get()) return 0.0
             val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", testPort))
             measureSpeedViaProxy(proxy, cancelFlag)
         } finally {
-            runCatching { p.destroyForcibly() }
+            runCatching {
+                p.destroy()
+                if (!p.waitFor(120, TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly()
+                    p.waitFor(80, TimeUnit.MILLISECONDS)
+                }
+            }
         }
     }
 
@@ -2106,14 +2142,22 @@ object DesktopStoreManager {
         return updated to applied
     }
 
+    private fun defaultProfileTitle(): String {
+        val savedDevName = runCatching { DesktopSettingsStore.load().deviceName.trim() }.getOrNull()
+        val dev = savedDevName?.takeIf { it.isNotEmpty() } ?: DesktopSettings.defaultDeviceName()
+        return "Профиль $dev"
+    }
+
     fun loadProfiles(currentYaml: String): List<DesktopProfileEntry> {
+        val defTitle = defaultProfileTitle()
         if (!profilesFile.exists()) {
-            val def = listOf(DesktopProfileEntry("desktop-default", "Основной профиль", currentYaml))
+            val def = listOf(DesktopProfileEntry("desktop-default", defTitle, currentYaml))
             saveProfiles(def)
             return def
         }
         return runCatching {
             val arr = JSONArray(profilesFile.readText(Charsets.UTF_8))
+            var migratedLegacyDefault = false
             val list = (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val devArr = o.optJSONArray("deviceNames")
@@ -2124,9 +2168,17 @@ object DesktopStoreManager {
                 val ssids = if (ssidArr != null) {
                     (0 until ssidArr.length()).mapNotNull { ssidArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
                 } else emptyList()
+                val id = o.optString("id", "profile-$i")
+                val rawName = o.optString("name", "Профиль #${i + 1}")
+                val effectiveName = if (id == "desktop-default" && (rawName == "Основной профиль" || rawName == "Основной")) {
+                    migratedLegacyDefault = true
+                    defTitle
+                } else {
+                    rawName
+                }
                 DesktopProfileEntry(
-                    id = o.optString("id", "profile-$i"),
-                    name = o.optString("name", "Профиль #${i + 1}"),
+                    id = id,
+                    name = effectiveName,
                     configYaml = o.optString("configYaml", currentYaml),
                     updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
                     deviceNames = devs,
@@ -2134,8 +2186,11 @@ object DesktopStoreManager {
                     wifiSsids = ssids
                 )
             }
-            list.ifEmpty { listOf(DesktopProfileEntry("desktop-default", "Основной профиль", currentYaml)) }
-        }.getOrElse { listOf(DesktopProfileEntry("desktop-default", "Основной профиль", currentYaml)) }
+            if (migratedLegacyDefault && list.isNotEmpty()) {
+                saveProfiles(list)
+            }
+            list.ifEmpty { listOf(DesktopProfileEntry("desktop-default", defTitle, currentYaml)) }
+        }.getOrElse { listOf(DesktopProfileEntry("desktop-default", defTitle, currentYaml)) }
     }
 
     fun saveProfiles(profiles: List<DesktopProfileEntry>) {

@@ -173,7 +173,7 @@ internal fun ActiveProfileTopBar(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
-                    text = activeProfile?.name ?: "Основной",
+                    text = activeProfile?.name ?: "Профиль ${syncConfig.deviceName}",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary,
@@ -584,15 +584,18 @@ internal fun SettingsTab(
             val updatedSync = ProfileStore.setSyncTarget(context, uri.toString(), name)
             scope.launch {
                 syncBusy = true
+                val parts = ConfigParts(baseYaml, proxiesYaml, rulesYaml)
                 val res = withContext(Dispatchers.IO) {
                     val json = ProfileStore.exportSharedBundleJson(context, includeFullBackup = true)
-                    ProfileStore.writeToTarget(context, uri.toString(), json).map { json }
+                    ProfileStore.writeToTarget(context, uri.toString(), json).map {
+                        val onDiskHash = ProfileStore.readFromTarget(context, uri.toString()).getOrNull()?.let { ProfileStore.sha256Hex(it) } ?: ProfileStore.sha256Hex(json)
+                        ProfileStore.markSyncedState(context, onDiskHash, ProfileStore.computeLocalFingerprint(context, parts))
+                        json
+                    }
                 }
                 syncBusy = false
                 val recorded = res.fold(
-                    onSuccess = { json ->
-                        val parts = ConfigParts(baseYaml, proxiesYaml, rulesYaml)
-                        ProfileStore.markSyncedState(context, ProfileStore.sha256Hex(json), ProfileStore.computeLocalFingerprint(context, parts))
+                    onSuccess = {
                         syncMessage = "Создан и записан общий файл: $name"
                         ProfileStore.recordSyncStatus(context, "Записан $name", errorMsg = "")
                     },
@@ -614,7 +617,14 @@ internal fun SettingsTab(
                 syncBusy = true
                 val res = withContext(Dispatchers.IO) {
                     ProfileStore.readFromTarget(context, uri.toString()).mapCatching { text ->
-                        ProfileStore.importSharedBundleJson(context, text, mergeProfiles = true).getOrThrow()
+                        val imported = ProfileStore.importSharedBundleJson(context, text, mergeProfiles = true).getOrThrow()
+                        val nextParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+                        val curSync = ProfileStore.loadSyncConfig(context)
+                        if (curSync.syncUri.isNotBlank()) {
+                            val syncDiskHash = ProfileStore.readFromTarget(context, curSync.syncUri).getOrNull()?.let { ProfileStore.sha256Hex(it) } ?: ProfileStore.sha256Hex(text)
+                            ProfileStore.markSyncedState(context, syncDiskHash, ProfileStore.computeLocalFingerprint(context, nextParts))
+                        }
+                        imported
                     }
                 }
                 syncBusy = false
@@ -1097,15 +1107,18 @@ internal fun SettingsTab(
                                     onClick = {
                                         scope.launch {
                                             syncBusy = true
+                                            val parts = ConfigParts(baseYaml, proxiesYaml, rulesYaml)
                                             val res = withContext(Dispatchers.IO) {
                                                 val json = ProfileStore.exportSharedBundleJson(context, includeFullBackup = true)
-                                                ProfileStore.writeToTarget(context, syncConfig.syncUri, json).map { json }
+                                                ProfileStore.writeToTarget(context, syncConfig.syncUri, json).map {
+                                                    val onDiskHash = ProfileStore.readFromTarget(context, syncConfig.syncUri).getOrNull()?.let { ProfileStore.sha256Hex(it) } ?: ProfileStore.sha256Hex(json)
+                                                    ProfileStore.markSyncedState(context, onDiskHash, ProfileStore.computeLocalFingerprint(context, parts))
+                                                    json
+                                                }
                                             }
                                             syncBusy = false
                                             val rec = res.fold(
-                                                onSuccess = { json ->
-                                                    val parts = ConfigParts(baseYaml, proxiesYaml, rulesYaml)
-                                                    ProfileStore.markSyncedState(context, ProfileStore.sha256Hex(json), ProfileStore.computeLocalFingerprint(context, parts))
+                                                onSuccess = {
                                                     syncMessage = "Данные записаны в файл синхронизации"
                                                     ProfileStore.recordSyncStatus(context, "Записано", errorMsg = "")
                                                 },
@@ -1130,13 +1143,14 @@ internal fun SettingsTab(
                                             syncBusy = true
                                             val res = withContext(Dispatchers.IO) {
                                                 ProfileStore.readFromTarget(context, syncConfig.syncUri).mapCatching { text ->
-                                                    text to ProfileStore.importSharedBundleJson(context, text, mergeProfiles = true).getOrThrow()
+                                                    val imp = ProfileStore.importSharedBundleJson(context, text, mergeProfiles = true).getOrThrow()
+                                                    val nextParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+                                                    ProfileStore.markSyncedState(context, ProfileStore.sha256Hex(text), ProfileStore.computeLocalFingerprint(context, nextParts))
+                                                    imp
                                                 }
                                             }
                                             syncBusy = false
-                                            res.onSuccess { (rawText, imported) ->
-                                                val nextParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-                                                ProfileStore.markSyncedState(context, ProfileStore.sha256Hex(rawText), ProfileStore.computeLocalFingerprint(context, nextParts))
+                                            res.onSuccess { imported ->
                                                 val rec = ProfileStore.recordSyncStatus(context, "Загружено (${imported.importedProfilesCount})", errorMsg = "")
                                                 onCollectionChanged(imported.collection, rec)
                                                 onAfterFullRestore()

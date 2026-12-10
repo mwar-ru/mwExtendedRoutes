@@ -516,6 +516,9 @@ private fun buildTrayPaintersByState(
 }
 
 fun main(args: Array<String>) {
+    // На Linux задаём WM_CLASS до инициализации AWT/Swing окна для корректной привязки к .desktop ярлыку
+    DesktopLinuxMenuIntegration.initWmClass()
+
     // Блокируем запуск второго экземпляра: если приложение уже открыто или свёрнуто в трей/панель задач,
     // разворачиваем существующее окно на передний план и сразу завершаем дублирующий процесс.
     DesktopSingleInstanceGuard.acquireOrForwardAndExit(args)
@@ -572,6 +575,9 @@ fun main(args: Array<String>) {
 
         LaunchedEffect(Unit) {
             withContext(Dispatchers.IO) {
+                DesktopLinuxMenuIntegration.ensureInstalled { lvl, msg ->
+                    controller.addLog(lvl, "Linux", msg)
+                }
                 val s = controller.settings
                 if (s.autoStartRouter && !controller.running) {
                     controller.startAll()

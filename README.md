@@ -176,6 +176,30 @@ find "$INSTALL_DIR" -type f \( -name "mwExtendedRoutes" -o -name "mwcore-desktop
 
 EXE_PATH="$(find "$INSTALL_DIR" -type f -name "mwExtendedRoutes" | head -n1 || true)"
 APP_DIR="$(if [[ -n "$EXE_PATH" ]]; then dirname "$(dirname "$EXE_PATH")"; else printf "%s" "$INSTALL_DIR"; fi)"
+if [[ -n "$EXE_PATH" ]]; then
+  DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  ICON_PATH="$APP_DIR/mwextendedroutes.png"
+  mkdir -p "$DESKTOP_DIR" 2>/dev/null || true
+  cat > "$DESKTOP_DIR/mwextendedroutes.desktop" << EOF_DESK
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=mwExtendedRoutes
+GenericName=Proxy & DPI Router
+Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + PWDTT
+Exec="$EXE_PATH"
+TryExec=$EXE_PATH
+Path=$APP_DIR
+Icon=$ICON_PATH
+Terminal=false
+Categories=Network;Security;Utility;
+Keywords=proxy;vpn;mihomo;byedpi;zapret;routing;mwextendedroutes;
+StartupNotify=true
+StartupWMClass=mwExtendedRoutes
+EOF_DESK
+  chmod +x "$DESKTOP_DIR/mwextendedroutes.desktop" 2>/dev/null || true
+  update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+fi
 echo "Готово! Открываем папку $APP_DIR и запускаем mwExtendedRoutes $TAG_NAME..."
 if command -v xdg-open >/dev/null 2>&1; then
   xdg-open "$APP_DIR" >/dev/null 2>&1 &
@@ -188,14 +212,14 @@ fi
 
 ---
 
-## Текущий статус — v0.7.3
+## Текущий статус — v0.7.4
 - [x] Этапы 1–5: VpnService, `libmwcore.so`, Non-Root `PROCESS-NAME`, ByeDPI + тестеры + тест скорости, PWDTT, цепочки прокси, живая топология/использование (`v0.1.0`–`v0.4.8`)
 - [x] Этап 6: Профили по устройствам/сетям, JSON v1 синхронизация, подписки, Geo-базы, 5-вкладочный UI, тональные акцентные темы с ползунками 0–100%, адаптивная топология, нумерованный конструктор цепочек (`v0.5.0`–`v0.5.4`)
-- [x] Этап 7: **Windows x64 & Linux x64 Desktop** (Compose Multiplatform + `mwcore-desktop`), единый блок **ByeDPI + Zapret v2.0.0** с общим прокси `ByeDPI` и фильтром стратегий по сайтам, встроенный **TG-WS-Proxy v1.12.0** (~70 мс), мобильная вертикальная вёрстка на ПК, нативные шрифты ОС, Mitchell-Netravali мультиразмерная иконка, 3-секционный экспорт/импорт YAML с подсветкой синтаксиса, точечный патч прокси по профилям, автозапуск на ПК с правами админа без UAC и полный паритет Android ↔ ПК (`v0.6.0`–`v0.7.3`)
+- [x] Этап 7: **Windows x64 & Linux x64 Desktop** (Compose Multiplatform + `mwcore-desktop`), единый блок **ByeDPI + Zapret v2.0.0** с общим прокси `ByeDPI` и фильтром стратегий по сайтам, встроенный **TG-WS-Proxy v1.12.0** (~70 мс), мобильная вертикальная вёрстка на ПК, нативные шрифты ОС, Mitchell-Netravali мультиразмерная иконка, 3-секционный экспорт/импорт YAML с подсветкой синтаксиса, точечный патч прокси по профилям, автозапуск на ПК с правами админа без UAC и полный паритет Android ↔ ПК (`v0.6.0`–`v0.7.4`)
 
 ## Облачная сборка и релизы (GitHub Actions)
 При каждом push / теге `v*` автоматически собираются все 3 платформы:
 - **Android**: подписанный Release APK (`arm64-v8a` + `x86_64`)
-- **Windows x64**: портативный архив (`mwExtendedRoutes-windows-x64-v0.7.3.zip`, включая `mwcore-desktop.exe`, `ciadpi.exe`, `pwdtt.exe`, `wintun.dll` и рекомендуемый `zapret v2.0.0`)
-- **Linux x64**: портативный архив (`mwExtendedRoutes-linux-x64-v0.7.3.tar.gz`, включая `mwcore-desktop`, `ciadpi`, `pwdtt` и `zapret v2.0.0`)
+- **Windows x64**: портативный архив (`mwExtendedRoutes-windows-x64-v0.7.4.zip`, включая `mwcore-desktop.exe`, `ciadpi.exe`, `pwdtt.exe`, `wintun.dll` и рекомендуемый `zapret v2.0.0`)
+- **Linux x64**: портативный архив (`mwExtendedRoutes-linux-x64-v0.7.4.tar.gz`, включая `mwcore-desktop`, `ciadpi`, `pwdtt` и `zapret v2.0.0`)
 - [Actions](https://github.com/mwar-ru/mwExtendedRoutes/actions) · [Releases](https://github.com/mwar-ru/mwExtendedRoutes/releases)

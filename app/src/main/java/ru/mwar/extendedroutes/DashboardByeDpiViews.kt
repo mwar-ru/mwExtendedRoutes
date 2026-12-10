@@ -1852,8 +1852,13 @@ private fun ByeDpiTestResultsSubSection(
                                             .padding(horizontal = 6.dp, vertical = 3.dp)
                                     ) {
                                         Text(
-                                            text = if (isSpeedBusy) "…" else "⚡",
-                                            fontSize = 10.sp,
+                                            text = when {
+                                                isSpeedBusy -> "⚡ Замер…"
+                                                run.speedTest != null -> "⚡ Скорость ↻"
+                                                else -> "⚡ Скорость"
+                                            },
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Medium,
                                             color = if (hasSpeed) palette.success else palette.primary
                                         )
                                     }
@@ -2126,8 +2131,13 @@ private fun ByeDpiSniRatingCard(
                                     .padding(horizontal = 5.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = if (isRunSpeedBusy) "…" else "⚡",
+                                    text = when {
+                                        isRunSpeedBusy -> "⚡ Замер…"
+                                        run.speedTest != null -> "⚡ Скорость ↻"
+                                        else -> "⚡ Скорость"
+                                    },
                                     fontSize = 9.sp,
+                                    fontWeight = FontWeight.Medium,
                                     color = if (hasRunSpeed) palette.success else palette.primary
                                 )
                             }

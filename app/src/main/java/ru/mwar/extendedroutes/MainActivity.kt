@@ -2575,14 +2575,39 @@ private fun MwAppRoot(
     var pendingTopologyReroutes by remember { mutableStateOf<Map<String, AndroidTopologyPendingReroute>>(emptyMap()) }
     var topologyRerouteNotice by remember { mutableStateOf("") }
 
-    // Фиксируем рабочий снапшот, когда VPN запущен и конфиг синхронизирован с работающим ядром
-    LaunchedEffect(coreState.running, coreState.configNeedsRestart, savedParts, coreState.multiProxyMode) {
+    // Автоскрытие информационного баннера синхронизации через 5 секунд
+    LaunchedEffect(externalSyncBanner) {
+        if (externalSyncBanner.isNotBlank()) {
+            val currentMsg = externalSyncBanner
+            delay(5_000L)
+            if (externalSyncBanner == currentMsg) {
+                externalSyncBanner = ""
+            }
+        }
+    }
+
+    val hasPendingRuntimeChanges = remember(appliedParts, savedParts, coreState.multiProxyMode, appliedMultiProxyMode) {
+        normYaml(savedParts.combineToConfigYaml()) != normYaml(appliedParts.combineToConfigYaml()) ||
+            coreState.multiProxyMode != appliedMultiProxyMode
+    }
+
+    // Фиксируем рабочий снапшот, когда VPN запущен и конфиг синхронизирован с работающим ядром,
+    // а также автоматически снимаем флаг перезапуска, если фактических изменений относительно запущенного конфига нет
+    LaunchedEffect(coreState.running, coreState.configNeedsRestart, savedParts, coreState.multiProxyMode, hasPendingRuntimeChanges) {
         val liveCore = CoreState.state.value
         if (!liveCore.running || !liveCore.configNeedsRestart) {
             appliedParts = savedParts
             appliedMultiProxyMode = liveCore.multiProxyMode
             pendingTopologyReroutes = emptyMap()
             topologyRerouteNotice = ""
+            if (!liveCore.configNeedsRestart && externalSyncBanner.contains("перезапустите VPN")) {
+                externalSyncBanner = ""
+            }
+        } else if (!hasPendingRuntimeChanges) {
+            CoreState.setConfigNeedsRestart(false)
+            if (externalSyncBanner.contains("перезапустите VPN")) {
+                externalSyncBanner = ""
+            }
         }
     }
 
@@ -2606,32 +2631,52 @@ private fun MwAppRoot(
                         }
                     }
                     is ExternalSyncCheckResult.PullClean -> {
+                        val prevSavedYaml = normYaml(savedParts.combineToConfigYaml())
+                        val appliedYaml = normYaml(appliedParts.combineToConfigYaml())
                         val imported = withContext(Dispatchers.IO) {
                             ProfileStore.importSharedBundleJson(context, res.rawJson, mergeProfiles = true)
                         }
                         imported.onSuccess { imp ->
                             val loadedParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-                            if (CoreState.state.value.running) {
-                                CoreState.setConfigNeedsRestart(true)
-                                externalSyncBanner = "Подтянуты внешние изменения из JSON — проверьте и перезапустите VPN"
-                            } else {
-                                externalSyncBanner = "Подтянуты внешние изменения из JSON"
+                            val nextLoadedYaml = normYaml(loadedParts.combineToConfigYaml())
+                            val changedFromSaved = nextLoadedYaml != prevSavedYaml
+                            val changedFromApplied = nextLoadedYaml != appliedYaml ||
+                                CoreState.state.value.multiProxyMode != appliedMultiProxyMode
+                            if (changedFromSaved) {
+                                baseField = TextFieldValue(loadedParts.base)
+                                proxiesField = TextFieldValue(loadedParts.proxies)
+                                rulesField = TextFieldValue(loadedParts.rules)
+                                val comb = loadedParts.combineToConfigYaml()
+                                unifiedField = TextFieldValue(comb)
+                                lastUnifiedSyncedCombined = comb
+                                savedParts = loadedParts
+                                configVersions = ConfigHistoryManager.listVersions(context.filesDir)
                             }
-                            baseField = TextFieldValue(loadedParts.base)
-                            proxiesField = TextFieldValue(loadedParts.proxies)
-                            rulesField = TextFieldValue(loadedParts.rules)
-                            savedParts = loadedParts
-                            configVersions = ConfigHistoryManager.listVersions(context.filesDir)
                             profileCollection = imp.collection
                             ProfileStore.markSyncedState(
                                 context,
                                 res.externalHash,
                                 ProfileStore.computeLocalFingerprint(context, loadedParts)
                             )
-                            syncConfig = ProfileStore.recordSyncStatus(context, "Подтянуто из файла", errorMsg = "")
-                            pendingTopologyReroutes = emptyMap()
-                            topologyRerouteNotice = ""
-                            CoreState.appendLog("INFO", "Sync", "Автоматически подтянуты внешние изменения из файла синхронизации (без автоперезапуска)")
+                            if (changedFromSaved) {
+                                if (CoreState.state.value.running && changedFromApplied) {
+                                    CoreState.setConfigNeedsRestart(true)
+                                    externalSyncBanner = "Подтянуты внешние изменения из JSON — проверьте и перезапустите VPN"
+                                } else {
+                                    if (CoreState.state.value.running && !changedFromApplied) {
+                                        CoreState.setConfigNeedsRestart(false)
+                                    }
+                                    externalSyncBanner = "Подтянуты внешние изменения из JSON"
+                                }
+                                syncConfig = ProfileStore.recordSyncStatus(context, "Подтянуто из файла", errorMsg = "")
+                                pendingTopologyReroutes = emptyMap()
+                                topologyRerouteNotice = ""
+                                CoreState.appendLog("INFO", "Sync", "Автоматически подтянуты внешние изменения из файла синхронизации (без автоперезапуска)")
+                            } else {
+                                if (syncConfig.lastSyncError.isNotBlank()) {
+                                    syncConfig = ProfileStore.clearSyncError(context)
+                                }
+                            }
                         }.onFailure { err ->
                             syncConfig = ProfileStore.recordSyncError(context, err.message ?: "ошибка разбора JSON")
                         }
@@ -2887,14 +2932,17 @@ private fun MwAppRoot(
                     )
                 }
             }
-            if (coreState.running && coreState.configNeedsRestart) {
+            if (coreState.running && coreState.configNeedsRestart && hasPendingRuntimeChanges) {
                 val appliedYamlText = remember(appliedParts) { appliedParts.combineToConfigYaml() }
                 val currentSavedYamlText = remember(savedParts) { savedParts.combineToConfigYaml() }
                 AndroidRestartNeededBanner(
                     palette = palette,
                     oldYaml = appliedYamlText,
                     newYaml = currentSavedYamlText,
-                    onRestartVpn = onRestartVpn,
+                    onRestartVpn = {
+                        externalSyncBanner = ""
+                        onRestartVpn()
+                    },
                     onRevertChanges = { revertPendingChanges() }
                 )
             }
@@ -3713,11 +3761,26 @@ private fun MwAppRoot(
                         configVersions = onSaveParts(nextParts, true, logNote, false)
                     },
                     onAfterFullRestore = {
-                        if (CoreState.state.value.running) {
-                            CoreState.setConfigNeedsRestart(true)
-                            externalSyncBanner = "Подтянуты внешние изменения из JSON — проверьте и перезапустите VPN"
-                        }
+                        val prevSavedYaml = normYaml(savedParts.combineToConfigYaml())
+                        val appliedYaml = normYaml(appliedParts.combineToConfigYaml())
                         reloadFieldsFromDisk()
+                        val newLoadedYaml = normYaml(savedParts.combineToConfigYaml())
+                        val changedFromApplied = newLoadedYaml != appliedYaml ||
+                            CoreState.state.value.multiProxyMode != appliedMultiProxyMode
+                        val changedFromSaved = newLoadedYaml != prevSavedYaml
+                        if (CoreState.state.value.running) {
+                            if (changedFromApplied) {
+                                CoreState.setConfigNeedsRestart(true)
+                                externalSyncBanner = "Подтянуты внешние изменения из JSON — проверьте и перезапустите VPN"
+                            } else {
+                                CoreState.setConfigNeedsRestart(false)
+                                if (changedFromSaved) {
+                                    externalSyncBanner = "Подтянуты внешние изменения из JSON"
+                                }
+                            }
+                        } else if (changedFromSaved) {
+                            externalSyncBanner = "Подтянуты внешние изменения из JSON"
+                        }
                         pendingTopologyReroutes = emptyMap()
                         topologyRerouteNotice = ""
                     }
@@ -3765,20 +3828,30 @@ private fun MwAppRoot(
                     val c = activeConflict
                     pendingSyncConflict = null
                     rootScope.launch {
+                        val appliedYaml = normYaml(appliedParts.combineToConfigYaml())
                         val res = withContext(Dispatchers.IO) {
                             ProfileStore.importSharedBundleJson(context, c.rawJson, mergeProfiles = true)
                         }
                         res.onSuccess { imp ->
                             val loadedParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-                            if (CoreState.state.value.running) {
+                            val nextLoadedYaml = normYaml(loadedParts.combineToConfigYaml())
+                            val changedFromApplied = nextLoadedYaml != appliedYaml ||
+                                CoreState.state.value.multiProxyMode != appliedMultiProxyMode
+                            if (CoreState.state.value.running && changedFromApplied) {
                                 CoreState.setConfigNeedsRestart(true)
                                 externalSyncBanner = "Принята внешняя версия из JSON — проверьте и перезапустите VPN"
                             } else {
+                                if (CoreState.state.value.running) {
+                                    CoreState.setConfigNeedsRestart(false)
+                                }
                                 externalSyncBanner = "Принята внешняя версия из JSON"
                             }
                             baseField = TextFieldValue(loadedParts.base)
                             proxiesField = TextFieldValue(loadedParts.proxies)
                             rulesField = TextFieldValue(loadedParts.rules)
+                            val comb = loadedParts.combineToConfigYaml()
+                            unifiedField = TextFieldValue(comb)
+                            lastUnifiedSyncedCombined = comb
                             savedParts = loadedParts
                             configVersions = ConfigHistoryManager.listVersions(context.filesDir)
                             profileCollection = imp.collection
@@ -3800,9 +3873,10 @@ private fun MwAppRoot(
                         withContext(Dispatchers.IO) {
                             val json = ProfileStore.exportSharedBundleJson(context, includeFullBackup = true)
                             ProfileStore.writeToTarget(context, c.syncUri, json).onSuccess {
+                                val onDiskHash = ProfileStore.readFromTarget(context, c.syncUri).getOrNull()?.let { ProfileStore.sha256Hex(it) } ?: ProfileStore.sha256Hex(json)
                                 ProfileStore.markSyncedState(
                                     context,
-                                    ProfileStore.sha256Hex(json),
+                                    onDiskHash,
                                     ProfileStore.computeLocalFingerprint(context, savedParts)
                                 )
                             }

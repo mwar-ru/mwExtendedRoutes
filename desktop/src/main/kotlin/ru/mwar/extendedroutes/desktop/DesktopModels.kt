@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.7.3"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.7.4"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -193,6 +193,8 @@ object DesktopAutoStartManager {
                     val exe = DesktopPlatform.resolveLauncherExecutable()
                         ?: error("Не найден исполняемый файл mwExtendedRoutes")
                     file.parentFile?.mkdirs()
+                    val iconFile = DesktopLinuxMenuIntegration.ensureIconsExtracted()
+                    val wmClass = DesktopLinuxMenuIntegration.resolvedWmClass
                     val execLine = buildString {
                         append('"').append(exe.absolutePath.replace("\"", "\\\"")).append('"')
                         if (startMinimized) append(" --minimized")
@@ -205,7 +207,9 @@ object DesktopAutoStartManager {
                         appendLine("Comment=mwExtendedRoutes Desktop Router")
                         appendLine("Exec=$execLine")
                         appendLine("Path=${DesktopDirs.appDir.absolutePath}")
+                        if (iconFile != null) appendLine("Icon=${iconFile.absolutePath}")
                         appendLine("Terminal=false")
+                        appendLine("StartupWMClass=$wmClass")
                         appendLine("X-GNOME-Autostart-enabled=true")
                     }
                     file.writeText(content, Charsets.UTF_8)
@@ -217,6 +221,122 @@ object DesktopAutoStartManager {
             }
             DesktopOs.MAC -> error("Автозапуск на macOS пока не поддерживается")
         }
+    }
+}
+
+object DesktopLinuxMenuIntegration {
+    @Volatile
+    var resolvedWmClass: String = "ru-mwar-extendedroutes-desktop-MainKt"
+        private set
+
+    fun initWmClass() {
+        if (!DesktopPlatform.isLinux) return
+        runCatching {
+            val toolkit = java.awt.Toolkit.getDefaultToolkit()
+            val field = toolkit.javaClass.getDeclaredField("awtAppClassName")
+            field.isAccessible = true
+            field.set(toolkit, "mwExtendedRoutes")
+            resolvedWmClass = "mwExtendedRoutes"
+        }
+    }
+
+    private fun xdgDataHomeDir(): File {
+        val xdg = System.getenv("XDG_DATA_HOME")?.trim()?.takeIf { it.isNotEmpty() }
+        return if (xdg != null) File(xdg) else File(System.getProperty("user.home") ?: ".", ".local/share")
+    }
+
+    fun desktopEntryFile(): File = File(xdgDataHomeDir(), "applications/mwextendedroutes.desktop")
+
+    fun ensureIconsExtracted(): File? {
+        if (!DesktopPlatform.isLinux) return null
+        val dataHome = xdgDataHomeDir()
+        val appIconFile = File(DesktopDirs.appDir, "mwextendedroutes.png")
+        val sizeMap = listOf(
+            256 to listOf("icon-256.png", "icon-512.png", "icon.png"),
+            128 to listOf("icon-128.png", "icon-256.png", "icon.png"),
+            64 to listOf("icon-64.png", "icon-128.png", "icon.png"),
+            48 to listOf("icon-48.png", "icon-64.png", "icon.png")
+        )
+        var primaryIcon: File? = null
+        val cl = DesktopLinuxMenuIntegration::class.java.classLoader
+        for ((size, candidates) in sizeMap) {
+            val bytes = candidates.firstNotNullOfOrNull { name ->
+                runCatching { cl.getResourceAsStream(name)?.use { it.readBytes() } }.getOrNull()
+            } ?: continue
+            val hicolorTarget = File(dataHome, "icons/hicolor/${size}x${size}/apps/mwextendedroutes.png")
+            runCatching {
+                hicolorTarget.parentFile?.mkdirs()
+                if (!hicolorTarget.exists() || hicolorTarget.length() != bytes.size.toLong()) {
+                    hicolorTarget.writeBytes(bytes)
+                }
+                if (primaryIcon == null) primaryIcon = hicolorTarget
+            }
+            if (size == 256) {
+                runCatching {
+                    if (!appIconFile.exists() || appIconFile.length() != bytes.size.toLong()) {
+                        appIconFile.parentFile?.mkdirs()
+                        appIconFile.writeBytes(bytes)
+                    }
+                    primaryIcon = appIconFile
+                }
+                val pixmapTarget = File(dataHome, "pixmaps/mwextendedroutes.png")
+                runCatching {
+                    pixmapTarget.parentFile?.mkdirs()
+                    if (!pixmapTarget.exists() || pixmapTarget.length() != bytes.size.toLong()) {
+                        pixmapTarget.writeBytes(bytes)
+                    }
+                }
+            }
+        }
+        if (primaryIcon == null && appIconFile.exists()) {
+            primaryIcon = appIconFile
+        }
+        return primaryIcon
+    }
+
+    fun ensureInstalled(onLog: (String, String) -> Unit = { _, _ -> }): Boolean {
+        if (!DesktopPlatform.isLinux) return false
+        return runCatching {
+            val exe = DesktopPlatform.resolveLauncherExecutable() ?: return false
+            exe.setExecutable(true)
+            val iconFile = ensureIconsExtracted()
+            val desktopFile = desktopEntryFile()
+            desktopFile.parentFile?.mkdirs()
+            val escapedExe = exe.absolutePath.replace("\"", "\\\"")
+            val iconValue = iconFile?.absolutePath ?: "mwextendedroutes"
+            val content = buildString {
+                appendLine("[Desktop Entry]")
+                appendLine("Type=Application")
+                appendLine("Version=1.0")
+                appendLine("Name=mwExtendedRoutes")
+                appendLine("GenericName=Proxy & DPI Router")
+                appendLine("Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + PWDTT")
+                appendLine("Exec=\"$escapedExe\"")
+                appendLine("TryExec=${exe.absolutePath}")
+                appendLine("Path=${DesktopDirs.appDir.absolutePath}")
+                appendLine("Icon=$iconValue")
+                appendLine("Terminal=false")
+                appendLine("Categories=Network;Security;Utility;")
+                appendLine("Keywords=proxy;vpn;mihomo;byedpi;zapret;routing;mwextendedroutes;")
+                appendLine("StartupNotify=true")
+                appendLine("StartupWMClass=$resolvedWmClass")
+            }
+            val changed = !desktopFile.exists() || runCatching { desktopFile.readText(Charsets.UTF_8) }.getOrDefault("") != content
+            if (changed) {
+                desktopFile.writeText(content, Charsets.UTF_8)
+                desktopFile.setExecutable(true)
+                runCatching {
+                    ProcessBuilder("update-desktop-database", desktopFile.parentFile.absolutePath)
+                        .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                runCatching {
+                    ProcessBuilder("xdg-desktop-menu", "forceupdate")
+                        .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                onLog("INFO", "Ярлык приложения зарегистрирован в меню Linux (${desktopFile.absolutePath})")
+            }
+            true
+        }.getOrDefault(false)
     }
 }
 
@@ -642,7 +762,8 @@ object DesktopSettingsStore {
                 if (p.id == settings.activeProfileId) p.copy(configYaml = configYaml) else p
             }
         } else {
-            listOf(DesktopProfileEntry(settings.activeProfileId, "Desktop (${settings.deviceName})", configYaml))
+            val devName = settings.deviceName.trim().ifEmpty { DesktopSettings.defaultDeviceName() }
+            listOf(DesktopProfileEntry(settings.activeProfileId, "Профиль $devName", configYaml))
         }
         val profilesArr = JSONArray()
         allProfiles.forEach { p ->

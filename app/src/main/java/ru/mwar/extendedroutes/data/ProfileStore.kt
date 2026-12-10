@@ -130,6 +130,13 @@ object ProfileStore {
 
     private val timeFmt = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault())
 
+    private val syncIoLock = Any()
+    @Volatile private var lastKnownFileHash: String? = null
+    @Volatile private var lastKnownLocalFp: String? = null
+
+    private fun normYaml(text: String): String =
+        text.replace("\r\n", "\n").replace("\r", "\n").trim()
+
     fun defaultDeviceName(): String {
         val mfg = Build.MANUFACTURER.orEmpty().trim()
         val model = Build.MODEL.orEmpty().trim()
@@ -168,6 +175,8 @@ object ProfileStore {
     }
 
     fun setSyncTarget(context: Context, uriOrPath: String, displayName: String): SyncConfig {
+        lastKnownFileHash = null
+        lastKnownLocalFp = null
         prefs(context).edit()
             .putString(KEY_SYNC_URI, uriOrPath.trim())
             .putString(KEY_SYNC_DISPLAY_NAME, displayName.trim())
@@ -175,11 +184,13 @@ object ProfileStore {
             .remove(KEY_LAST_SYNCED_FILE_HASH)
             .remove(KEY_LAST_SYNCED_LOCAL_FP)
             .remove(KEY_LAST_SYNC_ERROR)
-            .apply()
+            .commit()
         return loadSyncConfig(context)
     }
 
     fun clearSyncTarget(context: Context): SyncConfig {
+        lastKnownFileHash = null
+        lastKnownLocalFp = null
         prefs(context).edit()
             .remove(KEY_SYNC_URI)
             .remove(KEY_SYNC_DISPLAY_NAME)
@@ -187,7 +198,7 @@ object ProfileStore {
             .remove(KEY_LAST_SYNCED_LOCAL_FP)
             .remove(KEY_LAST_SYNC_ERROR)
             .putBoolean(KEY_AUTO_SYNC_ON_SAVE, false)
-            .apply()
+            .commit()
         return loadSyncConfig(context)
     }
 
@@ -196,9 +207,10 @@ object ProfileStore {
             .putBoolean(KEY_AUTO_SYNC_ON_SAVE, enabled)
             .remove(KEY_LAST_SYNC_ERROR)
         if (enabled) {
+            lastKnownFileHash = null
             ed.remove(KEY_LAST_SYNCED_FILE_HASH)
         }
-        ed.apply()
+        ed.commit()
         return loadSyncConfig(context)
     }
 
@@ -269,9 +281,9 @@ object ProfileStore {
     fun computeLocalFingerprint(context: Context, parts: ConfigParts): String {
         val ui = CoreState.state.value
         val payload = listOf(
-            parts.base.trim(),
-            parts.proxies.trim(),
-            parts.rules.trim(),
+            normYaml(parts.base),
+            normYaml(parts.proxies),
+            normYaml(parts.rules),
             ui.routingMode.key,
             ui.multiProxyMode.key,
             ui.globalProxyGroup,
@@ -281,22 +293,32 @@ object ProfileStore {
     }
 
     fun markSyncedState(context: Context, fileHash: String, localFingerprint: String) {
+        lastKnownFileHash = fileHash
+        lastKnownLocalFp = localFingerprint
         prefs(context).edit()
             .putString(KEY_LAST_SYNCED_FILE_HASH, fileHash)
             .putString(KEY_LAST_SYNCED_LOCAL_FP, localFingerprint)
-            .apply()
+            .commit()
     }
 
-    fun extractProfileYamlFromBundle(rawJson: String, deviceName: String): String {
+    fun extractProfileYamlFromBundle(rawJson: String, deviceName: String, activeProfileId: String = ""): String {
         return runCatching {
             val col = parseCollectionJson(JSONObject(rawJson))
             if (col.profiles.isEmpty()) return ""
-            val prof = resolveProfileForDevice(col, deviceName)
-            prof.toConfigParts().combineToConfigYaml()
+            val prof = resolveProfileForDevice(col, deviceName, activeProfileId)
+            val rawParts = prof.toConfigParts()
+            val (patchedProxies, _) = applyProxyPatchesForProfile(
+                proxiesYaml = rawParts.proxies,
+                patches = col.proxyPatches,
+                profileId = prof.id,
+                profileName = prof.name,
+                deviceName = deviceName
+            )
+            rawParts.copy(proxies = patchedProxies).combineToConfigYaml()
         }.getOrDefault("")
     }
 
-    fun checkExternalSync(context: Context, currentParts: ConfigParts): ExternalSyncCheckResult {
+    fun checkExternalSync(context: Context, currentParts: ConfigParts): ExternalSyncCheckResult = synchronized(syncIoLock) {
         val sync = loadSyncConfig(context)
         if (!sync.autoSyncOnSave || sync.syncUri.isBlank()) return ExternalSyncCheckResult.NoChange
         val readRes = readFromTarget(context, sync.syncUri)
@@ -311,18 +333,26 @@ object ProfileStore {
         if (!validJson) return ExternalSyncCheckResult.Error("некорректный JSON-файл")
         val extHash = sha256Hex(raw)
         val sp = prefs(context)
-        val prevFileHash = sp.getString(KEY_LAST_SYNCED_FILE_HASH, null)
+        val prevFileHash = lastKnownFileHash ?: sp.getString(KEY_LAST_SYNCED_FILE_HASH, null)
         val currentLocalFp = computeLocalFingerprint(context, currentParts)
-        if (prevFileHash == null) {
+        if (prevFileHash != null && extHash == prevFileHash) {
+            return ExternalSyncCheckResult.NoChange
+        }
+
+        val extYaml = extractProfileYamlFromBundle(raw, sync.deviceName, sync.activeProfileId)
+        if (extYaml.isBlank()) {
             markSyncedState(context, extHash, currentLocalFp)
             return ExternalSyncCheckResult.NoChange
         }
-        if (extHash == prevFileHash) return ExternalSyncCheckResult.NoChange
 
-        val prevLocalFp = sp.getString(KEY_LAST_SYNCED_LOCAL_FP, null)
+        val localYaml = currentParts.combineToConfigYaml()
+        if (normYaml(extYaml) == normYaml(localYaml)) {
+            markSyncedState(context, extHash, currentLocalFp)
+            return ExternalSyncCheckResult.NoChange
+        }
+
+        val prevLocalFp = lastKnownLocalFp ?: sp.getString(KEY_LAST_SYNCED_LOCAL_FP, null)
         val hasLocalUnsynced = prevLocalFp != null && prevLocalFp != currentLocalFp
-        val extYaml = extractProfileYamlFromBundle(raw, sync.deviceName)
-        if (extYaml.isBlank()) return ExternalSyncCheckResult.NoChange
 
         return if (!hasLocalUnsynced || sync.syncAutoOverwriteConflicts) {
             ExternalSyncCheckResult.PullClean(rawJson = raw, externalYaml = extYaml, externalHash = extHash)
@@ -331,7 +361,7 @@ object ProfileStore {
                 AndroidSyncConflict(
                     syncUri = sync.syncUri,
                     displayName = sync.syncDisplayName.ifBlank { sync.syncUri },
-                    localYaml = currentParts.combineToConfigYaml(),
+                    localYaml = localYaml,
                     externalYaml = extYaml,
                     rawJson = raw,
                     externalHash = extHash
@@ -415,14 +445,31 @@ object ProfileStore {
     fun ensureInitialized(context: Context, currentParts: ConfigParts): Pair<ProfileCollection, SyncConfig> {
         val existing = loadCollection(context)
         val sync = loadSyncConfig(context)
+        val defaultProfileTitle = "Профиль ${sync.deviceName}"
         if (existing != null && existing.profiles.isNotEmpty()) {
-            val activeValid = existing.profiles.any { it.id == sync.activeProfileId }
-            if (!activeValid) {
-                val chosen = resolveProfileForDevice(existing, sync.deviceName)
-                prefs(context).edit().putString(KEY_ACTIVE_PROFILE_ID, chosen.id).apply()
-                return existing to loadSyncConfig(context)
+            val migratedProfiles = existing.profiles.map { p ->
+                if ((p.id.startsWith("default-") || existing.profiles.size == 1) &&
+                    (p.name == "Основной" || p.name == "Основной профиль")
+                ) {
+                    p.copy(name = defaultProfileTitle)
+                } else {
+                    p
+                }
             }
-            return existing to sync
+            val effectiveCollection = if (migratedProfiles != existing.profiles) {
+                val updated = existing.copy(profiles = migratedProfiles, updatedAtMs = System.currentTimeMillis())
+                saveLocalCollection(context, updated)
+                updated
+            } else {
+                existing
+            }
+            val activeValid = effectiveCollection.profiles.any { it.id == sync.activeProfileId }
+            if (!activeValid) {
+                val chosen = resolveProfileForDevice(effectiveCollection, sync.deviceName)
+                prefs(context).edit().putString(KEY_ACTIVE_PROFILE_ID, chosen.id).apply()
+                return effectiveCollection to loadSyncConfig(context)
+            }
+            return effectiveCollection to sync
         }
 
         val uiState = CoreState.state.value
@@ -430,7 +477,7 @@ object ProfileStore {
         val initialId = "default-" + UUID.randomUUID().toString().take(8)
         val initialProfile = AppProfile(
             id = initialId,
-            name = "Основной",
+            name = defaultProfileTitle,
             deviceNames = listOf(sync.deviceName),
             networkTrigger = NetworkTrigger.ANY,
             wifiSsids = emptyList(),
@@ -480,8 +527,9 @@ object ProfileStore {
     fun snapshotCurrentIntoActiveProfile(
         context: Context,
         parts: ConfigParts,
-        triggerAutoSync: Boolean = true
-    ): ProfileCollection {
+        triggerAutoSync: Boolean = true,
+        bumpTimestamp: Boolean = true
+    ): ProfileCollection = synchronized(syncIoLock) {
         val (col, sync) = ensureInitialized(context, parts)
         val uiState = CoreState.state.value
         val bye = ByeDpiPrefs.load(context)
@@ -500,17 +548,27 @@ object ProfileStore {
                     byeDpiEnabled = bye.enabled,
                     byeDpiArgs = bye.args,
                     byeDpiSni = bye.selectedSni,
-                    updatedAtMs = now
+                    updatedAtMs = if (bumpTimestamp) now else p.updatedAtMs
                 )
             } else p
         }
-        val next = col.copy(profiles = updatedProfiles, updatedAtMs = now)
+        val nextBindings = if (sync.activeProfileId.isNotBlank() && col.deviceBindings[sync.deviceName] != sync.activeProfileId) {
+            col.deviceBindings + (sync.deviceName to sync.activeProfileId)
+        } else {
+            col.deviceBindings
+        }
+        val next = col.copy(
+            profiles = updatedProfiles,
+            deviceBindings = nextBindings,
+            updatedAtMs = if (bumpTimestamp) now else col.updatedAtMs
+        )
         saveCollection(context, next)
         if (triggerAutoSync && sync.autoSyncOnSave && sync.syncUri.isNotBlank()) {
             runCatching {
-                val payload = exportSharedBundleJson(context, includeFullBackup = true)
+                val payload = exportSharedBundleJson(context, includeFullBackup = true, bumpTimestamp = false)
                 writeToTarget(context, sync.syncUri, payload).onSuccess {
-                    markSyncedState(context, sha256Hex(payload), computeLocalFingerprint(context, parts))
+                    val onDiskHash = readFromTarget(context, sync.syncUri).getOrNull()?.let { sha256Hex(it) } ?: sha256Hex(payload)
+                    markSyncedState(context, onDiskHash, computeLocalFingerprint(context, parts))
                     recordSyncStatus(context, "Автосохранено", now, errorMsg = "")
                 }.onFailure { err ->
                     val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
@@ -630,7 +688,7 @@ object ProfileStore {
         )
         saveCollection(context, next)
         if (sync.activeProfileId == profileId) {
-            prefs(context).edit().putString(KEY_ACTIVE_PROFILE_ID, remaining.first().id).apply()
+            prefs(context).edit().putString(KEY_ACTIVE_PROFILE_ID, remaining.first().id).commit()
         }
         maybeAutoWriteSharedFile(context)
         return next
@@ -650,7 +708,7 @@ object ProfileStore {
         }
         val target = col.profiles.firstOrNull { it.id == profileId } ?: return null
         val sync = loadSyncConfig(context)
-        prefs(context).edit().putString(KEY_ACTIVE_PROFILE_ID, target.id).apply()
+        prefs(context).edit().putString(KEY_ACTIVE_PROFILE_ID, target.id).commit()
 
         val rawParts = target.toConfigParts()
         val (patchedProxies, _) = applyProxyPatchesForProfile(
@@ -661,7 +719,10 @@ object ProfileStore {
             deviceName = sync.deviceName
         )
         val nextParts = rawParts.copy(proxies = patchedProxies)
-        ConfigHistoryManager.saveParts(context.filesDir, nextParts, "Профиль: ${target.name}", isNamed = false)
+        val prevParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+        if (normYaml(nextParts.combineToConfigYaml()) != normYaml(prevParts.combineToConfigYaml())) {
+            ConfigHistoryManager.saveParts(context.filesDir, nextParts, "Профиль: ${target.name}", isNamed = false)
+        }
         CoreState.setRoutingMode(context, target.routingMode)
         CoreState.setMultiProxyMode(context, target.multiProxyMode)
         CoreState.setGlobalProxyGroup(context, target.globalProxyGroup)
@@ -675,7 +736,7 @@ object ProfileStore {
                 selectedSni = target.byeDpiSni
             )
         )
-        if (!col.deviceBindings.containsKey(sync.deviceName)) {
+        if (col.deviceBindings[sync.deviceName] != target.id) {
             saveCollection(
                 context,
                 col.copy(deviceBindings = col.deviceBindings + (sync.deviceName to target.id))
@@ -684,7 +745,11 @@ object ProfileStore {
         return target
     }
 
-    fun resolveProfileForDevice(collection: ProfileCollection, deviceName: String): AppProfile {
+    fun resolveProfileForDevice(
+        collection: ProfileCollection,
+        deviceName: String,
+        activeProfileId: String = ""
+    ): AppProfile {
         val boundId = collection.deviceBindings.entries
             .firstOrNull { it.key.equals(deviceName, ignoreCase = true) }
             ?.value
@@ -694,6 +759,9 @@ object ProfileStore {
         collection.profiles.firstOrNull { p ->
             p.deviceNames.any { it.equals(deviceName, ignoreCase = true) }
         }?.let { return it }
+        if (activeProfileId.isNotBlank()) {
+            collection.profiles.firstOrNull { it.id == activeProfileId }?.let { return it }
+        }
         return collection.profiles.first()
     }
 
@@ -735,9 +803,18 @@ object ProfileStore {
         return resolveProfileForDevice(collection, deviceName)
     }
 
-    fun exportSharedBundleJson(context: Context, includeFullBackup: Boolean): String {
+    fun exportSharedBundleJson(
+        context: Context,
+        includeFullBackup: Boolean,
+        bumpTimestamp: Boolean = false
+    ): String = synchronized(syncIoLock) {
         val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-        val col = snapshotCurrentIntoActiveProfile(context, currentParts, triggerAutoSync = false)
+        val col = snapshotCurrentIntoActiveProfile(
+            context,
+            currentParts,
+            triggerAutoSync = false,
+            bumpTimestamp = bumpTimestamp
+        )
         val sync = loadSyncConfig(context)
         val root = serializeCollectionJson(col)
         root.put("format", "mwExtendedRoutes-config-bundle")
@@ -824,215 +901,248 @@ object ProfileStore {
         context: Context,
         rawJson: String,
         mergeProfiles: Boolean
-    ): Result<ImportBundleResult> = runCatching {
-        val root = JSONObject(rawJson)
-        val importedCol = parseCollectionJson(root)
-        require(importedCol.profiles.isNotEmpty()) { "В файле не найдено ни одного профиля" }
+    ): Result<ImportBundleResult> = synchronized(syncIoLock) {
+        runCatching {
+            val root = JSONObject(rawJson)
+            val importedCol = parseCollectionJson(root)
+            require(importedCol.profiles.isNotEmpty()) { "В файле не найдено ни одного профиля" }
 
-        val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-        val (localCol, sync) = ensureInitialized(context, currentParts)
+            val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+            val (localCol, sync) = ensureInitialized(context, currentParts)
 
-        val mergedProfiles = if (mergeProfiles) {
-            val byId = linkedMapOf<String, AppProfile>()
-            localCol.profiles.forEach { byId[it.id] = it }
-            importedCol.profiles.forEach { inc ->
-                val prev = byId[inc.id]
-                if (prev == null || inc.updatedAtMs >= prev.updatedAtMs) {
-                    byId[inc.id] = inc
+            val mergedProfiles = if (mergeProfiles) {
+                val byId = linkedMapOf<String, AppProfile>()
+                localCol.profiles.forEach { byId[it.id] = it }
+                importedCol.profiles.forEach { inc ->
+                    val prev = byId[inc.id]
+                    if (prev == null || inc.updatedAtMs >= prev.updatedAtMs) {
+                        byId[inc.id] = inc
+                    }
                 }
+                byId.values.toList()
+            } else {
+                importedCol.profiles
             }
-            byId.values.toList()
-        } else {
-            importedCol.profiles
-        }
 
-        val mergedBindings = linkedMapOf<String, String>()
-        if (mergeProfiles) mergedBindings.putAll(localCol.deviceBindings)
-        mergedBindings.putAll(importedCol.deviceBindings)
+            val mergedBindings = linkedMapOf<String, String>()
+            if (mergeProfiles) mergedBindings.putAll(localCol.deviceBindings)
+            mergedBindings.putAll(importedCol.deviceBindings)
 
-        val mergedPatches = if (mergeProfiles) {
-            mergeProxyPatchLists(localCol.proxyPatches, importedCol.proxyPatches)
-        } else {
-            importedCol.proxyPatches
-        }
+            // Если в импортируемом файле не было привязки для текущего Android-устройства,
+            // а локальная привязка указывает на авто생성 дефолт (который отсутствовал во внешнем файле),
+            // выбираем импортированный профиль из внешнего файла и привязываем устройство к нему.
+            val importedHasDeviceBinding = importedCol.deviceBindings.keys.any {
+                it.equals(sync.deviceName, ignoreCase = true)
+            } || importedCol.profiles.any { p ->
+                p.deviceNames.any { it.equals(sync.deviceName, ignoreCase = true) }
+            }
+            val localBoundId = localCol.deviceBindings.entries
+                .firstOrNull { it.key.equals(sync.deviceName, ignoreCase = true) }
+                ?.value
+            val importedContainsLocalBound = !localBoundId.isNullOrBlank() &&
+                importedCol.profiles.any { it.id == localBoundId }
+            if (!importedHasDeviceBinding && !importedContainsLocalBound) {
+                val bestImported = importedCol.profiles.maxByOrNull { it.updatedAtMs }
+                    ?: importedCol.profiles.first()
+                mergedBindings[sync.deviceName] = bestImported.id
+            }
 
-        val finalCol = ProfileCollection(
-            schemaVersion = 1,
-            profiles = mergedProfiles,
-            deviceBindings = mergedBindings,
-            proxyPatches = mergedPatches,
-            updatedAtMs = System.currentTimeMillis()
-        )
-        saveCollection(context, finalCol)
+            val mergedPatches = if (mergeProfiles) {
+                mergeProxyPatchLists(localCol.proxyPatches, importedCol.proxyPatches)
+            } else {
+                importedCol.proxyPatches
+            }
 
-        var restoredExtras = false
-        val extras = root.optJSONObject("backupExtras")
-        if (extras != null) {
-            restoredExtras = true
-            extras.optJSONArray("pwdttProfiles")?.let { arr ->
-                val list = mutableListOf<PwdttProfile>()
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val hashesArr = o.optJSONArray("hashes")
-                    val hashes = mutableListOf<String>()
-                    if (hashesArr != null) {
-                        for (h in 0 until hashesArr.length()) {
-                            hashesArr.optString(h).trim().takeIf { it.isNotEmpty() }?.let { hashes.add(it) }
+            val finalCol = ProfileCollection(
+                schemaVersion = 1,
+                profiles = mergedProfiles,
+                deviceBindings = mergedBindings,
+                proxyPatches = mergedPatches,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            saveCollection(context, finalCol)
+
+            var restoredExtras = false
+            val extras = root.optJSONObject("backupExtras")
+            if (extras != null) {
+                restoredExtras = true
+                extras.optJSONArray("pwdttProfiles")?.let { arr ->
+                    val list = mutableListOf<PwdttProfile>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val hashesArr = o.optJSONArray("hashes")
+                        val hashes = mutableListOf<String>()
+                        if (hashesArr != null) {
+                            for (h in 0 until hashesArr.length()) {
+                                hashesArr.optString(h).trim().takeIf { it.isNotEmpty() }?.let { hashes.add(it) }
+                            }
+                        }
+                        val pName = o.optString("proxyName").trim()
+                        if (pName.isNotEmpty()) {
+                            list.add(
+                                PwdttProfile(
+                                    id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+                                    proxyName = pName,
+                                    groupName = o.optString("groupName").ifBlank { "Proxy-$pName" },
+                                    localPort = o.optInt("localPort", PwdttPrefs.DEFAULT_FIRST_PORT),
+                                    peerAddr = o.optString("peerAddr"),
+                                    password = o.optString("password"),
+                                    hashes = hashes,
+                                    deviceId = o.optString("deviceId").ifBlank { UUID.randomUUID().toString() },
+                                    workers = o.optInt("workers", 18),
+                                    obfsMode = o.optString("obfsMode", "audio"),
+                                    turnTcp = o.optBoolean("turnTcp", false),
+                                    enabled = o.optBoolean("enabled", true),
+                                    rawLink = o.optString("rawLink")
+                                )
+                            )
                         }
                     }
-                    val pName = o.optString("proxyName").trim()
-                    if (pName.isNotEmpty()) {
-                        list.add(
-                            PwdttProfile(
-                                id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
-                                proxyName = pName,
-                                groupName = o.optString("groupName").ifBlank { "Proxy-$pName" },
-                                localPort = o.optInt("localPort", PwdttPrefs.DEFAULT_FIRST_PORT),
-                                peerAddr = o.optString("peerAddr"),
-                                password = o.optString("password"),
-                                hashes = hashes,
-                                deviceId = o.optString("deviceId").ifBlank { UUID.randomUUID().toString() },
-                                workers = o.optInt("workers", 18),
-                                obfsMode = o.optString("obfsMode", "audio"),
-                                turnTcp = o.optBoolean("turnTcp", false),
-                                enabled = o.optBoolean("enabled", true),
-                                rawLink = o.optString("rawLink")
-                            )
-                        )
+                    if (list.isNotEmpty()) {
+                        PwdttPrefs.saveProfiles(context, list)
                     }
                 }
-                if (list.isNotEmpty()) {
-                    PwdttPrefs.saveProfiles(context, list)
-                }
-            }
-            extras.optJSONArray("byeDpiCustomPresets")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val title = o.optString("title").trim()
-                    val args = o.optString("args").trim()
-                    if (title.isNotEmpty() && args.isNotEmpty()) {
-                        ByeDpiPrefs.saveCustomPreset(context, title, args)
-                    }
-                }
-            }
-            extras.optJSONArray("byeDpiSniList")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val s = arr.optString(i).trim()
-                    if (s.isNotEmpty()) ByeDpiPrefs.addCustomSni(context, s)
-                }
-            }
-            extras.optJSONArray("byeDpiFavoriteSni")?.let { arr ->
-                val currentFavs = ByeDpiPrefs.loadFavoriteSniSet(context)
-                for (i in 0 until arr.length()) {
-                    val s = arr.optString(i).trim()
-                    if (s.isNotEmpty() && s !in currentFavs) {
-                        ByeDpiPrefs.toggleFavoriteSni(context, s)
-                    }
-                }
-            }
-            extras.optJSONArray("subscriptions")?.let { arr ->
-                val subs = SubscriptionManager.parseSubscriptionsArray(arr)
-                if (subs.isNotEmpty()) {
-                    SubscriptionManager.saveSubscriptions(context, subs)
-                }
-            }
-            extras.optJSONObject("systemSettings")?.let { sys ->
-                if (sys.has("lanBypassEnabled")) CoreState.setLanBypassEnabled(context, sys.optBoolean("lanBypassEnabled", true))
-                if (sys.has("autoStartOnOpen")) CoreState.setAutoStartOnOpen(context, sys.optBoolean("autoStartOnOpen", false))
-                if (sys.has("autoStartOnBoot")) CoreState.setAutoStartOnBoot(context, sys.optBoolean("autoStartOnBoot", false))
-                if (sys.has("autoCheckUpdates")) CoreState.setAutoCheckUpdates(context, sys.optBoolean("autoCheckUpdates", true))
-                if (sys.has("autoSwitchByNetwork")) setAutoSwitchByNetwork(context, sys.optBoolean("autoSwitchByNetwork", false))
-                if (sys.has("themeMode")) CoreState.setThemeMode(context, AppThemeMode.fromKey(sys.optString("themeMode")))
-                if (sys.has("accentColorHex")) CoreState.setAccentColorHex(context, sys.optString("accentColorHex", ""))
-                if (sys.has("accentButtonsStrength")) {
-                    CoreState.setAccentButtonsStrength(context, sys.optInt("accentButtonsStrength", CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH))
-                }
-                if (sys.has("accentSurfacesStrength")) {
-                    CoreState.setAccentSurfacesStrength(context, sys.optInt("accentSurfacesStrength", CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH))
-                }
-                if (sys.has("uiScalePercent")) {
-                    CoreState.setUiScalePercent(context, sys.optInt("uiScalePercent", CoreState.DEFAULT_UI_SCALE_PERCENT))
-                }
-                if (sys.has("dnsEnhancedMode")) {
-                    CoreState.setDnsEnhancedMode(context, DnsEnhancedMode.fromKey(sys.optString("dnsEnhancedMode")))
-                }
-                if (sys.has("multiProxyMode")) {
-                    CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(sys.optString("multiProxyMode")))
-                }
-                if (sys.has("appsOnlyBlacklist")) {
-                    CoreState.setAppsOnlyBlacklist(context, sys.optBoolean("appsOnlyBlacklist", false))
-                }
-                if (sys.has("appsOnlyProxyTarget")) {
-                    CoreState.setAppsOnlyProxyTarget(context, sys.optString("appsOnlyProxyTarget", ""))
-                }
-                sys.optJSONArray("appsOnlyBlacklistPackages")?.let { arr ->
-                    val pkgs = mutableListOf<String>()
+                extras.optJSONArray("byeDpiCustomPresets")?.let { arr ->
                     for (i in 0 until arr.length()) {
-                        arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { pkgs.add(it) }
+                        val o = arr.optJSONObject(i) ?: continue
+                        val title = o.optString("title").trim()
+                        val args = o.optString("args").trim()
+                        if (title.isNotEmpty() && args.isNotEmpty()) {
+                            ByeDpiPrefs.saveCustomPreset(context, title, args)
+                        }
                     }
-                    CoreState.setAppsOnlyBlacklistPackages(context, pkgs)
+                }
+                extras.optJSONArray("byeDpiSniList")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty()) ByeDpiPrefs.addCustomSni(context, s)
+                    }
+                }
+                extras.optJSONArray("byeDpiFavoriteSni")?.let { arr ->
+                    val currentFavs = ByeDpiPrefs.loadFavoriteSniSet(context)
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty() && s !in currentFavs) {
+                            ByeDpiPrefs.toggleFavoriteSni(context, s)
+                        }
+                    }
+                }
+                extras.optJSONArray("subscriptions")?.let { arr ->
+                    val subs = SubscriptionManager.parseSubscriptionsArray(arr)
+                    if (subs.isNotEmpty()) {
+                        SubscriptionManager.saveSubscriptions(context, subs)
+                    }
+                }
+                extras.optJSONObject("systemSettings")?.let { sys ->
+                    if (sys.has("lanBypassEnabled")) CoreState.setLanBypassEnabled(context, sys.optBoolean("lanBypassEnabled", true))
+                    if (sys.has("autoStartOnOpen")) CoreState.setAutoStartOnOpen(context, sys.optBoolean("autoStartOnOpen", false))
+                    if (sys.has("autoStartOnBoot")) CoreState.setAutoStartOnBoot(context, sys.optBoolean("autoStartOnBoot", false))
+                    if (sys.has("autoCheckUpdates")) CoreState.setAutoCheckUpdates(context, sys.optBoolean("autoCheckUpdates", true))
+                    if (sys.has("autoSwitchByNetwork")) setAutoSwitchByNetwork(context, sys.optBoolean("autoSwitchByNetwork", false))
+                    if (sys.has("themeMode")) CoreState.setThemeMode(context, AppThemeMode.fromKey(sys.optString("themeMode")))
+                    if (sys.has("accentColorHex")) CoreState.setAccentColorHex(context, sys.optString("accentColorHex", ""))
+                    if (sys.has("accentButtonsStrength")) {
+                        CoreState.setAccentButtonsStrength(context, sys.optInt("accentButtonsStrength", CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH))
+                    }
+                    if (sys.has("accentSurfacesStrength")) {
+                        CoreState.setAccentSurfacesStrength(context, sys.optInt("accentSurfacesStrength", CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH))
+                    }
+                    if (sys.has("uiScalePercent")) {
+                        CoreState.setUiScalePercent(context, sys.optInt("uiScalePercent", CoreState.DEFAULT_UI_SCALE_PERCENT))
+                    }
+                    if (sys.has("dnsEnhancedMode")) {
+                        CoreState.setDnsEnhancedMode(context, DnsEnhancedMode.fromKey(sys.optString("dnsEnhancedMode")))
+                    }
+                    if (sys.has("multiProxyMode")) {
+                        CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(sys.optString("multiProxyMode")))
+                    }
+                    if (sys.has("appsOnlyBlacklist")) {
+                        CoreState.setAppsOnlyBlacklist(context, sys.optBoolean("appsOnlyBlacklist", false))
+                    }
+                    if (sys.has("appsOnlyProxyTarget")) {
+                        CoreState.setAppsOnlyProxyTarget(context, sys.optString("appsOnlyProxyTarget", ""))
+                    }
+                    sys.optJSONArray("appsOnlyBlacklistPackages")?.let { arr ->
+                        val pkgs = mutableListOf<String>()
+                        for (i in 0 until arr.length()) {
+                            arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { pkgs.add(it) }
+                        }
+                        CoreState.setAppsOnlyBlacklistPackages(context, pkgs)
+                    }
+                }
+                extras.optJSONObject("tgWsSettings")?.let { tg ->
+                    TgWsPrefs.save(
+                        context,
+                        TgWsSettings(
+                            enabled = tg.optBoolean("enabled", false),
+                            port = tg.optInt("port", TgWsSettings.DEFAULT_PORT).coerceIn(1024, 65535),
+                            dcIps = tg.optString("dcIps", TgWsSettings.DEFAULT_DC_IPS).ifBlank { TgWsSettings.DEFAULT_DC_IPS },
+                            verbose = tg.optBoolean("verbose", false)
+                        )
+                    )
                 }
             }
-            extras.optJSONObject("tgWsSettings")?.let { tg ->
-                TgWsPrefs.save(
-                    context,
-                    TgWsSettings(
-                        enabled = tg.optBoolean("enabled", false),
-                        port = tg.optInt("port", TgWsSettings.DEFAULT_PORT).coerceIn(1024, 65535),
-                        dcIps = tg.optString("dcIps", TgWsSettings.DEFAULT_DC_IPS).ifBlank { TgWsSettings.DEFAULT_DC_IPS },
-                        verbose = tg.optBoolean("verbose", false)
-                    )
-                )
+
+            val chosen = resolveProfileForDevice(finalCol, sync.deviceName, sync.activeProfileId)
+            activateProfile(context, chosen.id, saveCurrentFirst = false)
+
+            ImportBundleResult(
+                collection = finalCol,
+                selectedProfile = chosen,
+                importedProfilesCount = importedCol.profiles.size,
+                restoredBackupExtras = restoredExtras
+            )
+        }
+    }
+
+    fun writeToTarget(context: Context, uriOrPath: String, content: String): Result<Unit> = synchronized(syncIoLock) {
+        runCatching {
+            if (uriOrPath.startsWith("/")) {
+                val f = File(uriOrPath)
+                f.parentFile?.mkdirs()
+                f.writeText(content, Charsets.UTF_8)
+            } else {
+                val uri = Uri.parse(uriOrPath)
+                val resolver = context.contentResolver
+                val stream = runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull()
+                    ?: runCatching { resolver.openOutputStream(uri, "rwt") }.getOrNull()
+                    ?: runCatching { resolver.openOutputStream(uri, "w") }.getOrNull()
+                    ?: resolver.openOutputStream(uri)
+                    ?: error("Нет доступа на запись к выбранному файлу")
+                stream.use { out ->
+                    runCatching { (out as? java.io.FileOutputStream)?.channel?.truncate(0L) }
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
             }
         }
-
-        val chosen = resolveProfileForDevice(finalCol, sync.deviceName)
-        activateProfile(context, chosen.id, saveCurrentFirst = false)
-
-        ImportBundleResult(
-            collection = finalCol,
-            selectedProfile = chosen,
-            importedProfilesCount = importedCol.profiles.size,
-            restoredBackupExtras = restoredExtras
-        )
     }
 
-    fun writeToTarget(context: Context, uriOrPath: String, content: String): Result<Unit> = runCatching {
-        if (uriOrPath.startsWith("/")) {
-            val f = File(uriOrPath)
-            f.parentFile?.mkdirs()
-            f.writeText(content)
-        } else {
-            val uri = Uri.parse(uriOrPath)
-            val stream = context.contentResolver.openOutputStream(uri, "wt")
-                ?: context.contentResolver.openOutputStream(uri)
-                ?: error("Нет доступа на запись к выбранному файлу")
-            stream.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+    fun readFromTarget(context: Context, uriOrPath: String): Result<String> = synchronized(syncIoLock) {
+        runCatching {
+            if (uriOrPath.startsWith("/")) {
+                val f = File(uriOrPath)
+                require(f.exists()) { "Файл не найден: $uriOrPath" }
+                f.readText(Charsets.UTF_8)
+            } else {
+                val uri = Uri.parse(uriOrPath)
+                val stream = context.contentResolver.openInputStream(uri)
+                    ?: error("Нет доступа на чтение выбранного файла")
+                stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }
         }
     }
 
-    fun readFromTarget(context: Context, uriOrPath: String): Result<String> = runCatching {
-        if (uriOrPath.startsWith("/")) {
-            val f = File(uriOrPath)
-            require(f.exists()) { "Файл не найден: $uriOrPath" }
-            f.readText()
-        } else {
-            val uri = Uri.parse(uriOrPath)
-            val stream = context.contentResolver.openInputStream(uri)
-                ?: error("Нет доступа на чтение выбранного файла")
-            stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        }
-    }
-
-    private fun maybeAutoWriteSharedFile(context: Context) {
+    private fun maybeAutoWriteSharedFile(context: Context) = synchronized(syncIoLock) {
         val sync = loadSyncConfig(context)
         if (!sync.autoSyncOnSave || sync.syncUri.isBlank()) return
         val now = System.currentTimeMillis()
         runCatching {
             val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-            val payload = exportSharedBundleJson(context, includeFullBackup = true)
+            val payload = exportSharedBundleJson(context, includeFullBackup = true, bumpTimestamp = false)
             writeToTarget(context, sync.syncUri, payload).onSuccess {
-                markSyncedState(context, sha256Hex(payload), computeLocalFingerprint(context, currentParts))
+                val onDiskHash = readFromTarget(context, sync.syncUri).getOrNull()?.let { sha256Hex(it) } ?: sha256Hex(payload)
+                markSyncedState(context, onDiskHash, computeLocalFingerprint(context, currentParts))
                 recordSyncStatus(context, "Автосохранено", now, errorMsg = "")
             }.onFailure { err ->
                 val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"

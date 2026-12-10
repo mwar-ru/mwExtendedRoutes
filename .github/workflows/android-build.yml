@@ -64,7 +64,7 @@ jobs:
 
       - name: Restore cached Android native libs (libmwcore, libciadpi, libpwdtt)
         id: android_native_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: app/src/main/jniLibs
           key: android-native-v1-${{ hashFiles('core-go/**', 'scripts/build-core.sh', 'scripts/build-byedpi.sh', 'scripts/build-pwdtt.sh') }}
@@ -164,7 +164,7 @@ jobs:
 
       - name: Restore cached Windows native binaries & Zapret
         id: win_native_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: desktop/runtime-bin/windows-x64
           key: win-native-v2-${{ hashFiles('core-go/**', 'pwdtt-android/**', 'scripts/build-desktop-windows.ps1') }}
@@ -240,7 +240,7 @@ jobs:
 
       - name: Restore cached Linux native binaries & Zapret
         id: linux_native_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: desktop/runtime-bin/linux-x64
           key: linux-native-v2-${{ hashFiles('core-go/**', 'pwdtt-android/**', 'scripts/build-desktop-linux.sh') }}

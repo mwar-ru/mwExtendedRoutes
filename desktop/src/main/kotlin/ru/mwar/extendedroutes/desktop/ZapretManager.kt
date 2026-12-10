@@ -78,6 +78,185 @@ class ZapretManager {
             raw.trim().removePrefix("https://").removePrefix("http://").substringBefore("/").removePrefix("www.")
 
         private const val SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=2500000"
+        private const val CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+
+        private fun extractYoutubePlayerAsset(html: String): String? {
+            val normalized = html.replace("\\/", "/")
+            Regex("(/s/player/[A-Za-z0-9_-]+/[^\"'\\s<>]*base\\.js)").find(normalized)?.groupValues?.getOrNull(1)?.let { return it }
+            Regex("(/s/player/[A-Za-z0-9_-]+/[^\"'\\s<>]+\\.js)").find(normalized)?.groupValues?.getOrNull(1)?.let { return it }
+            return Regex("(/s/desktop/[A-Za-z0-9_-]+/[^\"'\\s<>]+\\.js)").find(normalized)?.groupValues?.getOrNull(1)
+        }
+
+        fun downloadSingleUrlMbps(
+            urlStr: String,
+            proxy: java.net.Proxy,
+            maxBytes: Long = 2_400_000L,
+            connectTimeoutMs: Int = 3200,
+            readTimeoutMs: Int = 3200,
+            maxDurationMs: Long = 3600L,
+            cancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null,
+            captureHtmlBuilder: StringBuilder? = null
+        ): Double {
+            var currentUrl = urlStr
+            var redirects = 0
+            while (redirects <= 3) {
+                if (cancelFlag?.get() == true) return 0.0
+                var conn: HttpURLConnection? = null
+                var totalBytes = 0L
+                var transferStartNs = System.nanoTime()
+                var connectedOk = false
+                try {
+                    conn = (URL(currentUrl).openConnection(proxy) as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        connectTimeout = connectTimeoutMs
+                        readTimeout = readTimeoutMs
+                        useCaches = false
+                        setRequestProperty("User-Agent", CHROME_UA)
+                        setRequestProperty("Accept", "*/*")
+                        setRequestProperty("Accept-Encoding", "identity")
+                        setRequestProperty("Connection", "close")
+                        if (currentUrl.contains("cloudflare.com", ignoreCase = true)) {
+                            setRequestProperty("Referer", "https://speed.cloudflare.com/")
+                            setRequestProperty("Origin", "https://speed.cloudflare.com")
+                        }
+                    }
+                    val code = conn.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                        runCatching { conn.disconnect() }
+                        if (loc.isEmpty()) return 0.0
+                        currentUrl = URL(URL(currentUrl), loc).toString()
+                        redirects++
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        return 0.0
+                    }
+                    connectedOk = true
+                    transferStartNs = System.nanoTime()
+                    val deadlineNs = transferStartNs + maxDurationMs * 1_000_000L
+                    val buf = ByteArray(16 * 1024)
+                    runCatching {
+                        conn.inputStream.use { inp ->
+                            while (totalBytes < maxBytes && System.nanoTime() < deadlineNs && cancelFlag?.get() != true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                totalBytes += n
+                                if (captureHtmlBuilder != null && captureHtmlBuilder.length < 180_000) {
+                                    captureHtmlBuilder.append(String(buf, 0, n, Charsets.UTF_8))
+                                }
+                            }
+                        }
+                    }
+                    if (totalBytes >= 4_096L) {
+                        val sec = ((System.nanoTime() - transferStartNs) / 1_000_000_000.0).coerceAtLeast(0.04)
+                        return ((totalBytes * 8.0) / 1_000_000.0) / sec
+                    }
+                    return 0.0
+                } catch (_: Throwable) {
+                    if (connectedOk && totalBytes >= 4_096L) {
+                        val sec = ((System.nanoTime() - transferStartNs) / 1_000_000_000.0).coerceAtLeast(0.04)
+                        return ((totalBytes * 8.0) / 1_000_000.0) / sec
+                    }
+                    return 0.0
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+            }
+            return 0.0
+        }
+
+        fun measureResilientSpeedMbps(
+            proxy: java.net.Proxy = java.net.Proxy.NO_PROXY,
+            cancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null
+        ): Double {
+            if (cancelFlag?.get() == true) return 0.0
+            var bestMbps = 0.0
+
+            // 1. YouTube / Google поток (гарантированно входит в list-general.txt Zapret и профили ByeDPI)
+            val ytHtml = StringBuilder()
+            val ytPageMbps = downloadSingleUrlMbps(
+                urlStr = "https://www.youtube.com/?hl=ru",
+                proxy = proxy,
+                maxBytes = 750_000L,
+                connectTimeoutMs = 2800,
+                readTimeoutMs = 2600,
+                maxDurationMs = 2600L,
+                cancelFlag = cancelFlag,
+                captureHtmlBuilder = ytHtml
+            )
+            if (ytPageMbps > bestMbps) bestMbps = ytPageMbps
+
+            val assetPath = extractYoutubePlayerAsset(ytHtml.toString())
+            if (!assetPath.isNullOrBlank() && cancelFlag?.get() != true) {
+                val ytAssetMbps = downloadSingleUrlMbps(
+                    urlStr = "https://www.youtube.com$assetPath",
+                    proxy = proxy,
+                    maxBytes = 2_400_000L,
+                    connectTimeoutMs = 2800,
+                    readTimeoutMs = 2800,
+                    maxDurationMs = 3200L,
+                    cancelFlag = cancelFlag
+                )
+                if (ytAssetMbps > bestMbps) bestMbps = ytAssetMbps
+            }
+
+            if (bestMbps < 0.5 && cancelFlag?.get() != true) {
+                val googleLibsMbps = downloadSingleUrlMbps(
+                    urlStr = "https://ajax.googleapis.com/ajax/libs/threejs/r128/three.min.js",
+                    proxy = proxy,
+                    maxBytes = 1_200_000L,
+                    connectTimeoutMs = 2600,
+                    readTimeoutMs = 2600,
+                    maxDurationMs = 2800L,
+                    cancelFlag = cancelFlag
+                )
+                if (googleLibsMbps > bestMbps) bestMbps = googleLibsMbps
+            }
+
+            if (bestMbps < 0.2 && cancelFlag?.get() != true) {
+                val ytImgMbps = downloadSingleUrlMbps(
+                    urlStr = "https://i.ytimg.com/vi/aqz-KE-bpKQ/maxresdefault.jpg",
+                    proxy = proxy,
+                    maxBytes = 500_000L,
+                    connectTimeoutMs = 2500,
+                    readTimeoutMs = 2500,
+                    maxDurationMs = 2400L,
+                    cancelFlag = cancelFlag
+                )
+                if (ytImgMbps > bestMbps) bestMbps = ytImgMbps
+            }
+
+            // 2. Контрольный CDN-поток (jsDelivr + Cloudflare с корректным Referer)
+            if (cancelFlag?.get() != true) {
+                val jsDelivrMbps = downloadSingleUrlMbps(
+                    urlStr = "https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js",
+                    proxy = proxy,
+                    maxBytes = 2_200_000L,
+                    connectTimeoutMs = 2600,
+                    readTimeoutMs = 2800,
+                    maxDurationMs = 3000L,
+                    cancelFlag = cancelFlag
+                )
+                if (jsDelivrMbps > bestMbps) bestMbps = jsDelivrMbps
+            }
+
+            if (bestMbps < 0.5 && cancelFlag?.get() != true) {
+                val cfMbps = downloadSingleUrlMbps(
+                    urlStr = SPEED_TEST_URL,
+                    proxy = proxy,
+                    maxBytes = 2_200_000L,
+                    connectTimeoutMs = 2600,
+                    readTimeoutMs = 2800,
+                    maxDurationMs = 3000L,
+                    cancelFlag = cancelFlag
+                )
+                if (cfMbps > bestMbps) bestMbps = cfMbps
+            }
+
+            return bestMbps
+        }
     }
 
     private var activeProcess: Process? = null
@@ -1007,188 +1186,6 @@ class ZapretManager {
 
     private fun measureDownloadMbps(cancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null): Double {
         return measureResilientSpeedMbps(java.net.Proxy.NO_PROXY, cancelFlag)
-    }
-
-    companion object SpeedProbeHelper {
-        private const val CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-
-        private fun extractYoutubePlayerAsset(html: String): String? {
-            val normalized = html.replace("\\/", "/")
-            Regex("(/s/player/[A-Za-z0-9_-]+/[^\"'\\s<>]*base\\.js)").find(normalized)?.groupValues?.getOrNull(1)?.let { return it }
-            Regex("(/s/player/[A-Za-z0-9_-]+/[^\"'\\s<>]+\\.js)").find(normalized)?.groupValues?.getOrNull(1)?.let { return it }
-            return Regex("(/s/desktop/[A-Za-z0-9_-]+/[^\"'\\s<>]+\\.js)").find(normalized)?.groupValues?.getOrNull(1)
-        }
-
-        fun downloadSingleUrlMbps(
-            urlStr: String,
-            proxy: java.net.Proxy,
-            maxBytes: Long = 2_400_000L,
-            connectTimeoutMs: Int = 3200,
-            readTimeoutMs: Int = 3200,
-            maxDurationMs: Long = 3600L,
-            cancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null,
-            captureHtmlBuilder: StringBuilder? = null
-        ): Double {
-            var currentUrl = urlStr
-            var redirects = 0
-            while (redirects <= 3) {
-                if (cancelFlag?.get() == true) return 0.0
-                var conn: HttpURLConnection? = null
-                var totalBytes = 0L
-                var transferStartNs = System.nanoTime()
-                var connectedOk = false
-                try {
-                    conn = (URL(currentUrl).openConnection(proxy) as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        instanceFollowRedirects = false
-                        connectTimeout = connectTimeoutMs
-                        readTimeout = readTimeoutMs
-                        useCaches = false
-                        setRequestProperty("User-Agent", CHROME_UA)
-                        setRequestProperty("Accept", "*/*")
-                        setRequestProperty("Accept-Encoding", "identity")
-                        setRequestProperty("Connection", "close")
-                        if (currentUrl.contains("cloudflare.com", ignoreCase = true)) {
-                            setRequestProperty("Referer", "https://speed.cloudflare.com/")
-                            setRequestProperty("Origin", "https://speed.cloudflare.com")
-                        }
-                    }
-                    val code = conn.responseCode
-                    if (code in listOf(301, 302, 303, 307, 308)) {
-                        val loc = conn.getHeaderField("Location")?.trim().orEmpty()
-                        runCatching { conn.disconnect() }
-                        if (loc.isEmpty()) return 0.0
-                        currentUrl = URL(URL(currentUrl), loc).toString()
-                        redirects++
-                        continue
-                    }
-                    if (code !in 200..299) {
-                        return 0.0
-                    }
-                    connectedOk = true
-                    transferStartNs = System.nanoTime()
-                    val deadlineNs = transferStartNs + maxDurationMs * 1_000_000L
-                    val buf = ByteArray(16 * 1024)
-                    runCatching {
-                        conn.inputStream.use { inp ->
-                            while (totalBytes < maxBytes && System.nanoTime() < deadlineNs && cancelFlag?.get() != true) {
-                                val n = inp.read(buf)
-                                if (n <= 0) break
-                                totalBytes += n
-                                if (captureHtmlBuilder != null && captureHtmlBuilder.length < 180_000) {
-                                    captureHtmlBuilder.append(String(buf, 0, n, Charsets.UTF_8))
-                                }
-                            }
-                        }
-                    }
-                    if (totalBytes >= 4_096L) {
-                        val sec = ((System.nanoTime() - transferStartNs) / 1_000_000_000.0).coerceAtLeast(0.04)
-                        return ((totalBytes * 8.0) / 1_000_000.0) / sec
-                    }
-                    return 0.0
-                } catch (_: Throwable) {
-                    if (connectedOk && totalBytes >= 4_096L) {
-                        val sec = ((System.nanoTime() - transferStartNs) / 1_000_000_000.0).coerceAtLeast(0.04)
-                        return ((totalBytes * 8.0) / 1_000_000.0) / sec
-                    }
-                    return 0.0
-                } finally {
-                    runCatching { conn?.disconnect() }
-                }
-            }
-            return 0.0
-        }
-
-        fun measureResilientSpeedMbps(
-            proxy: java.net.Proxy = java.net.Proxy.NO_PROXY,
-            cancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null
-        ): Double {
-            if (cancelFlag?.get() == true) return 0.0
-            var bestMbps = 0.0
-
-            // 1. YouTube / Google поток (гарантированно входит в list-general.txt Zapret и профили ByeDPI)
-            val ytHtml = StringBuilder()
-            val ytPageMbps = downloadSingleUrlMbps(
-                urlStr = "https://www.youtube.com/?hl=ru",
-                proxy = proxy,
-                maxBytes = 750_000L,
-                connectTimeoutMs = 2800,
-                readTimeoutMs = 2600,
-                maxDurationMs = 2600L,
-                cancelFlag = cancelFlag,
-                captureHtmlBuilder = ytHtml
-            )
-            if (ytPageMbps > bestMbps) bestMbps = ytPageMbps
-
-            val assetPath = extractYoutubePlayerAsset(ytHtml.toString())
-            if (!assetPath.isNullOrBlank() && cancelFlag?.get() != true) {
-                val ytAssetMbps = downloadSingleUrlMbps(
-                    urlStr = "https://www.youtube.com$assetPath",
-                    proxy = proxy,
-                    maxBytes = 2_400_000L,
-                    connectTimeoutMs = 2800,
-                    readTimeoutMs = 2800,
-                    maxDurationMs = 3200L,
-                    cancelFlag = cancelFlag
-                )
-                if (ytAssetMbps > bestMbps) bestMbps = ytAssetMbps
-            }
-
-            if (bestMbps < 0.5 && cancelFlag?.get() != true) {
-                val googleLibsMbps = downloadSingleUrlMbps(
-                    urlStr = "https://ajax.googleapis.com/ajax/libs/threejs/r128/three.min.js",
-                    proxy = proxy,
-                    maxBytes = 1_200_000L,
-                    connectTimeoutMs = 2600,
-                    readTimeoutMs = 2600,
-                    maxDurationMs = 2800L,
-                    cancelFlag = cancelFlag
-                )
-                if (googleLibsMbps > bestMbps) bestMbps = googleLibsMbps
-            }
-
-            if (bestMbps < 0.2 && cancelFlag?.get() != true) {
-                val ytImgMbps = downloadSingleUrlMbps(
-                    urlStr = "https://i.ytimg.com/vi/aqz-KE-bpKQ/maxresdefault.jpg",
-                    proxy = proxy,
-                    maxBytes = 500_000L,
-                    connectTimeoutMs = 2500,
-                    readTimeoutMs = 2500,
-                    maxDurationMs = 2400L,
-                    cancelFlag = cancelFlag
-                )
-                if (ytImgMbps > bestMbps) bestMbps = ytImgMbps
-            }
-
-            // 2. Контрольный CDN-поток (jsDelivr + Cloudflare с корректным Referer)
-            if (cancelFlag?.get() != true) {
-                val jsDelivrMbps = downloadSingleUrlMbps(
-                    urlStr = "https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js",
-                    proxy = proxy,
-                    maxBytes = 2_200_000L,
-                    connectTimeoutMs = 2600,
-                    readTimeoutMs = 2800,
-                    maxDurationMs = 3000L,
-                    cancelFlag = cancelFlag
-                )
-                if (jsDelivrMbps > bestMbps) bestMbps = jsDelivrMbps
-            }
-
-            if (bestMbps < 0.5 && cancelFlag?.get() != true) {
-                val cfMbps = downloadSingleUrlMbps(
-                    urlStr = SPEED_TEST_URL,
-                    proxy = proxy,
-                    maxBytes = 2_200_000L,
-                    connectTimeoutMs = 2600,
-                    readTimeoutMs = 2800,
-                    maxDurationMs = 3000L,
-                    cancelFlag = cancelFlag
-                )
-                if (cfMbps > bestMbps) bestMbps = cfMbps
-            }
-
-            return bestMbps
-        }
     }
 
     private fun compareSemver(a: String, b: String): Int {

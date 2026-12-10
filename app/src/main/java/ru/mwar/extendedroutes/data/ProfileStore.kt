@@ -458,7 +458,7 @@ object ProfileStore {
             }
             val effectiveCollection = if (migratedProfiles != existing.profiles) {
                 val updated = existing.copy(profiles = migratedProfiles, updatedAtMs = System.currentTimeMillis())
-                saveLocalCollection(context, updated)
+                saveCollection(context, updated)
                 updated
             } else {
                 existing
@@ -1133,7 +1133,7 @@ object ProfileStore {
         }
     }
 
-    private fun maybeAutoWriteSharedFile(context: Context) = synchronized(syncIoLock) {
+    private fun maybeAutoWriteSharedFile(context: Context): Unit = synchronized(syncIoLock) {
         val sync = loadSyncConfig(context)
         if (!sync.autoSyncOnSave || sync.syncUri.isBlank()) return
         val now = System.currentTimeMillis()
@@ -1152,6 +1152,7 @@ object ProfileStore {
             val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
             recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
         }
+        Unit
     }
 
     private fun serializeCollectionJson(col: ProfileCollection): JSONObject {

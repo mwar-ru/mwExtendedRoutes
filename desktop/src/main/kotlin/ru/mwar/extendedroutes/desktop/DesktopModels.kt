@@ -527,6 +527,11 @@ data class DesktopSettings(
 
     fun resolvedTestSites(): List<String> =
         if (dpiTestSites.isNotEmpty()) dpiTestSites else ZapretManager.DEFAULT_TEST_SITES
+
+    companion object {
+        fun defaultDeviceName(): String =
+            runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop")
+    }
 }
 
 object DesktopSettingsStore {

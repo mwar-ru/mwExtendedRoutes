@@ -598,6 +598,23 @@ fun main(args: Array<String>) {
                     }
                 }
                 controller.refreshModuleVersions()
+                val geoDays = s.geoAutoUpdateDays
+                if (geoDays > 0) {
+                    val nowMs = System.currentTimeMillis()
+                    val intervalMs = geoDays.toLong() * 86_400_000L
+                    if (nowMs - s.geoLastUpdatedMs >= intervalMs) {
+                        controller.addLog("INFO", "GeoDB", "Автообновление Geo-баз (раз в $geoDays дн.)...")
+                        DesktopStoreManager.updateGeoDatabases {}.fold(
+                            onSuccess = {
+                                controller.updateSettings(controller.settings.copy(geoLastUpdatedMs = System.currentTimeMillis()))
+                                controller.addLog("INFO", "GeoDB", "Geo-базы автоматически обновлены")
+                            },
+                            onFailure = { err ->
+                                controller.addLog("WARN", "GeoDB", "Автообновление Geo-баз не удалось (старые базы сохранены): ${err.message}")
+                            }
+                        )
+                    }
+                }
             }
         }
 

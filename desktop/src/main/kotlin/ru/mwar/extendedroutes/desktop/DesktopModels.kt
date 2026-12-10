@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.7.4"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.7.5"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -517,7 +517,11 @@ data class DesktopSettings(
     val yamlExpanded2: Boolean = true,
     val yamlSearchExpandedOnly: Boolean = true,
     val yamlFontSizeSp: Int = 12,
-    val yamlSplitBlocks: Boolean = true
+    val yamlSplitBlocks: Boolean = true,
+    val topologySimTargets: List<String> = emptyList(),
+    val topologySimEnabled: Boolean = true,
+    val geoAutoUpdateDays: Int = 0,
+    val geoLastUpdatedMs: Long = 0L
 ) {
     val isZapretActiveStrategy: Boolean
         get() = dpiActiveEngine.equals("ZAPRET", ignoreCase = true)
@@ -662,7 +666,13 @@ object DesktopSettingsStore {
                 yamlExpanded2 = j.optBoolean("yamlExpanded2", true),
                 yamlSearchExpandedOnly = j.optBoolean("yamlSearchExpandedOnly", true),
                 yamlFontSizeSp = j.optInt("yamlFontSizeSp", 12).coerceIn(9, 20),
-                yamlSplitBlocks = j.optBoolean("yamlSplitBlocks", true)
+                yamlSplitBlocks = j.optBoolean("yamlSplitBlocks", true),
+                topologySimTargets = j.optJSONArray("topologySimTargets")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+                } ?: emptyList(),
+                topologySimEnabled = j.optBoolean("topologySimEnabled", true),
+                geoAutoUpdateDays = j.optInt("geoAutoUpdateDays", 0).coerceIn(0, 90),
+                geoLastUpdatedMs = j.optLong("geoLastUpdatedMs", 0L).coerceAtLeast(0L)
             )
         }.getOrDefault(DesktopSettings())
     }
@@ -731,6 +741,10 @@ object DesktopSettingsStore {
             put("yamlSearchExpandedOnly", s.yamlSearchExpandedOnly)
             put("yamlFontSizeSp", s.yamlFontSizeSp)
             put("yamlSplitBlocks", s.yamlSplitBlocks)
+            put("topologySimTargets", JSONArray(s.topologySimTargets))
+            put("topologySimEnabled", s.topologySimEnabled)
+            put("geoAutoUpdateDays", s.geoAutoUpdateDays)
+            put("geoLastUpdatedMs", s.geoLastUpdatedMs)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
     }
@@ -816,6 +830,9 @@ object DesktopSettingsStore {
                     put("appsOnlyBlacklist", settings.appsOnlyBlacklist)
                     put("appsOnlyProxyTarget", settings.appsOnlyProxyTarget)
                     put("appsOnlyBlacklistPackages", JSONArray(settings.appsOnlyBlacklistProcesses))
+                    put("topologySimTargets", JSONArray(settings.topologySimTargets))
+                    put("topologySimEnabled", settings.topologySimEnabled)
+                    put("geoAutoUpdateDays", settings.geoAutoUpdateDays)
                 })
                 put("tgWsSettings", JSONObject().apply {
                     put("enabled", settings.tgWsEnabled)
@@ -887,6 +904,11 @@ object DesktopSettingsStore {
             appsOnlyBlacklist = sys?.optBoolean("appsOnlyBlacklist", current.appsOnlyBlacklist) ?: current.appsOnlyBlacklist,
             appsOnlyProxyTarget = sys?.optString("appsOnlyProxyTarget", current.appsOnlyProxyTarget) ?: current.appsOnlyProxyTarget,
             appsOnlyBlacklistProcesses = blProcs,
+            topologySimTargets = sys?.optJSONArray("topologySimTargets")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            } ?: current.topologySimTargets,
+            topologySimEnabled = sys?.optBoolean("topologySimEnabled", current.topologySimEnabled) ?: current.topologySimEnabled,
+            geoAutoUpdateDays = sys?.optInt("geoAutoUpdateDays", current.geoAutoUpdateDays)?.coerceIn(0, 90) ?: current.geoAutoUpdateDays,
             tgWsEnabled = tg?.optBoolean("enabled", current.tgWsEnabled) ?: current.tgWsEnabled,
             tgWsPort = tg?.optInt("port", current.tgWsPort)?.coerceIn(1024, 65535) ?: current.tgWsPort,
             tgWsDcIps = tg?.optString("dcIps", current.tgWsDcIps)?.ifBlank { current.tgWsDcIps } ?: current.tgWsDcIps,

@@ -977,3 +977,335 @@ class YamlSyntaxVisualTransformation(
         }
     }
 }
+
+enum class YamlIssueSeverity { ERROR, WARNING }
+
+data class YamlValidationIssue(
+    val line: Int,
+    val severity: YamlIssueSeverity,
+    val message: String
+)
+
+data class SimulatedRouteResult(
+    val address: String,
+    val ruleText: String,
+    val targetProxy: String,
+    val resolvedChain: List<String>
+)
+
+object YamlValidatorAndSimulator {
+    fun extractStructuralCoreFingerprint(baseYaml: String): String {
+        val out = StringBuilder()
+        var section = ""
+        for (line in baseYaml.replace("\r\n", "\n").lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            val isTop = line[0] != ' ' && line[0] != '\t'
+            if (isTop) {
+                val key = t.substringBefore(":").trim().lowercase(java.util.Locale.US)
+                section = key
+                if (key in setOf("mixed-port", "port", "socks-port", "redir-port", "tproxy-port", "allow-lan", "bind-address", "external-controller")) {
+                    out.append(t).append('\n')
+                }
+            } else if (section == "tun") {
+                out.append("tun:").append(t).append('\n')
+            } else if (section == "dns") {
+                val subKey = t.substringBefore(":").trim().lowercase(java.util.Locale.US)
+                if (subKey in setOf("enable", "listen", "enhanced-mode", "fake-ip-range", "ipv6")) {
+                    out.append("dns:").append(t).append('\n')
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    fun validateYaml(yaml: String): List<YamlValidationIssue> {
+        val issues = mutableListOf<YamlValidationIssue>()
+        val lines = yaml.replace("\r\n", "\n").split("\n")
+        val definedProxies = LinkedHashSet<String>()
+        val definedGroups = LinkedHashSet<String>()
+        val seenNames = HashMap<String, Int>()
+        val builtins = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "ByeDPI", "Zapret", "TG-WS", "PWDTT")
+
+        var section = ""
+        var matchLineIdx = -1
+        val ruleRefs = mutableListOf<Triple<Int, String, String>>()
+
+        fun stripQuotes(v: String): String =
+            v.trim().removeSurrounding("\"").removeSurrounding("'").trim()
+
+        fun countUnescaped(s: String, ch: Char): Int {
+            var cnt = 0
+            var escaped = false
+            for (c in s) {
+                if (escaped) { escaped = false; continue }
+                if (c == '\\') { escaped = true; continue }
+                if (c == ch) cnt++
+            }
+            return cnt
+        }
+
+        for (idx in lines.indices) {
+            val lineNo = idx + 1
+            val raw = lines[idx]
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+
+            val leading = raw.takeWhile { it == ' ' || it == '\t' }
+            if (leading.contains('\t')) {
+                issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Табуляция в отступе (YAML требует пробелы)"))
+            }
+
+            val codePart = run {
+                var inS = false
+                var inD = false
+                var cut = raw.length
+                for (i in raw.indices) {
+                    val c = raw[i]
+                    if (c == '\'' && !inD) inS = !inS
+                    else if (c == '"' && !inS) inD = !inD
+                    else if (c == '#' && !inS && !inD && (i == 0 || raw[i - 1].isWhitespace())) {
+                        cut = i
+                        break
+                    }
+                }
+                raw.substring(0, cut).trim()
+            }
+            if (codePart.isNotEmpty()) {
+                if (countUnescaped(codePart, '"') % 2 != 0) {
+                    issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Незакрытая двойная кавычка \""))
+                }
+                if (codePart.count { it == '[' } != codePart.count { it == ']' }) {
+                    issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Несбалансированные квадратные скобки [ ]"))
+                }
+                if (codePart.count { it == '{' } != codePart.count { it == '}' }) {
+                    issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Несбалансированные фигурные скобки { }"))
+                }
+            }
+
+            val isTop = raw[0] != ' ' && raw[0] != '\t'
+            if (isTop) {
+                if (!codePart.contains(":")) {
+                    issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Ожидается ключ формата key: value"))
+                } else {
+                    section = codePart.substringBefore(":").trim().lowercase(java.util.Locale.US)
+                }
+                continue
+            }
+
+            if (section == "proxies" || section == "proxy-groups") {
+                val m = Regex("""^-s*(?:{s*)?names*:s*([^,}]+)""").find(codePart)
+                    ?: Regex("""^names*:s*([^,}]+)""").find(codePart)
+                if (m != null) {
+                    val name = stripQuotes(m.groupValues[1])
+                    if (name.isNotBlank()) {
+                        val prevLine = seenNames[name.lowercase(java.util.Locale.US)]
+                        if (prevLine != null) {
+                            issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Дубликат имени «$name» (строка $prevLine)"))
+                        } else {
+                            seenNames[name.lowercase(java.util.Locale.US)] = lineNo
+                        }
+                        if (section == "proxies") definedProxies.add(name) else definedGroups.add(name)
+                    }
+                }
+            } else if (section == "rules") {
+                if (codePart.startsWith("-")) {
+                    val body = stripQuotes(codePart.removePrefix("-").trim())
+                    if (body.isEmpty()) {
+                        issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Пустая запись правила после «-»"))
+                        continue
+                    }
+                    if (matchLineIdx > 0) {
+                        issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.WARNING, "Правило после MATCH (строка $matchLineIdx) не сработает"))
+                    }
+                    val parts = body.split(",").map { it.trim() }
+                    val rType = parts.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+                    if (rType == "AND" || rType == "OR" || rType == "NOT" || rType == "SUB-RULE") continue
+                    if (rType == "MATCH") {
+                        if (matchLineIdx < 0) matchLineIdx = lineNo
+                        if (parts.size < 2 || parts[1].isBlank()) {
+                            issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "В правиле MATCH не указана цель"))
+                        } else {
+                            ruleRefs.add(Triple(lineNo, body, parts[1]))
+                        }
+                    } else {
+                        if (parts.size < 3 || parts[1].isBlank() || parts[2].isBlank()) {
+                            issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Неполное правило «$body» — ожидается ТИП,ЗНАЧЕНИЕ,ЦЕЛЬ"))
+                        } else {
+                            val tail = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                            tail.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop)) }
+                        }
+                    }
+                } else if (!codePart.startsWith("#")) {
+                    issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "В блоке rules строка должна начинаться с «- »"))
+                }
+            }
+        }
+
+        val knownLower = (definedProxies + definedGroups + builtins).map { it.lowercase(java.util.Locale.US) }.toSet()
+        for ((lineNo, _, target) in ruleRefs) {
+            if (target.lowercase(java.util.Locale.US) !in knownLower) {
+                issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.WARNING, "Цель «$target» не найдена в proxies / proxy-groups"))
+            }
+        }
+        return issues.sortedWith(compareBy<YamlValidationIssue> { it.severity.ordinal }.thenBy { it.line })
+    }
+
+    private fun ipv4ToLong(ip: String): Long? {
+        val parts = ip.trim().split(".")
+        if (parts.size != 4) return null
+        var acc = 0L
+        for (p in parts) {
+            val n = p.toIntOrNull() ?: return null
+            if (n !in 0..255) return null
+            acc = (acc shl 8) or n.toLong()
+        }
+        return acc
+    }
+
+    private fun matchIpv4Cidr(ip: String, cidr: String): Boolean {
+        val ipVal = ipv4ToLong(ip) ?: return false
+        val parts = cidr.trim().split("/")
+        val netVal = ipv4ToLong(parts.firstOrNull().orEmpty()) ?: return false
+        val prefix = parts.getOrNull(1)?.toIntOrNull() ?: 32
+        if (prefix !in 0..32) return false
+        val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+        return (ipVal and mask) == (netVal and mask)
+    }
+
+    fun simulateRoute(
+        combinedYaml: String,
+        rawAddress: String,
+        routingModeKey: String,
+        globalGroup: String,
+        globalChain: List<String>,
+        liveGroupNow: Map<String, String> = emptyMap()
+    ): SimulatedRouteResult {
+        val cleanInput = rawAddress.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore("?")
+            .trim()
+        val hostOnly = if (cleanInput.contains(":") && !cleanInput.startsWith("[") && cleanInput.count { it == ':' } == 1) {
+            cleanInput.substringBefore(":")
+        } else {
+            cleanInput.removePrefix("[").substringBefore("]")
+        }
+        val hostLower = hostOnly.lowercase(java.util.Locale.US)
+        val isIpv4 = ipv4ToLong(hostOnly) != null
+
+        val staticGroupFirst = linkedMapOf<String, String>()
+        run {
+            var inGroups = false
+            var curGroup = ""
+            var inMembers = false
+            for (line in combinedYaml.replace("\r\n", "\n").lines()) {
+                val t = line.trim()
+                if (t.isEmpty() || t.startsWith("#")) continue
+                if (line[0] != ' ' && line[0] != '\t') {
+                    inGroups = t.startsWith("proxy-groups:")
+                    curGroup = ""
+                    inMembers = false
+                    continue
+                }
+                if (!inGroups) continue
+                val nm = Regex("""^-s*(?:{s*)?names*:s*([^,}]+)""").find(t)
+                if (nm != null) {
+                    curGroup = nm.groupValues[1].trim().removeSurrounding("\"").removeSurrounding("'")
+                    inMembers = false
+                    continue
+                }
+                if (t.startsWith("proxies:")) {
+                    inMembers = true
+                    val inline = t.substringAfter("[").substringBefore("]", "")
+                    if (inline.isNotBlank() && curGroup.isNotBlank()) {
+                        val first = inline.split(",").firstOrNull()?.trim()?.removeSurrounding("\"")?.removeSurrounding("'").orEmpty()
+                        if (first.isNotBlank()) staticGroupFirst.putIfAbsent(curGroup, first)
+                        inMembers = false
+                    }
+                    continue
+                }
+                if (inMembers && t.startsWith("-") && curGroup.isNotBlank()) {
+                    val m = t.removePrefix("-").trim().removeSurrounding("\"").removeSurrounding("'")
+                    if (m.isNotBlank()) {
+                        staticGroupFirst.putIfAbsent(curGroup, m)
+                        inMembers = false
+                    }
+                } else if (t.contains(":")) {
+                    inMembers = false
+                }
+            }
+        }
+
+        fun expandChain(target: String): List<String> {
+            val out = mutableListOf<String>()
+            var cur = target.trim().ifBlank { "DIRECT" }
+            val visited = HashSet<String>()
+            while (cur.isNotBlank() && visited.add(cur)) {
+                out.add(cur)
+                val next = liveGroupNow[cur]?.takeIf { it.isNotBlank() } ?: staticGroupFirst[cur]
+                if (next.isNullOrBlank() || next == cur) break
+                cur = next
+            }
+            return out
+        }
+
+        if (routingModeKey.equals("direct", true)) {
+            return SimulatedRouteResult(hostOnly, "Режим Direct", "DIRECT", listOf("DIRECT"))
+        }
+        if (routingModeKey.equals("global", true)) {
+            val hops = globalChain.filter { it.isNotBlank() }
+            val target = when {
+                hops.isNotEmpty() -> hops.joinToString(" → ")
+                globalGroup.isNotBlank() -> globalGroup
+                else -> "GLOBAL"
+            }
+            val chain = if (hops.size >= 2) hops else expandChain(target)
+            return SimulatedRouteResult(hostOnly, "Режим Global", chain.firstOrNull() ?: target, chain)
+        }
+
+        var inRules = false
+        for (line in combinedYaml.replace("\r\n", "\n").lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            if (line[0] != ' ' && line[0] != '\t') {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules || !t.startsWith("-")) continue
+            val body = t.removePrefix("-").trim().removeSurrounding("\"").removeSurrounding("'")
+            val parts = body.split(",").map { it.trim() }
+            val rType = parts.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+            if (rType == "MATCH") {
+                val target = parts.getOrNull(1)?.ifBlank { "DIRECT" } ?: "DIRECT"
+                return SimulatedRouteResult(hostOnly, "MATCH", target, expandChain(target))
+            }
+            if (parts.size < 3) continue
+            val rVal = parts[1]
+            val rValLower = rVal.lowercase(java.util.Locale.US)
+            val tail = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+            val target = tail.firstOrNull().orEmpty().ifBlank { "DIRECT" }
+            val matched = when (rType) {
+                "DOMAIN" -> hostLower == rValLower
+                "DOMAIN-SUFFIX" -> hostLower == rValLower || hostLower.endsWith(".$rValLower")
+                "DOMAIN-KEYWORD" -> rValLower.isNotEmpty() && hostLower.contains(rValLower)
+                "DOMAIN-REGEX" -> runCatching { Regex(rVal, RegexOption.IGNORE_CASE).containsMatchIn(hostOnly) }.getOrDefault(false)
+                "IP-CIDR" -> isIpv4 && matchIpv4Cidr(hostOnly, rVal)
+                "IP-CIDR6" -> !isIpv4 && hostLower.contains(":") && hostLower.startsWith(rValLower.substringBefore("/").trimEnd(':'))
+                "GEOIP" -> (rValLower == "private" || rValLower == "lan") && isIpv4 && (
+                    matchIpv4Cidr(hostOnly, "10.0.0.0/8") ||
+                        matchIpv4Cidr(hostOnly, "172.16.0.0/12") ||
+                        matchIpv4Cidr(hostOnly, "192.168.0.0/16") ||
+                        matchIpv4Cidr(hostOnly, "127.0.0.0/8")
+                    )
+                else -> false
+            }
+            if (matched) {
+                val chain = if (tail.size >= 2) tail else expandChain(target)
+                return SimulatedRouteResult(hostOnly, "$rType,$rVal", target, chain)
+            }
+        }
+        return SimulatedRouteResult(hostOnly, "По умолчанию (DIRECT)", "DIRECT", listOf("DIRECT"))
+    }
+}

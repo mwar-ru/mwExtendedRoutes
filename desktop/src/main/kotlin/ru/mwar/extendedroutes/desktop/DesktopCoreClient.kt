@@ -503,6 +503,11 @@ class DesktopCoreClient {
         runCatching { request("POST", "/api/connections/close?id=$enc", "{}") }
     }
 
+    fun flushDnsAndFakeIp(): String = runCatching {
+        val j = JSONObject(request("POST", "/api/cache/flush", "{}"))
+        j.optString("message", "DNS-кэш и FakeIP очищены")
+    }.getOrDefault("Ошибка сброса DNS/FakeIP")
+
     fun getProxyGroupsLive(): List<DesktopProxyGroupLive> = runCatching {
         val j = JSONObject(request("GET", "/api/proxies", null))
         val proxiesObj = j.optJSONObject("proxies") ?: j

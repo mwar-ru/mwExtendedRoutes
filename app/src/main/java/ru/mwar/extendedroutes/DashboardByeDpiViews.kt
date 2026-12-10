@@ -218,16 +218,31 @@ internal object ByeDpiLiveTesterState {
         val sniNote = if (group.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
         cancelFlag.set(false)
         speedTestingKey = "$key::${targetRun.sni.lowercase()}"
-        currentLabel = "Замер скорости (YT + CDN): ${group.title}$sniNote..."
+        currentLabel = "Проверка пинга и скорости (YT + CDN): ${group.title}$sniNote..."
 
         testerJob = testerScope.launch {
-            val speedRes = withContext(Dispatchers.IO) {
-                ByeDpiTester.testStrategySpeed(
+            val (pingRes, speedRes) = withContext(Dispatchers.IO) {
+                val sites = ByeDpiPrefs.loadTestSites(appCtx)
+                val freshPing = ByeDpiTester.testSingleStrategy(
                     context = appCtx,
-                    rawArgs = targetRun.resolvedArgs,
+                    title = group.title,
+                    rawArgs = targetRun.args.ifBlank { targetRun.resolvedArgs },
                     sni = runSni,
-                    cancelFlag = cancelFlag
+                    sites = sites,
+                    cancelFlag = cancelFlag,
+                    usesSni = group.usesSni
                 )
+                val freshSpeed = if (cancelFlag.get()) {
+                    ByeDpiSpeedTestResult(ok = false, note = "Отменено")
+                } else {
+                    ByeDpiTester.testStrategySpeed(
+                        context = appCtx,
+                        rawArgs = targetRun.resolvedArgs,
+                        sni = runSni,
+                        cancelFlag = cancelFlag
+                    )
+                }
+                freshPing to freshSpeed
             }
             if (!cancelFlag.get()) {
                 val runComp = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
@@ -241,7 +256,14 @@ internal object ByeDpiLiveTesterState {
                     } else {
                         val updatedRuns = g.sniResults.map { r ->
                             if (r.sni.equals(targetRun.sni, ignoreCase = true) && r.resolvedArgs == targetRun.resolvedArgs) {
-                                r.copy(speedTest = speedRes)
+                                r.copy(
+                                    successCount = pingRes.successCount,
+                                    totalCount = pingRes.totalCount,
+                                    scorePercent = pingRes.scorePercent,
+                                    avgLatencyMs = pingRes.avgLatencyMs,
+                                    siteResults = pingRes.siteResults,
+                                    speedTest = speedRes
+                                )
                             } else r
                         }.sortedWith(runComp)
                         g.copy(bestResult = updatedRuns.first(), sniResults = updatedRuns)
@@ -259,7 +281,8 @@ internal object ByeDpiLiveTesterState {
                     sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(appCtx, updatedSnis)
                 }
                 persistCache(appCtx, updatedGroups, updatedSnis)
-                currentLabel = "Скорость «${group.title}»$sniNote → ${speedRes.summaryLabel}"
+                val pingLabel = if (pingRes.avgLatencyMs > 0L) "${pingRes.avgLatencyMs} мс" else "—"
+                currentLabel = "«${group.title}»$sniNote → ${speedRes.summaryLabel} · ${pingRes.successCount}/${pingRes.totalCount} · $pingLabel"
             }
             speedTestingKey = null
         }

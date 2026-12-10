@@ -1586,7 +1586,10 @@ internal fun SettingsTab(
                                         geoUpdating = false
                                         geoFiles = SubscriptionManager.getGeoFilesStatus(context.filesDir)
                                         geoStatusMsg = res.fold(
-                                            onSuccess = { "Загружено файлов: $it (применится при перезапуске VPN)" },
+                                            onSuccess = {
+                                                CoreState.setGeoLastUpdatedMs(context, System.currentTimeMillis())
+                                                "Загружено файлов: $it (применится при перезапуске VPN)"
+                                            },
                                             onFailure = { "Ошибка загрузки: ${it.message}" }
                                         )
                                     }
@@ -1623,6 +1626,63 @@ internal fun SettingsTab(
                                     color = palette.textSecondary,
                                     lineHeight = 14.sp
                                 )
+                            }
+                        }
+
+                        // Автообновление Geo-баз (периодичность)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 9.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Автообновление Geo-баз",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = if (state.geoLastUpdatedMs > 0L) {
+                                        "Обновл.: ${SubscriptionManager.formatUpdated(state.geoLastUpdatedMs)}"
+                                    } else {
+                                        "Ещё не обновлялось"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = palette.textMuted
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                listOf(0 to "Выкл", 3 to "3 дн.", 7 to "7 дн.", 30 to "30 дн.").forEach { (days, label) ->
+                                    val selected = state.geoAutoUpdateDays == days
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (selected) palette.primary else palette.surface)
+                                            .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(7.dp))
+                                            .clickable { CoreState.setGeoAutoUpdateDays(context, days) }
+                                            .padding(vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) Color.White else palette.textPrimary
+                                        )
+                                    }
+                                }
                             }
                         }
 

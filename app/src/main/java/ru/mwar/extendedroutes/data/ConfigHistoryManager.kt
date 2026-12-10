@@ -225,9 +225,28 @@ object ConfigHistoryManager {
         return listVersions(filesDir)
     }
 
+    fun writeActivePartsWithoutSnapshot(filesDir: File, parts: ConfigParts) {
+        File(filesDir, FILE_BASE).writeText(parts.base)
+        File(filesDir, FILE_PROXIES).writeText(parts.proxies)
+        File(filesDir, FILE_RULES).writeText(parts.rules)
+        File(filesDir, MwVpnService.CONFIG_FILE_NAME).writeText(parts.combineToConfigYaml())
+        dismissMigrationNotice(filesDir)
+    }
+
     fun deleteVersion(filesDir: File, version: ConfigVersion): List<ConfigVersion> {
         if (version.file.exists()) {
             runCatching { version.file.delete() }
+        }
+        return listVersions(filesDir)
+    }
+
+    /** Удаляет только авто-версии (без заданного пользователем имени) по набору ID. */
+    fun deleteUnnamedVersionsByIds(filesDir: File, ids: Set<String>): List<ConfigVersion> {
+        if (ids.isEmpty()) return listVersions(filesDir)
+        listVersions(filesDir).forEach { v ->
+            if (v.id in ids && !v.isNamed && v.file.exists()) {
+                runCatching { v.file.delete() }
+            }
         }
         return listVersions(filesDir)
     }

@@ -394,7 +394,7 @@ object SubscriptionManager {
                     connectTimeout = 15_000
                     readTimeout = 45_000
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.5.0")
+                    setRequestProperty("User-Agent", "mwExtendedRoutes-Android/0.7.5")
                 }
                 val code = conn.responseCode
                 if (code !in 200..299) {
@@ -412,7 +412,7 @@ object SubscriptionManager {
                 } finally {
                     conn.disconnect()
                 }
-                if (tmp.length() > 1024L) {
+                if (tmp.length() > 100 * 1024L) {
                     if (target.exists()) target.delete()
                     if (!tmp.renameTo(target)) {
                         tmp.copyTo(target, overwrite = true)
@@ -421,7 +421,7 @@ object SubscriptionManager {
                     downloaded++
                 } else {
                     tmp.delete()
-                    error("Файл $fileName повреждён или пуст")
+                    error("Файл $fileName повреждён или слишком мал (< 100 КБ)")
                 }
             }
             downloaded

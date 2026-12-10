@@ -37,6 +37,14 @@ data class ZapretTestResult(
     val speedTested: Boolean = false
 )
 
+data class DesktopSingleSpeedAndPingResult(
+    val speedMbps: Double,
+    val passedSites: Int,
+    val totalSites: Int,
+    val avgLatencyMs: Int,
+    val siteDetails: List<DesktopByeDpiSiteCheck>
+)
+
 class ZapretManager {
     companion object {
         const val PROXY_NAME = "Zapret"
@@ -1057,12 +1065,32 @@ class ZapretManager {
     fun testSingleStrategySpeed(
         dir: File,
         strategy: ZapretStrategyItem,
+        testSites: List<String> = DEFAULT_TEST_SITES,
         onLog: (String, String) -> Unit = { _, _ -> }
-    ): Double {
-        if (!startStrategy(dir, strategy, onLog, skipConflictScan = true)) return 0.0
+    ): DesktopSingleSpeedAndPingResult {
+        val activeSites = testSites.map { normalizeTestUrl(it) }.distinct().ifEmpty { DEFAULT_TEST_SITES }
+        val failedChecks = activeSites.map { DesktopByeDpiSiteCheck(displaySiteName(it), false, 9999) }
+        if (!startStrategy(dir, strategy, onLog, skipConflictScan = true)) {
+            return DesktopSingleSpeedAndPingResult(0.0, 0, activeSites.size, 9999, failedChecks)
+        }
         return try {
-            Thread.sleep(320)
-            measureDownloadMbps()
+            Thread.sleep(240)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(8, activeSites.size.coerceAtLeast(1)))
+            val siteChecks = try {
+                val futures = activeSites.map { url ->
+                    pool.submit<DesktopByeDpiSiteCheck> { probeSiteDetailed(url) }
+                }
+                futures.mapIndexed { idx, f ->
+                    runCatching { f.get(6500L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                        .getOrDefault(DesktopByeDpiSiteCheck(displaySiteName(activeSites[idx]), false, 9999))
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+            val passed = siteChecks.count { it.ok }
+            val avgMs = siteChecks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+            val spd = measureDownloadMbps()
+            DesktopSingleSpeedAndPingResult(spd, passed, activeSites.size, avgMs, siteChecks)
         } finally {
             stop(silent = true)
         }

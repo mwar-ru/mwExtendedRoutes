@@ -154,6 +154,12 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": ok})
 	}))
 
+	mux.HandleFunc("/api/cache/flush", auth(func(w http.ResponseWriter, r *http.Request) {
+		msg := mihomo_embed.FlushDnsAndFakeIP()
+		appendCoreLog("core", "INFO", msg)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": msg})
+	}))
+
 	mux.HandleFunc("/api/proxies", auth(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(mihomo_embed.GetProxiesJSON()))
 	}))

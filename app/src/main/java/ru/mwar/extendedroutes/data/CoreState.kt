@@ -102,6 +102,12 @@ data class CoreUiState(
     val uiScalePercent: Int = 100,
     val autoCheckUpdates: Boolean = true,
     val maxLogs: Int = 300,
+    val topologySimTargets: List<String> = emptyList(),
+    val topologySimEnabled: Boolean = true,
+    val geoAutoUpdateDays: Int = 0,
+    val geoLastUpdatedMs: Long = 0L,
+    val hasHotReloadChanges: Boolean = false,
+    val hotReloadNotice: String = "",
     val errorBanner: CoreErrorBannerEvent? = null,
     val logs: List<CoreLogItem> = emptyList()
 )
@@ -131,6 +137,10 @@ object CoreState {
     private const val KEY_ACCENT_SURFACES_STRENGTH = "accent_surfaces_strength"
     private const val KEY_UI_SCALE_PERCENT = "ui_scale_percent"
     private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+    private const val KEY_TOPOLOGY_SIM_TARGETS = "topology_sim_targets"
+    private const val KEY_TOPOLOGY_SIM_ENABLED = "topology_sim_enabled"
+    private const val KEY_GEO_AUTO_UPDATE_DAYS = "geo_auto_update_days"
+    private const val KEY_GEO_LAST_UPDATED_MS = "geo_last_updated_ms"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
     const val DEFAULT_ACCENT_BUTTONS_STRENGTH = 85
@@ -139,6 +149,18 @@ object CoreState {
 
     private val _state = MutableStateFlow(CoreUiState())
     val state: StateFlow<CoreUiState> = _state.asStateFlow()
+
+    data class SessionHotBaseline(
+        val parts: ru.mwar.extendedroutes.data.ConfigParts,
+        val routingMode: RoutingMode,
+        val multiProxyMode: MultiProxyMode,
+        val globalProxyGroup: String,
+        val globalProxyChain: List<String>
+    )
+
+    @Volatile
+    private var sessionBaseline: SessionHotBaseline? = null
+    private val sessionHotVersionIds = java.util.Collections.synchronizedList(mutableListOf<String>())
 
     private val _errorBanner = MutableStateFlow<CoreErrorBannerEvent?>(null)
     val errorBanner: StateFlow<CoreErrorBannerEvent?> = _errorBanner.asStateFlow()
@@ -189,6 +211,14 @@ object CoreState {
         }
         val savedUiScale = prefs.getInt(KEY_UI_SCALE_PERCENT, DEFAULT_UI_SCALE_PERCENT).coerceIn(65, 150)
         val savedAutoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+        val savedSimTargets = prefs.getString(KEY_TOPOLOGY_SIM_TARGETS, "").orEmpty()
+            .split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val savedSimEnabled = prefs.getBoolean(KEY_TOPOLOGY_SIM_ENABLED, true)
+        val savedGeoAutoDays = prefs.getInt(KEY_GEO_AUTO_UPDATE_DAYS, 0).coerceIn(0, 90)
+        val savedGeoLastMs = prefs.getLong(KEY_GEO_LAST_UPDATED_MS, 0L).coerceAtLeast(0L)
         _state.update {
             it.copy(
                 maxLogs = savedLogs,
@@ -213,9 +243,104 @@ object CoreState {
                 accentButtonsStrength = savedButtonsStrength,
                 accentSurfacesStrength = savedSurfacesStrength,
                 uiScalePercent = savedUiScale,
-                autoCheckUpdates = savedAutoCheckUpdates
+                autoCheckUpdates = savedAutoCheckUpdates,
+                topologySimTargets = savedSimTargets,
+                topologySimEnabled = savedSimEnabled,
+                geoAutoUpdateDays = savedGeoAutoDays,
+                geoLastUpdatedMs = savedGeoLastMs
             )
         }
+    }
+
+    fun setTopologySimTargets(context: Context, targets: List<String>) {
+        val clean = targets.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TOPOLOGY_SIM_TARGETS, clean.joinToString("\n"))
+            .apply()
+        _state.update { it.copy(topologySimTargets = clean) }
+    }
+
+    fun setTopologySimEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TOPOLOGY_SIM_ENABLED, enabled)
+            .apply()
+        _state.update { it.copy(topologySimEnabled = enabled) }
+    }
+
+    fun setGeoAutoUpdateDays(context: Context, days: Int) {
+        val clamped = days.coerceIn(0, 90)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_GEO_AUTO_UPDATE_DAYS, clamped)
+            .apply()
+        _state.update { it.copy(geoAutoUpdateDays = clamped) }
+    }
+
+    fun setGeoLastUpdatedMs(context: Context, ts: Long) {
+        val clamped = ts.coerceAtLeast(0L)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_GEO_LAST_UPDATED_MS, clamped)
+            .apply()
+        _state.update { it.copy(geoLastUpdatedMs = clamped) }
+    }
+
+    fun captureSessionBaseline(parts: ru.mwar.extendedroutes.data.ConfigParts) {
+        val st = _state.value
+        sessionBaseline = SessionHotBaseline(
+            parts = parts,
+            routingMode = st.routingMode,
+            multiProxyMode = st.multiProxyMode,
+            globalProxyGroup = st.globalProxyGroup,
+            globalProxyChain = st.globalProxyChain
+        )
+        sessionHotVersionIds.clear()
+        _state.update { it.copy(hasHotReloadChanges = false, hotReloadNotice = "") }
+    }
+
+    fun clearSessionBaseline() {
+        sessionBaseline = null
+        sessionHotVersionIds.clear()
+        _state.update { it.copy(hasHotReloadChanges = false, hotReloadNotice = "") }
+    }
+
+    fun getSessionBaseline(): SessionHotBaseline? = sessionBaseline
+
+    fun recordSessionHotVersionId(versionId: String) {
+        if (versionId.isNotBlank() && sessionBaseline != null) {
+            synchronized(sessionHotVersionIds) {
+                if (versionId !in sessionHotVersionIds) {
+                    sessionHotVersionIds.add(versionId)
+                }
+            }
+        }
+    }
+
+    fun takeSessionHotVersionIds(): Set<String> {
+        synchronized(sessionHotVersionIds) {
+            val copy = sessionHotVersionIds.toSet()
+            sessionHotVersionIds.clear()
+            return copy
+        }
+    }
+
+    fun refreshHotReloadState(currentParts: ru.mwar.extendedroutes.data.ConfigParts, notice: String = "") {
+        val base = sessionBaseline
+        val st = _state.value
+        val changed = st.running && base != null && (
+            base.parts != currentParts ||
+                base.routingMode != st.routingMode ||
+                base.multiProxyMode != st.multiProxyMode ||
+                base.globalProxyGroup != st.globalProxyGroup ||
+                base.globalProxyChain != st.globalProxyChain
+            )
+        _state.update { it.copy(hasHotReloadChanges = changed, hotReloadNotice = if (changed) notice else "") }
+    }
+
+    fun setHotReloadNotice(notice: String) {
+        _state.update { it.copy(hotReloadNotice = notice) }
     }
 
     fun getEditorFontSize(context: Context): Int {

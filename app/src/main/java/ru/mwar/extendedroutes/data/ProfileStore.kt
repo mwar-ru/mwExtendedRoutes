@@ -880,6 +880,9 @@ object ProfileStore {
                     put("appsOnlyBlacklist", uiState.appsOnlyBlacklist)
                     put("appsOnlyProxyTarget", uiState.appsOnlyProxyTarget)
                     put("appsOnlyBlacklistPackages", JSONArray(uiState.appsOnlyBlacklistPackages))
+                    put("topologySimTargets", JSONArray(uiState.topologySimTargets))
+                    put("topologySimEnabled", uiState.topologySimEnabled)
+                    put("geoAutoUpdateDays", uiState.geoAutoUpdateDays)
                 }
             )
             val tgWs = TgWsPrefs.load(context)
@@ -1068,6 +1071,19 @@ object ProfileStore {
                             arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { pkgs.add(it) }
                         }
                         CoreState.setAppsOnlyBlacklistPackages(context, pkgs)
+                    }
+                    sys.optJSONArray("topologySimTargets")?.let { arr ->
+                        val sims = mutableListOf<String>()
+                        for (i in 0 until arr.length()) {
+                            arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { sims.add(it) }
+                        }
+                        CoreState.setTopologySimTargets(context, sims)
+                    }
+                    if (sys.has("topologySimEnabled")) {
+                        CoreState.setTopologySimEnabled(context, sys.optBoolean("topologySimEnabled", true))
+                    }
+                    if (sys.has("geoAutoUpdateDays")) {
+                        CoreState.setGeoAutoUpdateDays(context, sys.optInt("geoAutoUpdateDays", 0))
                     }
                 }
                 extras.optJSONObject("tgWsSettings")?.let { tg ->

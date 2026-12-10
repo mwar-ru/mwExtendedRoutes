@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalLayoutApi::class)
+@file:OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 
 package ru.mwar.extendedroutes.desktop
 
@@ -10,7 +10,10 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.TooltipArea
+import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -69,6 +72,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -391,6 +395,12 @@ class DesktopAppController {
     var configNeedsRestart by mutableStateOf(false)
     var appliedConfigYaml by mutableStateOf<String?>(null)
     var appliedSettings by mutableStateOf<DesktopSettings?>(null)
+    var sessionBaselineConfigYaml by mutableStateOf<String?>(null)
+    var sessionBaselineSettings by mutableStateOf<DesktopSettings?>(null)
+    var sessionHotVersionIds by mutableStateOf<List<String>>(emptyList())
+    var hasHotReloadChanges by mutableStateOf(false)
+    var hotReloadNotice by mutableStateOf("")
+    var dnsFlushNotice by mutableStateOf("")
     var pendingSyncConflict by mutableStateOf<DesktopSyncConflict?>(null)
     var syncBannerMsg by mutableStateOf("")
     var syncLastError by mutableStateOf("")
@@ -617,30 +627,50 @@ class DesktopAppController {
         if (dpiTesting || dpiSpeedTestingKey != null) return
         val rowKey = res.key
         dpiSpeedTestingKey = rowKey
-        dpiBusyMsg = "Замер скорости [${res.engine.badge}] ${res.title}" + (if (res.sni.isNotBlank()) " · ${res.sni}" else "") + "..."
+        dpiBusyMsg = "Проверка пинга и скорости [${res.engine.badge}] ${res.title}" + (if (res.sni.isNotBlank()) " · ${res.sni}" else "") + "..."
         controllerScope.launch(Dispatchers.IO) {
-            var spd = 0.0
+            var checkRes: DesktopSingleSpeedAndPingResult? = null
             try {
                 val s = settings
+                val sites = s.resolvedTestSites()
                 byeDpiManager.stop()
                 zapretManager.stop(silent = true)
-                spd = when (res.engine) {
+                checkRes = when (res.engine) {
                     DesktopDpiEngineType.BYEDPI -> byeDpiManager.testSingleStrategySpeed(
                         res.resolvedArgs.ifBlank { res.byeDpiPreset?.args.orEmpty() },
-                        res.sni.ifBlank { s.byeDpiSni }
+                        res.sni.ifBlank { s.byeDpiSni },
+                        sites
                     )
                     DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
-                        zapretManager.testSingleStrategySpeed(s.resolvedZapretDir(), it) { lvl, m -> addLog(lvl, "DpiTest", m) }
-                    } ?: 0.0
+                        zapretManager.testSingleStrategySpeed(s.resolvedZapretDir(), it, sites) { lvl, m -> addLog(lvl, "DpiTest", m) }
+                    }
                 }
-                val updatedList = lastDpiTestResults.map { item ->
-                    if (item.key == rowKey) item.copy(speedMbps = spd, speedTested = true) else item
+                val finalRes = checkRes
+                if (finalRes != null) {
+                    val updatedList = lastDpiTestResults.map { item ->
+                        if (item.key == rowKey) {
+                            item.copy(
+                                passedSites = finalRes.passedSites,
+                                totalSites = finalRes.totalSites,
+                                avgLatencyMs = finalRes.avgLatencyMs,
+                                siteDetails = finalRes.siteDetails,
+                                speedMbps = finalRes.speedMbps,
+                                speedTested = true
+                            )
+                        } else item
+                    }
+                    saveDpiTestCache(updatedList, lastDpiSniScores)
                 }
-                saveDpiTestCache(updatedList, lastDpiSniScores)
             } finally {
                 syncDpiEngine(settings)
                 dpiSpeedTestingKey = null
-                dpiBusyMsg = "Скорость [${res.engine.badge}] ${res.title}: ${String.format(Locale.US, "%.1f Mbps", spd)}"
+                val r = checkRes
+                dpiBusyMsg = if (r != null) {
+                    val pingText = if (r.avgLatencyMs in 1..9998) "${r.avgLatencyMs} мс" else "—"
+                    "[${res.engine.badge}] ${res.title}: ${String.format(Locale.US, "%.1f Mbps", r.speedMbps)} · ${r.passedSites}/${r.totalSites} · $pingText"
+                } else {
+                    "Скорость [${res.engine.badge}] ${res.title}: 0.0 Mbps"
+                }
             }
         }
     }
@@ -764,9 +794,179 @@ class DesktopAppController {
         return res.summary
     }
 
+    fun requiresFullRestart(
+        prevS: DesktopSettings,
+        nextS: DesktopSettings,
+        prevYaml: String,
+        nextYaml: String
+    ): Boolean {
+        if (prevS.trafficMode != nextS.trafficMode) return true
+        if (prevS.dnsEnhancedMode != nextS.dnsEnhancedMode) return true
+        if (prevS.mixedPort != nextS.mixedPort) return true
+        if (prevS.lanBypassEnabled != nextS.lanBypassEnabled) return true
+        if (prevS.byeDpiEnabled != nextS.byeDpiEnabled ||
+            prevS.dpiActiveEngine != nextS.dpiActiveEngine ||
+            prevS.byeDpiPort != nextS.byeDpiPort ||
+            prevS.byeDpiArgs != nextS.byeDpiArgs ||
+            prevS.byeDpiSni != nextS.byeDpiSni ||
+            prevS.zapretEnabled != nextS.zapretEnabled ||
+            prevS.zapretStrategy != nextS.zapretStrategy ||
+            prevS.zapretDirPath != nextS.zapretDirPath
+        ) return true
+        if (prevS.tgWsEnabled != nextS.tgWsEnabled ||
+            prevS.tgWsPort != nextS.tgWsPort ||
+            prevS.tgWsDcIps != nextS.tgWsDcIps
+        ) return true
+        if (prevS.pwdttEnabled != nextS.pwdttEnabled ||
+            prevS.pwdttPort != nextS.pwdttPort ||
+            prevS.pwdttLink != nextS.pwdttLink ||
+            prevS.pwdttWorkers != nextS.pwdttWorkers ||
+            prevS.pwdttObfsMode != nextS.pwdttObfsMode ||
+            prevS.pwdttTurnTcp != nextS.pwdttTurnTcp
+        ) return true
+        return DesktopYamlHelper.extractStructuralCoreFingerprint(prevYaml) !=
+            DesktopYamlHelper.extractStructuralCoreFingerprint(nextYaml)
+    }
+
+    private fun hotSettingsKey(s: DesktopSettings): String = buildString {
+        append(s.routingMode.name).append('|')
+        append(s.multiProxyMode.name).append('|')
+        append(s.globalSelectedGroup).append('|')
+        append(s.globalProxyChain.joinToString(",")).append('|')
+        append(s.globalTunnelAppsOnly).append('|')
+        append(s.globalTunnelProcesses.joinToString(",")).append('|')
+        append(s.appsOnlyBlacklist).append('|')
+        append(s.appsOnlyProxyTarget).append('|')
+        append(s.appsOnlyBlacklistProcesses.joinToString(","))
+    }
+
+    private fun refreshHotReloadChangedFlag() {
+        val baseYaml = sessionBaselineConfigYaml
+        val baseS = sessionBaselineSettings
+        hasHotReloadChanges = running && baseYaml != null && baseS != null && (
+            DesktopYamlHelper.normalizeYaml(configYaml) != DesktopYamlHelper.normalizeYaml(baseYaml) ||
+                hotSettingsKey(settings) != hotSettingsKey(baseS)
+            )
+    }
+
+    fun applyHotReloadIfPossible(reason: String = "") {
+        if (!running) {
+            refreshConfigNeedsRestart()
+            return
+        }
+        val prevS = appliedSettings ?: settings
+        val prevYaml = appliedConfigYaml ?: configYaml
+        if (computeRuntimeFingerprint() == appliedRuntimeFingerprint) {
+            configNeedsRestart = false
+            refreshHotReloadChangedFlag()
+            return
+        }
+        if (requiresFullRestart(prevS, settings, prevYaml, configYaml)) {
+            configNeedsRestart = true
+            return
+        }
+        val targetSettings = settings
+        val targetYaml = configYaml
+        val targetFp = computeRuntimeFingerprint(targetSettings, targetYaml)
+        controllerScope.launch(Dispatchers.IO) {
+            val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
+                rawYaml = targetYaml,
+                settings = targetSettings,
+                effectiveMixedPort = activeMixedPort,
+                effectiveDnsPort = activeDnsPort
+            )
+            coreClient.reloadCore(runtimeYaml).fold(
+                onSuccess = {
+                    appliedConfigYaml = targetYaml
+                    appliedSettings = targetSettings
+                    appliedRuntimeFingerprint = targetFp
+                    configNeedsRestart = false
+                    pendingTopologyReroutes = emptyMap()
+                    liveProxyGroups = coreClient.getProxyGroupsLive()
+                    val portNote = if (activeMixedPort != targetSettings.mixedPort) " (порт $activeMixedPort)" else ""
+                    statusText = "Активен · ${targetSettings.routingMode.label} · ${targetSettings.trafficMode.label}$portNote"
+                    refreshHotReloadChangedFlag()
+                    hotReloadNotice = if (reason.isNotBlank()) "На горячую: $reason" else "Применено на горячую"
+                    addLog("INFO", "Router", "Применено на горячую без перезапуска${if (reason.isNotBlank()) " ($reason)" else ""}")
+                },
+                onFailure = { err ->
+                    configNeedsRestart = true
+                    bannerText = "Ошибка горячего применения: ${err.message ?: "неизвестная ошибка"}"
+                    addLog("ERROR", "Router", bannerText)
+                }
+            )
+        }
+    }
+
+    /** Откатывает все горячие изменения к исходному виду сессии и удаляет незакреплённые авто-версии этой сессии. */
+    fun rollbackHotChanges() {
+        val baseYaml = sessionBaselineConfigYaml ?: return
+        val baseS = sessionBaselineSettings ?: return
+        val idsToDrop = sessionHotVersionIds.toSet()
+        if (idsToDrop.isNotEmpty()) {
+            DesktopStoreManager.deleteUnnamedSnapshotsByIds(idsToDrop)
+        }
+        sessionHotVersionIds = emptyList()
+        val restoredSettings = settings.copy(
+            routingMode = baseS.routingMode,
+            multiProxyMode = baseS.multiProxyMode,
+            globalSelectedGroup = baseS.globalSelectedGroup,
+            globalProxyChain = baseS.globalProxyChain,
+            globalTunnelAppsOnly = baseS.globalTunnelAppsOnly,
+            globalTunnelProcesses = baseS.globalTunnelProcesses,
+            appsOnlyBlacklist = baseS.appsOnlyBlacklist,
+            appsOnlyProxyTarget = baseS.appsOnlyProxyTarget,
+            appsOnlyBlacklistProcesses = baseS.appsOnlyBlacklistProcesses
+        )
+        settings = restoredSettings
+        DesktopSettingsStore.save(restoredSettings)
+        configYaml = baseYaml
+        DesktopDirs.configFile.writeText(baseYaml, Charsets.UTF_8)
+        val updatedProfiles = profiles.map { p ->
+            if (p.id == restoredSettings.activeProfileId) p.copy(configYaml = baseYaml, updatedAt = System.currentTimeMillis()) else p
+        }
+        profiles = updatedProfiles
+        DesktopStoreManager.saveProfiles(updatedProfiles)
+        pendingTopologyReroutes = emptyMap()
+        topologyRerouteNotice = ""
+        maybeWriteAutoSyncFile(restoredSettings, baseYaml, forceOverwrite = true)
+        if (running) {
+            applyHotReloadIfPossible("откат к исходной сессии")
+        } else {
+            hasHotReloadChanges = false
+            hotReloadNotice = ""
+        }
+        addLog("INFO", "Router", "Горячие изменения откачены к исходной конфигурации сессии (незакреплённые авто-версии удалены)")
+    }
+
+    fun flushDnsAndFakeIp() {
+        if (!running) {
+            dnsFlushNotice = "Запустите маршрутизатор для сброса DNS/FakeIP"
+            return
+        }
+        controllerScope.launch(Dispatchers.IO) {
+            val msg = coreClient.flushDnsAndFakeIp()
+            if (DesktopPlatform.isWindows) {
+                coreClient.flushWindowsDnsCacheAsync()
+            }
+            dnsFlushNotice = msg
+            addLog("INFO", "DNS", msg)
+            delay(3500)
+            if (dnsFlushNotice == msg) dnsFlushNotice = ""
+        }
+    }
+
     fun refreshConfigNeedsRestart() {
         val applied = appliedRuntimeFingerprint
-        configNeedsRestart = running && applied != null && computeRuntimeFingerprint() != applied
+        val diff = running && applied != null && computeRuntimeFingerprint() != applied
+        if (!diff) {
+            configNeedsRestart = false
+        } else {
+            val prevS = appliedSettings ?: settings
+            val prevYaml = appliedConfigYaml ?: configYaml
+            configNeedsRestart = requiresFullRestart(prevS, settings, prevYaml, configYaml)
+        }
+        refreshHotReloadChangedFlag()
     }
 
     /**
@@ -986,6 +1186,7 @@ class DesktopAppController {
     }
 
     fun updateSettings(next: DesktopSettings, save: Boolean = true, writeSync: Boolean = true) {
+        val prevFp = computeRuntimeFingerprint(settings, configYaml)
         settings = next
         if (save) {
             DesktopSettingsStore.save(next)
@@ -993,7 +1194,11 @@ class DesktopAppController {
                 maybeWriteAutoSyncFile(next, configYaml)
             }
         }
-        refreshConfigNeedsRestart()
+        if (running && computeRuntimeFingerprint(next, configYaml) != prevFp) {
+            applyHotReloadIfPossible("настройки маршрутизации")
+        } else {
+            refreshConfigNeedsRestart()
+        }
     }
 
     fun saveConfigYaml(newYaml: String, label: String = "Сохранение YAML"): Boolean {
@@ -1004,14 +1209,21 @@ class DesktopAppController {
         }
         configYaml = normalized
         DesktopDirs.configFile.writeText(normalized, Charsets.UTF_8)
-        DesktopStoreManager.recordYamlSnapshot(normalized, label)
+        val createdId = DesktopStoreManager.recordYamlSnapshot(normalized, label, isNamed = false)
+        if (running && !createdId.isNullOrBlank()) {
+            sessionHotVersionIds = sessionHotVersionIds + createdId
+        }
         val updatedProfiles = profiles.map { p ->
             if (p.id == settings.activeProfileId) p.copy(configYaml = normalized, updatedAt = System.currentTimeMillis()) else p
         }
         profiles = updatedProfiles
         DesktopStoreManager.saveProfiles(updatedProfiles)
         maybeWriteAutoSyncFile(settings, normalized)
-        refreshConfigNeedsRestart()
+        if (running) {
+            applyHotReloadIfPossible(label)
+        } else {
+            refreshConfigNeedsRestart()
+        }
         return true
     }
 
@@ -1297,6 +1509,11 @@ class DesktopAppController {
                 appliedRuntimeFingerprint = appliedFp
                 appliedConfigYaml = configYaml
                 appliedSettings = s
+                sessionBaselineConfigYaml = configYaml
+                sessionBaselineSettings = s
+                sessionHotVersionIds = emptyList()
+                hasHotReloadChanges = false
+                hotReloadNotice = ""
                 configNeedsRestart = false
                 pendingChangesFromExternalSync = false
                 pendingTopologyReroutes = emptyMap()
@@ -1335,7 +1552,7 @@ class DesktopAppController {
      * как в Android-версии), без ненадёжной «горячей» подмены поверх старого TUN/DNS.
      */
     fun reloadIfRunning() {
-        refreshConfigNeedsRestart()
+        applyHotReloadIfPossible()
     }
 
     /**
@@ -1382,6 +1599,11 @@ class DesktopAppController {
             coreClient.flushWindowsDnsCacheAsync()
         }
         appliedRuntimeFingerprint = null
+        sessionBaselineConfigYaml = null
+        sessionBaselineSettings = null
+        sessionHotVersionIds = emptyList()
+        hasHotReloadChanges = false
+        hotReloadNotice = ""
         if (!forRestart) {
             appliedConfigYaml = null
             appliedSettings = null
@@ -1416,6 +1638,95 @@ class DesktopAppController {
 
 private val LocalCompactMode = compositionLocalOf { false }
 private val LocalDesktopProxyColors = compositionLocalOf<Map<String, Color>> { emptyMap() }
+
+@Composable
+fun DesktopTooltipIconButton(
+    icon: String,
+    tooltip: String,
+    shortcut: String = "",
+    palette: DesktopAppPalette,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    accent: Boolean = false,
+    borderColor: Color? = null,
+    containerColor: Color? = null,
+    contentColor: Color? = null,
+    label: String = "",
+    onClick: () -> Unit
+) {
+    val bg = containerColor ?: when {
+        !enabled -> palette.editorBg.copy(alpha = 0.55f)
+        accent -> palette.primary
+        active -> palette.primarySoftBg
+        else -> Color.Transparent
+    }
+    val fg = contentColor ?: when {
+        !enabled -> palette.textMuted.copy(alpha = 0.55f)
+        accent -> palette.primaryContent
+        active -> palette.primary
+        else -> palette.textPrimary
+    }
+    val brd = borderColor ?: when {
+        accent -> palette.primary
+        active -> palette.primary.copy(alpha = 0.7f)
+        else -> palette.border
+    }
+    TooltipArea(
+        tooltip = {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = palette.surface,
+                border = BorderStroke(1.dp, palette.border),
+                shadowElevation = 6.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(tooltip, fontSize = 11.sp, color = palette.textPrimary)
+                    if (shortcut.isNotBlank()) {
+                        Text(
+                            shortcut,
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+        },
+        delayMillis = 280,
+        tooltipPlacement = TooltipPlacement.CursorPoint(offset = DpOffset(0.dp, 14.dp))
+    ) {
+        Box(
+            modifier = Modifier
+                .height(28.dp)
+                .widthIn(min = 30.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(bg)
+                .border(1.dp, brd, RoundedCornerShape(6.dp))
+                .clickable(enabled = enabled) { onClick() }
+                .padding(horizontal = if (label.isNotBlank()) 8.dp else 7.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(icon, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
+                if (label.isNotBlank()) {
+                    Text(label, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = fg, maxLines = 1)
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun DesktopAppRoot(controller: DesktopAppController) {
@@ -2492,25 +2803,43 @@ private fun DesktopDashboardRoutingCard(
                             )
                         }
                         if (controller.running) {
-                            OutlinedButton(
+                            DesktopTooltipIconButton(
+                                icon = "↻",
+                                tooltip = "Полный перезапуск маршрутизатора",
+                                palette = palette,
                                 enabled = !controller.restarting,
-                                border = BorderStroke(
-                                    width = if (controller.configNeedsRestart) 1.5.dp else 1.dp,
-                                    color = if (controller.configNeedsRestart) palette.warning else palette.border
-                                ),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent
-                                ),
+                                active = controller.configNeedsRestart,
+                                borderColor = if (controller.configNeedsRestart) palette.warning else palette.border,
+                                containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent,
+                                contentColor = if (controller.configNeedsRestart) palette.warning else palette.primary,
                                 onClick = { scope.launch(Dispatchers.IO) { controller.restartAll() } }
-                            ) {
-                                Text(
-                                    text = if (controller.restarting) "Перезапуск..." else "↻ Перезапустить",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (controller.configNeedsRestart) palette.warning else palette.primary
+                            )
+                            DesktopTooltipIconButton(
+                                icon = "🧹",
+                                tooltip = "Сбросить кэш DNS и пул FakeIP",
+                                palette = palette,
+                                enabled = !controller.restarting,
+                                onClick = { controller.flushDnsAndFakeIp() }
+                            )
+                            if (controller.hasHotReloadChanges) {
+                                DesktopTooltipIconButton(
+                                    icon = "↩",
+                                    label = "Откатить",
+                                    tooltip = "Откатить горячие изменения к исходному виду сессии (незакреплённые авто-версии удалятся)",
+                                    palette = palette,
+                                    enabled = !controller.restarting,
+                                    borderColor = palette.warning.copy(alpha = 0.8f),
+                                    containerColor = palette.warning.copy(alpha = 0.12f),
+                                    contentColor = palette.warning,
+                                    onClick = { controller.rollbackHotChanges() }
                                 )
                             }
                         }
+                    }
+                    if (controller.dnsFlushNotice.isNotBlank()) {
+                        Text(controller.dnsFlushNotice, fontSize = 10.5.sp, color = palette.primary)
+                    } else if (controller.hasHotReloadChanges && controller.hotReloadNotice.isNotBlank()) {
+                        Text("⚡ ${controller.hotReloadNotice} (можно откатить кнопкой ↩ до остановки VPN)", fontSize = 10.5.sp, color = palette.textSecondary)
                     }
                 }
             } else {
@@ -2522,50 +2851,70 @@ private fun DesktopDashboardRoutingCard(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(controller.statusText, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                         Text(controller.coreInfo, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                        if (controller.dnsFlushNotice.isNotBlank()) {
+                            Text(controller.dnsFlushNotice, fontSize = 10.5.sp, color = palette.primary)
+                        } else if (controller.hasHotReloadChanges && controller.hotReloadNotice.isNotBlank()) {
+                            Text("⚡ ${controller.hotReloadNotice}", fontSize = 10.5.sp, color = palette.textSecondary)
+                        }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (controller.running) {
-                            OutlinedButton(
-                                enabled = !controller.restarting,
-                                border = BorderStroke(
-                                    width = if (controller.configNeedsRestart) 1.5.dp else 1.dp,
-                                    color = if (controller.configNeedsRestart) palette.warning else palette.border
-                                ),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent
-                                ),
-                                onClick = { scope.launch(Dispatchers.IO) { controller.restartAll() } }
-                            ) {
-                                Text(
-                                    text = if (controller.restarting) "Перезапуск..." else "↻ Перезапустить",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (controller.configNeedsRestart) palette.warning else palette.primary
+                            if (controller.hasHotReloadChanges) {
+                                DesktopTooltipIconButton(
+                                    icon = "↩",
+                                    label = "Откатить",
+                                    tooltip = "Откатить горячие изменения к исходному виду сессии (незакреплённые авто-версии удалятся)",
+                                    palette = palette,
+                                    enabled = !controller.restarting,
+                                    borderColor = palette.warning.copy(alpha = 0.8f),
+                                    containerColor = palette.warning.copy(alpha = 0.12f),
+                                    contentColor = palette.warning,
+                                    onClick = { controller.rollbackHotChanges() }
                                 )
                             }
+                            DesktopTooltipIconButton(
+                                icon = "🧹",
+                                tooltip = "Сбросить кэш DNS и пул FakeIP",
+                                palette = palette,
+                                enabled = !controller.restarting,
+                                onClick = { controller.flushDnsAndFakeIp() }
+                            )
+                            DesktopTooltipIconButton(
+                                icon = "↻",
+                                tooltip = if (controller.restarting) "Перезапуск..." else "Полный перезапуск маршрутизатора",
+                                palette = palette,
+                                enabled = !controller.restarting,
+                                active = controller.configNeedsRestart,
+                                borderColor = if (controller.configNeedsRestart) palette.warning else palette.border,
+                                containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent,
+                                contentColor = if (controller.configNeedsRestart) palette.warning else palette.primary,
+                                onClick = { scope.launch(Dispatchers.IO) { controller.restartAll() } }
+                            )
                         }
-                        Button(
+                        DesktopTooltipIconButton(
+                            icon = when {
+                                controller.restarting -> "…"
+                                controller.running -> "⏹"
+                                else -> "▶"
+                            },
+                            label = when {
+                                controller.restarting -> "Перезапуск..."
+                                controller.running -> "Стоп"
+                                else -> "Старт"
+                            },
+                            tooltip = if (controller.running) "Остановить маршрутизатор" else "Запустить маршрутизатор",
+                            palette = palette,
                             enabled = !controller.restarting,
+                            accent = !controller.running,
+                            containerColor = if (controller.running) palette.danger else palette.primary,
+                            borderColor = if (controller.running) palette.danger else palette.primary,
+                            contentColor = Color.White,
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
                                     if (controller.running) controller.stopAll() else controller.startAll()
                                 }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (controller.running) palette.danger else palette.primary,
-                                contentColor = Color.White
-                            )
-                        ) {
-                            Text(
-                                text = when {
-                                    controller.restarting -> "Перезапуск..."
-                                    controller.running -> "Остановить"
-                                    else -> "Запустить"
-                                },
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                            }
+                        )
                     }
                 }
             }
@@ -8113,25 +8462,98 @@ private fun DesktopYamlTab(
         }
     }
 
+    var showValidationIssues by remember { mutableStateOf(false) }
+    var showSaveErrorConfirm by remember { mutableStateOf(false) }
+    val currentFullYaml = remember(splitBlocks, yamlState.part1, yamlState.part2, yamlState.part3, yamlState.unifiedText) {
+        yamlState.composeFullYaml(splitBlocks)
+    }
+    var yamlValidationIssues by remember { mutableStateOf<List<DesktopYamlValidationIssue>>(emptyList()) }
+    LaunchedEffect(currentFullYaml) {
+        delay(220)
+        yamlValidationIssues = DesktopYamlHelper.validateYaml(currentFullYaml)
+        if (yamlValidationIssues.isEmpty()) showValidationIssues = false
+    }
+    val yamlErrorCount = remember(yamlValidationIssues) {
+        yamlValidationIssues.count { it.severity == DesktopYamlIssueSeverity.ERROR }
+    }
+    val yamlWarnCount = remember(yamlValidationIssues) {
+        yamlValidationIssues.count { it.severity == DesktopYamlIssueSeverity.WARNING }
+    }
+
+    fun jumpToYamlLine(oneBasedLine: Int) {
+        val targetLineIdx = (oneBasedLine - 1).coerceAtLeast(0)
+        fun offsetForLine(text: String, lineIdx: Int): Int {
+            var cur = 0
+            var idx = 0
+            while (idx < lineIdx && cur < text.length) {
+                val nl = text.indexOf('\n', cur)
+                if (nl < 0) return text.length
+                cur = nl + 1
+                idx++
+            }
+            return cur.coerceIn(0, text.length)
+        }
+        if (!splitBlocks) {
+            val off = offsetForLine(yamlState.unifiedText, targetLineIdx)
+            yamlState.unifiedField = yamlState.unifiedField.copy(selection = TextRange(off))
+            activeScrollJob?.cancel()
+            activeScrollJob = scope.launch { scrollToOffsetInSection(0, off) }
+        } else {
+            val parts = listOf(yamlState.part1, yamlState.part2, yamlState.part3)
+            var remaining = targetLineIdx
+            var targetSec = 2
+            var localLine = 0
+            for (sec in 0..2) {
+                val linesInSec = if (parts[sec].isEmpty()) 0 else parts[sec].count { it == '\n' } + 1
+                if (remaining < linesInSec || sec == 2) {
+                    targetSec = sec
+                    localLine = remaining.coerceAtLeast(0)
+                    break
+                }
+                remaining -= linesInSec
+            }
+            val off = offsetForLine(parts[targetSec], localLine)
+            when (targetSec) {
+                0 -> yamlState.field1 = yamlState.field1.copy(selection = TextRange(off))
+                1 -> yamlState.field2 = yamlState.field2.copy(selection = TextRange(off))
+                else -> yamlState.field3 = yamlState.field3.copy(selection = TextRange(off))
+            }
+            activeScrollJob?.cancel()
+            activeScrollJob = scope.launch { scrollToOffsetInSection(targetSec, off) }
+        }
+    }
+
+    val executeSaveYaml = {
+        val merged = yamlState.composeFullYaml(splitBlocks)
+        if (!splitBlocks) {
+            val sp = DesktopYamlHelper.splitYamlInto3Parts(merged)
+            yamlState.field1 = TextFieldValue(sp.first)
+            yamlState.field2 = TextFieldValue(sp.second)
+            yamlState.field3 = TextFieldValue(sp.third)
+        } else {
+            yamlState.unifiedField = TextFieldValue(merged)
+        }
+        yamlState.markSaved(merged)
+        val saved = controller.saveConfigYaml(merged, "Ручное сохранение YAML")
+        yamlFeedbackMsg = when {
+            !saved -> "Изменений нет — сохранять нечего"
+            controller.running && !controller.configNeedsRestart -> "Сохранено и применено на горячую"
+            controller.running -> "Сохранено — требуется перезапуск (изменены базовые настройки ядра)"
+            else -> "Сохранено в config.yaml"
+        }
+    }
+
     val performSaveYaml = {
         if (!yamlState.hasRealChanges(controller.configYaml, splitBlocks)) {
             yamlFeedbackMsg = "Изменений нет — сохранять нечего"
         } else {
-            val merged = yamlState.composeFullYaml(splitBlocks)
-            if (!splitBlocks) {
-                val sp = DesktopYamlHelper.splitYamlInto3Parts(merged)
-                yamlState.field1 = TextFieldValue(sp.first)
-                yamlState.field2 = TextFieldValue(sp.second)
-                yamlState.field3 = TextFieldValue(sp.third)
+            val freshIssues = DesktopYamlHelper.validateYaml(yamlState.composeFullYaml(splitBlocks))
+            yamlValidationIssues = freshIssues
+            if (freshIssues.any { it.severity == DesktopYamlIssueSeverity.ERROR }) {
+                showValidationIssues = true
+                showSaveErrorConfirm = true
             } else {
-                yamlState.unifiedField = TextFieldValue(merged)
-            }
-            yamlState.markSaved(merged)
-            val saved = controller.saveConfigYaml(merged, "Ручное сохранение YAML")
-            yamlFeedbackMsg = when {
-                !saved -> "Изменений нет — сохранять нечего"
-                controller.running -> "Сохранено в config.yaml — нажмите «Перезапустить» для применения"
-                else -> "Сохранено в config.yaml"
+                executeSaveYaml()
             }
         }
     }
@@ -8372,7 +8794,7 @@ private fun DesktopYamlTab(
 
     val windowKeyHandler by rememberUpdatedState<(KeyEvent) -> Boolean> { ev ->
         if (ev.type != KeyEventType.KeyDown) return@rememberUpdatedState false
-        if (showChainInsert || showHistoryDialog || showSaveNamedDialog) {
+        if (showChainInsert || showHistoryDialog || showSaveNamedDialog || showSaveErrorConfirm) {
             return@rememberUpdatedState false
         }
         val ctrl = ev.isCtrlPressed || ev.isMetaPressed
@@ -8477,117 +8899,459 @@ private fun DesktopYamlTab(
         yamlState.hasRealChanges(controller.configYaml, splitBlocks)
     }
 
-    val toolbarBtnPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp)
+    var fontSizeInput by remember(fontSizeSp) { mutableStateOf(fontSizeSp.toString()) }
+    var fontFieldFocused by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        // Верхняя панель инструментов редактора YAML (с подсветкой синтаксиса и хоткеями Ctrl+F / Ctrl+H / Ctrl+S / Ctrl+Z / Ctrl+Y)
-        FlowRow(
+        // Верхняя компактная панель инструментов редактора YAML: иконки с подсказками слева, «Версии» отдельно у правого края
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(
-                if (isDirty) "config.yaml ●" else "config.yaml",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (isDirty) palette.warning else palette.textPrimary,
-                modifier = Modifier.align(Alignment.CenterVertically).padding(end = 2.dp)
-            )
-            // Переключатель режима редактора: 3 блока (1·2·3) или сплошной YAML
-            Row(
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    if (isDirty) "config.yaml ●" else "config.yaml",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDirty) palette.warning else palette.textPrimary,
+                    modifier = Modifier.align(Alignment.CenterVertically).padding(end = 2.dp)
+                )
+                // Компактный переключатель режима: 1·2·3 (3 блока) или ≡ (сплошной YAML)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterVertically)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        .padding(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TooltipArea(
+                        tooltip = {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = palette.surface,
+                                shadowElevation = 4.dp,
+                                modifier = Modifier.border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            ) {
+                                Text(
+                                    "Режим 3 блоков (Ядро / Прокси / Правила)",
+                                    fontSize = 11.sp,
+                                    color = palette.textPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        },
+                        delayMillis = 320,
+                        tooltipPlacement = TooltipPlacement.CursorPoint(offset = DpOffset(0.dp, 18.dp))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(if (splitBlocks) palette.primary else Color.Transparent)
+                                .clickable { toggleSplitMode(true) }
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                "1·2·3",
+                                fontSize = 10.5.sp,
+                                fontWeight = if (splitBlocks) FontWeight.Bold else FontWeight.Medium,
+                                color = if (splitBlocks) palette.primaryContent else palette.textSecondary
+                            )
+                        }
+                    }
+                    TooltipArea(
+                        tooltip = {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = palette.surface,
+                                shadowElevation = 4.dp,
+                                modifier = Modifier.border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            ) {
+                                Text(
+                                    "Сплошной config.yaml",
+                                    fontSize = 11.sp,
+                                    color = palette.textPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        },
+                        delayMillis = 320,
+                        tooltipPlacement = TooltipPlacement.CursorPoint(offset = DpOffset(0.dp, 18.dp))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(if (!splitBlocks) palette.primary else Color.Transparent)
+                                .clickable { toggleSplitMode(false) }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                "≡",
+                                fontSize = 12.sp,
+                                fontWeight = if (!splitBlocks) FontWeight.Bold else FontWeight.Medium,
+                                color = if (!splitBlocks) palette.primaryContent else palette.textSecondary
+                            )
+                        }
+                    }
+                }
+                DesktopTooltipIconButton(
+                    icon = "↶",
+                    tooltip = "Отменить последнее изменение",
+                    shortcut = "Ctrl+Z",
+                    palette = palette,
+                    enabled = yamlState.undoStack.isNotEmpty(),
+                    onClick = { performUndo() }
+                )
+                DesktopTooltipIconButton(
+                    icon = "↷",
+                    tooltip = "Повторить отменённое изменение",
+                    shortcut = "Ctrl+Y",
+                    palette = palette,
+                    enabled = yamlState.redoStack.isNotEmpty(),
+                    onClick = { performRedo() }
+                )
+                DesktopTooltipIconButton(
+                    icon = "🔍",
+                    tooltip = "Поиск и замена по config.yaml",
+                    shortcut = "Ctrl+F",
+                    palette = palette,
+                    active = yamlState.showSearchBar,
+                    onClick = {
+                        if (yamlState.showSearchBar) closeSearchBar() else openSearchBarAndSelectAll()
+                    }
+                )
+                // Поле размера шрифта редактора в виде числа (редактируется вводом цифр или стрелками ↑/↓ в реальном времени)
+                TooltipArea(
+                    tooltip = {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = palette.surface,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier.border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        ) {
+                            Text(
+                                "Размер шрифта (9–20, ввод цифр, ↑/↓ или Ctrl+/Ctrl−)",
+                                fontSize = 11.sp,
+                                color = palette.textPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    },
+                    delayMillis = 320,
+                    tooltipPlacement = TooltipPlacement.CursorPoint(offset = DpOffset(0.dp, 18.dp))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.editorBg)
+                            .border(
+                                1.dp,
+                                if (fontFieldFocused) palette.primary else palette.border,
+                                RoundedCornerShape(6.dp)
+                            )
+                            .padding(start = 5.dp, end = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text("Aa", fontSize = 9.5.sp, color = palette.textMuted)
+                        BasicTextField(
+                            value = fontSizeInput,
+                            onValueChange = { raw ->
+                                val digits = raw.filter { it.isDigit() }.take(2)
+                                fontSizeInput = digits
+                                val parsed = digits.toIntOrNull()
+                                if (parsed != null && parsed in 9..20 && parsed != controller.settings.yamlFontSizeSp) {
+                                    controller.updateSettings(
+                                        controller.settings.copy(yamlFontSizeSp = parsed),
+                                        writeSync = false
+                                    )
+                                }
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textPrimary
+                            ),
+                            cursorBrush = SolidColor(palette.primary),
+                            modifier = Modifier
+                                .width(22.dp)
+                                .onFocusChanged { st ->
+                                    fontFieldFocused = st.isFocused
+                                    if (!st.isFocused) {
+                                        val clamped = (fontSizeInput.toIntOrNull() ?: fontSizeSp).coerceIn(9, 20)
+                                        fontSizeInput = clamped.toString()
+                                        if (clamped != controller.settings.yamlFontSizeSp) {
+                                            controller.updateSettings(
+                                                controller.settings.copy(yamlFontSizeSp = clamped),
+                                                writeSync = false
+                                            )
+                                        }
+                                    }
+                                }
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                    when (ev.key) {
+                                        Key.DirectionUp -> {
+                                            adjustYamlFontSize(1)
+                                            true
+                                        }
+                                        Key.DirectionDown -> {
+                                            adjustYamlFontSize(-1)
+                                            true
+                                        }
+                                        Key.Enter, Key.NumPadEnter -> {
+                                            val clamped = (fontSizeInput.toIntOrNull() ?: fontSizeSp).coerceIn(9, 20)
+                                            fontSizeInput = clamped.toString()
+                                            if (clamped != controller.settings.yamlFontSizeSp) {
+                                                controller.updateSettings(
+                                                    controller.settings.copy(yamlFontSizeSp = clamped),
+                                                    writeSync = false
+                                                )
+                                            }
+                                            focusManager.clearFocus(force = true)
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                }
+                        )
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                "▲",
+                                fontSize = 7.sp,
+                                lineHeight = 8.sp,
+                                color = if (fontSizeSp < 20) palette.textSecondary else palette.textMuted,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .clickable(enabled = fontSizeSp < 20) { adjustYamlFontSize(1, clearEditorFocus = true) }
+                                    .padding(horizontal = 3.dp, vertical = 1.dp)
+                            )
+                            Text(
+                                "▼",
+                                fontSize = 7.sp,
+                                lineHeight = 8.sp,
+                                color = if (fontSizeSp > 9) palette.textSecondary else palette.textMuted,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .clickable(enabled = fontSizeSp > 9) { adjustYamlFontSize(-1, clearEditorFocus = true) }
+                                    .padding(horizontal = 3.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                DesktopTooltipIconButton(
+                    icon = "⛓",
+                    tooltip = "Вставить цепочку прокси (dialer-proxy)",
+                    palette = palette,
+                    onClick = { showChainInsert = true }
+                )
+                DesktopTooltipIconButton(
+                    icon = "💾",
+                    tooltip = if (isDirty) "Сохранить изменения в config.yaml" else "Изменений нет",
+                    shortcut = "Ctrl+S",
+                    palette = palette,
+                    enabled = isDirty,
+                    accent = isDirty,
+                    onClick = { performSaveYaml() }
+                )
+                // Живой индикатор валидации YAML
+                val valColor = when {
+                    yamlErrorCount > 0 -> palette.danger
+                    yamlWarnCount > 0 -> palette.warning
+                    else -> palette.success
+                }
+                val valBg = when {
+                    yamlErrorCount > 0 -> palette.dangerSoftBg
+                    yamlWarnCount > 0 -> palette.warningSoftBg
+                    else -> palette.successSoftBg
+                }
+                val valLabel = when {
+                    yamlErrorCount > 0 && yamlWarnCount > 0 -> "❌ $yamlErrorCount · ⚠ $yamlWarnCount"
+                    yamlErrorCount > 0 -> "❌ $yamlErrorCount"
+                    yamlWarnCount > 0 -> "⚠ $yamlWarnCount"
+                    else -> "✓"
+                }
+                val valTip = when {
+                    yamlValidationIssues.isEmpty() -> "YAML проверен — ошибок и предупреждений нет"
+                    else -> "Найдено замечаний: ${yamlValidationIssues.size}. Нажмите, чтобы показать список и перейти к строке"
+                }
+                TooltipArea(
+                    tooltip = {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = palette.surface,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier.border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        ) {
+                            Text(
+                                valTip,
+                                fontSize = 11.sp,
+                                color = palette.textPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    },
+                    delayMillis = 280,
+                    tooltipPlacement = TooltipPlacement.CursorPoint(offset = DpOffset(0.dp, 18.dp))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(valBg)
+                            .border(1.dp, valColor.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                            .clickable(enabled = yamlValidationIssues.isNotEmpty()) {
+                                showValidationIssues = !showValidationIssues
+                            }
+                            .padding(horizontal = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            valLabel,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = valColor
+                        )
+                    }
+                }
+            }
+            // Отдельная зона у правого края: кнопка истории версий config.yaml
+            Box(
                 modifier = Modifier
-                    .align(Alignment.CenterVertically)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(palette.editorBg)
-                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                    .padding(2.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(if (splitBlocks) palette.primary else Color.Transparent)
-                        .clickable { toggleSplitMode(true) }
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
-                ) {
-                    Text(
-                        "1·2·3 Блоки",
-                        fontSize = 10.5.sp,
-                        fontWeight = if (splitBlocks) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (splitBlocks) palette.primaryContent else palette.textSecondary
+                    .width(1.dp)
+                    .height(22.dp)
+                    .background(palette.divider)
+            )
+            DesktopTooltipIconButton(
+                icon = "🕒",
+                tooltip = "История версий config.yaml (откат, эталон, закреплённые снимки)",
+                palette = palette,
+                onClick = { showHistoryDialog = true }
+            )
+        }
+        if (showValidationIssues && yamlValidationIssues.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = palette.surfaceAlt,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        if (yamlErrorCount > 0) palette.danger.copy(alpha = 0.55f) else palette.warning.copy(alpha = 0.55f),
+                        RoundedCornerShape(7.dp)
                     )
-                }
-                Box(
+            ) {
+                Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(if (!splitBlocks) palette.primary else Color.Transparent)
-                        .clickable { toggleSplitMode(false) }
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                        .fillMaxWidth()
+                        .heightIn(max = 132.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    Text(
-                        "Сплошной YAML",
-                        fontSize = 10.5.sp,
-                        fontWeight = if (!splitBlocks) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (!splitBlocks) palette.primaryContent else palette.textSecondary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Проверка YAML (${yamlValidationIssues.size}) — кликните для перехода к строке",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            "✕",
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { showValidationIssues = false }
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                    yamlValidationIssues.forEach { issue ->
+                        val isErr = issue.severity == DesktopYamlIssueSeverity.ERROR
+                        val icColor = if (isErr) palette.danger else palette.warning
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(palette.editorBg)
+                                .clickable { jumpToYamlLine(issue.line) }
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                if (isErr) "❌" else "⚠",
+                                fontSize = 10.sp
+                            )
+                            Text(
+                                "стр. ${issue.line}",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = icColor
+                            )
+                            Text(
+                                issue.message,
+                                fontSize = 10.5.sp,
+                                color = palette.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                 }
-            }
-            OutlinedButton(
-                enabled = yamlState.undoStack.isNotEmpty(),
-                onClick = { performUndo() },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) { Text("↶ Ctrl+Z", fontSize = 10.5.sp) }
-            OutlinedButton(
-                enabled = yamlState.redoStack.isNotEmpty(),
-                onClick = { performRedo() },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) { Text("↷ Ctrl+Y", fontSize = 10.5.sp) }
-            OutlinedButton(
-                onClick = {
-                    if (yamlState.showSearchBar) closeSearchBar() else openSearchBarAndSelectAll()
-                },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) {
-                Text(if (isCompact) "🔍 Ctrl+F" else "🔍 Поиск / Замена (Ctrl+F)", fontSize = 10.5.sp)
-            }
-            OutlinedButton(
-                onClick = { adjustYamlFontSize(-1, clearEditorFocus = true) },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) { Text("A-", fontSize = 10.5.sp) }
-            OutlinedButton(
-                onClick = { adjustYamlFontSize(1, clearEditorFocus = true) },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) { Text("A+", fontSize = 10.5.sp) }
-            OutlinedButton(
-                onClick = { showHistoryDialog = true },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) { Text("🕒 Версии", fontSize = 10.5.sp) }
-            OutlinedButton(
-                onClick = { showChainInsert = true },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) { Text("⛓ Цепочка", fontSize = 10.5.sp) }
-            Button(
-                enabled = isDirty,
-                onClick = { performSaveYaml() },
-                contentPadding = toolbarBtnPadding,
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) {
-                Text("Сохранить (Ctrl+S)", fontSize = 10.5.sp)
             }
         }
         if (yamlFeedbackMsg.isNotBlank()) {
             Text(yamlFeedbackMsg, fontSize = 10.5.sp, color = palette.primary)
+        }
+        if (showSaveErrorConfirm) {
+            AlertDialog(
+                onDismissRequest = { showSaveErrorConfirm = false },
+                title = { Text("В config.yaml найдены критические ошибки", fontSize = 14.sp, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "Валидатор обнаружил ошибки синтаксиса ($yamlErrorCount). Mihomo может не принять такой конфиг. Всё равно сохранить?",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showSaveErrorConfirm = false
+                            executeSaveYaml()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White)
+                    ) {
+                        Text("Сохранить всё равно", fontSize = 11.5.sp)
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { showSaveErrorConfirm = false }) {
+                        Text("Исправить", fontSize = 11.5.sp)
+                    }
+                }
+            )
         }
 
         if (yamlState.showSearchBar) {
@@ -10205,13 +10969,41 @@ private fun DesktopLogAndTopologyTab(
                 }
             }
             1 -> {
-                val configuredTargets = remember(controller.configYaml, controller.liveProxyGroups) {
+                var showSimManagerDialog by remember { mutableStateOf(false) }
+                var newSimInput by remember { mutableStateOf("") }
+                val simTargets = controller.settings.topologySimTargets
+                val simEnabled = controller.settings.topologySimEnabled
+                val simulatedRoutes = remember(
+                    simTargets,
+                    controller.configYaml,
+                    controller.settings.routingMode,
+                    controller.settings.globalSelectedGroup,
+                    controller.settings.globalProxyChain,
+                    controller.liveProxyGroups
+                ) {
+                    simTargets.map { addr ->
+                        DesktopYamlHelper.simulateRoute(
+                            yaml = controller.configYaml,
+                            rawAddress = addr,
+                            routingMode = controller.settings.routingMode,
+                            globalGroup = controller.settings.globalSelectedGroup,
+                            globalChain = controller.settings.globalProxyChain,
+                            liveGroups = controller.liveProxyGroups
+                        )
+                    }
+                }
+                val activeSimRoutes = if (simEnabled) simulatedRoutes else emptyList()
+
+                val configuredTargets = remember(controller.configYaml, controller.liveProxyGroups, activeSimRoutes) {
                     val fromYaml = DesktopYamlHelper.extractAllTargetsForPicker(controller.configYaml)
                     val fromLive = controller.liveProxyGroups.map { grp -> "${grp.name} → ${grp.now}" }
-                    (fromLive + fromYaml + listOf("DIRECT")).distinct()
+                    val fromSim = activeSimRoutes.map { sim ->
+                        if (sim.resolvedChain.size > 1) sim.resolvedChain.joinToString(" → ") else sim.targetProxy
+                    }
+                    (fromLive + fromYaml + fromSim + listOf("DIRECT")).filter { it.isNotBlank() }.distinct()
                 }
-                // Левая колонка: все активные/недавние маршруты + все настроенные в конфиге прокси/группы (чтобы топология никогда не была пустой)
-                val exits = remember(combinedConns, configuredTargets) {
+                // Левая колонка: все активные/недавние маршруты + все настроенные в конфиге прокси/группы + цели симуляций
+                val exits = remember(combinedConns, configuredTargets, activeSimRoutes) {
                     val byChain = combinedConns.groupBy { it.chainPath }
                     val activeEntries = byChain.entries.map { (chain, list) ->
                         val activeCnt = list.count { it.isActive }
@@ -10220,13 +11012,37 @@ private fun DesktopLogAndTopologyTab(
                     }.sortedWith(compareByDescending<Triple<String, Int, Pair<Int, Long>>> { it.third.first }.thenByDescending { it.second })
 
                     val existingNames = activeEntries.map { it.first }.toSet()
-                    val idleEntries = configuredTargets
-                        .filterNot { t -> existingNames.any { it == t || it.startsWith("$t ") || it.endsWith("→ $t") } }
-                        .take(12)
+                    val simNeeded = activeSimRoutes.map { sim ->
+                        if (sim.resolvedChain.size > 1) sim.resolvedChain.joinToString(" → ") else sim.targetProxy
+                    }.distinct()
+                    val idleEntries = (simNeeded + configuredTargets)
+                        .distinct()
+                        .filterNot { t ->
+                            val head = t.substringBefore(" → ").trim()
+                            existingNames.any { ex ->
+                                ex.equals(t, ignoreCase = true) ||
+                                    ex.substringBefore(" → ").trim().equals(head, ignoreCase = true)
+                            }
+                        }
+                        .take(16)
                         .map { Triple(it, 0, 0 to 0L) }
                     activeEntries + idleEntries
                 }
-                val rightItems = remember(combinedConns, rightMode, selectedChain) {
+
+                fun findSimLeftIdx(sim: DesktopSimulatedRoute, exitsList: List<Triple<String, Int, Pair<Int, Long>>>): Int {
+                    val fullChain = sim.resolvedChain.joinToString(" → ")
+                    return exitsList.indexOfFirst { it.first.equals(fullChain, ignoreCase = true) }.takeIf { it >= 0 }
+                        ?: exitsList.indexOfFirst { it.first.equals(sim.targetProxy, ignoreCase = true) }.takeIf { it >= 0 }
+                        ?: exitsList.indexOfFirst {
+                            it.first.substringBefore(" → ").trim().equals(sim.targetProxy, ignoreCase = true)
+                        }.takeIf { it >= 0 }
+                        ?: exitsList.indexOfFirst {
+                            val last = sim.resolvedChain.lastOrNull() ?: sim.targetProxy
+                            it.first.substringAfterLast("→").trim().equals(last, ignoreCase = true)
+                        }
+                }
+
+                val realRightItems = remember(combinedConns, rightMode, selectedChain) {
                     val src = if (selectedChain != null) {
                         combinedConns.filter { it.chainPath == selectedChain || it.chains.contains(selectedChain!!.substringBefore(" → ")) }
                     } else {
@@ -10244,6 +11060,26 @@ private fun DesktopLogAndTopologyTab(
                         compareByDescending<Triple<String, String, List<DesktopConnectionItem>>> { it.third.count { c -> c.isActive } }
                             .thenByDescending { it.third.sumOf { c -> c.download + c.upload } }
                     ).take(45)
+                }
+
+                // Единый список правой колонки: симулированные адреса ВСЕГДА идут самыми первыми и подсвечены
+                val rightItems = remember(activeSimRoutes, realRightItems, selectedChain) {
+                    val filteredSims = if (selectedChain != null) {
+                        val selHead = selectedChain!!.substringBefore(" → ").trim()
+                        activeSimRoutes.filter { sim ->
+                            val full = sim.resolvedChain.joinToString(" → ")
+                            full.equals(selectedChain, ignoreCase = true) ||
+                                sim.targetProxy.equals(selHead, ignoreCase = true) ||
+                                sim.resolvedChain.any { it.equals(selHead, ignoreCase = true) }
+                        }
+                    } else {
+                        activeSimRoutes
+                    }
+                    val simEntries = filteredSims.map { sim ->
+                        Pair(Triple(sim.address, sim.ruleText, emptyList<DesktopConnectionItem>()), sim as DesktopSimulatedRoute?)
+                    }
+                    val realEntries = realRightItems.map { item -> Pair(item, null as DesktopSimulatedRoute?) }
+                    simEntries + realEntries
                 }
 
                 var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -10304,12 +11140,18 @@ private fun DesktopLogAndTopologyTab(
                     val lIdx = if (fromSide == 0) fromIdx else toIdx
                     val rIdx = if (fromSide == 0) toIdx else fromIdx
                     val leftEntry = latestExits.getOrNull(lIdx) ?: return
-                    val rightEntry = latestRightItems.getOrNull(rIdx) ?: return
-                    val isProc = latestRightMode == 1
+                    val rightPair = latestRightItems.getOrNull(rIdx) ?: return
+                    val rightEntry = rightPair.first
+                    val simRoute = rightPair.second
+                    val isProc = if (simRoute != null) false else (latestRightMode == 1)
                     val rawTargetVal = rightEntry.first.trim()
                     if (rawTargetVal.isEmpty() || (isProc && (rawTargetVal == "Система" || rawTargetVal == "Система / DNS"))) return
-                    val rKey = (if (isProc) "p:" else "h:") + rawTargetVal
-                    val oldChains = rightEntry.third.map { it.chainPath }.toSet()
+                    val rKey = (if (simRoute != null) "sim:" else if (isProc) "p:" else "h:") + rawTargetVal
+                    val oldChains = if (simRoute != null) {
+                        setOf(simRoute.resolvedChain.joinToString(" → "))
+                    } else {
+                        rightEntry.third.map { it.chainPath }.toSet()
+                    }
                     controller.rerouteFromTopology(
                         rightKey = rKey,
                         targetValue = rawTargetVal,
@@ -10382,6 +11224,54 @@ private fun DesktopLogAndTopologyTab(
                                     ) { Text(lbl, fontSize = 10.sp, color = if (act) palette.primary else palette.textSecondary) }
                                 }
                             }
+                            // Кнопка списка симуляций соединений + переключатель Вкл/Выкл прямо рядом
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (simTargets.isNotEmpty()) palette.primarySoftBg else palette.editorBg)
+                                        .border(
+                                            1.dp,
+                                            if (simTargets.isNotEmpty()) palette.primary else palette.border,
+                                            RoundedCornerShape(5.dp)
+                                        )
+                                        .clickable { showSimManagerDialog = true }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        "◎ Симуляция (${simTargets.size})",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (simTargets.isNotEmpty()) palette.primary else palette.textPrimary
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (simEnabled) palette.successSoftBg else palette.editorBg)
+                                        .border(
+                                            1.dp,
+                                            if (simEnabled) palette.success else palette.border,
+                                            RoundedCornerShape(5.dp)
+                                        )
+                                        .clickable {
+                                            controller.updateSettings(
+                                                controller.settings.copy(topologySimEnabled = !simEnabled)
+                                            )
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        if (simEnabled) "Вкл" else "Выкл",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (simEnabled) palette.success else palette.textMuted
+                                    )
+                                }
+                            }
                             if (selectedChain != null) {
                                 Box(
                                     modifier = Modifier
@@ -10411,10 +11301,10 @@ private fun DesktopLogAndTopologyTab(
                                 val srcLabel = if (dragFromSide == 0) {
                                     exits.getOrNull(dragFromIdx)?.first?.substringBefore(" → ")?.trim().orEmpty()
                                 } else {
-                                    rightItems.getOrNull(dragFromIdx)?.first.orEmpty()
+                                    rightItems.getOrNull(dragFromIdx)?.first?.first.orEmpty()
                                 }
                                 val dstLabel = dragHoverOppositeIdx?.let { hIdx ->
-                                    if (dragFromSide == 0) rightItems.getOrNull(hIdx)?.first
+                                    if (dragFromSide == 0) rightItems.getOrNull(hIdx)?.first?.first
                                     else exits.getOrNull(hIdx)?.first?.substringBefore(" → ")?.trim()
                                 }
                                 if (!dstLabel.isNullOrBlank()) "⇄ Назначить правило: $srcLabel ↔ $dstLabel"
@@ -10450,9 +11340,9 @@ private fun DesktopLogAndTopologyTab(
                             }
                         }
 
-                        if (!controller.running && combinedConns.isEmpty()) {
+                        if (!controller.running && combinedConns.isEmpty() && activeSimRoutes.isEmpty()) {
                             Text(
-                                "Роутер сейчас остановлен — слева показаны прокси и группы из текущего config.yaml. Нажмите «Запустить роутер» на вкладке Главная, чтобы увидеть живые потоки трафика.",
+                                "Роутер сейчас остановлен — слева показаны прокси и группы из текущего config.yaml. Нажмите «Запустить роутер» или добавьте адреса в «◎ Симуляция», чтобы проверить маршруты.",
                                 fontSize = 11.sp,
                                 color = palette.textSecondary
                             )
@@ -10469,6 +11359,7 @@ private fun DesktopLogAndTopologyTab(
                                 val parent = boxCoords?.takeIf { it.isAttached } ?: return@Canvas
                                 val exitIdx = exits.mapIndexed { i, p -> p.first to i }.toMap()
                                 val dashedEffect = PathEffect.dashPathEffect(floatArrayOf(9f * density, 7f * density), 0f)
+                                val simDashEffect = PathEffect.dashPathEffect(floatArrayOf(11f * density, 5f * density), 0f)
 
                                 fun buildBezier(start: Offset, end: Offset): Path {
                                     val dx = kotlin.math.abs(end.x - start.x).coerceAtLeast(18f * density)
@@ -10495,15 +11386,39 @@ private fun DesktopLogAndTopologyTab(
                                     else -> null
                                 }
                                 val maxConnWeight = rightItems
-                                    .flatMap { it.third.groupBy { c -> c.chainPath }.values }
+                                    .filter { it.second == null }
+                                    .flatMap { it.first.third.groupBy { c -> c.chainPath }.values }
                                     .maxOfOrNull { list ->
                                         list.sumOf { it.download + it.upload }.coerceAtLeast(1L) + list.count { it.isActive } * 4096L
                                     }?.coerceAtLeast(1L) ?: 1L
 
-                                // 1. Существующие связи (единая dp-толщина с Android + мерцание и утолщение заменяемой связи во время drag)
-                                rightItems.forEachIndexed { rIdx, (rTitle, _, conns) ->
+                                // 1. Связи (симулированные — подсвеченный пунктир с ореолом, реальные — стандартные линии)
+                                rightItems.forEachIndexed { rIdx, (rowTriple, simRoute) ->
+                                    val (rTitle, _, conns) = rowTriple
                                     val rChild = rightCoords[rIdx]?.takeIf { it.isAttached } ?: return@forEachIndexed
                                     val end = parent.localPositionOf(rChild, Offset(0f, rChild.size.height / 2f))
+                                    if (simRoute != null) {
+                                        val lIdx = findSimLeftIdx(simRoute, exits)
+                                        if (lIdx >= 0) {
+                                            val lChild = leftCoords[lIdx]?.takeIf { it.isAttached } ?: return@forEachIndexed
+                                            val start = parent.localPositionOf(lChild, Offset(lChild.size.width.toFloat(), lChild.size.height / 2f))
+                                            val path = buildBezier(start, end)
+                                            val simCol = chainPrimaryColor(simRoute.resolvedChain.joinToString(" → "))
+                                            drawPath(
+                                                path = path,
+                                                color = simCol.copy(alpha = 0.24f),
+                                                style = Stroke(width = 5.4f * density, cap = StrokeCap.Round)
+                                            )
+                                            drawPath(
+                                                path = path,
+                                                color = simCol.copy(alpha = 0.96f),
+                                                style = Stroke(width = 2.4f * density, cap = StrokeCap.Round, pathEffect = simDashEffect)
+                                            )
+                                            drawCircle(simCol, radius = 3.5f * density, center = start)
+                                            drawCircle(simCol, radius = 3.5f * density, center = end)
+                                        }
+                                        return@forEachIndexed
+                                    }
                                     val rKey = (if (rightMode == 1) "p:" else "h:") + rTitle.trim()
                                     val pending = pendingReroutes[rKey]
                                     conns.groupBy { it.chainPath }.forEach { (ch, chConns) ->
@@ -10567,8 +11482,9 @@ private fun DesktopLogAndTopologyTab(
 
                                 // 2. Новые неприменённые связи (белый мерцающий цвет до перезапуска или отмены)
                                 if (pendingReroutes.isNotEmpty()) {
-                                    rightItems.forEachIndexed { rIdx, (rTitle, _, _) ->
-                                        val rKey = (if (rightMode == 1) "p:" else "h:") + rTitle.trim()
+                                    rightItems.forEachIndexed { rIdx, (rowTriple, simRoute) ->
+                                        val rTitle = rowTriple.first
+                                        val rKey = (if (simRoute != null) "sim:" else if (rightMode == 1) "p:" else "h:") + rTitle.trim()
                                         val pending = pendingReroutes[rKey] ?: return@forEachIndexed
                                         val rChild = rightCoords[rIdx]?.takeIf { it.isAttached } ?: return@forEachIndexed
                                         val lIdx = exits.indexOfFirst { it.first == pending.newLeftChainHint }
@@ -10731,16 +11647,19 @@ private fun DesktopLogAndTopologyTab(
                                             verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
                                             Text("Нет зафиксированных соединений", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
-                                            Text("Откройте любой сайт или приложение при запущенном роутере — здесь сразу появятся целевые хосты, приложения и линии маршрутов.", fontSize = 10.sp, color = palette.textMuted)
+                                            Text("Откройте любой сайт или добавьте тестовый адрес через «◎ Симуляция» — здесь сразу появятся целевые хосты и линии маршрутов.", fontSize = 10.sp, color = palette.textMuted)
                                         }
                                     }
-                                    rightItems.forEachIndexed { idx, (title, sub, list) ->
+                                    rightItems.forEachIndexed { idx, (rowTriple, simRoute) ->
+                                        val (title, sub, list) = rowTriple
+                                        val isSim = simRoute != null
+                                        val simAccent = if (simRoute != null) chainPrimaryColor(simRoute.resolvedChain.joinToString(" → ")) else palette.primary
                                         val activeCnt = list.count { it.isActive }
                                         val totalBytes = list.sumOf { it.download + it.upload }
                                         val liveDown = list.sumOf { it.downSpeed }
                                         val liveUp = list.sumOf { it.upSpeed }
-                                        val rKey = (if (rightMode == 1) "p:" else "h:") + title.trim()
-                                        val canDragThis = isRulesMode && !(rightMode == 1 && (title == "Система" || title == "Система / DNS"))
+                                        val rKey = (if (isSim) "sim:" else if (rightMode == 1) "p:" else "h:") + title.trim()
+                                        val canDragThis = isRulesMode && (isSim || !(rightMode == 1 && (title == "Система" || title == "Система / DNS")))
                                         val hasPending = pendingReroutes.containsKey(rKey)
                                         val isDragSource = dragFromSide == 1 && dragFromIdx == idx
                                         val isDragHovered = dragFromSide == 0 && dragHoverOppositeIdx == idx
@@ -10753,15 +11672,17 @@ private fun DesktopLogAndTopologyTab(
                                                     when {
                                                         isDragHovered -> palette.primarySoftBg
                                                         hasPending -> palette.warning.copy(alpha = 0.10f)
+                                                        isSim -> simAccent.copy(alpha = 0.14f)
                                                         else -> palette.editorBg
                                                     }
                                                 )
                                                 .border(
-                                                    width = if (isDragHovered || isDragSource || hasPending) 1.8.dp else 1.dp,
+                                                    width = if (isDragHovered || isDragSource || hasPending || isSim) 1.8.dp else 1.dp,
                                                     color = when {
                                                         isDragHovered -> if (palette.isDark) Color.White else palette.primary
                                                         isDragSource -> Color.White.copy(alpha = 0.9f)
                                                         hasPending -> Color.White.copy(alpha = shimmerAlpha.coerceAtLeast(0.55f))
+                                                        isSim -> simAccent
                                                         activeCnt > 0 -> palette.primary.copy(alpha = 0.45f)
                                                         else -> palette.border
                                                     },
@@ -10773,8 +11694,8 @@ private fun DesktopLogAndTopologyTab(
                                                             detectDragGestures(
                                                                 onDragStart = { localOff ->
                                                                     val parent = latestBoxCoords?.takeIf { it.isAttached }
-                                                                    val curIdx = latestRightItems.indexOfFirst {
-                                                                        ((if (latestRightMode == 1) "p:" else "h:") + it.first.trim()) == rKey
+                                                                    val curIdx = latestRightItems.indexOfFirst { (rt, sr) ->
+                                                                        ((if (sr != null) "sim:" else if (latestRightMode == 1) "p:" else "h:") + rt.first.trim()) == rKey
                                                                     }.takeIf { it >= 0 } ?: idx
                                                                     val selfCoord = rightCoords[curIdx]?.takeIf { it.isAttached }
                                                                     if (parent != null && selfCoord != null) {
@@ -10823,6 +11744,7 @@ private fun DesktopLogAndTopologyTab(
                                                         .background(
                                                             when {
                                                                 isDragSource || isDragHovered || hasPending -> Color.White
+                                                                isSim -> simAccent
                                                                 else -> palette.primary.copy(alpha = 0.75f)
                                                             }
                                                         )
@@ -10834,30 +11756,65 @@ private fun DesktopLogAndTopologyTab(
                                                     horizontalArrangement = Arrangement.SpaceBetween,
                                                     verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                                    Row(
+                                                        modifier = Modifier.weight(1f),
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        if (isSim) {
+                                                            Text(
+                                                                "◎ СИМ",
+                                                                fontSize = 8.5.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = Color.White,
+                                                                modifier = Modifier
+                                                                    .clip(RoundedCornerShape(4.dp))
+                                                                    .background(simAccent)
+                                                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                            )
+                                                        }
+                                                        Text(
+                                                            title,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = if (isSim) FontWeight.Bold else FontWeight.SemiBold,
+                                                            color = palette.textPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f)
+                                                        )
+                                                    }
                                                     Text(
-                                                        text = pendingReroutes[rKey]?.let { "→ ${it.newTargetProxy}" }
-                                                            ?: if (activeCnt > 0) "● $activeCnt акт." else "закр. (${list.size})",
+                                                        text = when {
+                                                            pendingReroutes[rKey] != null -> "→ ${pendingReroutes[rKey]!!.newTargetProxy}"
+                                                            simRoute != null -> "→ ${simRoute.resolvedChain.joinToString(" → ")}"
+                                                            activeCnt > 0 -> "● $activeCnt акт."
+                                                            else -> "закр. (${list.size})"
+                                                        },
                                                         fontSize = 9.sp,
                                                         fontFamily = DesktopMonoFont,
-                                                        fontWeight = if (hasPending) FontWeight.Bold else FontWeight.Normal,
+                                                        fontWeight = if (hasPending || isSim) FontWeight.Bold else FontWeight.Normal,
                                                         color = when {
                                                             hasPending -> palette.warning
+                                                            isSim -> simAccent
                                                             activeCnt > 0 -> palette.success
                                                             else -> palette.textMuted
                                                         }
                                                     )
                                                 }
                                                 Text(
-                                                    text = buildString {
-                                                        append("$sub · ${formatBytesDesktop(totalBytes)}")
-                                                        if (liveDown + liveUp > 0L) {
-                                                            append(" · ↓${formatSpeedDesktop(liveDown)} ↑${formatSpeedDesktop(liveUp)}")
+                                                    text = if (simRoute != null) {
+                                                        "Правило: ${simRoute.ruleText}"
+                                                    } else {
+                                                        buildString {
+                                                            append("$sub · ${formatBytesDesktop(totalBytes)}")
+                                                            if (liveDown + liveUp > 0L) {
+                                                                append(" · ↓${formatSpeedDesktop(liveDown)} ↑${formatSpeedDesktop(liveUp)}")
+                                                            }
                                                         }
                                                     },
                                                     fontSize = 9.sp,
                                                     fontFamily = DesktopMonoFont,
-                                                    color = palette.textMuted,
+                                                    color = if (isSim) palette.textSecondary else palette.textMuted,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
@@ -10868,6 +11825,189 @@ private fun DesktopLogAndTopologyTab(
                             }
                         }
                     }
+                }
+
+                if (showSimManagerDialog) {
+                    val addSimTarget: () -> Unit = {
+                        val cleanedList = newSimInput.split(',', ';', '\n', ' ')
+                            .map { it.trim().removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore("?") }
+                            .filter { it.isNotBlank() }
+                        if (cleanedList.isNotEmpty()) {
+                            val next = (simTargets + cleanedList).distinctBy { it.lowercase(Locale.US) }
+                            controller.updateSettings(controller.settings.copy(topologySimTargets = next))
+                            newSimInput = ""
+                        }
+                    }
+                    AlertDialog(
+                        onDismissRequest = { showSimManagerDialog = false },
+                        title = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Симуляция соединений (${simTargets.size})", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (simEnabled) palette.successSoftBg else palette.editorBg)
+                                        .border(1.dp, if (simEnabled) palette.success else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            controller.updateSettings(controller.settings.copy(topologySimEnabled = !simEnabled))
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        if (simEnabled) "Показ: Вкл" else "Показ: Выкл",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (simEnabled) palette.success else palette.textMuted
+                                    )
+                                }
+                            }
+                        },
+                        text = {
+                            Column(
+                                modifier = Modifier.widthIn(min = 420.dp, max = 560.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    "Добавьте домены или IP (например, youtube.com, 1.1.1.1). Они отображаются первыми в правой колонке топологии, показывают фактический маршрут по текущему конфигу и сохраняются между перезапусками.",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = newSimInput,
+                                        onValueChange = { newSimInput = it },
+                                        placeholder = { Text("Домен или IP (youtube.com, 1.1.1.1...)", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .onPreviewKeyEvent { ev ->
+                                                if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Enter || ev.key == Key.NumPadEnter)) {
+                                                    addSimTarget()
+                                                    true
+                                                } else false
+                                            }
+                                    )
+                                    Button(
+                                        onClick = { addSimTarget() },
+                                        enabled = newSimInput.trim().isNotEmpty(),
+                                        modifier = Modifier.height(40.dp)
+                                    ) {
+                                        Text("+ Добавить", fontSize = 11.sp)
+                                    }
+                                }
+                                if (simTargets.isEmpty()) {
+                                    Text(
+                                        "Список пуст. Добавьте адреса выше для симуляции маршрутизации.",
+                                        fontSize = 11.sp,
+                                        color = palette.textMuted,
+                                        modifier = Modifier.padding(vertical = 8.dp)
+                                    )
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 260.dp)
+                                            .verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        simTargets.forEachIndexed { idx, addr ->
+                                            val simRes = simulatedRoutes.getOrNull(idx)
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .background(palette.editorBg)
+                                                    .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    "${idx + 1}.",
+                                                    fontSize = 10.5.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = palette.textMuted
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(addr, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                                    if (simRes != null) {
+                                                        Text(
+                                                            "→ ${simRes.resolvedChain.joinToString(" → ")} · ${simRes.ruleText}",
+                                                            fontSize = 9.5.sp,
+                                                            fontFamily = DesktopMonoFont,
+                                                            color = palette.primary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                                DesktopTooltipIconButton(
+                                                    icon = "↑",
+                                                    tooltip = "Переместить выше",
+                                                    palette = palette,
+                                                    enabled = idx > 0,
+                                                    onClick = {
+                                                        val mut = simTargets.toMutableList()
+                                                        val tmp = mut[idx - 1]
+                                                        mut[idx - 1] = mut[idx]
+                                                        mut[idx] = tmp
+                                                        controller.updateSettings(controller.settings.copy(topologySimTargets = mut))
+                                                    }
+                                                )
+                                                DesktopTooltipIconButton(
+                                                    icon = "↓",
+                                                    tooltip = "Переместить ниже",
+                                                    palette = palette,
+                                                    enabled = idx < simTargets.lastIndex,
+                                                    onClick = {
+                                                        val mut = simTargets.toMutableList()
+                                                        val tmp = mut[idx + 1]
+                                                        mut[idx + 1] = mut[idx]
+                                                        mut[idx] = tmp
+                                                        controller.updateSettings(controller.settings.copy(topologySimTargets = mut))
+                                                    }
+                                                )
+                                                DesktopTooltipIconButton(
+                                                    icon = "✕",
+                                                    tooltip = "Удалить из списка",
+                                                    palette = palette,
+                                                    contentColor = palette.danger,
+                                                    onClick = {
+                                                        val next = simTargets.toMutableList().apply { removeAt(idx) }
+                                                        controller.updateSettings(controller.settings.copy(topologySimTargets = next))
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (simTargets.isNotEmpty()) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            controller.updateSettings(controller.settings.copy(topologySimTargets = emptyList()))
+                                        }
+                                    ) {
+                                        Text("Сбросить всё", fontSize = 11.5.sp, color = palette.danger)
+                                    }
+                                }
+                                Button(onClick = { showSimManagerDialog = false }) {
+                                    Text("Закрыть", fontSize = 11.5.sp)
+                                }
+                            }
+                        }
+                    )
                 }
             }
             2 -> {
@@ -11863,7 +13003,10 @@ private fun DesktopSettingsTab(
                         scope.launch(Dispatchers.IO) {
                             geoBusy = true
                             DesktopStoreManager.updateGeoDatabases { msg -> geoStatus = msg }.fold(
-                                onSuccess = { geoStatus = DesktopStoreManager.geoStatusSummary() },
+                                onSuccess = {
+                                    controller.updateSettings(controller.settings.copy(geoLastUpdatedMs = System.currentTimeMillis()))
+                                    geoStatus = DesktopStoreManager.geoStatusSummary()
+                                },
                                 onFailure = { err -> geoStatus = "Ошибка: ${err.message}" }
                             )
                             geoBusy = false
@@ -11950,6 +13093,60 @@ private fun DesktopSettingsTab(
                                 color = palette.textSecondary,
                                 lineHeight = 15.sp
                             )
+                        }
+                    }
+
+                    // Автообновление Geo-баз (периодичность)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val lastGeoLabel = remember(controller.settings.geoLastUpdatedMs) {
+                            val ts = controller.settings.geoLastUpdatedMs
+                            if (ts > 0L) {
+                                "Обновл.: " + java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(java.util.Date(ts))
+                            } else {
+                                "Ещё не обновлялось"
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Автообновление Geo-баз", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text(lastGeoLabel, fontSize = 10.5.sp, color = palette.textMuted)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(0 to "Выкл", 3 to "3 дн.", 7 to "7 дн.", 30 to "30 дн.").forEach { (days, label) ->
+                                val selected = controller.settings.geoAutoUpdateDays == days
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (selected) palette.primary else palette.surface)
+                                        .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(7.dp))
+                                        .clickable {
+                                            controller.updateSettings(controller.settings.copy(geoAutoUpdateDays = days))
+                                        }
+                                        .padding(vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) palette.primaryContent else palette.textPrimary
+                                    )
+                                }
+                            }
                         }
                     }
 

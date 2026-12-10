@@ -147,7 +147,9 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
@@ -238,7 +240,11 @@ import ru.mwar.extendedroutes.service.TgWsReleaseCheck
 import ru.mwar.extendedroutes.service.TgWsSettings
 import ru.mwar.extendedroutes.ui.ConfigDiffResult
 import ru.mwar.extendedroutes.ui.ProxyColorPalette
+import ru.mwar.extendedroutes.ui.SimulatedRouteResult
+import ru.mwar.extendedroutes.ui.YamlIssueSeverity
 import ru.mwar.extendedroutes.ui.YamlSyntaxVisualTransformation
+import ru.mwar.extendedroutes.ui.YamlValidationIssue
+import ru.mwar.extendedroutes.ui.YamlValidatorAndSimulator
 import ru.mwar.extendedroutes.ui.computeConfigLineDiff
 import ru.mwar.extendedroutes.ui.findAllMatches
 import ru.mwar.extendedroutes.update.ReleaseUpdateInfo
@@ -841,8 +847,17 @@ private fun CompactToolButton(
     filled: Boolean = false,
     heightDp: Int = 32,
     horizontalPadDp: Int = 6,
+    tooltip: String = "",
     content: @Composable () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
+    var showTip by remember { mutableStateOf(false) }
+    LaunchedEffect(showTip) {
+        if (showTip) {
+            delay(2400)
+            showTip = false
+        }
+    }
     val bg = when {
         filled && enabled -> palette.primary
         filled && !enabled -> palette.surfaceAlt
@@ -866,11 +881,41 @@ private fun CompactToolButton(
                     Modifier
                 }
             )
-            .clickable(enabled = enabled, onClick = onClick)
+            .combinedClickable(
+                enabled = true,
+                onClick = { if (enabled) onClick() },
+                onLongClick = {
+                    if (tooltip.isNotBlank()) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        showTip = true
+                    }
+                }
+            )
             .padding(horizontal = horizontalPadDp.dp),
         contentAlignment = Alignment.Center
     ) {
         content()
+        if (showTip && tooltip.isNotBlank()) {
+            Popup(
+                alignment = Alignment.BottomCenter,
+                offset = IntOffset(0, 82),
+                onDismissRequest = { showTip = false }
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(7.dp),
+                    color = palette.surface,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.border(1.dp, palette.primary.copy(alpha = 0.55f), RoundedCornerShape(7.dp))
+                ) {
+                    Text(
+                        text = tooltip,
+                        fontSize = 11.sp,
+                        color = palette.textPrimary,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1296,12 +1341,30 @@ class MainActivity : ComponentActivity() {
                         restartVpnService()
                     },
                     onSaveParts = { parts, markRestartIfRunning, note, isNamed ->
+                        val prevIds = ConfigHistoryManager.listVersions(filesDir).map { it.id }.toSet()
                         val versions = ConfigHistoryManager.saveParts(filesDir, parts, note, isNamed)
+                        val newlyCreated = versions.firstOrNull { it.id !in prevIds && !it.isNamed }
                         ProfileStore.snapshotCurrentIntoActiveProfile(this, parts)
                         val combinedLen = parts.combineToConfigYaml().length
                         if (markRestartIfRunning && CoreState.state.value.running) {
-                            CoreState.setConfigNeedsRestart(true)
-                            CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $note) — требуется перезапуск службы")
+                            val baseline = CoreState.getSessionBaseline()
+                            val structuralChanged = baseline != null &&
+                                YamlValidatorAndSimulator.extractStructuralCoreFingerprint(baseline.parts.base) !=
+                                YamlValidatorAndSimulator.extractStructuralCoreFingerprint(parts.base)
+                            if (structuralChanged) {
+                                CoreState.setConfigNeedsRestart(true)
+                                CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $note) — требуется перезапуск службы")
+                            } else {
+                                if (newlyCreated != null) {
+                                    CoreState.recordSessionHotVersionId(newlyCreated.id)
+                                }
+                                startService(
+                                    Intent(this, MwVpnService::class.java)
+                                        .setAction(MwVpnService.ACTION_RELOAD)
+                                )
+                                CoreState.refreshHotReloadState(parts, "На горячую: $note")
+                                CoreState.appendLog("INFO", "UI", "config.yaml сохранён и применён на горячую ($combinedLen байт, $note)")
+                            }
                         } else {
                             CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $note)")
                         }
@@ -2260,6 +2323,27 @@ private fun MwAppRoot(
             } else if (updateInfo == null) {
                 updateStatus = "Автопроверка отключена · нажмите «Проверить»"
             }
+            val geoDays = CoreState.state.value.geoAutoUpdateDays
+            if (geoDays > 0) {
+                val nowMs = System.currentTimeMillis()
+                val lastMs = CoreState.state.value.geoLastUpdatedMs
+                val intervalMs = geoDays.toLong() * 86_400_000L
+                if (nowMs - lastMs >= intervalMs) {
+                    scope.launch(Dispatchers.IO) {
+                        CoreState.appendLog("INFO", "GeoDB", "Автообновление Geo-баз (раз в $geoDays дн.)...")
+                        val geoRes = SubscriptionManager.downloadGeoFiles(context.filesDir) {}
+                        geoRes.fold(
+                            onSuccess = { count ->
+                                CoreState.setGeoLastUpdatedMs(context, System.currentTimeMillis())
+                                CoreState.appendLog("INFO", "GeoDB", "Geo-базы автоматически обновлены (файлов: $count)")
+                            },
+                            onFailure = { err ->
+                                CoreState.appendLog("WARN", "GeoDB", "Автообновление Geo-баз не удалось (старые базы сохранены): ${err.message}")
+                            }
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -3095,7 +3179,49 @@ private fun MwAppRoot(
                     },
                     onToggleVpn = onToggleVpn,
                     onRestartVpn = onRestartVpn,
+                    onFlushDnsAndFakeIp = {
+                        rootScope.launch(Dispatchers.IO) {
+                            val msg = CoreBridge.flushDnsAndFakeIp()
+                            CoreState.appendLog("INFO", "DNS", msg)
+                            CoreState.setHotReloadNotice(msg)
+                            delay(3500)
+                            if (CoreState.state.value.hotReloadNotice == msg) {
+                                CoreState.setHotReloadNotice("")
+                            }
+                        }
+                    },
+                    onRollbackHotChanges = {
+                        val base = CoreState.getSessionBaseline()
+                        if (base != null) {
+                            val dropIds = CoreState.takeSessionHotVersionIds()
+                            ConfigHistoryManager.writeActivePartsWithoutSnapshot(context.filesDir, base.parts)
+                            configVersions = ConfigHistoryManager.deleteUnnamedVersionsByIds(context.filesDir, dropIds)
+                            CoreState.setRoutingMode(context, base.routingMode)
+                            CoreState.setMultiProxyMode(context, base.multiProxyMode)
+                            CoreState.setGlobalProxyGroup(context, base.globalProxyGroup)
+                            CoreState.setGlobalProxyChain(context, base.globalProxyChain)
+                            baseField = TextFieldValue(base.parts.base)
+                            proxiesField = TextFieldValue(base.parts.proxies)
+                            rulesField = TextFieldValue(base.parts.rules)
+                            val comb = base.parts.combineToConfigYaml()
+                            unifiedField = TextFieldValue(comb)
+                            lastUnifiedSyncedCombined = comb
+                            savedParts = base.parts
+                            pendingTopologyReroutes = emptyMap()
+                            topologyRerouteNotice = ""
+                            ProfileStore.snapshotCurrentIntoActiveProfile(context, base.parts)
+                            if (CoreState.state.value.running) {
+                                context.startService(
+                                    Intent(context, MwVpnService::class.java)
+                                        .setAction(MwVpnService.ACTION_RELOAD)
+                                )
+                            }
+                            CoreState.refreshHotReloadState(base.parts, "")
+                            CoreState.appendLog("INFO", "UI", "Горячие изменения откачены к исходной конфигурации сессии (незакреплённые авто-версии удалены)")
+                        }
+                    },
                     onSelectRoutingMode = { mode ->
+                        val prevMode = CoreState.state.value.routingMode
                         if (mode == RoutingMode.GLOBAL) {
                             val current = CoreState.state.value.globalProxyGroup
                             val stillActive = proxyGroupEntries.any { it.enabled && it.name == current }
@@ -3112,7 +3238,18 @@ private fun MwAppRoot(
                         }
                         CoreState.setRoutingMode(context, mode)
                         if (CoreState.state.value.running) {
-                            onRestartVpn()
+                            val needsTunRebuild = prevMode == RoutingMode.APPS_ONLY ||
+                                mode == RoutingMode.APPS_ONLY ||
+                                (CoreState.state.value.globalSelectedAppsOnly && (prevMode == RoutingMode.GLOBAL || mode == RoutingMode.GLOBAL))
+                            if (needsTunRebuild) {
+                                onRestartVpn()
+                            } else {
+                                context.startService(
+                                    Intent(context, MwVpnService::class.java)
+                                        .setAction(MwVpnService.ACTION_RELOAD)
+                                )
+                                CoreState.refreshHotReloadState(savedParts, "Режим: ${mode.label}")
+                            }
                         }
                     },
                     onSelectGlobalProxyGroup = { entry ->
@@ -3121,7 +3258,11 @@ private fun MwAppRoot(
                         }
                         CoreState.setGlobalProxyGroup(context, entry.name)
                         if (CoreState.state.value.running && CoreState.state.value.routingMode == RoutingMode.GLOBAL) {
-                            onRestartVpn()
+                            context.startService(
+                                Intent(context, MwVpnService::class.java)
+                                    .setAction(MwVpnService.ACTION_RELOAD)
+                            )
+                            CoreState.refreshHotReloadState(savedParts, "Global → ${entry.name}")
                         }
                     },
                     onToggleGlobalSelectedAppsOnly = { enabled ->
@@ -3373,7 +3514,11 @@ private fun MwAppRoot(
                     onSetGlobalProxyChain = { hops ->
                         CoreState.setGlobalProxyChain(context, hops)
                         if (CoreState.state.value.running && CoreState.state.value.routingMode == RoutingMode.GLOBAL) {
-                            onRestartVpn()
+                            context.startService(
+                                Intent(context, MwVpnService::class.java)
+                                    .setAction(MwVpnService.ACTION_RELOAD)
+                            )
+                            CoreState.refreshHotReloadState(savedParts, "Global цепь")
                         }
                     },
                     onMutateRulesYaml = { newRulesYaml, logNote ->
@@ -3652,6 +3797,9 @@ private fun MwAppRoot(
                         topologyListState = topologyListState,
                         usageScrollState = usageScrollState,
                         topologyGraphExpanded = topologyGraphExpanded,
+                        combinedYaml = listOf(baseField.text, proxiesField.text, rulesField.text)
+                            .filter { it.isNotEmpty() }
+                            .joinToString("\n"),
                         configuredTopologyTargets = configuredTopologyTargets,
                         pendingTopologyReroutes = pendingTopologyReroutes,
                         topologyRerouteNotice = topologyRerouteNotice,
@@ -4580,6 +4728,101 @@ internal fun CompactModalDialog(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+fun AndroidLongTapIconButton(
+    icon: String,
+    tooltip: String,
+    palette: MwPalette,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    accent: Boolean = false,
+    label: String = "",
+    heightDp: Dp = 32.dp,
+    borderColor: Color? = null,
+    containerColor: Color? = null,
+    contentColor: Color? = null,
+    onClick: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    var showTip by remember { mutableStateOf(false) }
+    LaunchedEffect(showTip) {
+        if (showTip) {
+            delay(2600)
+            showTip = false
+        }
+    }
+    val bg = containerColor ?: when {
+        !enabled -> palette.editorBg.copy(alpha = 0.55f)
+        accent -> palette.primary
+        active -> palette.primarySoftBg
+        else -> palette.surfaceAlt
+    }
+    val fg = contentColor ?: when {
+        !enabled -> palette.textMuted.copy(alpha = 0.55f)
+        accent -> Color.White
+        active -> palette.primary
+        else -> palette.textPrimary
+    }
+    val brd = borderColor ?: when {
+        accent -> palette.primary
+        active -> palette.primary.copy(alpha = 0.7f)
+        else -> palette.border
+    }
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .height(heightDp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(bg)
+                .border(1.dp, brd, RoundedCornerShape(7.dp))
+                .combinedClickable(
+                    enabled = true,
+                    onClick = { if (enabled) onClick() },
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        showTip = true
+                    }
+                )
+                .padding(horizontal = if (label.isNotBlank()) 9.dp else 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(icon, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
+                if (label.isNotBlank()) {
+                    Text(label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
+                }
+            }
+        }
+        if (showTip) {
+            Popup(
+                alignment = Alignment.TopCenter,
+                offset = IntOffset(0, -110),
+                onDismissRequest = { showTip = false },
+                properties = PopupProperties(focusable = false)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(7.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.5f)),
+                    shadowElevation = 6.dp
+                ) {
+                    Text(
+                        text = tooltip,
+                        fontSize = 11.sp,
+                        color = palette.textPrimary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun DashboardTab(
     palette: MwPalette,
     scroll: ScrollState,
@@ -4603,6 +4846,8 @@ private fun DashboardTab(
     onRequestLoadDeviceApps: () -> Unit,
     onToggleVpn: (Boolean) -> Unit,
     onRestartVpn: () -> Unit,
+    onFlushDnsAndFakeIp: () -> Unit,
+    onRollbackHotChanges: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onToggleGlobalSelectedAppsOnly: (Boolean) -> Unit,
@@ -6626,7 +6871,7 @@ private fun DashboardVpnRoutingCard(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Button(
@@ -6641,7 +6886,7 @@ private fun DashboardVpnRoutingCard(
                     .height(40.dp)
             ) {
                 Text(
-                    text = if (state.running) "Остановить" else "Запустить",
+                    text = if (state.running) "⏹ Остановить" else "▶ Запустить",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
@@ -6649,33 +6894,47 @@ private fun DashboardVpnRoutingCard(
                 )
             }
 
-            OutlinedButton(
-                enabled = state.running,
-                onClick = { onRestartVpn() },
-                border = BorderStroke(
-                    width = if (state.running && state.configNeedsRestart) 1.5.dp else 1.dp,
-                    color = when {
-                        !state.running -> palette.border.copy(alpha = 0.45f)
-                        state.configNeedsRestart -> palette.warning
-                        else -> palette.border
-                    }
-                ),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = if (state.running && state.configNeedsRestart) palette.warningSoftBg else Color.Transparent
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(40.dp)
-            ) {
-                Text(
-                    text = "Перезапустить",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (state.running) palette.textPrimary else palette.textMuted,
-                    maxLines = 1
+            if (state.running) {
+                AndroidLongTapIconButton(
+                    icon = "↻",
+                    tooltip = "Полный перезапуск VPN и ядра mihomo",
+                    palette = palette,
+                    heightDp = 40.dp,
+                    active = state.configNeedsRestart,
+                    borderColor = if (state.configNeedsRestart) palette.warning else palette.border,
+                    containerColor = if (state.configNeedsRestart) palette.warningSoftBg else palette.surfaceAlt,
+                    contentColor = if (state.configNeedsRestart) palette.warning else palette.primary,
+                    onClick = { onRestartVpn() }
                 )
+                AndroidLongTapIconButton(
+                    icon = "🧹",
+                    tooltip = "Сбросить кэш DNS и пул FakeIP без перезапуска",
+                    palette = palette,
+                    heightDp = 40.dp,
+                    onClick = { onFlushDnsAndFakeIp() }
+                )
+                if (state.hasHotReloadChanges) {
+                    AndroidLongTapIconButton(
+                        icon = "↩",
+                        label = "Откат",
+                        tooltip = "Откатить горячие изменения к исходному виду сессии (незакреплённые авто-версии удалятся)",
+                        palette = palette,
+                        heightDp = 40.dp,
+                        borderColor = palette.warning.copy(alpha = 0.85f),
+                        containerColor = palette.warningSoftBg,
+                        contentColor = palette.warning,
+                        onClick = { onRollbackHotChanges() }
+                    )
+                }
             }
+        }
+        if (state.hotReloadNotice.isNotBlank()) {
+            Text(
+                text = "⚡ ${state.hotReloadNotice}",
+                fontSize = 11.sp,
+                color = palette.primary,
+                modifier = Modifier.padding(top = 2.dp)
+            )
         }
 
         HorizontalDivider(color = palette.divider)
@@ -12177,8 +12436,97 @@ private fun ConfigTab(
             },
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        var showValidationIssues by remember { mutableStateOf(false) }
+        var showSaveErrorConfirm by remember { mutableStateOf(false) }
+        val currentComposedYaml = remember(isViewingDefault, splitBlocks, unifiedField.text, effBaseField.text, effProxiesField.text, effRulesField.text) {
+            if (!splitBlocks && !isViewingDefault) {
+                unifiedField.text
+            } else {
+                listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n")
+            }
+        }
+        var yamlValidationIssues by remember { mutableStateOf<List<YamlValidationIssue>>(emptyList()) }
+        LaunchedEffect(currentComposedYaml) {
+            delay(240)
+            yamlValidationIssues = YamlValidatorAndSimulator.validateYaml(currentComposedYaml)
+            if (yamlValidationIssues.isEmpty()) showValidationIssues = false
+        }
+        val yamlErrorCount = remember(yamlValidationIssues) {
+            yamlValidationIssues.count { it.severity == YamlIssueSeverity.ERROR }
+        }
+        val yamlWarnCount = remember(yamlValidationIssues) {
+            yamlValidationIssues.count { it.severity == YamlIssueSeverity.WARNING }
+        }
+        fun jumpToYamlLine(oneBasedLine: Int) {
+            val targetLineIdx = (oneBasedLine - 1).coerceAtLeast(0)
+            fun offsetForLine(text: String, lineIdx: Int): Int {
+                var cur = 0
+                var idx = 0
+                while (idx < lineIdx && cur < text.length) {
+                    val nl = text.indexOf('\n', cur)
+                    if (nl < 0) return text.length
+                    cur = nl + 1
+                    idx++
+                }
+                return cur.coerceIn(0, text.length)
+            }
+            if (!splitBlocks && !isViewingDefault) {
+                val off = offsetForLine(unifiedField.text, targetLineIdx)
+                activeScrollJob?.cancel()
+                activeScrollJob = scope.launch { scrollToOffsetInSection(0, off) }
+            } else {
+                val parts = listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
+                var remaining = targetLineIdx
+                var targetSec = 2
+                var localLine = 0
+                for (sec in 0..2) {
+                    val linesInSec = if (parts[sec].isEmpty()) 0 else parts[sec].count { it == '\n' } + 1
+                    if (remaining < linesInSec || sec == 2) {
+                        targetSec = sec
+                        localLine = remaining.coerceAtLeast(0)
+                        break
+                    }
+                    remaining -= linesInSec
+                }
+                val off = offsetForLine(parts[targetSec], localLine)
+                activeScrollJob?.cancel()
+                activeScrollJob = scope.launch { scrollToOffsetInSection(targetSec, off) }
+            }
+        }
+        fun triggerSaveWithValidation() {
+            val fresh = YamlValidatorAndSimulator.validateYaml(currentComposedYaml)
+            yamlValidationIssues = fresh
+            if (fresh.any { it.severity == YamlIssueSeverity.ERROR }) {
+                showValidationIssues = true
+                showSaveErrorConfirm = true
+            } else {
+                onSaveNow()
+                showStatusBanner("Сохранено в config.yaml и историю версий")
+            }
+        }
+        var fontSizeDraft by remember(editorFontSizeSp) { mutableStateOf(editorFontSizeSp.toString()) }
+
+        val valBadgeColor = when {
+            yamlErrorCount > 0 -> palette.danger
+            yamlWarnCount > 0 -> palette.warning
+            else -> palette.success
+        }
+        val valBadgeBg = when {
+            yamlErrorCount > 0 -> palette.dangerSoftBg
+            yamlWarnCount > 0 -> palette.warningSoftBg
+            else -> palette.successSoftBg
+        }
+        val valBadgeText = when {
+            yamlErrorCount > 0 && yamlWarnCount > 0 -> "❌$yamlErrorCount·⚠$yamlWarnCount"
+            yamlErrorCount > 0 -> "❌$yamlErrorCount"
+            yamlWarnCount > 0 -> "⚠$yamlWarnCount"
+            else -> "✓"
+        }
+
         if (isLandscape) {
-            // ГОРИЗОНТАЛЬНАЯ ВЕРСТКА: все кнопки + панель «Найти» всегда в ОДНОЙ компактной верхней строке
+            // ГОРИЗОНТАЛЬНАЯ ВЕРСТКА: компактные иконки с подсказками по удержанию, «Версии» отдельно у правого края
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -12187,12 +12535,10 @@ private fun ConfigTab(
                 CompactToolButton(
                     enabled = canSave,
                     filled = true,
-                    onClick = {
-                        onSaveNow()
-                        showStatusBanner("Сохранено в config.yaml и историю версий")
-                    },
+                    onClick = { triggerSaveWithValidation() },
                     palette = palette,
                     horizontalPadDp = 0,
+                    tooltip = "Сохранить config.yaml (Ctrl+S)",
                     modifier = Modifier.width(34.dp)
                 ) {
                     SaveFloppyIcon(tint = if (canSave) Color.White else palette.textMuted, modifier = Modifier.size(15.dp))
@@ -12203,6 +12549,7 @@ private fun ConfigTab(
                     onClick = { onToggleComment() },
                     palette = palette,
                     horizontalPadDp = 0,
+                    tooltip = "Закомментировать / раскомментировать строки (#)",
                     modifier = Modifier.width(28.dp)
                 ) {
                     Text("#", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
@@ -12212,7 +12559,8 @@ private fun ConfigTab(
                     enabled = canUndo,
                     onClick = { onUndo() },
                     palette = palette,
-                    horizontalPadDp = 5
+                    horizontalPadDp = 5,
+                    tooltip = "Отменить последнее изменение (Ctrl+Z)"
                 ) {
                     Text(
                         text = "↶$undoCount",
@@ -12226,7 +12574,8 @@ private fun ConfigTab(
                     enabled = canRedo,
                     onClick = { onRedo() },
                     palette = palette,
-                    horizontalPadDp = 5
+                    horizontalPadDp = 5,
+                    tooltip = "Повторить отменённое изменение (Ctrl+Y)"
                 ) {
                     Text(
                         text = "↷$redoCount",
@@ -12299,6 +12648,7 @@ private fun ConfigTab(
                     },
                     palette = palette,
                     horizontalPadDp = 0,
+                    tooltip = "Предыдущее совпадение",
                     modifier = Modifier.width(26.dp)
                 ) { Text("▲", fontSize = 10.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
 
@@ -12311,6 +12661,7 @@ private fun ConfigTab(
                     },
                     palette = palette,
                     horizontalPadDp = 0,
+                    tooltip = "Следующее совпадение",
                     modifier = Modifier.width(26.dp)
                 ) { Text("▼", fontSize = 10.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
 
@@ -12319,12 +12670,13 @@ private fun ConfigTab(
                     active = !isViewingDefault && replaceVisible,
                     onClick = { onReplaceVisibleChange(!replaceVisible) },
                     palette = palette,
-                    horizontalPadDp = 5
+                    horizontalPadDp = 4,
+                    tooltip = "Показать / скрыть замену текста"
                 ) {
                     Text(
-                        text = "Зам.",
-                        fontSize = 10.sp,
-                        fontWeight = if (!isViewingDefault && replaceVisible) FontWeight.SemiBold else FontWeight.Normal,
+                        text = "⇄",
+                        fontSize = 12.sp,
+                        fontWeight = if (!isViewingDefault && replaceVisible) FontWeight.Bold else FontWeight.Normal,
                         color = when {
                             isViewingDefault -> palette.textMuted
                             replaceVisible -> palette.primary
@@ -12338,11 +12690,12 @@ private fun ConfigTab(
                     active = searchExpandedOnly,
                     onClick = { onSearchExpandedOnlyChange(!searchExpandedOnly) },
                     palette = palette,
-                    horizontalPadDp = 5
+                    horizontalPadDp = 4,
+                    tooltip = "Искать только в развёрнутых блоках"
                 ) {
                     Text(
                         text = "Разв.",
-                        fontSize = 10.sp,
+                        fontSize = 9.5.sp,
                         fontWeight = if (searchExpandedOnly) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (searchExpandedOnly) palette.primary else palette.textPrimary,
                         maxLines = 1
@@ -12355,7 +12708,8 @@ private fun ConfigTab(
                     onClick = { toggleKeyboard() },
                     palette = palette,
                     horizontalPadDp = 0,
-                    modifier = Modifier.width(30.dp)
+                    tooltip = "Показать / скрыть экранную клавиатуру",
+                    modifier = Modifier.width(28.dp)
                 ) {
                     Text(
                         "⌨",
@@ -12368,12 +12722,35 @@ private fun ConfigTab(
                     )
                 }
 
+                CompactToolButton(
+                    enabled = yamlValidationIssues.isNotEmpty(),
+                    active = showValidationIssues,
+                    onClick = { showValidationIssues = !showValidationIssues },
+                    palette = palette,
+                    horizontalPadDp = 5,
+                    tooltip = if (yamlValidationIssues.isEmpty()) "YAML валиден (ошибок нет)" else "Проверка YAML: ${yamlValidationIssues.size} замеч. (нажмите для перехода)"
+                ) {
+                    Text(valBadgeText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = valBadgeColor, maxLines = 1)
+                }
+
+                CompactToolButton(
+                    enabled = !isViewingDefault,
+                    onClick = { showHistoryDialog = true },
+                    palette = palette,
+                    horizontalPadDp = 0,
+                    tooltip = "История версий config.yaml (${versions.size + 1})",
+                    modifier = Modifier.width(28.dp)
+                ) {
+                    Text("🕒", fontSize = 13.sp, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
+                }
+
                 Box {
                     CompactToolButton(
                         onClick = { overflowMenuOpen = true },
                         palette = palette,
                         horizontalPadDp = 0,
-                        modifier = Modifier.width(28.dp)
+                        tooltip = "Режим редактора, размер шрифта, сброс",
+                        modifier = Modifier.width(26.dp)
                     ) {
                         Text("⋮", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     }
@@ -12464,52 +12841,60 @@ private fun ConfigTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Шрифт", fontSize = 13.sp, color = palette.textPrimary)
+                            Text("Шрифт (8–28)", fontSize = 13.sp, color = palette.textPrimary)
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.editorBg)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(26.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.surfaceAlt)
-                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                        .clickable(enabled = editorFontSizeSp > 8) {
-                                            onEditorFontSizeChange((editorFontSizeSp - 1).coerceIn(8, 28))
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        "−",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (editorFontSizeSp > 8) palette.textPrimary else palette.textMuted
-                                    )
-                                }
-                                Text(
-                                    text = "$editorFontSizeSp",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = palette.primary
+                                BasicTextField(
+                                    value = fontSizeDraft,
+                                    onValueChange = { raw ->
+                                        val digits = raw.filter { it.isDigit() }.take(2)
+                                        fontSizeDraft = digits
+                                        val parsed = digits.toIntOrNull()
+                                        if (parsed != null && parsed in 8..28 && parsed != editorFontSizeSp) {
+                                            onEditorFontSizeChange(parsed)
+                                        }
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    textStyle = TextStyle(
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.primary
+                                    ),
+                                    cursorBrush = SolidColor(palette.primary),
+                                    modifier = Modifier.width(26.dp)
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .size(26.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.surfaceAlt)
-                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                        .clickable(enabled = editorFontSizeSp < 28) {
-                                            onEditorFontSizeChange((editorFontSizeSp + 1).coerceIn(8, 28))
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text(
-                                        "+",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (editorFontSizeSp < 28) palette.textPrimary else palette.textMuted
+                                        "▲",
+                                        fontSize = 8.sp,
+                                        lineHeight = 9.sp,
+                                        color = if (editorFontSizeSp < 28) palette.textPrimary else palette.textMuted,
+                                        modifier = Modifier
+                                            .clickable(enabled = editorFontSizeSp < 28) {
+                                                onEditorFontSizeChange((editorFontSizeSp + 1).coerceIn(8, 28))
+                                            }
+                                            .padding(horizontal = 3.dp)
+                                    )
+                                    Text(
+                                        "▼",
+                                        fontSize = 8.sp,
+                                        lineHeight = 9.sp,
+                                        color = if (editorFontSizeSp > 8) palette.textPrimary else palette.textMuted,
+                                        modifier = Modifier
+                                            .clickable(enabled = editorFontSizeSp > 8) {
+                                                onEditorFontSizeChange((editorFontSizeSp - 1).coerceIn(8, 28))
+                                            }
+                                            .padding(horizontal = 3.dp)
                                     )
                                 }
                             }
@@ -12563,10 +12948,10 @@ private fun ConfigTab(
                 }
             }
         } else {
-            // ВЕРТИКАЛЬНАЯ ВЕРСТКА: компактная панель инструментов (один ряд 34dp: Сохранить | # | Поиск | ↶ | ↷ | ⌨ | ⋮)
+            // ВЕРТИКАЛЬНАЯ ВЕРСТКА: компактная панель иконок с подсказками по удержанию + валидатор + «Версии» справа
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 CompactToolButton(
@@ -12574,12 +12959,10 @@ private fun ConfigTab(
                     filled = true,
                     heightDp = 34,
                     horizontalPadDp = 0,
-                    onClick = {
-                        onSaveNow()
-                        showStatusBanner("Сохранено в config.yaml и историю версий")
-                    },
+                    tooltip = "Сохранить config.yaml",
+                    onClick = { triggerSaveWithValidation() },
                     palette = palette,
-                    modifier = Modifier.width(40.dp)
+                    modifier = Modifier.width(36.dp)
                 ) {
                     SaveFloppyIcon(tint = if (canSave) Color.White else palette.textMuted)
                 }
@@ -12588,9 +12971,10 @@ private fun ConfigTab(
                     enabled = !isViewingDefault,
                     heightDp = 34,
                     horizontalPadDp = 0,
+                    tooltip = "Закомментировать / раскомментировать строки (#)",
                     onClick = { onToggleComment() },
                     palette = palette,
-                    modifier = Modifier.width(34.dp)
+                    modifier = Modifier.width(30.dp)
                 ) {
                     Text("#", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
                 }
@@ -12599,6 +12983,7 @@ private fun ConfigTab(
                     active = searchVisible,
                     heightDp = 34,
                     horizontalPadDp = 0,
+                    tooltip = "Поиск и замена по config.yaml",
                     onClick = {
                         val next = !searchVisible
                         onSearchVisibleChange(next)
@@ -12609,7 +12994,7 @@ private fun ConfigTab(
                         }
                     },
                     palette = palette,
-                    modifier = Modifier.width(34.dp)
+                    modifier = Modifier.width(32.dp)
                 ) {
                     SearchLensIcon(tint = if (searchVisible) palette.primary else palette.textPrimary)
                 }
@@ -12617,14 +13002,15 @@ private fun ConfigTab(
                 CompactToolButton(
                     enabled = canUndo,
                     heightDp = 34,
-                    horizontalPadDp = 4,
+                    horizontalPadDp = 3,
+                    tooltip = "Отменить последнее изменение",
                     onClick = { onUndo() },
                     palette = palette,
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
                         text = "↶$undoCount",
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         color = if (canUndo) palette.textPrimary else palette.textMuted,
                         maxLines = 1
                     )
@@ -12633,14 +13019,15 @@ private fun ConfigTab(
                 CompactToolButton(
                     enabled = canRedo,
                     heightDp = 34,
-                    horizontalPadDp = 4,
+                    horizontalPadDp = 3,
+                    tooltip = "Повторить отменённое изменение",
                     onClick = { onRedo() },
                     palette = palette,
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
                         text = "↷$redoCount",
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         color = if (canRedo) palette.textPrimary else palette.textMuted,
                         maxLines = 1
                     )
@@ -12651,13 +13038,14 @@ private fun ConfigTab(
                     active = isImeVisible,
                     heightDp = 34,
                     horizontalPadDp = 0,
+                    tooltip = "Показать / скрыть клавиатуру",
                     onClick = { toggleKeyboard() },
                     palette = palette,
-                    modifier = Modifier.width(34.dp)
+                    modifier = Modifier.width(30.dp)
                 ) {
                     Text(
                         "⌨",
-                        fontSize = 14.sp,
+                        fontSize = 13.5.sp,
                         color = when {
                             isImeVisible -> palette.primary
                             isViewingDefault -> palette.textMuted
@@ -12666,13 +13054,39 @@ private fun ConfigTab(
                     )
                 }
 
+                CompactToolButton(
+                    enabled = yamlValidationIssues.isNotEmpty(),
+                    active = showValidationIssues,
+                    heightDp = 34,
+                    horizontalPadDp = 4,
+                    tooltip = if (yamlValidationIssues.isEmpty()) "YAML валиден (ошибок нет)" else "Проверка YAML: ${yamlValidationIssues.size} замеч. (нажмите для перехода)",
+                    onClick = { showValidationIssues = !showValidationIssues },
+                    palette = palette,
+                    modifier = Modifier.widthIn(min = 28.dp)
+                ) {
+                    Text(valBadgeText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = valBadgeColor, maxLines = 1)
+                }
+
+                CompactToolButton(
+                    enabled = !isViewingDefault,
+                    heightDp = 34,
+                    horizontalPadDp = 0,
+                    tooltip = "История версий config.yaml (${versions.size + 1})",
+                    onClick = { showHistoryDialog = true },
+                    palette = palette,
+                    modifier = Modifier.width(30.dp)
+                ) {
+                    Text("🕒", fontSize = 13.5.sp, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
+                }
+
                 Box {
                     CompactToolButton(
                         heightDp = 34,
                         horizontalPadDp = 0,
+                        tooltip = "Режим редактора, шрифт, сброс",
                         onClick = { overflowMenuOpen = true },
                         palette = palette,
-                        modifier = Modifier.width(32.dp)
+                        modifier = Modifier.width(28.dp)
                     ) {
                         Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     }
@@ -12763,52 +13177,60 @@ private fun ConfigTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Шрифт", fontSize = 13.sp, color = palette.textPrimary)
+                            Text("Шрифт (8–28)", fontSize = 13.sp, color = palette.textPrimary)
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.editorBg)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(26.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.surfaceAlt)
-                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                        .clickable(enabled = editorFontSizeSp > 8) {
-                                            onEditorFontSizeChange((editorFontSizeSp - 1).coerceIn(8, 28))
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        "−",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (editorFontSizeSp > 8) palette.textPrimary else palette.textMuted
-                                    )
-                                }
-                                Text(
-                                    text = "$editorFontSizeSp",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = palette.primary
+                                BasicTextField(
+                                    value = fontSizeDraft,
+                                    onValueChange = { raw ->
+                                        val digits = raw.filter { it.isDigit() }.take(2)
+                                        fontSizeDraft = digits
+                                        val parsed = digits.toIntOrNull()
+                                        if (parsed != null && parsed in 8..28 && parsed != editorFontSizeSp) {
+                                            onEditorFontSizeChange(parsed)
+                                        }
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    textStyle = TextStyle(
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.primary
+                                    ),
+                                    cursorBrush = SolidColor(palette.primary),
+                                    modifier = Modifier.width(26.dp)
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .size(26.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.surfaceAlt)
-                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                        .clickable(enabled = editorFontSizeSp < 28) {
-                                            onEditorFontSizeChange((editorFontSizeSp + 1).coerceIn(8, 28))
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text(
-                                        "+",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (editorFontSizeSp < 28) palette.textPrimary else palette.textMuted
+                                        "▲",
+                                        fontSize = 8.sp,
+                                        lineHeight = 9.sp,
+                                        color = if (editorFontSizeSp < 28) palette.textPrimary else palette.textMuted,
+                                        modifier = Modifier
+                                            .clickable(enabled = editorFontSizeSp < 28) {
+                                                onEditorFontSizeChange((editorFontSizeSp + 1).coerceIn(8, 28))
+                                            }
+                                            .padding(horizontal = 3.dp)
+                                    )
+                                    Text(
+                                        "▼",
+                                        fontSize = 8.sp,
+                                        lineHeight = 9.sp,
+                                        color = if (editorFontSizeSp > 8) palette.textPrimary else palette.textMuted,
+                                        modifier = Modifier
+                                            .clickable(enabled = editorFontSizeSp > 8) {
+                                                onEditorFontSizeChange((editorFontSizeSp - 1).coerceIn(8, 28))
+                                            }
+                                            .padding(horizontal = 3.dp)
                                     )
                                 }
                             }
@@ -12861,6 +13283,110 @@ private fun ConfigTab(
                     }
                 }
             }
+        }
+
+        if (showValidationIssues && yamlValidationIssues.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = palette.surfaceAlt,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        if (yamlErrorCount > 0) palette.danger.copy(alpha = 0.55f) else palette.warning.copy(alpha = 0.55f),
+                        RoundedCornerShape(7.dp)
+                    )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 140.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Проверка YAML (${yamlValidationIssues.size}) — нажмите для перехода",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            "✕",
+                            fontSize = 12.sp,
+                            color = palette.textMuted,
+                            modifier = Modifier
+                                .clickable { showValidationIssues = false }
+                                .padding(horizontal = 4.dp)
+                        )
+                    }
+                    yamlValidationIssues.forEach { issue ->
+                        val isErr = issue.severity == YamlIssueSeverity.ERROR
+                        val icColor = if (isErr) palette.danger else palette.warning
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(palette.editorBg)
+                                .clickable { jumpToYamlLine(issue.line) }
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(if (isErr) "❌" else "⚠", fontSize = 10.sp)
+                            Text(
+                                "стр. ${issue.line}",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = icColor
+                            )
+                            Text(
+                                issue.message,
+                                fontSize = 10.5.sp,
+                                color = palette.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showSaveErrorConfirm) {
+            AlertDialog(
+                onDismissRequest = { showSaveErrorConfirm = false },
+                title = { Text("Критические ошибки YAML", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "Найдены ошибки синтаксиса ($yamlErrorCount). Mihomo может не загрузить такой конфиг. Всё равно сохранить?",
+                        fontSize = 12.5.sp,
+                        color = palette.textSecondary
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showSaveErrorConfirm = false
+                            onSaveNow()
+                            showStatusBanner("Сохранено в config.yaml и историю версий")
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White)
+                    ) {
+                        Text("Сохранить всё равно", fontSize = 12.sp)
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { showSaveErrorConfirm = false }) {
+                        Text("Исправить", fontSize = 12.sp)
+                    }
+                }
+            )
         }
 
         if (isViewingDefault) {
@@ -14614,6 +15140,7 @@ private fun LogsTab(
     topologyListState: LazyListState,
     usageScrollState: ScrollState,
     topologyGraphExpanded: Boolean,
+    combinedYaml: String = "",
     configuredTopologyTargets: List<String> = emptyList(),
     pendingTopologyReroutes: Map<String, AndroidTopologyPendingReroute> = emptyMap(),
     topologyRerouteNotice: String = "",
@@ -14898,6 +15425,7 @@ private fun LogsTab(
                     listState = topologyListState,
                     paused = monitorPaused,
                     graphExpanded = topologyGraphExpanded,
+                    combinedYaml = combinedYaml,
                     configuredTargets = configuredTopologyTargets,
                     pendingReroutes = pendingTopologyReroutes,
                     rerouteNotice = topologyRerouteNotice,

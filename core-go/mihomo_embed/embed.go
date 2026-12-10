@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
@@ -144,6 +145,15 @@ func Stop() {
 	mu.Lock()
 	defer mu.Unlock()
 	stopLocked()
+}
+
+// FlushDnsAndFakeIP сбрасывает DNS-кэш и пул FakeIP в работающем ядре mihomo.
+func FlushDnsAndFakeIP() string {
+	resolver.ClearCache()
+	if err := resolver.FlushFakeIP(); err != nil {
+		return "DNS-кэш очищен (FakeIP: " + err.Error() + ")"
+	}
+	return "DNS-кэш и пул FakeIP очищены"
 }
 
 // ShutdownFinal вызывается только перед окончательным завершением процесса mwcore-desktop.

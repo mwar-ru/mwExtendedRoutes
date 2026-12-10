@@ -69,6 +69,12 @@ object CoreBridge {
     external fun nativeStartTgWs(listenAddr: String, dcIpsCsv: String, verbose: Boolean): String
     external fun nativeStopTgWs()
     external fun nativeGetTgWsInfo(): String
+    external fun nativeFlushDnsAndFakeIp(): String
+
+    fun flushDnsAndFakeIp(): String {
+        if (!isNativeLoaded()) return "libmwcore.so не загружен"
+        return runCatching { nativeFlushDnsAndFakeIp() }.getOrDefault("Ошибка сброса DNS/FakeIP")
+    }
 
     fun startTgWs(listenAddr: String, dcIpsCsv: String, verbose: Boolean): String {
         if (!isNativeLoaded()) return "libmwcore.so не загружен"

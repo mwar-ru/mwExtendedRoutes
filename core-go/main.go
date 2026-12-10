@@ -126,4 +126,9 @@ func mwGetTgWsInfo() *C.char {
 	return C.CString(tgws_embed.VersionString())
 }
 
+//export mwFlushDnsAndFakeIp
+func mwFlushDnsAndFakeIp() *C.char {
+	return C.CString(mihomo_embed.FlushDnsAndFakeIP())
+}
+
 func main() {}

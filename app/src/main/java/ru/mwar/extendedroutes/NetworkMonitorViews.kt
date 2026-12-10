@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,10 +36,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -61,6 +64,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -68,6 +72,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.MihomoConnection
 import ru.mwar.extendedroutes.data.MihomoMonitor
@@ -79,6 +84,8 @@ import ru.mwar.extendedroutes.data.TopologyFlowLink
 import ru.mwar.extendedroutes.data.TopologySourceNode
 import ru.mwar.extendedroutes.data.UsageBucket
 import ru.mwar.extendedroutes.ui.ProxyColorPalette
+import ru.mwar.extendedroutes.ui.SimulatedRouteResult
+import ru.mwar.extendedroutes.ui.YamlValidatorAndSimulator
 import java.util.Locale
 import kotlin.math.abs
 
@@ -115,6 +122,7 @@ internal fun NetworkTopologyView(
     listState: LazyListState,
     paused: Boolean,
     graphExpanded: Boolean,
+    combinedYaml: String = "",
     configuredTargets: List<String> = emptyList(),
     pendingReroutes: Map<String, AndroidTopologyPendingReroute> = emptyMap(),
     rerouteNotice: String = "",
@@ -127,6 +135,7 @@ internal fun NetworkTopologyView(
     onCloseAllConnections: () -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
+    val context = LocalContext.current
     var search by remember { mutableStateOf("") }
     var showClosed by remember { mutableStateOf(false) }
     // 0: Скорость, 1: Трафик, 2: Новые
@@ -134,7 +143,30 @@ internal fun NetworkTopologyView(
     var selectedChainFilter by remember { mutableStateOf<String?>(null) }
     var expandedConnId by remember { mutableStateOf<String?>(null) }
     var actionHint by remember { mutableStateOf("") }
+    var showSimManagerDialog by remember { mutableStateOf(false) }
+    var newSimInput by remember { mutableStateOf("") }
     val proxyColors = LocalProxyColors.current
+
+    val simTargets = coreState.topologySimTargets
+    val simEnabled = coreState.topologySimEnabled
+    val simulatedRoutes = remember(
+        simTargets,
+        combinedYaml,
+        coreState.routingMode,
+        coreState.globalProxyGroup,
+        coreState.globalProxyChain
+    ) {
+        simTargets.map { addr ->
+            YamlValidatorAndSimulator.simulateRoute(
+                combinedYaml = combinedYaml,
+                rawAddress = addr,
+                routingModeKey = coreState.routingMode.key,
+                globalGroup = coreState.globalProxyGroup,
+                globalChain = coreState.globalProxyChain
+            )
+        }
+    }
+    val activeSimRoutes = if (simEnabled) simulatedRoutes else emptyList()
 
     val baseList = if (showClosed) monitor.closedConnections else monitor.activeConnections
     val filtered = remember(baseList, search, selectedChainFilter, sortMode) {
@@ -333,8 +365,56 @@ internal fun NetworkTopologyView(
                     }
                 }
 
+                // Панель симуляции соединений: кнопка управления списком + переключатель Вкл/Выкл прямо рядом
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (simTargets.isNotEmpty()) palette.primarySoftBg else palette.editorBg)
+                            .border(
+                                1.dp,
+                                if (simTargets.isNotEmpty()) palette.primary else palette.border,
+                                RoundedCornerShape(6.dp)
+                            )
+                            .clickable { showSimManagerDialog = true }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "◎ Симуляция (${simTargets.size})",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (simTargets.isNotEmpty()) palette.primary else palette.textPrimary
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (simEnabled) palette.successSoftBg else palette.editorBg)
+                            .border(
+                                1.dp,
+                                if (simEnabled) palette.success else palette.border,
+                                RoundedCornerShape(6.dp)
+                            )
+                            .clickable {
+                                CoreState.setTopologySimEnabled(context, !simEnabled)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (simEnabled) "Вкл" else "Выкл",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (simEnabled) palette.success else palette.textMuted
+                        )
+                    }
+                }
+
                 if (graphExpanded) {
-                    if (monitor.topologyExits.isEmpty() && configuredTargets.isEmpty()) {
+                    if (monitor.topologyExits.isEmpty() && configuredTargets.isEmpty() && activeSimRoutes.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -345,9 +425,9 @@ internal fun NetworkTopologyView(
                         ) {
                             Text(
                                 text = if (coreState.running) {
-                                    "Нет активных соединений — откройте любой сайт или приложение"
+                                    "Нет активных соединений — откройте любой сайт или добавьте адрес в «◎ Симуляция»"
                                 } else {
-                                    "Топология появится после запуска VPN"
+                                    "Запустите VPN или добавьте адреса в «◎ Симуляция» для проверки маршрутов"
                                 },
                                 fontSize = 11.sp,
                                 color = palette.textMuted
@@ -358,6 +438,7 @@ internal fun NetworkTopologyView(
                             activeConnections = monitor.activeConnections,
                             exits = monitor.topologyExits,
                             configuredTargets = configuredTargets,
+                            simulatedRoutes = activeSimRoutes,
                             isRulesMode = coreState.routingMode == RoutingMode.RULE,
                             pendingReroutes = pendingReroutes,
                             rerouteNotice = rerouteNotice,
@@ -785,6 +866,186 @@ internal fun NetworkTopologyView(
             }
         }
     }
+
+    if (showSimManagerDialog) {
+        val addSimTarget: () -> Unit = {
+            val cleanedList = newSimInput.split(',', ';', '\n', ' ')
+                .map { it.trim().removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore("?") }
+                .filter { it.isNotBlank() }
+            if (cleanedList.isNotEmpty()) {
+                val next = (simTargets + cleanedList).distinctBy { it.lowercase(Locale.US) }
+                CoreState.setTopologySimTargets(context, next)
+                newSimInput = ""
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { showSimManagerDialog = false },
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Симуляция (${simTargets.size})", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (simEnabled) palette.successSoftBg else palette.editorBg)
+                            .border(1.dp, if (simEnabled) palette.success else palette.border, RoundedCornerShape(6.dp))
+                            .clickable { CoreState.setTopologySimEnabled(context, !simEnabled) }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            if (simEnabled) "Показ: Вкл" else "Показ: Выкл",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (simEnabled) palette.success else palette.textMuted
+                        )
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Добавьте домены или IP. Они закрепляются первыми справа в топологии и наглядно показывают маршрут по текущему конфигу.",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newSimInput,
+                            onValueChange = { newSimInput = it },
+                            placeholder = { Text("youtube.com, 1.1.1.1...", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = { addSimTarget() },
+                            enabled = newSimInput.trim().isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Text("+", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (simTargets.isEmpty()) {
+                        Text(
+                            "Список пуст. Добавьте адреса выше.",
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                            modifier = Modifier.padding(vertical = 6.dp)
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            simTargets.forEachIndexed { idx, addr ->
+                                val simRes = simulatedRoutes.getOrNull(idx)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(palette.editorBg)
+                                        .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text(
+                                        "${idx + 1}.",
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.textMuted
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(addr, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (simRes != null) {
+                                            Text(
+                                                "→ ${simRes.resolvedChain.joinToString(" → ")} · ${simRes.ruleText}",
+                                                fontSize = 9.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = palette.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(palette.surface)
+                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                            .clickable(enabled = idx > 0) {
+                                                val mut = simTargets.toMutableList()
+                                                val tmp = mut[idx - 1]
+                                                mut[idx - 1] = mut[idx]
+                                                mut[idx] = tmp
+                                                CoreState.setTopologySimTargets(context, mut)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("↑", fontSize = 11.sp, color = if (idx > 0) palette.textPrimary else palette.textMuted)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(palette.surface)
+                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                            .clickable(enabled = idx < simTargets.lastIndex) {
+                                                val mut = simTargets.toMutableList()
+                                                val tmp = mut[idx + 1]
+                                                mut[idx + 1] = mut[idx]
+                                                mut[idx] = tmp
+                                                CoreState.setTopologySimTargets(context, mut)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("↓", fontSize = 11.sp, color = if (idx < simTargets.lastIndex) palette.textPrimary else palette.textMuted)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(palette.surface)
+                                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                            .clickable {
+                                                val next = simTargets.toMutableList().apply { removeAt(idx) }
+                                                CoreState.setTopologySimTargets(context, next)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("✕", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (simTargets.isNotEmpty()) {
+                        OutlinedButton(onClick = { CoreState.setTopologySimTargets(context, emptyList()) }) {
+                            Text("Сбросить всё", fontSize = 11.sp, color = palette.danger)
+                        }
+                    }
+                    Button(onClick = { showSimManagerDialog = false }) {
+                        Text("Закрыть", fontSize = 11.sp)
+                    }
+                }
+            }
+        )
+    }
 }
 
 private data class TopologyRightItem(
@@ -796,7 +1057,8 @@ private data class TopologyRightItem(
     val activeCount: Int,
     val speedBps: Long,
     val totalBytes: Long,
-    val chainPaths: Set<String>
+    val chainPaths: Set<String>,
+    val simRoute: SimulatedRouteResult? = null
 )
 
 private data class TopologyDirectLink(
@@ -804,7 +1066,8 @@ private data class TopologyDirectLink(
     val rightIdx: Int,
     val chainPath: String,
     val activeCount: Int,
-    val speedBps: Long
+    val speedBps: Long,
+    val isSimulated: Boolean = false
 )
 
 @Composable
@@ -812,6 +1075,7 @@ private fun LiveTopologyCanvasCard(
     activeConnections: List<MihomoConnection>,
     exits: List<TopologyExitNode>,
     configuredTargets: List<String>,
+    simulatedRoutes: List<SimulatedRouteResult> = emptyList(),
     isRulesMode: Boolean,
     pendingReroutes: Map<String, AndroidTopologyPendingReroute>,
     rerouteNotice: String,
@@ -827,22 +1091,27 @@ private fun LiveTopologyCanvasCard(
     var rightMode by remember { mutableIntStateOf(0) }
     var showAllTargets by remember { mutableStateOf(false) }
 
-    // Объединяем активные маршруты и настроенные в конфиге прокси/группы (чтобы в Rules можно было перетаскивать на любой прокси)
-    val displayExits = remember(exits, configuredTargets) {
+    // Объединяем активные маршруты, цели симуляций и настроенные в конфиге прокси/группы
+    val displayExits = remember(exits, configuredTargets, simulatedRoutes) {
         val existingChains = exits.map { it.chainPath }.toSet()
         val existingEntries = exits.map { it.chainPath.substringBefore(" → ").trim().lowercase(Locale.US) }.toSet()
-        val idle = configuredTargets
+        val simNeeded = simulatedRoutes.map { sim ->
+            if (sim.resolvedChain.size > 1) sim.resolvedChain.joinToString(" → ") else sim.targetProxy
+        }.distinct()
+        val idle = (simNeeded + configuredTargets)
+            .distinct()
             .filter { t ->
                 val clean = t.trim()
+                val head = clean.substringBefore(" → ").trim().lowercase(Locale.US)
                 clean.isNotEmpty() &&
                     clean !in existingChains &&
-                    clean.lowercase(Locale.US) !in existingEntries
+                    head !in existingEntries
             }
-            .take(12)
+            .take(16)
             .map { t ->
                 TopologyExitNode(
                     chainPath = t,
-                    finalNode = t,
+                    finalNode = t.substringAfterLast("→").trim().ifBlank { t },
                     activeCount = 0,
                     downSpeed = 0L,
                     upSpeed = 0L,
@@ -854,8 +1123,48 @@ private fun LiveTopologyCanvasCard(
         exits + idle
     }
 
-    val (rightItems, totalRightCount, directLinks) = remember(activeConnections, displayExits, rightMode, showAllTargets, selectedChain) {
+    val (rightItems, totalRightCount, directLinks) = remember(activeConnections, displayExits, simulatedRoutes, rightMode, showAllTargets, selectedChain) {
         val exitIdxByChain = displayExits.mapIndexed { idx, node -> node.chainPath to idx }.toMap()
+        fun findSimLeftIdx(sim: SimulatedRouteResult): Int {
+            val fullChain = sim.resolvedChain.joinToString(" → ")
+            return displayExits.indexOfFirst { it.chainPath.equals(fullChain, ignoreCase = true) }.takeIf { it >= 0 }
+                ?: displayExits.indexOfFirst { it.chainPath.equals(sim.targetProxy, ignoreCase = true) }.takeIf { it >= 0 }
+                ?: displayExits.indexOfFirst {
+                    it.chainPath.substringBefore(" → ").trim().equals(sim.targetProxy, ignoreCase = true)
+                }.takeIf { it >= 0 }
+                ?: displayExits.indexOfFirst {
+                    val last = sim.resolvedChain.lastOrNull() ?: sim.targetProxy
+                    it.finalNode.equals(last, ignoreCase = true)
+                }
+        }
+
+        val filteredSims = if (selectedChain != null) {
+            val selHead = selectedChain.substringBefore(" → ").trim()
+            simulatedRoutes.filter { sim ->
+                val full = sim.resolvedChain.joinToString(" → ")
+                full.equals(selectedChain, ignoreCase = true) ||
+                    sim.targetProxy.equals(selHead, ignoreCase = true) ||
+                    sim.resolvedChain.any { it.equals(selHead, ignoreCase = true) }
+            }
+        } else {
+            simulatedRoutes
+        }
+        val simItems = filteredSims.map { sim ->
+            val chainLabel = sim.resolvedChain.joinToString(" → ")
+            TopologyRightItem(
+                key = "sim:${sim.address}",
+                title = sim.address,
+                rawValue = sim.address,
+                subtitle = "→ $chainLabel · ${sim.ruleText}",
+                filterQuery = sim.address,
+                activeCount = 0,
+                speedBps = 0L,
+                totalBytes = 0L,
+                chainPaths = setOf(chainLabel),
+                simRoute = sim
+            )
+        }
+
         val connsForGraph = if (selectedChain != null) {
             activeConnections.filter { it.chainPath == selectedChain }
         } else {
@@ -914,10 +1223,28 @@ private fun LiveTopologyCanvasCard(
 
         val maxVisible = if (showAllTargets) grouped.size.coerceAtLeast(1) else 10
         val visiblePairs = grouped.take(maxVisible)
-        val items = visiblePairs.map { it.first }
+        val items = simItems + visiblePairs.map { it.first }
 
         val linksList = mutableListOf<TopologyDirectLink>()
-        visiblePairs.forEachIndexed { rIdx, (_, connList) ->
+        simItems.forEachIndexed { rIdx, simItem ->
+            val sim = simItem.simRoute ?: return@forEachIndexed
+            val lIdx = findSimLeftIdx(sim)
+            if (lIdx >= 0) {
+                linksList.add(
+                    TopologyDirectLink(
+                        leftIdx = lIdx,
+                        rightIdx = rIdx,
+                        chainPath = sim.resolvedChain.joinToString(" → "),
+                        activeCount = 1,
+                        speedBps = 0L,
+                        isSimulated = true
+                    )
+                )
+            }
+        }
+        val simOffset = simItems.size
+        visiblePairs.forEachIndexed { rawIdx, (_, connList) ->
+            val rIdx = simOffset + rawIdx
             connList.groupBy { it.chainPath }.forEach { (chainPath, sub) ->
                 val lIdx = exitIdxByChain[chainPath]
                 if (lIdx != null) {
@@ -937,7 +1264,7 @@ private fun LiveTopologyCanvasCard(
     }
 
     val maxLinkWeight = remember(directLinks) {
-        directLinks.maxOfOrNull { it.speedBps.coerceAtLeast(1L) + it.activeCount * 4096L }?.coerceAtLeast(1L) ?: 1L
+        directLinks.filterNot { it.isSimulated }.maxOfOrNull { it.speedBps.coerceAtLeast(1L) + it.activeCount * 4096L }?.coerceAtLeast(1L) ?: 1L
     }
 
     var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -998,7 +1325,7 @@ private fun LiveTopologyCanvasCard(
         val rIdx = if (fromSide == 0) toIdx else fromIdx
         val leftNode = latestExits.getOrNull(lIdx) ?: return
         val rightNode = latestRightItems.getOrNull(rIdx) ?: return
-        val isProc = latestRightMode == 1
+        val isProc = if (rightNode.simRoute != null) false else (latestRightMode == 1)
         val rawVal = rightNode.rawValue.trim()
         if (rawVal.isEmpty()) return
         latestOnReroute(
@@ -1172,6 +1499,22 @@ private fun LiveTopologyCanvasCard(
                         1.2f * density
                     }
                     val path = buildBezier(start, end)
+                    if (link.isSimulated) {
+                        val simDash = PathEffect.dashPathEffect(floatArrayOf(11f * density, 5f * density), 0f)
+                        drawPath(
+                            path = path,
+                            color = accent.copy(alpha = 0.24f),
+                            style = Stroke(width = 5.2f * density, cap = StrokeCap.Round)
+                        )
+                        drawPath(
+                            path = path,
+                            color = accent.copy(alpha = 0.96f),
+                            style = Stroke(width = 2.4f * density, cap = StrokeCap.Round, pathEffect = simDash)
+                        )
+                        drawCircle(accent, radius = 3.2f * density, center = start)
+                        drawCircle(accent, radius = 3.2f * density, center = end)
+                        return@forEach
+                    }
                     val linkProxyRoot = link.chainPath.substringBefore(" → ").trim()
                     val isBeingReplacedOnDrag = activeDragRightIdx != null &&
                         link.rightIdx == activeDragRightIdx &&
@@ -1446,6 +1789,12 @@ private fun LiveTopologyCanvasCard(
                         }
                     } else {
                         rightItems.forEachIndexed { idx, item ->
+                            val isSim = item.simRoute != null
+                            val simAccent = if (item.simRoute != null) {
+                                nodeAccentColor(item.simRoute.resolvedChain.lastOrNull() ?: item.simRoute.targetProxy, palette, topoProxyColors)
+                            } else {
+                                palette.primary
+                            }
                             val isFiltered = item.filterQuery.isNotBlank() &&
                                 currentSearch.equals(item.filterQuery, ignoreCase = true)
                             val canDragThis = isRulesMode && item.rawValue.isNotBlank()
@@ -1464,16 +1813,18 @@ private fun LiveTopologyCanvasCard(
                                         when {
                                             isDragHovered -> palette.primarySoftBg
                                             hasPending -> palette.warningSoftBg
+                                            isSim -> simAccent.copy(alpha = 0.14f)
                                             isFiltered -> palette.primarySoftBg
                                             else -> palette.surface.copy(alpha = 0.95f)
                                         }
                                     )
                                     .border(
-                                        width = if (isFiltered || isDragHovered || isDragSource || hasPending) 1.6.dp else 1.dp,
+                                        width = if (isFiltered || isDragHovered || isDragSource || hasPending || isSim) 1.6.dp else 1.dp,
                                         color = when {
                                             isDragHovered -> if (palette.isDark) Color.White else palette.primary
                                             isDragSource -> Color.White.copy(alpha = 0.9f)
                                             hasPending -> Color.White.copy(alpha = shimmerAlpha.coerceAtLeast(0.55f))
+                                            isSim -> simAccent
                                             isFiltered -> palette.primary
                                             else -> palette.border
                                         },
@@ -1577,27 +1928,51 @@ private fun LiveTopologyCanvasCard(
                                                 .size(7.dp)
                                                 .clip(CircleShape)
                                                 .background(
-                                                    if (isDragSource || isDragHovered || hasPending) Color.White
-                                                    else palette.primary.copy(alpha = 0.78f)
+                                                    when {
+                                                        isDragSource || isDragHovered || hasPending -> Color.White
+                                                        isSim -> simAccent
+                                                        else -> palette.primary.copy(alpha = 0.78f)
+                                                    }
                                                 )
                                         )
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        if (isSim) {
+                                            Text(
+                                                text = "◎",
+                                                fontSize = 8.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(3.dp))
+                                                    .background(simAccent)
+                                                    .padding(horizontal = 3.dp, vertical = 0.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = item.title,
+                                            fontSize = 9.sp,
+                                            fontWeight = if (isSim) FontWeight.Bold else FontWeight.SemiBold,
+                                            fontFamily = if (rightMode == 0 || isSim) FontFamily.Monospace else FontFamily.Default,
+                                            color = if (isFiltered) palette.primary else palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Text(
-                                        text = item.title,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFamily = if (rightMode == 0) FontFamily.Monospace else FontFamily.Default,
-                                        color = if (isFiltered) palette.primary else palette.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = pending?.let { "→ ${it.newTargetProxy} (ожидает перезап.)" } ?: item.subtitle,
+                                        text = pending?.let { "→ ${it.newTargetProxy}" } ?: item.subtitle,
                                         fontSize = 8.sp,
                                         fontFamily = FontFamily.Monospace,
-                                        color = if (hasPending) palette.warning else palette.textMuted,
+                                        color = when {
+                                            hasPending -> palette.warning
+                                            isSim -> simAccent
+                                            else -> palette.textMuted
+                                        },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )

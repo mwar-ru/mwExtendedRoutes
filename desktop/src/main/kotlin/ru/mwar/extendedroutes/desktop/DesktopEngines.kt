@@ -1075,10 +1075,13 @@ class DesktopByeDpiManager {
     fun testSingleStrategySpeed(
         rawArgs: String,
         sni: String,
+        sites: List<String> = ZapretManager.DEFAULT_TEST_SITES,
         cancelFlag: AtomicBoolean = AtomicBoolean(false)
-    ): Double {
+    ): DesktopSingleSpeedAndPingResult {
+        val activeSites = sites.ifEmpty { ZapretManager.DEFAULT_TEST_SITES }
+        val failedChecks = activeSites.map { DesktopByeDpiSiteCheck(ZapretManager.displaySiteName(it), false, 9999) }
         val bin = DesktopDirs.resolveBin("ciadpi")
-        if (!bin.exists()) return 0.0
+        if (!bin.exists()) return DesktopSingleSpeedAndPingResult(0.0, 0, activeSites.size, 9999, failedChecks)
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
         val testPort = TEST_PORT_BASE + 10 + (speedPortSeq.getAndIncrement() and 0x7)
         val resolved = ensureTtlGuard(applySniToArgs(rawArgs, sni, injectIfMissing = false))
@@ -1086,13 +1089,19 @@ class DesktopByeDpiManager {
         val p = runCatching {
             ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
                 .redirectErrorStream(true).start()
-        }.getOrNull() ?: return 0.0
+        }.getOrNull() ?: return DesktopSingleSpeedAndPingResult(0.0, 0, activeSites.size, 9999, failedChecks)
         return try {
             Thread { runCatching { p.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
             val ready = waitForLocalPort(testPort, p, maxWaitMs = 750L)
-            if (!ready || !p.isAlive || cancelFlag.get()) return 0.0
+            if (!ready || !p.isAlive || cancelFlag.get()) {
+                return DesktopSingleSpeedAndPingResult(0.0, 0, activeSites.size, 9999, failedChecks)
+            }
             val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", testPort))
-            measureSpeedViaProxy(proxy, cancelFlag)
+            val siteChecks = probeSitesDetailed(activeSites, proxy, 3600, cancelFlag)
+            val passed = siteChecks.count { it.ok }
+            val avgMs = siteChecks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+            val spd = if (cancelFlag.get()) 0.0 else measureSpeedViaProxy(proxy, cancelFlag)
+            DesktopSingleSpeedAndPingResult(spd, passed, activeSites.size, avgMs, siteChecks)
         } finally {
             runCatching {
                 p.destroy()
@@ -2292,13 +2301,26 @@ object DesktopStoreManager {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = 12000
-                readTimeout = 25000
+                readTimeout = 30000
                 setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
             }
+            val tmp = File(DesktopDirs.dataDir, "$name.tmp")
+            val target = File(DesktopDirs.dataDir, name)
             try {
                 if (conn.responseCode !in 200..299) error("Ошибка HTTP ${conn.responseCode} для $name")
-                val target = File(DesktopDirs.dataDir, name)
-                conn.inputStream.use { inp -> FileOutputStream(target).use { inp.copyTo(it) } }
+                conn.inputStream.use { inp -> FileOutputStream(tmp).use { inp.copyTo(it) } }
+                if (tmp.length() <= 100 * 1024L) {
+                    tmp.delete()
+                    error("Файл $name повреждён или слишком мал (< 100 КБ)")
+                }
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+            } catch (e: Throwable) {
+                runCatching { tmp.delete() }
+                throw e
             } finally {
                 conn.disconnect()
             }
@@ -2346,16 +2368,18 @@ object DesktopStoreManager {
         runCatching { historyFile.writeText(arr.toString(2), Charsets.UTF_8) }
     }
 
-    fun recordYamlSnapshot(yaml: String, label: String = "Изменение конфига", isNamed: Boolean = false) {
+    fun recordYamlSnapshot(yaml: String, label: String = "Изменение конфига", isNamed: Boolean = false): String? {
         val current = loadYamlHistory().toMutableList()
-        if (!isNamed && current.firstOrNull { !it.isNamed }?.yaml == yaml) return
+        if (!isNamed && current.firstOrNull { !it.isNamed }?.yaml == yaml) return null
         val ts = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date())
-        current.add(0, DesktopYamlSnapshot(UUID.randomUUID().toString(), label, ts, yaml, isNamed = isNamed))
+        val newId = UUID.randomUUID().toString()
+        current.add(0, DesktopYamlSnapshot(newId, label, ts, yaml, isNamed = isNamed))
         // Сохраняем все именованные версии + до 25 авто-снимков
         val named = current.filter { it.isNamed }
         val auto = current.filter { !it.isNamed }.take(25)
         val merged = current.filter { it in named || it in auto }
         saveYamlHistoryList(merged)
+        return newId
     }
 
     fun renameYamlSnapshot(id: String, newLabel: String): List<DesktopYamlSnapshot> {
@@ -2370,6 +2394,14 @@ object DesktopStoreManager {
 
     fun deleteYamlSnapshot(id: String): List<DesktopYamlSnapshot> {
         val updated = loadYamlHistory().filterNot { it.id == id }
+        saveYamlHistoryList(updated)
+        return updated
+    }
+
+    /** Удаляет только автоматические (неименованные) версии из указанного набора ID — закреплённые пользователем сохраняются. */
+    fun deleteUnnamedSnapshotsByIds(ids: Set<String>): List<DesktopYamlSnapshot> {
+        if (ids.isEmpty()) return loadYamlHistory()
+        val updated = loadYamlHistory().filterNot { it.id in ids && !it.isNamed }
         saveYamlHistoryList(updated)
         return updated
     }
@@ -4429,4 +4461,357 @@ object DesktopYamlHelper {
         }
         return updated
     }
+
+    /** Извлекает структурный отпечаток ядра (порты, tun, dns.enhanced-mode/listen), смена которого требует полного перезапуска. */
+    fun extractStructuralCoreFingerprint(yaml: String): String {
+        val norm = normalizeYaml(yaml)
+        val out = StringBuilder()
+        var section = ""
+        for (line in norm.lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            val isTop = line[0] != ' ' && line[0] != '\t'
+            if (isTop) {
+                val key = t.substringBefore(":").trim().lowercase(Locale.US)
+                section = key
+                if (key in setOf("mixed-port", "port", "socks-port", "redir-port", "tproxy-port", "allow-lan", "bind-address", "external-controller")) {
+                    out.append(t).append('\n')
+                }
+            } else if (section == "tun") {
+                out.append("tun:").append(t).append('\n')
+            } else if (section == "dns") {
+                val subKey = t.substringBefore(":").trim().lowercase(Locale.US)
+                if (subKey in setOf("enable", "listen", "enhanced-mode", "fake-ip-range", "ipv6")) {
+                    out.append("dns:").append(t).append('\n')
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    /** Проверка синтаксиса YAML и целостности ссылок mihomo (ошибки + предупреждения по номерам строк 1..N). */
+    fun validateYaml(yaml: String): List<DesktopYamlValidationIssue> {
+        val issues = mutableListOf<DesktopYamlValidationIssue>()
+        val lines = yaml.replace("\r\n", "\n").split("\n")
+        val definedProxies = LinkedHashSet<String>()
+        val definedGroups = LinkedHashSet<String>()
+        val seenNames = HashMap<String, Int>()
+        val builtins = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "ByeDPI", "Zapret", "TG-WS", "PWDTT")
+
+        var section = ""
+        var matchLineIdx = -1
+        val ruleRefs = mutableListOf<Triple<Int, String, String>>() // lineNo, ruleText, target
+
+        fun stripQuotes(v: String): String =
+            v.trim().removeSurrounding("\"").removeSurrounding("'").trim()
+
+        fun countUnescaped(s: String, ch: Char): Int {
+            var cnt = 0
+            var escaped = false
+            for (c in s) {
+                if (escaped) {
+                    escaped = false
+                    continue
+                }
+                if (c == '\\') {
+                    escaped = true
+                    continue
+                }
+                if (c == ch) cnt++
+            }
+            return cnt
+        }
+
+        for (idx in lines.indices) {
+            val lineNo = idx + 1
+            val raw = lines[idx]
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+
+            val leading = raw.takeWhile { it == ' ' || it == '\t' }
+            if (leading.contains('\t')) {
+                issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Табуляция в отступе (YAML требует пробелы)"))
+            }
+
+            // Проверка незакрытых кавычек (без учёта комментариев после пробел+#)
+            val codePart = run {
+                var inS = false
+                var inD = false
+                var cut = raw.length
+                for (i in raw.indices) {
+                    val c = raw[i]
+                    if (c == '\'' && !inD) inS = !inS
+                    else if (c == '"' && !inS) inD = !inD
+                    else if (c == '#' && !inS && !inD && (i == 0 || raw[i - 1].isWhitespace())) {
+                        cut = i
+                        break
+                    }
+                }
+                raw.substring(0, cut).trim()
+            }
+            if (codePart.isNotEmpty()) {
+                if (countUnescaped(codePart, '"') % 2 != 0) {
+                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Незакрытая двойная кавычка \""))
+                }
+                val openBr = codePart.count { it == '[' } - codePart.count { it == ']' }
+                val openCur = codePart.count { it == '{' } - codePart.count { it == '}' }
+                if (openBr != 0) {
+                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Несбалансированные квадратные скобки [ ]"))
+                }
+                if (openCur != 0) {
+                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Несбалансированные фигурные скобки { }"))
+                }
+            }
+
+            val isTop = raw[0] != ' ' && raw[0] != '\t'
+            if (isTop) {
+                if (!codePart.contains(":")) {
+                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Ожидается ключ формата key: value"))
+                } else {
+                    section = codePart.substringBefore(":").trim().lowercase(Locale.US)
+                }
+                continue
+            }
+
+            if (section == "proxies" || section == "proxy-groups") {
+                val m = Regex("""^-s*(?:{s*)?names*:s*([^,}]+)""").find(codePart)
+                    ?: Regex("""^names*:s*([^,}]+)""").find(codePart)
+                if (m != null) {
+                    val name = stripQuotes(m.groupValues[1])
+                    if (name.isNotBlank()) {
+                        val prevLine = seenNames[name.lowercase(Locale.US)]
+                        if (prevLine != null) {
+                            issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Дубликат имени «$name» (уже объявлен в строке $prevLine)"))
+                        } else {
+                            seenNames[name.lowercase(Locale.US)] = lineNo
+                        }
+                        if (section == "proxies") definedProxies.add(name) else definedGroups.add(name)
+                    }
+                }
+            } else if (section == "rules") {
+                if (codePart.startsWith("-")) {
+                    val body = stripQuotes(codePart.removePrefix("-").trim())
+                    if (body.isEmpty()) {
+                        issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Пустая запись правила после «-»"))
+                        continue
+                    }
+                    if (matchLineIdx > 0) {
+                        issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.WARNING, "Правило после MATCH (строка $matchLineIdx) никогда не сработает"))
+                    }
+                    val parts = body.split(",").map { it.trim() }
+                    val rType = parts.firstOrNull().orEmpty().uppercase(Locale.US)
+                    if (rType == "AND" || rType == "OR" || rType == "NOT" || rType == "SUB-RULE") continue
+                    if (rType == "MATCH") {
+                        if (matchLineIdx < 0) matchLineIdx = lineNo
+                        if (parts.size < 2 || parts[1].isBlank()) {
+                            issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "В правиле MATCH не указана цель (например MATCH,DIRECT)"))
+                        } else {
+                            ruleRefs.add(Triple(lineNo, body, parts[1]))
+                        }
+                    } else {
+                        if (parts.size < 3 || parts[1].isBlank() || parts[2].isBlank()) {
+                            issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Неполное правило «$body» — ожидается ТИП,ЗНАЧЕНИЕ,ЦЕЛЬ"))
+                        } else {
+                            val tail = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                            tail.forEach { hop ->
+                                if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop))
+                            }
+                        }
+                    }
+                } else if (!codePart.startsWith("#")) {
+                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "В блоке rules каждая строка должна начинаться с «- »"))
+                }
+            }
+        }
+
+        val knownLower = (definedProxies + definedGroups + builtins).map { it.lowercase(Locale.US) }.toSet()
+        for ((lineNo, _, target) in ruleRefs) {
+            if (target.lowercase(Locale.US) !in knownLower) {
+                issues.add(
+                    DesktopYamlValidationIssue(
+                        lineNo,
+                        DesktopYamlIssueSeverity.WARNING,
+                        "Цель «$target» не найдена в proxies / proxy-groups"
+                    )
+                )
+            }
+        }
+        return issues.sortedWith(compareBy<DesktopYamlValidationIssue> { it.severity.ordinal }.thenBy { it.line })
+    }
+
+    private fun ipv4ToLong(ip: String): Long? {
+        val parts = ip.trim().split(".")
+        if (parts.size != 4) return null
+        var acc = 0L
+        for (p in parts) {
+            val n = p.toIntOrNull() ?: return null
+            if (n !in 0..255) return null
+            acc = (acc shl 8) or n.toLong()
+        }
+        return acc
+    }
+
+    private fun matchIpv4Cidr(ip: String, cidr: String): Boolean {
+        val ipVal = ipv4ToLong(ip) ?: return false
+        val parts = cidr.trim().split("/")
+        val netVal = ipv4ToLong(parts.firstOrNull().orEmpty()) ?: return false
+        val prefix = parts.getOrNull(1)?.toIntOrNull() ?: 32
+        if (prefix !in 0..32) return false
+        val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+        return (ipVal and mask) == (netVal and mask)
+    }
+
+    /** Симулирует маршрутизацию домена или IP по текущему config.yaml и режиму маршрутизации. */
+    fun simulateRoute(
+        yaml: String,
+        rawAddress: String,
+        routingMode: DesktopRoutingMode,
+        globalGroup: String,
+        globalChain: List<String>,
+        liveGroups: List<DesktopProxyGroupLive> = emptyList()
+    ): DesktopSimulatedRoute {
+        val cleanInput = rawAddress.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore("?")
+            .trim()
+        val hostOnly = if (cleanInput.contains(":") && !cleanInput.startsWith("[") && cleanInput.count { it == ':' } == 1) {
+            cleanInput.substringBefore(":")
+        } else {
+            cleanInput.removePrefix("[").substringBefore("]")
+        }
+        val hostLower = hostOnly.lowercase(Locale.US)
+        val isIpv4 = ipv4ToLong(hostOnly) != null
+
+        val liveMap = liveGroups.associateBy({ it.name }, { it.now })
+        val staticGroupFirst = linkedMapOf<String, String>()
+        run {
+            var inGroups = false
+            var curGroup = ""
+            var inMembers = false
+            for (line in normalizeYaml(yaml).lines()) {
+                val t = line.trim()
+                if (t.isEmpty() || t.startsWith("#")) continue
+                if (line[0] != ' ' && line[0] != '\t') {
+                    inGroups = t.startsWith("proxy-groups:")
+                    curGroup = ""
+                    inMembers = false
+                    continue
+                }
+                if (!inGroups) continue
+                val nm = Regex("""^-s*(?:{s*)?names*:s*([^,}]+)""").find(t)
+                if (nm != null) {
+                    curGroup = nm.groupValues[1].trim().removeSurrounding("\"").removeSurrounding("'")
+                    inMembers = false
+                    continue
+                }
+                if (t.startsWith("proxies:")) {
+                    inMembers = true
+                    val inline = t.substringAfter("[").substringBefore("]", "")
+                    if (inline.isNotBlank() && curGroup.isNotBlank()) {
+                        val first = inline.split(",").firstOrNull()?.trim()?.removeSurrounding("\"")?.removeSurrounding("'").orEmpty()
+                        if (first.isNotBlank()) staticGroupFirst.putIfAbsent(curGroup, first)
+                        inMembers = false
+                    }
+                    continue
+                }
+                if (inMembers && t.startsWith("-") && curGroup.isNotBlank()) {
+                    val m = t.removePrefix("-").trim().removeSurrounding("\"").removeSurrounding("'")
+                    if (m.isNotBlank()) {
+                        staticGroupFirst.putIfAbsent(curGroup, m)
+                        inMembers = false
+                    }
+                } else if (t.contains(":")) {
+                    inMembers = false
+                }
+            }
+        }
+
+        fun expandChain(target: String): List<String> {
+            val out = mutableListOf<String>()
+            var cur = target.trim().ifBlank { "DIRECT" }
+            val visited = HashSet<String>()
+            while (cur.isNotBlank() && visited.add(cur)) {
+                out.add(cur)
+                val next = liveMap[cur]?.takeIf { it.isNotBlank() } ?: staticGroupFirst[cur]
+                if (next.isNullOrBlank() || next == cur) break
+                cur = next
+            }
+            return out
+        }
+
+        if (routingMode == DesktopRoutingMode.DIRECT) {
+            return DesktopSimulatedRoute(hostOnly, "Режим Direct", "DIRECT", listOf("DIRECT"))
+        }
+        if (routingMode == DesktopRoutingMode.GLOBAL) {
+            val hops = globalChain.filter { it.isNotBlank() }
+            val target = when {
+                hops.isNotEmpty() -> hops.joinToString(" → ")
+                globalGroup.isNotBlank() -> globalGroup
+                else -> "GLOBAL"
+            }
+            val chain = if (hops.size >= 2) hops else expandChain(target)
+            return DesktopSimulatedRoute(hostOnly, "Режим Global", chain.firstOrNull() ?: target, chain)
+        }
+
+        // Режим Rule: сканируем активные правила сверху вниз
+        var inRules = false
+        for (line in normalizeYaml(yaml).lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            if (line[0] != ' ' && line[0] != '\t') {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules || !t.startsWith("-")) continue
+            val body = t.removePrefix("-").trim().removeSurrounding("\"").removeSurrounding("'")
+            val parts = body.split(",").map { it.trim() }
+            val rType = parts.firstOrNull().orEmpty().uppercase(Locale.US)
+            if (rType == "MATCH") {
+                val target = parts.getOrNull(1)?.ifBlank { "DIRECT" } ?: "DIRECT"
+                return DesktopSimulatedRoute(hostOnly, "MATCH", target, expandChain(target))
+            }
+            if (parts.size < 3) continue
+            val rVal = parts[1]
+            val rValLower = rVal.lowercase(Locale.US)
+            val tail = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+            val target = tail.firstOrNull().orEmpty().ifBlank { "DIRECT" }
+            val matched = when (rType) {
+                "DOMAIN" -> hostLower == rValLower
+                "DOMAIN-SUFFIX" -> hostLower == rValLower || hostLower.endsWith(".$rValLower")
+                "DOMAIN-KEYWORD" -> rValLower.isNotEmpty() && hostLower.contains(rValLower)
+                "DOMAIN-REGEX" -> runCatching { Regex(rVal, RegexOption.IGNORE_CASE).containsMatchIn(hostOnly) }.getOrDefault(false)
+                "IP-CIDR" -> isIpv4 && matchIpv4Cidr(hostOnly, rVal)
+                "IP-CIDR6" -> !isIpv4 && hostLower.contains(":") && hostLower.startsWith(rValLower.substringBefore("/").trimEnd(':'))
+                "GEOIP" -> (rValLower == "private" || rValLower == "lan") && isIpv4 && (
+                    matchIpv4Cidr(hostOnly, "10.0.0.0/8") ||
+                        matchIpv4Cidr(hostOnly, "172.16.0.0/12") ||
+                        matchIpv4Cidr(hostOnly, "192.168.0.0/16") ||
+                        matchIpv4Cidr(hostOnly, "127.0.0.0/8")
+                    )
+                else -> false
+            }
+            if (matched) {
+                val chain = if (tail.size >= 2) tail else expandChain(target)
+                return DesktopSimulatedRoute(hostOnly, "$rType,$rVal", target, chain)
+            }
+        }
+        return DesktopSimulatedRoute(hostOnly, "По умолчанию (DIRECT)", "DIRECT", listOf("DIRECT"))
+    }
 }
+
+enum class DesktopYamlIssueSeverity { ERROR, WARNING }
+
+data class DesktopYamlValidationIssue(
+    val line: Int,
+    val severity: DesktopYamlIssueSeverity,
+    val message: String
+)
+
+data class DesktopSimulatedRoute(
+    val address: String,
+    val ruleText: String,
+    val targetProxy: String,
+    val resolvedChain: List<String>
+)

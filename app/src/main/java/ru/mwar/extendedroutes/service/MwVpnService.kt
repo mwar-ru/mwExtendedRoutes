@@ -241,6 +241,7 @@ class MwVpnService : VpnService() {
             }
 
             CoreState.setConfigNeedsRestart(false)
+            CoreState.captureSessionBaseline(ru.mwar.extendedroutes.data.ConfigHistoryManager.loadOrMigrate(filesDir).parts)
             CoreState.setRunning(true, "Активен · $modeLabel · tun0")
             CoreState.appendLog("INFO", "VpnService", "Ядро mihomo успешно запущено ($modeLabel)")
             updateNotification(buildActiveNotificationText(modeLabel, byeDpiOk, pwdttCount > 0, tgWsOk))
@@ -335,7 +336,10 @@ class MwVpnService : VpnService() {
                 CoreState.reportErrorBanner("mihomo", err)
             } else {
                 CoreState.setConfigNeedsRestart(false)
-                CoreState.appendLog("INFO", "mihomo", "Конфигурация config.yaml применена")
+                val modeLabel = uiState.routingMode.label
+                CoreState.setRunning(true, "Активен · $modeLabel · tun0")
+                updateNotification(buildActiveNotificationText(modeLabel, uiState.byeDpiRunning, uiState.pwdttRunning, uiState.tgWsRunning))
+                CoreState.appendLog("INFO", "mihomo", "Конфигурация применена на горячую ($modeLabel)")
             }
         } catch (t: Throwable) {
             val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
@@ -361,6 +365,7 @@ class MwVpnService : VpnService() {
         CoreState.setCachedPackages(0)
         if (!silent) {
             CoreState.setConfigNeedsRestart(false)
+            CoreState.clearSessionBaseline()
         }
         CoreState.setRunning(false, finalStatus)
         MihomoMonitor.onVpnStopped()

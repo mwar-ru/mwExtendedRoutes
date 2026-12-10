@@ -17,6 +17,7 @@ extern int   mwTestProxyDelay(char* proxyName, char* testUrl, int timeoutMs);
 extern char* mwStartTgWs(char* listenAddr, char* dcIpsCsv, bool verbose);
 extern void  mwStopTgWs(void);
 extern char* mwGetTgWsInfo(void);
+extern char* mwFlushDnsAndFakeIp(void);
 
 static JavaVM* g_jvm = NULL;
 static jclass g_bridge_cls = NULL;
@@ -258,5 +259,11 @@ JNIEXPORT jstring JNICALL
 Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeGetTgWsInfo(JNIEnv* env, jobject thiz) {
     (void)thiz;
     return cstr_to_jstring_and_free(env, mwGetTgWsInfo());
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeFlushDnsAndFakeIp(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, mwFlushDnsAndFakeIp());
 }
 #endif

@@ -233,7 +233,17 @@ internal object ByeDpiLiveTesterState {
                     usesSni = group.usesSni
                 )
                 val freshSpeed = if (cancelFlag.get()) {
-                    ByeDpiSpeedTestResult(ok = false, note = "Отменено")
+                    ByeDpiSpeedTestResult(
+                        ok = false,
+                        youtubeMbps = 0.0,
+                        youtubeBytes = 0L,
+                        youtubeStalled = false,
+                        cdnMbps = 0.0,
+                        cdnBytes = 0L,
+                        cdnStalled = false,
+                        effectiveMbps = 0.0,
+                        summaryLabel = "Отменено"
+                    )
                 } else {
                     ByeDpiTester.testStrategySpeed(
                         context = appCtx,

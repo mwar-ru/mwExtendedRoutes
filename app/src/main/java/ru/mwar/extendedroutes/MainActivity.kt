@@ -57,6 +57,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -2329,9 +2330,9 @@ private fun MwAppRoot(
                 val lastMs = CoreState.state.value.geoLastUpdatedMs
                 val intervalMs = geoDays.toLong() * 86_400_000L
                 if (nowMs - lastMs >= intervalMs) {
-                    scope.launch(Dispatchers.IO) {
+                    rootScope.launch(Dispatchers.IO) {
                         CoreState.appendLog("INFO", "GeoDB", "Автообновление Geo-баз (раз в $geoDays дн.)...")
-                        val geoRes = SubscriptionManager.downloadGeoFiles(context.filesDir) {}
+                        val geoRes = ru.mwar.extendedroutes.data.SubscriptionManager.downloadGeoFiles(context.filesDir) {}
                         geoRes.fold(
                             onSuccess = { count ->
                                 CoreState.setGeoLastUpdatedMs(context, System.currentTimeMillis())
@@ -4728,7 +4729,7 @@ internal fun CompactModalDialog(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun AndroidLongTapIconButton(
+internal fun AndroidLongTapIconButton(
     icon: String,
     tooltip: String,
     palette: MwPalette,
@@ -5335,6 +5336,8 @@ private fun DashboardTab(
             onShowGlobalAppsTooltip = { showGlobalAppsTooltip = true },
             onToggleVpn = onToggleVpn,
             onRestartVpn = onRestartVpn,
+            onFlushDnsAndFakeIp = onFlushDnsAndFakeIp,
+            onRollbackHotChanges = onRollbackHotChanges,
             onSelectRoutingMode = onSelectRoutingMode,
             onSelectGlobalProxyGroup = onSelectGlobalProxyGroup,
             onSetGlobalProxyChain = onSetGlobalProxyChain,
@@ -6810,6 +6813,8 @@ private fun DashboardVpnRoutingCard(
     onShowGlobalAppsTooltip: () -> Unit,
     onToggleVpn: (Boolean) -> Unit,
     onRestartVpn: () -> Unit,
+    onFlushDnsAndFakeIp: () -> Unit,
+    onRollbackHotChanges: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onSetGlobalProxyChain: (List<String>) -> Unit,

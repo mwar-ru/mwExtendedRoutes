@@ -200,7 +200,12 @@ data class DesktopPalette(
     val warning: Color,
     val danger: Color,
     val editorBg: Color
-)
+) {
+    val surfaceAlt: Color get() = surfaceElevated
+    val successSoftBg: Color get() = success.copy(alpha = if (isDark) 0.16f else 0.11f)
+    val warningSoftBg: Color get() = warning.copy(alpha = if (isDark) 0.16f else 0.11f)
+    val dangerSoftBg: Color get() = danger.copy(alpha = if (isDark) 0.16f else 0.11f)
+}
 
 data class DesktopAccentPreset(val label: String, val hex: String)
 

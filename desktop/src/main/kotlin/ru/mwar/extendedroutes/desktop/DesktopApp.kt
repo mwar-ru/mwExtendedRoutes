@@ -650,10 +650,10 @@ class DesktopAppController {
                     val updatedList = lastDpiTestResults.map { item ->
                         if (item.key == rowKey) {
                             item.copy(
-                                passedSites = finalRes.passedSites,
-                                totalSites = finalRes.totalSites,
+                                passed = finalRes.passedSites,
+                                total = finalRes.totalSites,
                                 avgLatencyMs = finalRes.avgLatencyMs,
-                                siteDetails = finalRes.siteDetails,
+                                siteChecks = finalRes.siteDetails,
                                 speedMbps = finalRes.speedMbps,
                                 speedTested = true
                             )
@@ -1644,7 +1644,7 @@ fun DesktopTooltipIconButton(
     icon: String,
     tooltip: String,
     shortcut: String = "",
-    palette: DesktopAppPalette,
+    palette: DesktopPalette,
     enabled: Boolean = true,
     active: Boolean = false,
     accent: Boolean = false,

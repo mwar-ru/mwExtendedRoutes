@@ -839,6 +839,68 @@ private fun SearchLensIcon(
 }
 
 @Composable
+private fun AppUpdateHeaderIcon(
+    tint: Color,
+    hasUpdate: Boolean,
+    isChecking: Boolean,
+    badgeColor: Color,
+    modifier: Modifier = Modifier.size(16.dp)
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val strokeW = 1.65.dp.toPx()
+        val arcInset = w * 0.12f
+        val arcSize = Size(w - arcInset * 2f, h - arcInset * 2f)
+        // Круговая дуга обновления (↻)
+        drawArc(
+            color = tint,
+            startAngle = if (isChecking) 15f else 40f,
+            sweepAngle = if (isChecking) 290f else 265f,
+            useCenter = false,
+            topLeft = Offset(arcInset, arcInset),
+            size = arcSize,
+            style = Stroke(width = strokeW, cap = StrokeCap.Round)
+        )
+        // Стрелка обновления вверх в центре (↑)
+        val cx = w * 0.50f
+        val topY = h * 0.28f
+        val botY = h * 0.72f
+        val wingX = w * 0.16f
+        val wingY = h * 0.45f
+        drawLine(
+            color = tint,
+            start = Offset(cx, botY),
+            end = Offset(cx, topY),
+            strokeWidth = strokeW,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(cx - wingX, wingY),
+            end = Offset(cx, topY),
+            strokeWidth = strokeW,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(cx + wingX, wingY),
+            end = Offset(cx, topY),
+            strokeWidth = strokeW,
+            cap = StrokeCap.Round
+        )
+        // Индикаторная точка при наличии доступного обновления
+        if (hasUpdate) {
+            drawCircle(
+                color = badgeColor,
+                radius = 2.6.dp.toPx(),
+                center = Offset(w * 0.84f, h * 0.16f)
+            )
+        }
+    }
+}
+
+@Composable
 private fun CompactToolButton(
     onClick: () -> Unit,
     palette: MwPalette,
@@ -1765,12 +1827,35 @@ private fun AndroidTopStatusBar(
     downSpeed: Long,
     upSpeed: Long,
     activeConnNames: List<String>,
+    checkingUpdate: Boolean,
+    hasUpdate: Boolean,
+    updateStatusText: String,
+    onCheckUpdateClick: () -> Unit,
+    onOpenUpdateSettings: () -> Unit,
     onClickTestBadge: () -> Unit
 ) {
     val proxyColors = LocalProxyColors.current
+    val haptic = LocalHapticFeedback.current
+    var showUpdatePopup by remember { mutableStateOf(false) }
+    var showLongTapTip by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showUpdatePopup, checkingUpdate) {
+        if (showUpdatePopup && !checkingUpdate) {
+            delay(3800)
+            showUpdatePopup = false
+        }
+    }
+    LaunchedEffect(showLongTapTip) {
+        if (showLongTapTip) {
+            delay(2200)
+            showLongTapTip = false
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(9.dp))
             .background(palette.surface, RoundedCornerShape(9.dp))
             .border(1.dp, palette.border, RoundedCornerShape(9.dp))
             .padding(horizontal = 9.dp, vertical = 5.dp),
@@ -1860,6 +1945,105 @@ private fun AndroidTopStatusBar(
                     color = palette.primary,
                     maxLines = 1
                 )
+            }
+        }
+        // Квадратная кнопка проверки обновлений высотой в две строки шапки
+        Box {
+            val btnBg = when {
+                hasUpdate -> palette.primarySoftBg
+                checkingUpdate -> palette.primarySoftBg.copy(alpha = 0.7f)
+                else -> palette.surfaceAlt
+            }
+            val btnBorder = when {
+                hasUpdate || checkingUpdate -> palette.primary
+                else -> palette.border
+            }
+            val iconTint = when {
+                hasUpdate || checkingUpdate -> palette.primary
+                else -> palette.textSecondary
+            }
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(btnBg)
+                    .border(1.dp, btnBorder, RoundedCornerShape(7.dp))
+                    .combinedClickable(
+                        onClick = {
+                            showLongTapTip = false
+                            showUpdatePopup = true
+                            if (!checkingUpdate) {
+                                onCheckUpdateClick()
+                            }
+                        },
+                        onLongClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            showLongTapTip = true
+                        }
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                AppUpdateHeaderIcon(
+                    tint = iconTint,
+                    hasUpdate = hasUpdate,
+                    isChecking = checkingUpdate,
+                    badgeColor = palette.success,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            if (showLongTapTip || showUpdatePopup) {
+                Popup(
+                    alignment = Alignment.BottomEnd,
+                    offset = IntOffset(0, 92),
+                    onDismissRequest = {
+                        showLongTapTip = false
+                        showUpdatePopup = false
+                    }
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = palette.surface,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.border(
+                            1.dp,
+                            if (hasUpdate) palette.primary else palette.border,
+                            RoundedCornerShape(8.dp)
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .widthIn(max = 260.dp)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    showLongTapTip && !showUpdatePopup -> "Проверить обновления приложения"
+                                    checkingUpdate -> "⟳ Проверка обновлений GitHub..."
+                                    updateStatusText.isNotBlank() -> updateStatusText
+                                    else -> "Проверка обновлений"
+                                },
+                                fontSize = 11.sp,
+                                color = if (hasUpdate) palette.primary else palette.textPrimary
+                            )
+                            if (showUpdatePopup && !checkingUpdate) {
+                                Text(
+                                    text = if (hasUpdate) "Перейти к установке обновления →" else "Открыть раздел «Обновления» →",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            showUpdatePopup = false
+                                            onOpenUpdateSettings()
+                                        }
+                                        .padding(vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2989,6 +3173,15 @@ private fun MwAppRoot(
                 downSpeed = monitorState.downSpeed,
                 upSpeed = monitorState.upSpeed,
                 activeConnNames = topActiveConnNames,
+                checkingUpdate = checkingUpdate,
+                hasUpdate = updateInfo?.isNewer == true || downloadedApk != null,
+                updateStatusText = updateStatus,
+                onCheckUpdateClick = { runUpdateCheck(force = true) },
+                onOpenUpdateSettings = {
+                    settingsSubTab = 2
+                    UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_SETTINGS_SUB_TAB, 2)
+                    tab = 4
+                },
                 onClickTestBadge = { tab = 0 }
             )
             if (externalSyncBanner.isNotBlank()) {
@@ -12555,7 +12748,7 @@ private fun ConfigTab(
                     palette = palette,
                     horizontalPadDp = 0,
                     tooltip = "Закомментировать / раскомментировать строки (#)",
-                    modifier = Modifier.width(28.dp)
+                    modifier = Modifier.width(30.dp)
                 ) {
                     Text("#", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
                 }
@@ -12565,7 +12758,8 @@ private fun ConfigTab(
                     onClick = { onUndo() },
                     palette = palette,
                     horizontalPadDp = 5,
-                    tooltip = "Отменить последнее изменение (Ctrl+Z)"
+                    tooltip = "Отменить последнее изменение (Ctrl+Z)",
+                    modifier = Modifier.widthIn(min = 32.dp)
                 ) {
                     Text(
                         text = "↶$undoCount",
@@ -12580,7 +12774,8 @@ private fun ConfigTab(
                     onClick = { onRedo() },
                     palette = palette,
                     horizontalPadDp = 5,
-                    tooltip = "Повторить отменённое изменение (Ctrl+Y)"
+                    tooltip = "Повторить отменённое изменение (Ctrl+Y)",
+                    modifier = Modifier.widthIn(min = 32.dp)
                 ) {
                     Text(
                         text = "↷$redoCount",
@@ -12595,6 +12790,7 @@ private fun ConfigTab(
                     modifier = Modifier
                         .weight(1f)
                         .height(32.dp)
+                        .clip(RoundedCornerShape(6.dp))
                         .background(palette.editorBg, RoundedCornerShape(6.dp))
                         .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                         .padding(horizontal = 7.dp),
@@ -12654,7 +12850,7 @@ private fun ConfigTab(
                     palette = palette,
                     horizontalPadDp = 0,
                     tooltip = "Предыдущее совпадение",
-                    modifier = Modifier.width(26.dp)
+                    modifier = Modifier.width(28.dp)
                 ) { Text("▲", fontSize = 10.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
 
                 CompactToolButton(
@@ -12667,7 +12863,7 @@ private fun ConfigTab(
                     palette = palette,
                     horizontalPadDp = 0,
                     tooltip = "Следующее совпадение",
-                    modifier = Modifier.width(26.dp)
+                    modifier = Modifier.width(28.dp)
                 ) { Text("▼", fontSize = 10.sp, color = if (globalMatches.isNotEmpty()) palette.textPrimary else palette.textMuted) }
 
                 CompactToolButton(
@@ -12675,8 +12871,9 @@ private fun ConfigTab(
                     active = !isViewingDefault && replaceVisible,
                     onClick = { onReplaceVisibleChange(!replaceVisible) },
                     palette = palette,
-                    horizontalPadDp = 4,
-                    tooltip = "Показать / скрыть замену текста"
+                    horizontalPadDp = 5,
+                    tooltip = "Показать / скрыть замену текста",
+                    modifier = Modifier.widthIn(min = 30.dp)
                 ) {
                     Text(
                         text = "⇄",
@@ -12695,7 +12892,7 @@ private fun ConfigTab(
                     active = searchExpandedOnly,
                     onClick = { onSearchExpandedOnlyChange(!searchExpandedOnly) },
                     palette = palette,
-                    horizontalPadDp = 4,
+                    horizontalPadDp = 5,
                     tooltip = "Искать только в развёрнутых блоках"
                 ) {
                     Text(
@@ -12714,7 +12911,7 @@ private fun ConfigTab(
                     palette = palette,
                     horizontalPadDp = 0,
                     tooltip = "Показать / скрыть экранную клавиатуру",
-                    modifier = Modifier.width(28.dp)
+                    modifier = Modifier.width(30.dp)
                 ) {
                     Text(
                         "⌨",
@@ -12733,7 +12930,8 @@ private fun ConfigTab(
                     onClick = { showValidationIssues = !showValidationIssues },
                     palette = palette,
                     horizontalPadDp = 5,
-                    tooltip = if (yamlValidationIssues.isEmpty()) "YAML валиден (ошибок нет)" else "Проверка YAML: ${yamlValidationIssues.size} замеч. (нажмите для перехода)"
+                    tooltip = if (yamlValidationIssues.isEmpty()) "YAML валиден (ошибок нет)" else "Проверка YAML: ${yamlValidationIssues.size} замеч. (нажмите для перехода)",
+                    modifier = Modifier.widthIn(min = 30.dp)
                 ) {
                     Text(valBadgeText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = valBadgeColor, maxLines = 1)
                 }
@@ -12744,7 +12942,7 @@ private fun ConfigTab(
                     palette = palette,
                     horizontalPadDp = 0,
                     tooltip = "История версий config.yaml (${versions.size + 1})",
-                    modifier = Modifier.width(28.dp)
+                    modifier = Modifier.width(32.dp)
                 ) {
                     Text("🕒", fontSize = 13.sp, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
                 }
@@ -12755,9 +12953,9 @@ private fun ConfigTab(
                         palette = palette,
                         horizontalPadDp = 0,
                         tooltip = "Режим редактора, размер шрифта, сброс",
-                        modifier = Modifier.width(26.dp)
+                        modifier = Modifier.width(34.dp)
                     ) {
-                        Text("⋮", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                        Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     }
                     DropdownMenu(
                         expanded = overflowMenuOpen,
@@ -12969,10 +13167,10 @@ private fun ConfigTab(
                 }
             }
         } else {
-            // ВЕРТИКАЛЬНАЯ ВЕРСТКА: компактная панель иконок с подсказками по удержанию + валидатор + «Версии» справа
+            // ВЕРТИКАЛЬНАЯ ВЕРСТКА: сбалансированные компактные кнопки + отступ + валидатор, «Версии» и «⋮» у правого края
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 CompactToolButton(
@@ -12983,7 +13181,7 @@ private fun ConfigTab(
                     tooltip = "Сохранить config.yaml",
                     onClick = { triggerSaveWithValidation() },
                     palette = palette,
-                    modifier = Modifier.width(36.dp)
+                    modifier = Modifier.width(34.dp)
                 ) {
                     SaveFloppyIcon(tint = if (canSave) Color.White else palette.textMuted)
                 }
@@ -12995,7 +13193,7 @@ private fun ConfigTab(
                     tooltip = "Закомментировать / раскомментировать строки (#)",
                     onClick = { onToggleComment() },
                     palette = palette,
-                    modifier = Modifier.width(30.dp)
+                    modifier = Modifier.width(32.dp)
                 ) {
                     Text("#", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
                 }
@@ -13023,11 +13221,11 @@ private fun ConfigTab(
                 CompactToolButton(
                     enabled = canUndo,
                     heightDp = 34,
-                    horizontalPadDp = 3,
+                    horizontalPadDp = 5,
                     tooltip = "Отменить последнее изменение",
                     onClick = { onUndo() },
                     palette = palette,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.widthIn(min = 34.dp)
                 ) {
                     Text(
                         text = "↶$undoCount",
@@ -13040,11 +13238,11 @@ private fun ConfigTab(
                 CompactToolButton(
                     enabled = canRedo,
                     heightDp = 34,
-                    horizontalPadDp = 3,
+                    horizontalPadDp = 5,
                     tooltip = "Повторить отменённое изменение",
                     onClick = { onRedo() },
                     palette = palette,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.widthIn(min = 34.dp)
                 ) {
                     Text(
                         text = "↷$redoCount",
@@ -13062,7 +13260,7 @@ private fun ConfigTab(
                     tooltip = "Показать / скрыть клавиатуру",
                     onClick = { toggleKeyboard() },
                     palette = palette,
-                    modifier = Modifier.width(30.dp)
+                    modifier = Modifier.width(32.dp)
                 ) {
                     Text(
                         "⌨",
@@ -13075,15 +13273,17 @@ private fun ConfigTab(
                     )
                 }
 
+                Spacer(modifier = Modifier.weight(1f))
+
                 CompactToolButton(
                     enabled = yamlValidationIssues.isNotEmpty(),
                     active = showValidationIssues,
                     heightDp = 34,
-                    horizontalPadDp = 4,
+                    horizontalPadDp = 5,
                     tooltip = if (yamlValidationIssues.isEmpty()) "YAML валиден (ошибок нет)" else "Проверка YAML: ${yamlValidationIssues.size} замеч. (нажмите для перехода)",
                     onClick = { showValidationIssues = !showValidationIssues },
                     palette = palette,
-                    modifier = Modifier.widthIn(min = 28.dp)
+                    modifier = Modifier.widthIn(min = 30.dp)
                 ) {
                     Text(valBadgeText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = valBadgeColor, maxLines = 1)
                 }
@@ -13095,7 +13295,7 @@ private fun ConfigTab(
                     tooltip = "История версий config.yaml (${versions.size + 1})",
                     onClick = { showHistoryDialog = true },
                     palette = palette,
-                    modifier = Modifier.width(30.dp)
+                    modifier = Modifier.width(34.dp)
                 ) {
                     Text("🕒", fontSize = 13.5.sp, color = if (!isViewingDefault) palette.textPrimary else palette.textMuted)
                 }
@@ -13107,9 +13307,9 @@ private fun ConfigTab(
                         tooltip = "Режим редактора, шрифт, сброс",
                         onClick = { overflowMenuOpen = true },
                         palette = palette,
-                        modifier = Modifier.width(28.dp)
+                        modifier = Modifier.width(36.dp)
                     ) {
-                        Text("⋮", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                        Text("⋮", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     }
                     DropdownMenu(
                         expanded = overflowMenuOpen,
@@ -13817,12 +14017,14 @@ private fun ConfigTab(
         }
 
         // Единый прокручиваемый редактор с нумерацией строк и 3 сворачиваемыми блоками-аккордеонами (без авто-скачков BringIntoView)
+        val editorCornerShape = RoundedCornerShape(8.dp)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .background(palette.editorBg, RoundedCornerShape(8.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                .clip(editorCornerShape)
+                .background(palette.editorBg, editorCornerShape)
+                .border(1.dp, palette.border, editorCornerShape)
                 .onGloballyPositioned { viewportCoords = it }
                 .onSizeChanged { editorViewportHeightPx = it.height }
         ) {
@@ -13830,6 +14032,7 @@ private fun ConfigTab(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .clip(editorCornerShape)
                         .verticalScroll(activeScroll)
                 ) {
                     if (!splitBlocks && !isViewingDefault) {

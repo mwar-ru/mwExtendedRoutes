@@ -9231,12 +9231,22 @@ private fun DesktopYamlTab(
                     }
                 }
             }
-            // Отдельная зона у правого края: кнопка истории версий config.yaml
+            // Отдельная зона у правого края: открыть config.yaml в системе и история версий
             Box(
                 modifier = Modifier
                     .width(1.dp)
                     .height(22.dp)
                     .background(palette.divider)
+            )
+            DesktopTooltipIconButton(
+                icon = "↗",
+                tooltip = "Открыть локальный config.yaml в системной программе",
+                palette = palette,
+                onClick = {
+                    DesktopUpdateManager.openFileInDefaultApp(DesktopDirs.configFile).onFailure { err ->
+                        saveFeedback = "Не удалось открыть файл: ${err.message}"
+                    }
+                }
             )
             DesktopTooltipIconButton(
                 icon = "🕒",
@@ -11830,11 +11840,33 @@ private fun DesktopLogAndTopologyTab(
 
                 if (showSimManagerDialog) {
                     val addSimTarget: () -> Unit = {
-                        val cleanedList = newSimInput.split(',', ';', '\n', ' ')
-                            .map { it.trim().removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore("?") }
-                            .filter { it.isNotBlank() }
+                        val raw = newSimInput.trim()
+                        val hostRegex = Regex("""^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$""")
+                        val ipv6Regex = Regex("""^[0-9a-fA-F:]{2,45}$""")
+                        val isBlobWithPunctuation = raw.contains('{') || raw.contains('}') || raw.contains('"') || raw.contains("\n")
+                        val tokens = raw.split(',', ';', '\n', '\r', '\t', ' ')
+                        val cleanedList = tokens.mapNotNull { tok ->
+                            val t = tok.trim { it <= ' ' || it in "\"'{}[]()<>," }
+                            if (t.isBlank()) return@mapNotNull null
+                            val hadScheme = t.startsWith("http://", true) || t.startsWith("https://", true)
+                            val stripped = t
+                                .removePrefix("https://").removePrefix("http://")
+                                .removePrefix("HTTPS://").removePrefix("HTTP://")
+                                .substringBefore("/").substringBefore("?").substringBefore("#")
+                                .trimEnd('.', ':', ';', ',')
+                            val host = if (stripped.contains(':') && !stripped.startsWith("[") && stripped.count { it == ':' } == 1) {
+                                stripped.substringBefore(':')
+                            } else {
+                                stripped.removePrefix("[").substringBefore("]")
+                            }
+                            if (host.isBlank() || host.length > 253) return@mapNotNull null
+                            val validHost = hostRegex.matches(host) || (host.contains(':') && ipv6Regex.matches(host))
+                            if (!validHost) return@mapNotNull null
+                            if (isBlobWithPunctuation && !hadScheme && !host.contains('.') && !host.contains(':')) return@mapNotNull null
+                            host
+                        }
                         if (cleanedList.isNotEmpty()) {
-                            val next = (simTargets + cleanedList).distinctBy { it.lowercase(Locale.US) }
+                            val next = (simTargets + cleanedList).distinctBy { it.lowercase(Locale.US) }.take(50)
                             controller.updateSettings(controller.settings.copy(topologySimTargets = next))
                             newSimInput = ""
                         }
@@ -12713,6 +12745,14 @@ private fun DesktopSettingsTab(
                                     }
                                 }
                             ) { Text("↓ Проверить файл", fontSize = 11.sp) }
+                            OutlinedButton(
+                                onClick = {
+                                    DesktopUpdateManager.openFileInDefaultApp(File(resolvedFullSyncPath)).fold(
+                                        onSuccess = { syncStatus = "Открыт синхронизируемый файл: $resolvedFullSyncPath" },
+                                        onFailure = { err -> syncStatus = "Не удалось открыть: ${err.message}" }
+                                    )
+                                }
+                            ) { Text("↗ Открыть синхр. файл", fontSize = 11.sp) }
                         }
                     }
                     Row(
@@ -12783,6 +12823,38 @@ private fun DesktopSettingsTab(
                                 }.onFailure { syncStatus = "Ошибка импорта: ${it.message}" }
                             }
                         }) { Text("Импорт JSON", fontSize = 11.sp) }
+                    }
+                    HorizontalDivider(color = palette.divider)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Локальные файлы конфигурации (открыть в программе по умолчанию)",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(onClick = {
+                                DesktopUpdateManager.openFileInDefaultApp(DesktopDirs.configFile).fold(
+                                    onSuccess = { syncStatus = "Открыт локальный config.yaml" },
+                                    onFailure = { err -> syncStatus = "Не удалось открыть config.yaml: ${err.message}" }
+                                )
+                            }) { Text("↗ Открыть config.yaml", fontSize = 11.sp) }
+                            OutlinedButton(onClick = {
+                                DesktopUpdateManager.openFileInDefaultApp(DesktopDirs.settingsFile).fold(
+                                    onSuccess = { syncStatus = "Открыт локальный settings.json" },
+                                    onFailure = { err -> syncStatus = "Не удалось открыть settings.json: ${err.message}" }
+                                )
+                            }) { Text("↗ Открыть settings.json", fontSize = 11.sp) }
+                            OutlinedButton(onClick = {
+                                DesktopUpdateManager.openFileInDefaultApp(DesktopDirs.dataDir).fold(
+                                    onSuccess = { syncStatus = "Открыта папка: ${DesktopDirs.dataDir.absolutePath}" },
+                                    onFailure = { err -> syncStatus = "Не удалось открыть папку: ${err.message}" }
+                                )
+                            }) { Text("📁 Папка данных", fontSize = 11.sp) }
+                        }
                     }
                     if (syncStatus.isNotBlank()) Text(syncStatus, fontSize = 11.sp, color = palette.primarySoftText)
                 }

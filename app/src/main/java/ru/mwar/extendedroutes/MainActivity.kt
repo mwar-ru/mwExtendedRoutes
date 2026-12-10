@@ -12922,6 +12922,22 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
+                                    "↗ Открыть config.yaml в системе",
+                                    fontSize = 13.sp,
+                                    color = palette.textPrimary
+                                )
+                            },
+                            onClick = {
+                                overflowMenuOpen = false
+                                val cfgFile = File(context.filesDir, "config.yaml")
+                                openLocalFileInDefaultApp(context, cfgFile, "text/plain").onFailure { err ->
+                                    showStatusBanner("Не удалось открыть файл: ${err.message}")
+                                }
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
                                     "Снять правки",
                                     fontSize = 13.sp,
                                     color = if (canSave) palette.textPrimary else palette.textMuted
@@ -13253,6 +13269,22 @@ private fun ConfigTab(
                             onClick = {
                                 overflowMenuOpen = false
                                 showHistoryDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "↗ Открыть config.yaml в системе",
+                                    fontSize = 13.sp,
+                                    color = palette.textPrimary
+                                )
+                            },
+                            onClick = {
+                                overflowMenuOpen = false
+                                val cfgFile = File(context.filesDir, "config.yaml")
+                                openLocalFileInDefaultApp(context, cfgFile, "text/plain").onFailure { err ->
+                                    showStatusBanner("Не удалось открыть файл: ${err.message}")
+                                }
                             }
                         )
                         DropdownMenuItem(

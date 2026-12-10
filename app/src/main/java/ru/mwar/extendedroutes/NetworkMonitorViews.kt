@@ -869,11 +869,33 @@ internal fun NetworkTopologyView(
 
     if (showSimManagerDialog) {
         val addSimTarget: () -> Unit = {
-            val cleanedList = newSimInput.split(',', ';', '\n', ' ')
-                .map { it.trim().removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore("?") }
-                .filter { it.isNotBlank() }
+            val raw = newSimInput.trim()
+            val hostRegex = Regex("""^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$""")
+            val ipv6Regex = Regex("""^[0-9a-fA-F:]{2,45}$""")
+            val isBlobWithPunctuation = raw.contains('{') || raw.contains('}') || raw.contains('"') || raw.contains("\n")
+            val tokens = raw.split(',', ';', '\n', '\r', '\t', ' ')
+            val cleanedList = tokens.mapNotNull { tok ->
+                val t = tok.trim { it <= ' ' || it in "\"'{}[]()<>," }
+                if (t.isBlank()) return@mapNotNull null
+                val hadScheme = t.startsWith("http://", true) || t.startsWith("https://", true)
+                val stripped = t
+                    .removePrefix("https://").removePrefix("http://")
+                    .removePrefix("HTTPS://").removePrefix("HTTP://")
+                    .substringBefore("/").substringBefore("?").substringBefore("#")
+                    .trimEnd('.', ':', ';', ',')
+                val host = if (stripped.contains(':') && !stripped.startsWith("[") && stripped.count { it == ':' } == 1) {
+                    stripped.substringBefore(':')
+                } else {
+                    stripped.removePrefix("[").substringBefore("]")
+                }
+                if (host.isBlank() || host.length > 253) return@mapNotNull null
+                val validHost = hostRegex.matches(host) || (host.contains(':') && ipv6Regex.matches(host))
+                if (!validHost) return@mapNotNull null
+                if (isBlobWithPunctuation && !hadScheme && !host.contains('.') && !host.contains(':')) return@mapNotNull null
+                host
+            }
             if (cleanedList.isNotEmpty()) {
-                val next = (simTargets + cleanedList).distinctBy { it.lowercase(Locale.US) }
+                val next = (simTargets + cleanedList).distinctBy { it.lowercase(Locale.US) }.take(50)
                 CoreState.setTopologySimTargets(context, next)
                 newSimInput = ""
             }

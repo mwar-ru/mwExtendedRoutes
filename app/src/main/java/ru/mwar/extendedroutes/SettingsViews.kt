@@ -1,8 +1,11 @@
 package ru.mwar.extendedroutes
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -1168,6 +1171,18 @@ internal fun SettingsTab(
                                     Text("↓ Загрузить", fontSize = 11.sp, color = if (syncConfig.autoSyncOnSave) palette.primary else palette.textMuted)
                                 }
                             }
+                            OutlinedButton(
+                                onClick = {
+                                    openContentUriInDefaultApp(context, syncConfig.syncUri, "application/json").fold(
+                                        onSuccess = { syncMessage = "Открыт синхронизируемый файл" },
+                                        onFailure = { err -> syncMessage = "Не удалось открыть файл: ${err.message}" }
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.fillMaxWidth().height(32.dp)
+                            ) {
+                                Text("↗ Открыть синхр. файл в системе", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                            }
                         }
 
                         Row(
@@ -1256,6 +1271,51 @@ internal fun SettingsTab(
                                 modifier = Modifier.weight(1f).height(34.dp)
                             ) {
                                 Text("Импорт JSON", fontSize = 11.sp, color = palette.primary, maxLines = 1)
+                            }
+                        }
+
+                        HorizontalDivider(color = palette.divider)
+
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                text = "Локальные файлы конфигурации (в программе по умолчанию)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val cfgFile = File(context.filesDir, "config.yaml")
+                                        if (!cfgFile.exists()) {
+                                            runCatching { cfgFile.writeText(ConfigParts(baseYaml, proxiesYaml, rulesYaml).combineToConfigYaml()) }
+                                        }
+                                        openLocalFileInDefaultApp(context, cfgFile, "text/plain").fold(
+                                            onSuccess = { syncMessage = "Открыт локальный config.yaml" },
+                                            onFailure = { err -> syncMessage = "Не удалось открыть config.yaml: ${err.message}" }
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
+                                ) {
+                                    Text("↗ config.yaml", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val profFile = File(context.filesDir, "profiles_store_v1.json")
+                                        openLocalFileInDefaultApp(context, profFile, "application/json").fold(
+                                            onSuccess = { syncMessage = "Открыт локальный profiles.json" },
+                                            onFailure = { err -> syncMessage = "Не удалось открыть profiles.json: ${err.message}" }
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
+                                ) {
+                                    Text("↗ profiles.json", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                                }
                             }
                         }
 
@@ -2369,4 +2429,38 @@ internal fun SettingsTab(
             }
         }
     }
+}
+
+internal fun openLocalFileInDefaultApp(context: Context, file: File, mimeType: String): Result<Unit> = runCatching {
+    if (!file.exists()) error("Файл не найден: ${file.name}")
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    launchViewUriIntent(context, uri, mimeType, file.name)
+}
+
+internal fun openContentUriInDefaultApp(context: Context, uriString: String, mimeType: String): Result<Unit> = runCatching {
+    val clean = uriString.trim()
+    if (clean.isEmpty()) error("Путь к файлу не задан")
+    val uri = Uri.parse(clean)
+    launchViewUriIntent(context, uri, mimeType, "Файл конфигурации")
+}
+
+private fun launchViewUriIntent(context: Context, uri: Uri, mimeType: String, title: String) {
+    val candidates = listOf(mimeType, "text/plain", "*/*").distinct()
+    var lastErr: Throwable? = null
+    for (mime in candidates) {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+            )
+        }
+        val launched = runCatching {
+            context.startActivity(Intent.createChooser(intent, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.onFailure { lastErr = it }.getOrDefault(false)
+        if (launched) return
+    }
+    throw (lastErr ?: IllegalStateException("Нет приложения для открытия файла"))
 }

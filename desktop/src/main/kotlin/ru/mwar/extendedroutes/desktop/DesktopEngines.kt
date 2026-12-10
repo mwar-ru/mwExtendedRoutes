@@ -120,6 +120,26 @@ object DesktopUpdateManager {
         }
     }
 
+    fun openFileInDefaultApp(file: File): Result<Unit> = runCatching {
+        if (!file.exists()) error("Файл не найден: ${file.absolutePath}")
+        val openedViaAwt = runCatching {
+            if (java.awt.Desktop.isDesktopSupported()) {
+                val dt = java.awt.Desktop.getDesktop()
+                if (dt.isSupported(java.awt.Desktop.Action.OPEN)) {
+                    dt.open(file)
+                    true
+                } else false
+            } else false
+        }.getOrDefault(false)
+        if (!openedViaAwt) {
+            when (DesktopPlatform.os) {
+                DesktopOs.WINDOWS -> ProcessBuilder("cmd", "/c", "start", "", file.absolutePath).start()
+                DesktopOs.MAC -> ProcessBuilder("open", file.absolutePath).start()
+                DesktopOs.LINUX -> ProcessBuilder("xdg-open", file.absolutePath).start()
+            }
+        }
+    }
+
     fun downloadAndApplyUpdate(
         info: DesktopReleaseInfo,
         onProgress: (Int, String) -> Unit
@@ -232,7 +252,7 @@ object DesktopUpdateManager {
             val serviceBat = File(dir, "service.bat")
             if (serviceBat.exists()) {
                 val batTxt = runCatching { serviceBat.readText(Charsets.UTF_8) }.getOrDefault("")
-                val m = Regex("""LOCAL_VERSIONs*=s*["']?v?([0-9]+.[0-9]+(?:.[0-9]+)?)""", RegexOption.IGNORE_CASE).find(batTxt)
+                val m = Regex("""LOCAL_VERSION\s*=\s*["']?v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE).find(batTxt)
                 if (m != null) return m.groupValues[1]
             }
             return ""
@@ -4522,7 +4542,10 @@ object DesktopYamlHelper {
     }
 
     /** Проверка синтаксиса YAML и целостности ссылок mihomo (ошибки + предупреждения по номерам строк 1..N). */
-    fun validateYaml(yaml: String): List<DesktopYamlValidationIssue> {
+    fun validateYaml(yaml: String): List<DesktopYamlValidationIssue> =
+        runCatching { validateYamlInternal(yaml) }.getOrDefault(emptyList())
+
+    private fun validateYamlInternal(yaml: String): List<DesktopYamlValidationIssue> {
         val issues = mutableListOf<DesktopYamlValidationIssue>()
         val lines = yaml.replace("\r\n", "\n").split("\n")
         val definedProxies = LinkedHashSet<String>()
@@ -4606,8 +4629,8 @@ object DesktopYamlHelper {
             }
 
             if (section == "proxies" || section == "proxy-groups") {
-                val m = Regex("""^-s*(?:{s*)?names*:s*([^,}]+)""").find(codePart)
-                    ?: Regex("""^names*:s*([^,}]+)""").find(codePart)
+                val m = Regex("""^-\s*(?:\{\s*)?name\s*:\s*([^,}]+)""").find(codePart)
+                    ?: Regex("""^name\s*:\s*([^,}]+)""").find(codePart)
                 if (m != null) {
                     val name = stripQuotes(m.groupValues[1])
                     if (name.isNotBlank()) {
@@ -4701,12 +4724,28 @@ object DesktopYamlHelper {
         globalGroup: String,
         globalChain: List<String>,
         liveGroups: List<DesktopProxyGroupLive> = emptyList()
+    ): DesktopSimulatedRoute = runCatching {
+        simulateRouteInternal(yaml, rawAddress, routingMode, globalGroup, globalChain, liveGroups)
+    }.getOrElse {
+        val safeHost = rawAddress.trim().take(80).ifBlank { "invalid" }
+        DesktopSimulatedRoute(safeHost, "Ошибка разбора", "DIRECT", listOf("DIRECT"))
+    }
+
+    private fun simulateRouteInternal(
+        yaml: String,
+        rawAddress: String,
+        routingMode: DesktopRoutingMode,
+        globalGroup: String,
+        globalChain: List<String>,
+        liveGroups: List<DesktopProxyGroupLive> = emptyList()
     ): DesktopSimulatedRoute {
         val cleanInput = rawAddress.trim()
+            .trim { it == '"' || it == '\'' || it == '{' || it == '}' || it == '[' || it == ']' || it == '(' || it == ')' || it == ',' || it == ';' }
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore("/")
             .substringBefore("?")
+            .substringBefore("#")
             .trim()
         val hostOnly = if (cleanInput.contains(":") && !cleanInput.startsWith("[") && cleanInput.count { it == ':' } == 1) {
             cleanInput.substringBefore(":")
@@ -4732,7 +4771,7 @@ object DesktopYamlHelper {
                     continue
                 }
                 if (!inGroups) continue
-                val nm = Regex("""^-s*(?:{s*)?names*:s*([^,}]+)""").find(t)
+                val nm = Regex("""^-\s*(?:\{\s*)?name\s*:\s*([^,}]+)""").find(t)
                 if (nm != null) {
                     curGroup = nm.groupValues[1].trim().removeSurrounding("\"").removeSurrounding("'")
                     inMembers = false

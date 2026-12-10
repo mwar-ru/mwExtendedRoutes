@@ -1019,7 +1019,10 @@ object YamlValidatorAndSimulator {
         return out.toString()
     }
 
-    fun validateYaml(yaml: String): List<YamlValidationIssue> {
+    fun validateYaml(yaml: String): List<YamlValidationIssue> =
+        runCatching { validateYamlInternal(yaml) }.getOrDefault(emptyList())
+
+    private fun validateYamlInternal(yaml: String): List<YamlValidationIssue> {
         val issues = mutableListOf<YamlValidationIssue>()
         val lines = yaml.replace("\r\n", "\n").split("\n")
         val definedProxies = LinkedHashSet<String>()
@@ -1094,8 +1097,8 @@ object YamlValidatorAndSimulator {
             }
 
             if (section == "proxies" || section == "proxy-groups") {
-                val m = Regex("""^-s*(?:{s*)?names*:s*([^,}]+)""").find(codePart)
-                    ?: Regex("""^names*:s*([^,}]+)""").find(codePart)
+                val m = Regex("""^-\s*(?:\{\s*)?name\s*:\s*([^,}]+)""").find(codePart)
+                    ?: Regex("""^name\s*:\s*([^,}]+)""").find(codePart)
                 if (m != null) {
                     val name = stripQuotes(m.groupValues[1])
                     if (name.isNotBlank()) {
@@ -1180,12 +1183,28 @@ object YamlValidatorAndSimulator {
         globalGroup: String,
         globalChain: List<String>,
         liveGroupNow: Map<String, String> = emptyMap()
+    ): SimulatedRouteResult = runCatching {
+        simulateRouteInternal(combinedYaml, rawAddress, routingModeKey, globalGroup, globalChain, liveGroupNow)
+    }.getOrElse {
+        val safeHost = rawAddress.trim().take(80).ifBlank { "invalid" }
+        SimulatedRouteResult(safeHost, "Ошибка разбора", "DIRECT", listOf("DIRECT"))
+    }
+
+    private fun simulateRouteInternal(
+        combinedYaml: String,
+        rawAddress: String,
+        routingModeKey: String,
+        globalGroup: String,
+        globalChain: List<String>,
+        liveGroupNow: Map<String, String> = emptyMap()
     ): SimulatedRouteResult {
         val cleanInput = rawAddress.trim()
+            .trim { it == '"' || it == '\'' || it == '{' || it == '}' || it == '[' || it == ']' || it == '(' || it == ')' || it == ',' || it == ';' }
             .removePrefix("https://")
             .removePrefix("http://")
             .substringBefore("/")
             .substringBefore("?")
+            .substringBefore("#")
             .trim()
         val hostOnly = if (cleanInput.contains(":") && !cleanInput.startsWith("[") && cleanInput.count { it == ':' } == 1) {
             cleanInput.substringBefore(":")
@@ -1210,7 +1229,7 @@ object YamlValidatorAndSimulator {
                     continue
                 }
                 if (!inGroups) continue
-                val nm = Regex("""^-s*(?:{s*)?names*:s*([^,}]+)""").find(t)
+                val nm = Regex("""^-\s*(?:\{\s*)?name\s*:\s*([^,}]+)""").find(t)
                 if (nm != null) {
                     curGroup = nm.groupValues[1].trim().removeSurrounding("\"").removeSurrounding("'")
                     inMembers = false

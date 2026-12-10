@@ -52,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -158,8 +159,9 @@ internal fun ActiveProfileTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.surface, RoundedCornerShape(10.dp))
-            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.cardSurfaceBrush, RoundedCornerShape(10.dp))
+            .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(10.dp))
             .padding(horizontal = 10.dp, vertical = 7.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -654,8 +656,9 @@ internal fun SettingsTab(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(palette.surface, RoundedCornerShape(10.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(10.dp))
+                .background(palette.cardSurfaceBrush, RoundedCornerShape(10.dp))
+                .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(10.dp))
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -667,7 +670,7 @@ internal fun SettingsTab(
                         .weight(1f)
                         .height(34.dp)
                         .clip(RoundedCornerShape(7.dp))
-                        .background(if (selected) palette.primary else Color.Transparent)
+                        .background(if (selected) palette.secondaryActionBrush else SolidColor(Color.Transparent))
                         .clickable { onSettingsSubTabChange(idx) },
                     contentAlignment = Alignment.Center
                 ) {
@@ -679,7 +682,7 @@ internal fun SettingsTab(
                             text = label,
                             fontSize = 12.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) Color.White else palette.textPrimary,
+                            color = if (selected) palette.secondaryActionContent else palette.textPrimary,
                             maxLines = 1
                         )
                         if (idx == 2 && updateInfo != null && updateInfo.isNewer) {
@@ -687,7 +690,7 @@ internal fun SettingsTab(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(if (selected) Color.White else palette.success)
+                                    .background(if (selected) palette.secondaryActionContent else palette.success)
                             )
                         }
                     }
@@ -2208,6 +2211,8 @@ internal fun SettingsTab(
                         onToggleReleaseNotesExpanded = onToggleReleaseNotesExpanded,
                         onSetThemeMode = { mode -> CoreState.setThemeMode(context, mode) },
                         onSetAccentColorHex = { hex -> CoreState.setAccentColorHex(context, hex) },
+                        onSetAccentColorHex2 = { hex -> CoreState.setAccentColorHex2(context, hex) },
+                        onSetAccentGradientEnabled = { enabled -> CoreState.setAccentGradientEnabled(context, enabled) },
                         onSetAccentButtonsStrength = { pct -> CoreState.setAccentButtonsStrength(context, pct) },
                         onSetAccentSurfacesStrength = { pct -> CoreState.setAccentSurfacesStrength(context, pct) },
                         onSetUiScalePercent = { pct -> CoreState.setUiScalePercent(context, pct) },

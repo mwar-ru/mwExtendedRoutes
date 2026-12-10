@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -185,9 +186,13 @@ val DesktopTypography: Typography by lazy {
 data class DesktopPalette(
     val isDark: Boolean,
     val bg: Color,
+    val bgSecondary: Color,
     val surface: Color,
+    val surfaceSecondary: Color,
     val surfaceElevated: Color,
+    val surfaceElevatedSecondary: Color,
     val border: Color,
+    val borderSecondary: Color,
     val divider: Color,
     val textPrimary: Color,
     val textSecondary: Color,
@@ -196,6 +201,12 @@ data class DesktopPalette(
     val primaryContent: Color,
     val primarySoftBg: Color,
     val primarySoftText: Color,
+    val secondary: Color,
+    val secondaryContent: Color,
+    val secondarySoftBg: Color,
+    val secondarySoftText: Color,
+    val gradientEnabled: Boolean,
+    val resolvedAccent2Hex: String,
     val success: Color,
     val warning: Color,
     val danger: Color,
@@ -205,6 +216,128 @@ data class DesktopPalette(
     val successSoftBg: Color get() = success.copy(alpha = if (isDark) 0.16f else 0.11f)
     val warningSoftBg: Color get() = warning.copy(alpha = if (isDark) 0.16f else 0.11f)
     val dangerSoftBg: Color get() = danger.copy(alpha = if (isDark) 0.16f else 0.11f)
+
+    // Уровень 1 (основные кнопки, активные вкладки навигации): снизу-слева -> вверх-вправо (Цвет 1 -> Цвет 2)
+    val primaryActionBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(primary, secondary),
+                start = Offset(0f, Float.POSITIVE_INFINITY),
+                end = Offset(Float.POSITIVE_INFINITY, 0f)
+            )
+        } else {
+            SolidColor(primary)
+        }
+
+    // Уровень 2 (подвкладки, переключатели режимов, вторичные бейджи): сверху-слева -> вниз-вправо (Цвет 2 -> Цвет 1)
+    val secondaryActionBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(secondary, primary),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(secondary)
+        }
+
+    val secondaryActionContent: Color
+        get() = if (gradientEnabled) {
+            val mid = lerp(primary, secondary, 0.5f)
+            if (mid.luminance() > 0.52f) Color(0xFF09090B) else Color.White
+        } else {
+            secondaryContent
+        }
+
+    val primaryActionBorderBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(primary.copy(alpha = 0.92f), secondary.copy(alpha = 0.92f)),
+                start = Offset(0f, Float.POSITIVE_INFINITY),
+                end = Offset(Float.POSITIVE_INFINITY, 0f)
+            )
+        } else {
+            SolidColor(primary.copy(alpha = 0.88f))
+        }
+
+    val secondaryActionBorderBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(secondary.copy(alpha = 0.92f), primary.copy(alpha = 0.92f)),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(secondary.copy(alpha = 0.88f))
+        }
+
+    // Карточки контента (Уровень 1 поверхностей): снизу-слева -> вверх-вправо (surface -> surfaceSecondary)
+    val cardSurfaceBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(surface, surfaceSecondary),
+                start = Offset(0f, Float.POSITIVE_INFINITY),
+                end = Offset(Float.POSITIVE_INFINITY, 0f)
+            )
+        } else {
+            SolidColor(surface)
+        }
+
+    // Шапки, сайдбар и навигационные панели (Уровень 2 поверхностей): сверху-слева -> вниз-вправо (surfaceSecondary -> surface)
+    val headerSurfaceBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(surfaceSecondary, surface),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(surfaceSecondary)
+        }
+
+    // Основной фон окна: мягкий перелив сверху-слева -> вниз-вправо
+    val appBgBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(bg, bgSecondary),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(bg)
+        }
+
+    // Рамки карточек: встречный градиент borderSecondary -> border
+    val cardBorderBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(borderSecondary, border),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(border)
+        }
+
+    // Мягкие акцентные баннеры и бейджи: сверху-слева -> вниз-вправо (secondarySoftBg -> primarySoftBg)
+    val softAccentBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(secondarySoftBg, primarySoftBg),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(secondarySoftBg)
+        }
+
+    // Горизонтальный градиент для переключателей, чекбоксов и полос прогресса
+    val horizontalAccentBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.horizontalGradient(colors = listOf(primary, secondary))
+        } else {
+            SolidColor(primary)
+        }
 }
 
 data class DesktopAccentPreset(val label: String, val hex: String)
@@ -252,7 +385,7 @@ fun hexToHsv(hex: String): Triple<Float, Float, Float> {
 }
 
 fun hsvToHex(h: Float, sPct: Float, vPct: Float): String {
-    val hue = h.coerceIn(0f, 360f) % 360f
+    val hue = ((h % 360f) + 360f) % 360f
     val s = (sPct.coerceIn(0f, 100f)) / 100f
     val v = (vPct.coerceIn(0f, 100f)) / 100f
     val c = v * s
@@ -272,19 +405,50 @@ fun hsvToHex(h: Float, sPct: Float, vPct: Float): String {
     return String.format(Locale.US, "#%02X%02X%02X", r, g, b)
 }
 
+/**
+ * Автоматически подбирает близкий, но различимый гармоничный второй акцентный цвет по первому
+ * (например, красный -> тёплый оранжевый, синий -> индиго-фиолетовый, фиолетовый -> орхидея-фуксия).
+ */
+fun deriveCompanionAccentHex(primaryHex: String): String {
+    val (h, s, v) = hexToHsv(primaryHex)
+    if (s < 10f) {
+        return if (v > 55f) "#64748B" else "#71717A"
+    }
+    val deltaHue = when {
+        h < 35f || h >= 340f -> 26f   // Красный -> Оранжевый, Оранжевый -> Янтарный
+        h < 75f -> -26f               // Янтарный/Жёлтый -> Кораллово-оранжевый
+        h < 165f -> 28f               // Зелёный/Изумрудный -> Бирюзово-голубой
+        h < 235f -> 30f               // Голубой/Синий -> Индиго-фиолетовый
+        h < 310f -> 30f               // Фиолетовый -> Розово-пурпурный
+        else -> 28f                   // Розовый -> Кораллово-красный
+    }
+    val nextH = ((h + deltaHue) % 360f + 360f) % 360f
+    val nextS = s.coerceIn(48f, 92f)
+    val nextV = v.coerceIn(58f, 92f)
+    return hsvToHex(nextH, nextS, nextV)
+}
+
 fun buildDesktopPalette(
     isDark: Boolean,
     accentHex: String,
     buttonsStrength: Int,
-    surfacesStrength: Int
+    surfacesStrength: Int,
+    accentHex2: String = "",
+    gradientEnabled: Boolean = true
 ): DesktopPalette {
-    val seed = parseHexColor(accentHex)
+    val seed1 = parseHexColor(accentHex)
+    val effAccent2Hex = accentHex2.trim().takeIf { it.matches(Regex("^#?[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?$")) }
+        ?.let { "#" + it.removePrefix("#").uppercase(Locale.US) }
+        ?: deriveCompanionAccentHex(accentHex)
+    val seed2 = parseHexColor(effAccent2Hex)
     val bFrac = (buttonsStrength.coerceIn(0, 100)) / 100f
     val sFrac = (surfacesStrength.coerceIn(0, 100)) / 100f
 
     val neutralBtn = if (isDark) Color(0xFFD4D4D8) else Color(0xFF27272A)
-    val primary = lerp(neutralBtn, seed, bFrac)
+    val primary = lerp(neutralBtn, seed1, bFrac)
+    val secondary = lerp(neutralBtn, seed2, bFrac)
     val primaryContent = if (primary.luminance() > 0.52f) Color(0xFF09090B) else Color.White
+    val secondaryContent = if (secondary.luminance() > 0.52f) Color(0xFF09090B) else Color.White
 
     val baseBg = if (isDark) Color(0xFF0A0A0D) else Color(0xFFF3F4F6)
     val baseSurface = if (isDark) Color(0xFF131317) else Color(0xFFFFFFFF)
@@ -293,22 +457,32 @@ fun buildDesktopPalette(
     val baseBorder = if (isDark) Color(0xFF27272E) else Color(0xFFD1D5DB)
     val baseDivider = if (isDark) Color(0xFF1F1F26) else Color(0xFFE5E7EB)
 
-    val bg = lerp(baseBg, seed, sFrac * (if (isDark) 0.14f else 0.08f))
-    val surface = lerp(baseSurface, seed, sFrac * (if (isDark) 0.20f else 0.10f))
-    val surfaceElevated = lerp(baseElevated, seed, sFrac * (if (isDark) 0.25f else 0.14f))
-    val editorBg = lerp(baseEditor, seed, sFrac * (if (isDark) 0.16f else 0.07f))
-    val border = lerp(baseBorder, seed, sFrac * 0.50f)
-    val divider = lerp(baseDivider, seed, sFrac * 0.32f)
+    val bg = lerp(baseBg, seed1, sFrac * (if (isDark) 0.14f else 0.08f))
+    val bgSecondary = lerp(baseBg, seed2, sFrac * (if (isDark) 0.16f else 0.09f))
+    val surface = lerp(baseSurface, seed1, sFrac * (if (isDark) 0.20f else 0.10f))
+    val surfaceSecondary = lerp(baseSurface, seed2, sFrac * (if (isDark) 0.22f else 0.11f))
+    val surfaceElevated = lerp(baseElevated, seed1, sFrac * (if (isDark) 0.25f else 0.14f))
+    val surfaceElevatedSecondary = lerp(baseElevated, seed2, sFrac * (if (isDark) 0.26f else 0.15f))
+    val editorBg = lerp(baseEditor, seed1, sFrac * (if (isDark) 0.16f else 0.07f))
+    val border = lerp(baseBorder, seed1, sFrac * 0.50f)
+    val borderSecondary = lerp(baseBorder, seed2, sFrac * 0.52f)
+    val divider = lerp(baseDivider, lerp(seed1, seed2, 0.45f), sFrac * 0.34f)
 
     val softBg = lerp(surface, primary, if (isDark) 0.20f else 0.13f)
     val softText = if (isDark) lerp(Color.White, primary, 0.45f) else lerp(Color(0xFF111827), primary, 0.72f)
+    val softBg2 = lerp(surfaceSecondary, secondary, if (isDark) 0.22f else 0.14f)
+    val softText2 = if (isDark) lerp(Color.White, secondary, 0.45f) else lerp(Color(0xFF111827), secondary, 0.72f)
 
     return DesktopPalette(
         isDark = isDark,
         bg = bg,
+        bgSecondary = bgSecondary,
         surface = surface,
+        surfaceSecondary = surfaceSecondary,
         surfaceElevated = surfaceElevated,
+        surfaceElevatedSecondary = surfaceElevatedSecondary,
         border = border,
+        borderSecondary = borderSecondary,
         divider = divider,
         textPrimary = if (isDark) Color(0xFFF4F4F5) else Color(0xFF111827),
         textSecondary = if (isDark) Color(0xFFB4B4BD) else Color(0xFF374151),
@@ -317,6 +491,12 @@ fun buildDesktopPalette(
         primaryContent = primaryContent,
         primarySoftBg = softBg,
         primarySoftText = softText,
+        secondary = secondary,
+        secondaryContent = secondaryContent,
+        secondarySoftBg = softBg2,
+        secondarySoftText = softText2,
+        gradientEnabled = gradientEnabled,
+        resolvedAccent2Hex = effAccent2Hex,
         success = if (isDark) Color(0xFF34D399) else Color(0xFF059669),
         warning = if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706),
         danger = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626),
@@ -339,15 +519,15 @@ fun Button(
     content: @Composable RowScope.() -> Unit
 ) {
     val palette = LocalDesktopPalette.current
-    val bg = if (enabled) palette.primary else palette.surfaceElevated
+    val bgBrush = if (enabled) palette.primaryActionBrush else SolidColor(palette.surfaceElevated)
     val fg = if (enabled) palette.primaryContent else palette.textMuted
-    val borderCol = if (enabled) palette.primary.copy(alpha = 0.88f) else palette.border
+    val borderBrush = if (enabled) palette.primaryActionBorderBrush else SolidColor(palette.border)
     Box(
         modifier = modifier
             .heightIn(min = 28.dp)
             .clip(shape)
-            .background(bg, shape)
-            .border(1.dp, borderCol, shape)
+            .background(bgBrush, shape)
+            .border(1.dp, borderBrush, shape)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
         contentAlignment = Alignment.Center
     ) {
@@ -378,15 +558,27 @@ fun OutlinedButton(
     content: @Composable RowScope.() -> Unit
 ) {
     val palette = LocalDesktopPalette.current
-    val bg = if (enabled) palette.surfaceElevated else palette.surface.copy(alpha = 0.6f)
+    val bgBrush = if (enabled) {
+        if (palette.gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(palette.surfaceElevatedSecondary, palette.surfaceElevated),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(palette.surfaceElevated)
+        }
+    } else {
+        SolidColor(palette.surface.copy(alpha = 0.6f))
+    }
     val fg = if (enabled) palette.textPrimary else palette.textMuted
-    val borderCol = if (enabled) palette.border else palette.divider
+    val borderBrush = if (enabled) palette.cardBorderBrush else SolidColor(palette.divider)
     Box(
         modifier = modifier
             .heightIn(min = 28.dp)
             .clip(shape)
-            .background(bg, shape)
-            .border(1.dp, borderCol, shape)
+            .background(bgBrush, shape)
+            .border(1.dp, borderBrush, shape)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
         contentAlignment = Alignment.Center
     ) {
@@ -450,14 +642,14 @@ fun Checkbox(
     enabled: Boolean = true
 ) {
     val palette = LocalDesktopPalette.current
-    val bg = when {
-        !enabled -> palette.editorBg
-        checked -> palette.primary
-        else -> palette.editorBg
+    val bgBrush = when {
+        !enabled -> SolidColor(palette.editorBg)
+        checked -> palette.horizontalAccentBrush
+        else -> SolidColor(palette.editorBg)
     }
     val borderCol = when {
         !enabled -> palette.divider
-        checked -> palette.primary
+        checked -> palette.secondary
         else -> palette.border
     }
     Box(
@@ -465,7 +657,7 @@ fun Checkbox(
             .padding(end = 6.dp)
             .size(16.dp)
             .clip(RoundedCornerShape(4.dp))
-            .background(bg, RoundedCornerShape(4.dp))
+            .background(bgBrush, RoundedCornerShape(4.dp))
             .border(1.dp, borderCol, RoundedCornerShape(4.dp))
             .then(
                 if (enabled && onCheckedChange != null) {
@@ -493,14 +685,14 @@ fun Switch(
     enabled: Boolean = true
 ) {
     val palette = LocalDesktopPalette.current
-    val trackColor = when {
-        !enabled -> palette.editorBg
-        checked -> palette.primary
-        else -> palette.editorBg
+    val trackBrush = when {
+        !enabled -> SolidColor(palette.editorBg)
+        checked -> palette.horizontalAccentBrush
+        else -> SolidColor(palette.editorBg)
     }
     val borderColor = when {
         !enabled -> palette.divider
-        checked -> palette.primary
+        checked -> palette.secondary
         else -> palette.border
     }
     val thumbColor = when {
@@ -513,7 +705,7 @@ fun Switch(
             .width(34.dp)
             .height(19.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(trackColor, RoundedCornerShape(10.dp))
+            .background(trackBrush, RoundedCornerShape(10.dp))
             .border(1.dp, borderColor, RoundedCornerShape(10.dp))
             .then(
                 if (enabled && onCheckedChange != null) {

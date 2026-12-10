@@ -872,6 +872,8 @@ object ProfileStore {
                     put("autoSwitchByNetwork", sync.autoSwitchByNetwork)
                     put("themeMode", uiState.themeMode.key)
                     put("accentColorHex", uiState.accentColorHex)
+                    put("accentColorHex2", uiState.accentColorHex2)
+                    put("accentGradientEnabled", uiState.accentGradientEnabled)
                     put("accentButtonsStrength", uiState.accentButtonsStrength)
                     put("accentSurfacesStrength", uiState.accentSurfacesStrength)
                     put("uiScalePercent", uiState.uiScalePercent)
@@ -1044,6 +1046,8 @@ object ProfileStore {
                     if (sys.has("autoSwitchByNetwork")) setAutoSwitchByNetwork(context, sys.optBoolean("autoSwitchByNetwork", false))
                     if (sys.has("themeMode")) CoreState.setThemeMode(context, AppThemeMode.fromKey(sys.optString("themeMode")))
                     if (sys.has("accentColorHex")) CoreState.setAccentColorHex(context, sys.optString("accentColorHex", ""))
+                    if (sys.has("accentColorHex2")) CoreState.setAccentColorHex2(context, sys.optString("accentColorHex2", ""))
+                    if (sys.has("accentGradientEnabled")) CoreState.setAccentGradientEnabled(context, sys.optBoolean("accentGradientEnabled", true))
                     if (sys.has("accentButtonsStrength")) {
                         CoreState.setAccentButtonsStrength(context, sys.optInt("accentButtonsStrength", CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH))
                     }

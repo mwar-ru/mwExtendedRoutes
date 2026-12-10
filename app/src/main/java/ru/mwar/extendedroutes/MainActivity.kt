@@ -921,25 +921,26 @@ private fun CompactToolButton(
             showTip = false
         }
     }
-    val bg = when {
-        filled && enabled -> palette.primary
-        filled && !enabled -> palette.surfaceAlt
-        active -> palette.primarySoftBg
-        else -> Color.Transparent
+    val bgBrush: Brush = when {
+        filled && enabled -> palette.primaryActionBrush
+        filled && !enabled -> SolidColor(palette.surfaceAlt)
+        active -> palette.softAccentBrush
+        else -> SolidColor(Color.Transparent)
     }
-    val borderColor = when {
-        filled -> Color.Transparent
-        active -> palette.primary
-        else -> palette.border
+    val borderBrush: Brush? = when {
+        filled && enabled -> palette.primaryActionBorderBrush
+        filled -> null
+        active -> palette.secondaryActionBorderBrush
+        else -> SolidColor(palette.border)
     }
     Box(
         modifier = modifier
             .height(heightDp.dp)
             .clip(RoundedCornerShape(7.dp))
-            .background(bg)
+            .background(bgBrush)
             .then(
-                if (borderColor != Color.Transparent) {
-                    Modifier.border(1.dp, borderColor, RoundedCornerShape(7.dp))
+                if (borderBrush != null) {
+                    Modifier.border(1.dp, borderBrush, RoundedCornerShape(7.dp))
                 } else {
                     Modifier
                 }
@@ -985,10 +986,13 @@ private fun CompactToolButton(
 internal data class MwPalette(
     val isDark: Boolean,
     val bg: Color,
+    val bgSecondary: Color = bg,
     val surface: Color,
+    val surfaceSecondary: Color = surface,
     val surfaceAlt: Color,
     val editorBg: Color,
     val border: Color,
+    val borderSecondary: Color = border,
     val divider: Color,
     val textPrimary: Color,
     val textSecondary: Color,
@@ -997,6 +1001,12 @@ internal data class MwPalette(
     val primaryContent: Color,
     val primarySoftBg: Color,
     val primarySoftText: Color,
+    val secondary: Color = primary,
+    val secondaryContent: Color = primaryContent,
+    val secondarySoftBg: Color = primarySoftBg,
+    val secondarySoftText: Color = primarySoftText,
+    val gradientEnabled: Boolean = true,
+    val resolvedAccent2Hex: String = "#7C3AED",
     val danger: Color,
     val dangerSoftBg: Color,
     val success: Color,
@@ -1007,7 +1017,136 @@ internal data class MwPalette(
     val navSelectedBg: Color,
     val navSelectedText: Color,
     val navUnselectedText: Color
-)
+) {
+    /** Уровень 1 (главные кнопки, Старт VPN, активные основные вкладки): ↙ -> ↗ (Accent 1 -> Accent 2) */
+    val primaryActionBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(primary, secondary),
+                start = Offset(0f, Float.POSITIVE_INFINITY),
+                end = Offset(Float.POSITIVE_INFINITY, 0f)
+            )
+        } else {
+            SolidColor(primary)
+        }
+
+    /** Уровень 2 (подвкладки, режимы маршрутизации/DNS/темы/масштаба): ↖ -> ↘ (Accent 2 -> Accent 1) */
+    val secondaryActionBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(secondary, primary),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(secondary)
+        }
+
+    val secondaryActionContent: Color
+        get() = if (gradientEnabled) primaryContent else secondaryContent
+
+    val primaryActionBorderBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(primary, secondary),
+                start = Offset(0f, Float.POSITIVE_INFINITY),
+                end = Offset(Float.POSITIVE_INFINITY, 0f)
+            )
+        } else {
+            SolidColor(primary)
+        }
+
+    val secondaryActionBorderBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(secondary, primary),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(secondary)
+        }
+
+    /** Карточки контента: мягкий перелив ↙ -> ↗ */
+    val cardSurfaceBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(surface, surfaceSecondary),
+                start = Offset(0f, Float.POSITIVE_INFINITY),
+                end = Offset(Float.POSITIVE_INFINITY, 0f)
+            )
+        } else {
+            SolidColor(surface)
+        }
+
+    /** Шапки и верхние панели: встречный перелив ↖ -> ↘ */
+    val headerSurfaceBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(surfaceSecondary, surface),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(surface)
+        }
+
+    /** Нижняя навигационная панель: встречный перелив ↖ -> ↘ */
+    val navSurfaceBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(surfaceSecondary, navBg),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(navBg)
+        }
+
+    /** Фон экрана приложения: деликатный перелив ↖ -> ↘ */
+    val appBgBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(bg, bgSecondary),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(bg)
+        }
+
+    /** Рамки карточек: встречная диагональ ↖ -> ↘ */
+    val cardBorderBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(borderSecondary, border),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(border)
+        }
+
+    /** Мягкие бейджи и плашки: ↖ -> ↘ */
+    val softAccentBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.linearGradient(
+                colors = listOf(secondarySoftBg, primarySoftBg),
+                start = Offset.Zero,
+                end = Offset.Infinite
+            )
+        } else {
+            SolidColor(secondarySoftBg)
+        }
+
+    /** Горизонтальный градиент для индикаторов и полос */
+    val horizontalAccentBrush: Brush
+        get() = if (gradientEnabled) {
+            Brush.horizontalGradient(colors = listOf(primary, secondary))
+        } else {
+            SolidColor(primary)
+        }
+}
 
 internal data class AccentColorPreset(
     val label: String,
@@ -1127,22 +1266,50 @@ private fun applyTonalSurfacesFromAccent(
     )
 }
 
+internal fun deriveCompanionAccentColor(accent: Color): Color {
+    val hsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(accent.toArgb(), hsv)
+    val h = hsv[0]
+    val s = hsv[1]
+    val v = hsv[2]
+    if (s < 0.10f) {
+        return if (v > 0.55f) Color(0xFF64748B) else Color(0xFF71717A)
+    }
+    val deltaHue = when {
+        h < 35f || h >= 340f -> 26f   // Красный -> Оранжевый, Оранжевый -> Янтарный
+        h < 75f -> -26f               // Янтарный/Жёлтый -> Кораллово-оранжевый
+        h < 165f -> 28f               // Зелёный/Изумрудный -> Бирюзово-голубой
+        h < 235f -> 30f               // Голубой/Синий -> Индиго-фиолетовый
+        h < 310f -> 30f               // Фиолетовый -> Розово-пурпурный
+        else -> 28f                   // Розовый -> Кораллово-красный
+    }
+    val nextH = ((h + deltaHue) % 360f + 360f) % 360f
+    val nextS = s.coerceIn(0.48f, 0.92f)
+    val nextV = v.coerceIn(0.58f, 0.92f)
+    return hsvColor(nextH, nextS, nextV)
+}
+
 private fun buildMwPalette(
     isDark: Boolean,
     dynamicScheme: ColorScheme? = null,
     customAccentHex: String = "",
     buttonsStrength: Int = CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH,
-    surfacesStrength: Int = CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH
+    surfacesStrength: Int = CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH,
+    customAccentHex2: String = "",
+    gradientEnabled: Boolean = true
 ): MwPalette {
     // На 0% оба ползунка дают чистую нейтральную ахроматическую палитру (чёрный, серый, белый)
     val neutralBase = if (isDark) {
         MwPalette(
             isDark = true,
             bg = Color(0xFF0A0A0A),
+            bgSecondary = Color(0xFF101012),
             surface = Color(0xFF141414),
+            surfaceSecondary = Color(0xFF1A1A1D),
             surfaceAlt = Color(0xFF1F1F1F),
             editorBg = Color(0xFF0E0E0E),
             border = Color(0xFF2E2E2E),
+            borderSecondary = Color(0xFF38383D),
             divider = Color(0xFF242424),
             textPrimary = Color(0xFFF5F5F5),
             textSecondary = Color(0xFFD4D4D4),
@@ -1151,6 +1318,11 @@ private fun buildMwPalette(
             primaryContent = Color(0xFFF5F5F5),
             primarySoftBg = Color(0xFF262626),
             primarySoftText = Color(0xFFE0E0E0),
+            secondary = Color(0xFF525252),
+            secondaryContent = Color(0xFFF5F5F5),
+            secondarySoftBg = Color(0xFF2E2E2E),
+            secondarySoftText = Color(0xFFE5E5E5),
+            gradientEnabled = gradientEnabled,
             danger = Color(0xFFDC2626),
             dangerSoftBg = Color(0xFF450A0A),
             success = Color(0xFF10B981),
@@ -1166,10 +1338,13 @@ private fun buildMwPalette(
         MwPalette(
             isDark = false,
             bg = Color(0xFFF2F2F2),
+            bgSecondary = Color(0xFFECEEF2),
             surface = Color(0xFFFFFFFF),
+            surfaceSecondary = Color(0xFFF7F8FA),
             surfaceAlt = Color(0xFFE5E5E5),
             editorBg = Color(0xFFF8F8F8),
             border = Color(0xFFD4D4D4),
+            borderSecondary = Color(0xFFC7CBD2),
             divider = Color(0xFFE5E5E5),
             textPrimary = Color(0xFF121212),
             textSecondary = Color(0xFF383838),
@@ -1178,6 +1353,11 @@ private fun buildMwPalette(
             primaryContent = Color.White,
             primarySoftBg = Color(0xFFE6E6E6),
             primarySoftText = Color(0xFF262626),
+            secondary = Color(0xFF474747),
+            secondaryContent = Color.White,
+            secondarySoftBg = Color(0xFFECECEC),
+            secondarySoftText = Color(0xFF2E2E2E),
+            gradientEnabled = gradientEnabled,
             danger = Color(0xFFDC2626),
             dangerSoftBg = Color(0xFFFEE2E2),
             success = Color(0xFF059669),
@@ -1196,6 +1376,9 @@ private fun buildMwPalette(
     val customAccent = parseAccentHexOrNull(customAccentHex)
     val defaultBlueAccent = if (isDark) Color(0xFF2563EB) else Color(0xFF1D4ED8)
     val targetAccent = customAccent ?: dynamicScheme?.primary ?: defaultBlueAccent
+    val customAccent2 = parseAccentHexOrNull(customAccentHex2)
+    val targetAccent2 = customAccent2 ?: deriveCompanionAccentColor(targetAccent)
+    val resolvedAccent2Hex = formatColorToHex(targetAccent2)
 
     var out = if (sFrac <= 0f) {
         neutralBase
@@ -1244,6 +1427,20 @@ private fun buildMwPalette(
         applyTonalSurfacesFromAccent(neutralBase, targetAccent, isDark, sFrac)
     }
 
+    // Вторая поверхность для мягких направленных градиентов фонов, карточек и рамок
+    val secondarySurfaces = if (sFrac > 0f) {
+        applyTonalSurfacesFromAccent(neutralBase, targetAccent2, isDark, sFrac)
+    } else {
+        neutralBase
+    }
+    out = out.copy(
+        bgSecondary = if (sFrac > 0f) secondarySurfaces.bg else neutralBase.bgSecondary,
+        surfaceSecondary = if (sFrac > 0f) secondarySurfaces.surface else neutralBase.surfaceSecondary,
+        borderSecondary = if (sFrac > 0f) secondarySurfaces.border else neutralBase.borderSecondary,
+        gradientEnabled = gradientEnabled,
+        resolvedAccent2Hex = resolvedAccent2Hex
+    )
+
     if (bFrac > 0f) {
         val blendedPrimary = blendColors(neutralBase.primary, targetAccent, bFrac)
         val onPrimary = computeReadableOnColor(blendedPrimary)
@@ -1261,11 +1458,27 @@ private fun buildMwPalette(
         }
         val blendedSoftBg = blendColors(neutralBase.primarySoftBg, fullSoftBg, bFrac)
         val blendedSoftText = blendColors(neutralBase.primarySoftText, fullSoftText, bFrac)
+
+        val blendedSecondary = blendColors(neutralBase.secondary, targetAccent2, bFrac)
+        val onSecondary = computeReadableOnColor(blendedSecondary)
+        val fullSoftBg2 = if (isDark) {
+            blendColors(out.surfaceSecondary, targetAccent2, 0.30f)
+        } else {
+            blendColors(Color.White, targetAccent2, 0.20f)
+        }
+        val fullSoftText2 = deriveAccentSoftText(targetAccent2, isDark)
+        val blendedSoftBg2 = blendColors(neutralBase.secondarySoftBg, fullSoftBg2, bFrac)
+        val blendedSoftText2 = blendColors(neutralBase.secondarySoftText, fullSoftText2, bFrac)
+
         out = out.copy(
             primary = blendedPrimary,
             primaryContent = onPrimary,
             primarySoftBg = blendedSoftBg,
             primarySoftText = blendedSoftText,
+            secondary = blendedSecondary,
+            secondaryContent = onSecondary,
+            secondarySoftBg = blendedSoftBg2,
+            secondarySoftText = blendedSoftText2,
             navSelectedBg = blendedPrimary,
             navSelectedText = onPrimary
         )
@@ -1344,6 +1557,8 @@ class MainActivity : ComponentActivity() {
                 isDark,
                 dynamicScheme,
                 coreState.accentColorHex,
+                coreState.accentColorHex2,
+                coreState.accentGradientEnabled,
                 coreState.accentButtonsStrength,
                 coreState.accentSurfacesStrength
             ) {
@@ -1352,7 +1567,9 @@ class MainActivity : ComponentActivity() {
                     dynamicScheme = dynamicScheme,
                     customAccentHex = coreState.accentColorHex,
                     buttonsStrength = coreState.accentButtonsStrength,
-                    surfacesStrength = coreState.accentSurfacesStrength
+                    surfacesStrength = coreState.accentSurfacesStrength,
+                    customAccentHex2 = coreState.accentColorHex2,
+                    gradientEnabled = coreState.accentGradientEnabled
                 )
             }
             val colorScheme = remember(isDark, palette) {
@@ -1362,8 +1579,8 @@ class MainActivity : ComponentActivity() {
                         onPrimary = palette.primaryContent,
                         primaryContainer = palette.primarySoftBg,
                         onPrimaryContainer = palette.primarySoftText,
-                        secondary = palette.primarySoftText,
-                        onSecondary = Color(0xFF0F172A),
+                        secondary = palette.secondary,
+                        onSecondary = palette.secondaryContent,
                         background = palette.bg,
                         onBackground = palette.textPrimary,
                         surface = palette.surface,
@@ -1378,8 +1595,8 @@ class MainActivity : ComponentActivity() {
                         onPrimary = palette.primaryContent,
                         primaryContainer = palette.primarySoftBg,
                         onPrimaryContainer = palette.primarySoftText,
-                        secondary = palette.primarySoftText,
-                        onSecondary = palette.primaryContent,
+                        secondary = palette.secondary,
+                        onSecondary = palette.secondaryContent,
                         background = palette.bg,
                         onBackground = palette.textPrimary,
                         surface = palette.surface,
@@ -1715,13 +1932,13 @@ private fun CompactNavItem(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val bg = if (selected) palette.navSelectedBg else Color.Transparent
+    val bgBrush: Brush = if (selected) palette.primaryActionBrush else SolidColor(Color.Transparent)
     val fg = if (selected) palette.navSelectedText else palette.navUnselectedText
     Box(
         modifier = modifier
             .height(48.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(bg)
+            .background(bgBrush)
             .clickable(onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
@@ -1856,8 +2073,8 @@ private fun AndroidTopStatusBar(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(9.dp))
-            .background(palette.surface, RoundedCornerShape(9.dp))
-            .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+            .background(palette.headerSurfaceBrush, RoundedCornerShape(9.dp))
+            .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(9.dp))
             .padding(horizontal = 9.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -3127,7 +3344,7 @@ private fun MwAppRoot(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.bg)
+            .background(palette.appBgBrush)
             .onGloballyPositioned { coords -> appRootCoords = coords }
             .pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -4254,14 +4471,18 @@ private fun MwAppRoot(
 
         // Сбалансированная 5-вкладочная нижняя панель навигации (~56dp), всегда прижата к низу ПОД клавиатурой
         Surface(
-            color = palette.navBg,
-            tonalElevation = 2.dp,
+            color = Color.Transparent,
+            tonalElevation = 0.dp,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .onSizeChanged { navBarHeightPx = it.height }
         ) {
-            Column(modifier = Modifier.navigationBarsPadding()) {
+            Column(
+                modifier = Modifier
+                    .background(palette.navSurfaceBrush)
+                    .navigationBarsPadding()
+            ) {
                 HorizontalDivider(thickness = 1.dp, color = palette.divider)
                 Row(
                     modifier = Modifier
@@ -7018,8 +7239,9 @@ private fun DashboardVpnRoutingCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.surface, RoundedCornerShape(12.dp))
-            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.cardSurfaceBrush, RoundedCornerShape(12.dp))
+            .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(12.dp))
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -7072,22 +7294,23 @@ private fun DashboardVpnRoutingCard(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Button(
-                onClick = { onToggleVpn(state.running) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (state.running) palette.danger else palette.primary,
-                    contentColor = Color.White
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+            val startBtnBrush: Brush = if (state.running) SolidColor(palette.danger) else palette.primaryActionBrush
+            val startBtnTextColor = if (state.running) Color.White else palette.primaryContent
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .height(40.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(startBtnBrush, RoundedCornerShape(20.dp))
+                    .clickable { onToggleVpn(state.running) }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = if (state.running) "⏹ Остановить" else "▶ Запустить",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color.White,
+                    color = startBtnTextColor,
                     maxLines = 1
                 )
             }
@@ -7159,7 +7382,7 @@ private fun DashboardVpnRoutingCard(
                             .weight(1f)
                             .height(32.dp)
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (selected) palette.primary else Color.Transparent)
+                            .background(if (selected) palette.secondaryActionBrush else SolidColor(Color.Transparent))
                             .clickable {
                                 if (state.routingMode != mode) {
                                     onSelectRoutingMode(mode)
@@ -7171,7 +7394,7 @@ private fun DashboardVpnRoutingCard(
                             text = mode.label,
                             fontSize = 12.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) Color.White else palette.textPrimary,
+                            color = if (selected) palette.secondaryActionContent else palette.textPrimary,
                             maxLines = 1
                         )
                     }
@@ -7225,7 +7448,7 @@ private fun DashboardVpnRoutingCard(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(5.dp))
-                                .background(if (active) palette.primary else Color.Transparent)
+                                .background(if (active) palette.secondaryActionBrush else SolidColor(Color.Transparent))
                                 .clickable {
                                     if (state.dnsEnhancedMode != dnsMode) {
                                         CoreState.setDnsEnhancedMode(dnsCtx, dnsMode)
@@ -7242,7 +7465,7 @@ private fun DashboardVpnRoutingCard(
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (active) Color.White else palette.textPrimary,
+                                color = if (active) palette.secondaryActionContent else palette.textPrimary,
                                 maxLines = 1
                             )
                         }
@@ -7325,7 +7548,7 @@ private fun DashboardVpnRoutingCard(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(5.dp))
-                                .background(if (active) palette.primary else Color.Transparent)
+                                .background(if (active) palette.secondaryActionBrush else SolidColor(Color.Transparent))
                                 .clickable {
                                     if (state.multiProxyMode != mpMode) {
                                         CoreState.setMultiProxyMode(dnsCtx, mpMode)
@@ -7341,7 +7564,7 @@ private fun DashboardVpnRoutingCard(
                                 text = mpMode.label,
                                 fontSize = 11.sp,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (active) Color.White else palette.textPrimary,
+                                color = if (active) palette.secondaryActionContent else palette.textPrimary,
                                 maxLines = 1
                             )
                         }
@@ -8235,6 +8458,8 @@ internal fun DashboardThemeAndUpdateSection(
     onToggleReleaseNotesExpanded: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit,
     onSetAccentColorHex: (String) -> Unit = {},
+    onSetAccentColorHex2: (String) -> Unit = {},
+    onSetAccentGradientEnabled: (Boolean) -> Unit = {},
     onSetAccentButtonsStrength: (Int) -> Unit = {},
     onSetAccentSurfacesStrength: (Int) -> Unit = {},
     onSetUiScalePercent: (Int) -> Unit = {},
@@ -8245,13 +8470,14 @@ internal fun DashboardThemeAndUpdateSection(
     onRunUpdateCheck: () -> Unit,
     onDownloadOrInstall: () -> Unit
 ) {
-    var showAccentPickerDialog by remember { mutableStateOf(false) }
+    var accentPickerTarget by remember { mutableStateOf(0) } // 0 = скрыт, 1 = Акцент 1, 2 = Акцент 2
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.surface, RoundedCornerShape(12.dp))
-            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.cardSurfaceBrush, RoundedCornerShape(12.dp))
+            .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(12.dp))
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -8276,7 +8502,7 @@ internal fun DashboardThemeAndUpdateSection(
                         .weight(1f)
                         .height(30.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (selected) palette.primary else Color.Transparent)
+                        .background(if (selected) palette.secondaryActionBrush else SolidColor(Color.Transparent))
                         .clickable { onSetThemeMode(mode) },
                     contentAlignment = Alignment.Center
                 ) {
@@ -8284,7 +8510,7 @@ internal fun DashboardThemeAndUpdateSection(
                         text = mode.label,
                         fontSize = 12.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (selected) palette.primaryContent else palette.textPrimary,
+                        color = if (selected) palette.secondaryActionContent else palette.textPrimary,
                         maxLines = 1
                     )
                 }
@@ -8364,8 +8590,8 @@ internal fun DashboardThemeAndUpdateSection(
                         .weight(1.1f)
                         .height(42.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(palette.primarySoftBg)
-                        .border(1.dp, palette.primary.copy(alpha = 0.55f), RoundedCornerShape(8.dp)),
+                        .background(palette.softAccentBrush, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.secondaryActionBorderBrush, RoundedCornerShape(8.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -8382,7 +8608,7 @@ internal fun DashboardThemeAndUpdateSection(
                         .height(42.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (canInc) palette.surface else palette.editorBg)
-                        .border(1.dp, if (canInc) palette.primary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
+                        .border(1.dp, if (canInc) palette.secondary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
                         .clickable(enabled = canInc) { onSetUiScalePercent((state.uiScalePercent + 5).coerceIn(65, 150)) },
                     contentAlignment = Alignment.Center
                 ) {
@@ -8390,7 +8616,7 @@ internal fun DashboardThemeAndUpdateSection(
                         text = "+",
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (canInc) palette.primary else palette.textMuted
+                        color = if (canInc) palette.secondary else palette.textMuted
                     )
                 }
             }
@@ -8406,8 +8632,8 @@ internal fun DashboardThemeAndUpdateSection(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (isSel) palette.primary else palette.surface)
-                            .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .background(if (isSel) palette.secondaryActionBrush else SolidColor(palette.surface))
+                            .border(1.dp, if (isSel) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                             .clickable { onSetUiScalePercent(presetPct) }
                             .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
@@ -8416,7 +8642,7 @@ internal fun DashboardThemeAndUpdateSection(
                             fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isSel) palette.primaryContent else palette.textSecondary
+                            color = if (isSel) palette.secondaryActionContent else palette.textSecondary
                         )
                     }
                 }
@@ -8441,7 +8667,7 @@ internal fun DashboardThemeAndUpdateSection(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "Акцентный цвет",
+                    text = "Акцент 1",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = palette.textPrimary
@@ -8466,7 +8692,7 @@ internal fun DashboardThemeAndUpdateSection(
                     .clip(RoundedCornerShape(6.dp))
                     .background(palette.primarySoftBg)
                     .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
-                    .clickable { showAccentPickerDialog = true }
+                    .clickable { accentPickerTarget = 1 }
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Text(
@@ -8541,7 +8767,7 @@ internal fun DashboardThemeAndUpdateSection(
                         .clip(CircleShape)
                         .background(customAccentColor)
                         .border(2.5.dp, palette.textPrimary, CircleShape)
-                        .clickable { showAccentPickerDialog = true },
+                        .clickable { accentPickerTarget = 1 },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -8559,7 +8785,7 @@ internal fun DashboardThemeAndUpdateSection(
                     .clip(CircleShape)
                     .background(palette.editorBg)
                     .border(1.dp, palette.primary, CircleShape)
-                    .clickable { showAccentPickerDialog = true },
+                    .clickable { accentPickerTarget = 1 },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -8568,6 +8794,232 @@ internal fun DashboardThemeAndUpdateSection(
                     fontWeight = FontWeight.Bold,
                     color = palette.primary
                 )
+            }
+        }
+
+        // Второй акцентный цвет (авто-пара или ручной выбор)
+        val currentAccent2Norm = CoreState.normalizeAccentHex(state.accentColorHex2)
+        val isAutoAccent2 = currentAccent2Norm.isBlank()
+        val isPresetAccent2 = ACCENT_COLOR_PRESETS.any { it.hex.equals(currentAccent2Norm, ignoreCase = true) }
+        val hasCustomNonPresetAccent2 = currentAccent2Norm.isNotBlank() && !isPresetAccent2
+        val customAccent2Color = parseAccentHexOrNull(currentAccent2Norm)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Акцент 2",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.textPrimary
+                )
+                Box(
+                    modifier = Modifier
+                        .background(palette.secondarySoftBg, RoundedCornerShape(5.dp))
+                        .border(1.dp, palette.secondary.copy(alpha = 0.45f), RoundedCornerShape(5.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (isAutoAccent2) "Авто · ${palette.resolvedAccent2Hex}" else currentAccent2Norm,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.secondarySoftText
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.secondarySoftBg)
+                    .border(1.dp, palette.secondary, RoundedCornerShape(6.dp))
+                    .clickable { accentPickerTarget = 2 }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "Палитра / HEX",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.secondarySoftText
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (isAutoAccent2) palette.secondaryActionBrush else SolidColor(palette.editorBg))
+                    .border(
+                        width = if (isAutoAccent2) 2.dp else 1.dp,
+                        color = if (isAutoAccent2) palette.textPrimary else palette.border,
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    .clickable { onSetAccentColorHex2("") }
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Авто-пара",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isAutoAccent2) palette.secondaryActionContent else palette.textSecondary
+                )
+            }
+
+            ACCENT_COLOR_PRESETS.forEach { preset ->
+                val isSelected = !isAutoAccent2 && currentAccent2Norm.equals(preset.hex, ignoreCase = true)
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(preset.color)
+                        .border(
+                            width = if (isSelected) 2.5.dp else 1.dp,
+                            color = if (isSelected) palette.textPrimary else palette.border.copy(alpha = 0.6f),
+                            shape = CircleShape
+                        )
+                        .clickable { onSetAccentColorHex2(preset.hex) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isSelected) {
+                        Text(
+                            text = "✓",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = computeReadableOnColor(preset.color)
+                        )
+                    }
+                }
+            }
+
+            if (hasCustomNonPresetAccent2 && customAccent2Color != null) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(customAccent2Color)
+                        .border(2.5.dp, palette.textPrimary, CircleShape)
+                        .clickable { accentPickerTarget = 2 },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "✓",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = computeReadableOnColor(customAccent2Color)
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(palette.editorBg)
+                    .border(1.dp, palette.secondary, CircleShape)
+                    .clickable { accentPickerTarget = 2 },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "+",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.secondary
+                )
+            }
+        }
+
+        // Отдельная функция «Градиент акцентов» + превью направлений
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(palette.editorBg, RoundedCornerShape(10.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Градиент акцентов",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = if (state.accentGradientEnabled) {
+                            "Главные кнопки и вкладки: ↙→↗ · Подвкладки, чипы и шапки: ↖→↘"
+                        } else {
+                            "Выкл: ровные цвета — цвет 1 для главных кнопок, цвет 2 для подвкладок"
+                        },
+                        fontSize = 10.sp,
+                        color = palette.textMuted
+                    )
+                }
+                Switch(
+                    checked = state.accentGradientEnabled,
+                    onCheckedChange = { onSetAccentGradientEnabled(it) }
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(palette.primaryActionBrush, RoundedCornerShape(7.dp))
+                        .border(1.dp, palette.primaryActionBorderBrush, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (state.accentGradientEnabled) "↙ → ↗ Кнопки" else "Цвет 1",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primaryContent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(palette.secondaryActionBrush, RoundedCornerShape(7.dp))
+                        .border(1.dp, palette.secondaryActionBorderBrush, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (state.accentGradientEnabled) "↖ → ↘ Вкладки" else "Цвет 2",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.secondaryActionContent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
@@ -8601,8 +9053,8 @@ internal fun DashboardThemeAndUpdateSection(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(5.dp))
-                                    .background(if (isPctSelected) palette.primary else palette.surface)
-                                    .border(1.dp, if (isPctSelected) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .background(if (isPctSelected) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                    .border(1.dp, if (isPctSelected) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(5.dp))
                                     .clickable { onSetAccentButtonsStrength(presetPct) }
                                     .padding(horizontal = 4.dp, vertical = 2.dp)
                             ) {
@@ -8611,7 +9063,7 @@ internal fun DashboardThemeAndUpdateSection(
                                     fontSize = 9.sp,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (isPctSelected) palette.primaryContent else palette.textMuted
+                                    color = if (isPctSelected) palette.secondaryActionContent else palette.textMuted
                                 )
                             }
                         }
@@ -8674,8 +9126,8 @@ internal fun DashboardThemeAndUpdateSection(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(5.dp))
-                                    .background(if (isPctSelected) palette.primary else palette.surface)
-                                    .border(1.dp, if (isPctSelected) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .background(if (isPctSelected) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                    .border(1.dp, if (isPctSelected) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(5.dp))
                                     .clickable { onSetAccentSurfacesStrength(presetPct) }
                                     .padding(horizontal = 4.dp, vertical = 2.dp)
                             ) {
@@ -8684,13 +9136,13 @@ internal fun DashboardThemeAndUpdateSection(
                                     fontSize = 9.sp,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (isPctSelected) palette.primaryContent else palette.textMuted
+                                    color = if (isPctSelected) palette.secondaryActionContent else palette.textMuted
                                 )
                             }
                         }
                         Box(
                             modifier = Modifier
-                                .background(palette.primarySoftBg, RoundedCornerShape(5.dp))
+                                .background(palette.secondarySoftBg, RoundedCornerShape(5.dp))
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Text(
@@ -8698,7 +9150,7 @@ internal fun DashboardThemeAndUpdateSection(
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
-                                color = palette.primarySoftText
+                                color = palette.secondarySoftText
                             )
                         }
                     }
@@ -8716,15 +9168,17 @@ internal fun DashboardThemeAndUpdateSection(
                         .fillMaxWidth()
                         .height(28.dp),
                     colors = SliderDefaults.colors(
-                        thumbColor = palette.primary,
-                        activeTrackColor = palette.primary,
+                        thumbColor = palette.secondary,
+                        activeTrackColor = palette.secondary,
                         inactiveTrackColor = palette.border
                     )
                 )
             }
 
             if (state.accentButtonsStrength != CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH ||
-                state.accentSurfacesStrength != CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH
+                state.accentSurfacesStrength != CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH ||
+                state.accentColorHex2.isNotBlank() ||
+                !state.accentGradientEnabled
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -8736,13 +9190,15 @@ internal fun DashboardThemeAndUpdateSection(
                             .background(palette.surface)
                             .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                             .clickable {
+                                onSetAccentColorHex2("")
+                                onSetAccentGradientEnabled(true)
                                 onSetAccentButtonsStrength(CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH)
                                 onSetAccentSurfacesStrength(CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH)
                             }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = "Сбросить баланс по умолчанию (${CoreState.DEFAULT_ACCENT_BUTTONS_STRENGTH}% / ${CoreState.DEFAULT_ACCENT_SURFACES_STRENGTH}%)",
+                            text = "Сбросить цвета и градиент по умолчанию",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
                             color = palette.textSecondary
@@ -8753,19 +9209,22 @@ internal fun DashboardThemeAndUpdateSection(
         }
     }
 
-    if (showAccentPickerDialog) {
+    if (accentPickerTarget != 0) {
+        val isPickingSecond = accentPickerTarget == 2
         AccentColorPickerDialog(
-            initialHex = state.accentColorHex,
-            fallbackColor = palette.primary,
+            initialHex = if (isPickingSecond) state.accentColorHex2.ifBlank { palette.resolvedAccent2Hex } else state.accentColorHex,
+            fallbackColor = if (isPickingSecond) palette.secondary else palette.primary,
             palette = palette,
-            onDismiss = { showAccentPickerDialog = false },
+            dialogTitle = if (isPickingSecond) "Выбор второго акцентного цвета" else "Выбор основного акцентного цвета",
+            autoResetLabel = if (isPickingSecond) "Авто-пара" else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) "Авто (ОС)" else "Авто (сброс)",
+            onDismiss = { accentPickerTarget = 0 },
             onResetAuto = {
-                onSetAccentColorHex("")
-                showAccentPickerDialog = false
+                if (isPickingSecond) onSetAccentColorHex2("") else onSetAccentColorHex("")
+                accentPickerTarget = 0
             },
             onApply = { selectedHex ->
-                onSetAccentColorHex(selectedHex)
-                showAccentPickerDialog = false
+                if (isPickingSecond) onSetAccentColorHex2(selectedHex) else onSetAccentColorHex(selectedHex)
+                accentPickerTarget = 0
             }
         )
     }
@@ -9011,6 +9470,8 @@ private fun AccentColorPickerDialog(
     initialHex: String,
     fallbackColor: Color,
     palette: MwPalette,
+    dialogTitle: String = "Выбор акцентного цвета",
+    autoResetLabel: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) "Авто (ОС)" else "Авто (сброс)",
     onDismiss: () -> Unit,
     onResetAuto: () -> Unit,
     onApply: (String) -> Unit
@@ -9068,7 +9529,7 @@ private fun AccentColorPickerDialog(
     }
 
     CompactModalDialog(
-        title = "Выбор акцентного цвета",
+        title = dialogTitle,
         palette = palette,
         onDismiss = onDismiss,
         footer = {
@@ -9082,7 +9543,7 @@ private fun AccentColorPickerDialog(
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) "Авто (ОС)" else "Авто (сброс)",
+                        text = autoResetLabel,
                         fontSize = 12.sp,
                         color = palette.textSecondary
                     )
@@ -15425,8 +15886,9 @@ private fun LogsTab(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(palette.surface, RoundedCornerShape(9.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                .clip(RoundedCornerShape(9.dp))
+                .background(palette.cardSurfaceBrush, RoundedCornerShape(9.dp))
+                .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(9.dp))
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
@@ -15442,7 +15904,7 @@ private fun LogsTab(
                         .weight(1f)
                         .height(32.dp)
                         .clip(RoundedCornerShape(7.dp))
-                        .background(if (selected) palette.primary else Color.Transparent)
+                        .background(if (selected) palette.secondaryActionBrush else SolidColor(Color.Transparent))
                         .clickable { onLogsSubTabChange(idx) },
                     contentAlignment = Alignment.Center
                 ) {
@@ -15450,7 +15912,7 @@ private fun LogsTab(
                         text = label,
                         fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (selected) palette.primaryContent else palette.textPrimary,
+                        color = if (selected) palette.secondaryActionContent else palette.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )

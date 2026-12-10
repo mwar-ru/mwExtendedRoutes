@@ -41,6 +41,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -1654,22 +1655,22 @@ fun DesktopTooltipIconButton(
     label: String = "",
     onClick: () -> Unit
 ) {
-    val bg = containerColor ?: when {
-        !enabled -> palette.editorBg.copy(alpha = 0.55f)
-        accent -> palette.primary
-        active -> palette.primarySoftBg
-        else -> Color.Transparent
+    val bgBrush: Brush = containerColor?.let { SolidColor(it) } ?: when {
+        !enabled -> SolidColor(palette.editorBg.copy(alpha = 0.55f))
+        accent -> palette.primaryActionBrush
+        active -> palette.softAccentBrush
+        else -> SolidColor(Color.Transparent)
     }
     val fg = contentColor ?: when {
         !enabled -> palette.textMuted.copy(alpha = 0.55f)
         accent -> palette.primaryContent
-        active -> palette.primary
+        active -> palette.secondarySoftText
         else -> palette.textPrimary
     }
-    val brd = borderColor ?: when {
-        accent -> palette.primary
-        active -> palette.primary.copy(alpha = 0.7f)
-        else -> palette.border
+    val brdBrush: Brush = borderColor?.let { SolidColor(it) } ?: when {
+        accent -> palette.primaryActionBorderBrush
+        active -> palette.secondaryActionBorderBrush
+        else -> SolidColor(palette.border)
     }
     TooltipArea(
         tooltip = {
@@ -1709,8 +1710,8 @@ fun DesktopTooltipIconButton(
                 .height(28.dp)
                 .widthIn(min = 30.dp)
                 .clip(RoundedCornerShape(6.dp))
-                .background(bg)
-                .border(1.dp, brd, RoundedCornerShape(6.dp))
+                .background(bgBrush, RoundedCornerShape(6.dp))
+                .border(1.dp, brdBrush, RoundedCornerShape(6.dp))
                 .clickable(enabled = enabled) { onClick() }
                 .padding(horizontal = if (label.isNotBlank()) 8.dp else 7.dp),
             contentAlignment = Alignment.Center
@@ -1736,8 +1737,22 @@ fun DesktopAppRoot(controller: DesktopAppController) {
         DesktopThemeMode.LIGHT -> false
         DesktopThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
-    val palette = remember(isDark, s.accentColorHex, s.accentButtonsStrength, s.accentSurfacesStrength) {
-        buildDesktopPalette(isDark, s.accentColorHex, s.accentButtonsStrength, s.accentSurfacesStrength)
+    val palette = remember(
+        isDark,
+        s.accentColorHex,
+        s.accentColorHex2,
+        s.accentGradientEnabled,
+        s.accentButtonsStrength,
+        s.accentSurfacesStrength
+    ) {
+        buildDesktopPalette(
+            isDark = isDark,
+            accentHex = s.accentColorHex,
+            buttonsStrength = s.accentButtonsStrength,
+            surfacesStrength = s.accentSurfacesStrength,
+            accentHex2 = s.accentColorHex2,
+            gradientEnabled = s.accentGradientEnabled
+        )
     }
     val proxyColors = remember(controller.configYaml, isDark) {
         DesktopProxyColorPalette.buildColorMapFromYaml(controller.configYaml, isDark)
@@ -1824,8 +1839,8 @@ fun DesktopAppRoot(controller: DesktopAppController) {
             onPrimary = palette.primaryContent,
             primaryContainer = palette.primarySoftBg,
             onPrimaryContainer = palette.primarySoftText,
-            secondary = palette.primary,
-            onSecondary = palette.primaryContent,
+            secondary = palette.secondary,
+            onSecondary = palette.secondaryContent,
             background = palette.bg,
             onBackground = palette.textPrimary,
             surface = palette.surface,
@@ -1840,8 +1855,8 @@ fun DesktopAppRoot(controller: DesktopAppController) {
             onPrimary = palette.primaryContent,
             primaryContainer = palette.primarySoftBg,
             onPrimaryContainer = palette.primarySoftText,
-            secondary = palette.primary,
-            onSecondary = palette.primaryContent,
+            secondary = palette.secondary,
+            onSecondary = palette.secondaryContent,
             background = palette.bg,
             onBackground = palette.textPrimary,
             surface = palette.surface,
@@ -1857,7 +1872,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(palette.bg)
+                .background(palette.appBgBrush)
         ) {
             val isCompact = maxWidth < 760.dp
             val baseDensity = LocalDensity.current
@@ -1963,8 +1978,9 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(palette.primarySoftBg, RoundedCornerShape(7.dp))
-                                .border(1.dp, palette.primary.copy(alpha = 0.55f), RoundedCornerShape(7.dp))
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.softAccentBrush, RoundedCornerShape(7.dp))
+                                .border(1.dp, palette.secondaryActionBorderBrush, RoundedCornerShape(7.dp))
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
@@ -1999,7 +2015,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(palette.surface)
+                                .background(palette.headerSurfaceBrush)
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
@@ -2132,7 +2148,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(palette.surface)
+                                .background(palette.headerSurfaceBrush)
                                 .padding(horizontal = 4.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically
@@ -2143,7 +2159,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     modifier = Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(if (active) palette.primarySoftBg else Color.Transparent)
+                                        .background(if (active) palette.primaryActionBrush else SolidColor(Color.Transparent))
                                         .clickable { tab = idx }
                                         .padding(vertical = 5.dp, horizontal = 2.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -2153,13 +2169,13 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         text = icon,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (active) palette.primary else palette.textMuted
+                                        color = if (active) palette.primaryContent else palette.textMuted
                                     )
                                     Text(
                                         text = compactLabels[idx] ?: "",
                                         fontSize = 10.sp,
                                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (active) palette.primary else palette.textSecondary,
+                                        color = if (active) palette.primaryContent else palette.textSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -2175,7 +2191,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             modifier = Modifier
                                 .width(204.dp)
                                 .fillMaxHeight()
-                                .background(palette.surface)
+                                .background(palette.headerSurfaceBrush)
                                 .padding(horizontal = 12.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -2439,10 +2455,10 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(7.dp))
-                                        .background(if (active) palette.primary else Color.Transparent)
+                                        .background(if (active) palette.primaryActionBrush else SolidColor(Color.Transparent))
                                         .border(
                                             width = 1.dp,
-                                            color = if (active) palette.primary else Color.Transparent,
+                                            brush = if (active) palette.primaryActionBorderBrush else SolidColor(Color.Transparent),
                                             shape = RoundedCornerShape(7.dp)
                                         )
                                         .clickable { tab = idx }
@@ -2767,8 +2783,9 @@ private fun DesktopDashboardRoutingCard(
     Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(palette.surface, RoundedCornerShape(12.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.cardSurfaceBrush, RoundedCornerShape(12.dp))
+                .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(12.dp))
                 .padding(if (isCompact) 11.dp else 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -2778,19 +2795,23 @@ private fun DesktopDashboardRoutingCard(
                         Text(controller.statusText, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                         Text(controller.coreInfo, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            modifier = Modifier.weight(1f),
-                            enabled = !controller.restarting,
-                            onClick = {
-                                scope.launch(Dispatchers.IO) {
-                                    if (controller.running) controller.stopAll() else controller.startAll()
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val startBgBrush: Brush = if (controller.running) SolidColor(palette.danger) else palette.primaryActionBrush
+                        val startBrdBrush: Brush = if (controller.running) SolidColor(palette.danger) else palette.primaryActionBorderBrush
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 36.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(startBgBrush, RoundedCornerShape(8.dp))
+                                .border(1.dp, startBrdBrush, RoundedCornerShape(8.dp))
+                                .clickable(enabled = !controller.restarting) {
+                                    scope.launch(Dispatchers.IO) {
+                                        if (controller.running) controller.stopAll() else controller.startAll()
+                                    }
                                 }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (controller.running) palette.danger else palette.primary,
-                                contentColor = Color.White
-                            )
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = when {
@@ -2799,7 +2820,8 @@ private fun DesktopDashboardRoutingCard(
                                     else -> "Запустить"
                                 },
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (controller.running) Color.White else palette.primaryContent
                             )
                         }
                         if (controller.running) {
@@ -2906,9 +2928,9 @@ private fun DesktopDashboardRoutingCard(
                             palette = palette,
                             enabled = !controller.restarting,
                             accent = !controller.running,
-                            containerColor = if (controller.running) palette.danger else palette.primary,
-                            borderColor = if (controller.running) palette.danger else palette.primary,
-                            contentColor = Color.White,
+                            containerColor = if (controller.running) palette.danger else null,
+                            borderColor = if (controller.running) palette.danger else null,
+                            contentColor = if (controller.running) Color.White else palette.primaryContent,
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
                                     if (controller.running) controller.stopAll() else controller.startAll()
@@ -2934,15 +2956,15 @@ private fun DesktopDashboardRoutingCard(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.primary else palette.editorBg)
-                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .background(if (active) palette.secondaryActionBrush else SolidColor(palette.editorBg))
+                                .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                                 .clickable {
                                     controller.updateSettings(s.copy(trafficMode = tm))
                                     if (controller.running) scope.launch(Dispatchers.IO) { controller.restartAll() }
                                 }
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
-                            Text(tm.label, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary)
+                            Text(tm.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
                         }
                     }
                 }
@@ -2956,15 +2978,15 @@ private fun DesktopDashboardRoutingCard(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.primary else palette.editorBg)
-                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .background(if (active) palette.secondaryActionBrush else SolidColor(palette.editorBg))
+                                .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                                 .clickable {
                                     controller.updateSettings(s.copy(routingMode = rm))
                                     if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                                 }
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
-                            Text(rm.label, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary)
+                            Text(rm.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
                         }
                     }
                 }
@@ -2979,15 +3001,15 @@ private fun DesktopDashboardRoutingCard(
                             .clickable { showDesktopDnsTooltip = true },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
                     }
                     DesktopDnsEnhancedMode.entries.forEach { dm ->
                         val active = s.dnsEnhancedMode == dm
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.primary else palette.editorBg)
-                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .background(if (active) palette.secondaryActionBrush else SolidColor(palette.editorBg))
+                                .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                                 .clickable {
                                     if (s.dnsEnhancedMode != dm) {
                                         controller.updateSettings(s.copy(dnsEnhancedMode = dm))
@@ -2996,7 +3018,7 @@ private fun DesktopDashboardRoutingCard(
                                 }
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
-                            Text(dm.label, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = if (active) palette.primaryContent else palette.textPrimary)
+                            Text(dm.label, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = if (active) palette.secondaryActionContent else palette.textPrimary)
                         }
                     }
                 }
@@ -3011,15 +3033,15 @@ private fun DesktopDashboardRoutingCard(
                             .clickable { showMultiProxyTooltip = true },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
                     }
                     DesktopMultiProxyMode.entries.forEach { mp ->
                         val active = s.multiProxyMode == mp
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.primary else palette.editorBg)
-                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .background(if (active) palette.secondaryActionBrush else SolidColor(palette.editorBg))
+                                .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                                 .clickable {
                                     if (s.multiProxyMode != mp) {
                                         controller.updateSettings(s.copy(multiProxyMode = mp))
@@ -3028,7 +3050,7 @@ private fun DesktopDashboardRoutingCard(
                                 }
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
-                            Text(mp.label, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary)
+                            Text(mp.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
                         }
                     }
                 }
@@ -10678,11 +10700,11 @@ private fun DesktopLogAndTopologyTab(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.primary else palette.surface)
-                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                                 .clickable { controller.logsSubTab = idx }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                        ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary) }
                     }
                 }
                 FlowRow(
@@ -10705,11 +10727,11 @@ private fun DesktopLogAndTopologyTab(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (active) palette.primary else palette.surface)
-                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                            .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                             .clickable { controller.logsSubTab = idx }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                    ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary) }
                 }
                 Spacer(modifier = Modifier.weight(1f))
                 Text(
@@ -12238,6 +12260,7 @@ private fun DesktopSettingsTab(
     val scope = rememberCoroutineScope()
     val subTab = controller.settingsSubTab // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
     var hexInput by remember(s.accentColorHex) { mutableStateOf(s.accentColorHex) }
+    var hexInput2 by remember(s.accentColorHex2) { mutableStateOf(s.accentColorHex2) }
     var syncStatus by remember { mutableStateOf("") }
     var newProfileName by remember { mutableStateOf("") }
     var newSubName by remember { mutableStateOf("") }
@@ -12277,12 +12300,12 @@ private fun DesktopSettingsTab(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(7.dp))
-                        .background(if (active) palette.primary else palette.surface)
-                        .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(7.dp))
+                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(7.dp))
                         .clickable { controller.settingsSubTab = idx }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
-                    Text(title, fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) palette.primaryContent else palette.textPrimary)
+                    Text(title, fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) palette.secondaryActionContent else palette.textPrimary)
                 }
             }
         }
@@ -13697,13 +13720,14 @@ private fun DesktopSettingsTab(
                     }
                 }
 
-                // Оформление и ползунки влияния акцентного цвета (0–100%)
-                var showHsvPickerDialog by remember { mutableStateOf(false) }
+                // Оформление, два акцентных цвета, градиенты и ползунки влияния (0–100%)
+                var hsvPickerTarget by remember { mutableIntStateOf(0) } // 0 = скрыт, 1 = Акцент 1, 2 = Акцент 2
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(12.dp))
-                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.cardSurfaceBrush, RoundedCornerShape(12.dp))
+                        .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(12.dp))
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -13718,11 +13742,11 @@ private fun DesktopSettingsTab(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (act) palette.primary else palette.editorBg)
-                                    .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .background(if (act) palette.secondaryActionBrush else SolidColor(palette.editorBg))
+                                    .border(1.dp, if (act) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                                     .clickable { controller.updateSettings(s.copy(themeMode = tm)) }
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) { Text(tm.label, fontSize = 11.sp, color = if (act) palette.primaryContent else palette.textPrimary) }
+                            ) { Text(tm.label, fontSize = 11.sp, color = if (act) palette.secondaryActionContent else palette.textPrimary) }
                         }
                     }
 
@@ -13793,8 +13817,8 @@ private fun DesktopSettingsTab(
                                     .widthIn(min = 84.dp)
                                     .height(40.dp)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(palette.primarySoftBg)
-                                    .border(1.dp, palette.primary.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                    .background(palette.softAccentBrush, RoundedCornerShape(8.dp))
+                                    .border(1.dp, palette.secondaryActionBorderBrush, RoundedCornerShape(8.dp))
                                     .padding(horizontal = 14.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -13812,7 +13836,7 @@ private fun DesktopSettingsTab(
                                     .height(40.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (canInc) palette.surface else palette.editorBg)
-                                    .border(1.dp, if (canInc) palette.primary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
+                                    .border(1.dp, if (canInc) palette.secondary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
                                     .clickable(enabled = canInc) {
                                         controller.updateSettings(s.copy(uiScalePercent = (s.uiScalePercent + 5).coerceIn(65, 150)))
                                     },
@@ -13822,7 +13846,7 @@ private fun DesktopSettingsTab(
                                     text = "+",
                                     fontSize = 22.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (canInc) palette.primary else palette.textMuted
+                                    color = if (canInc) palette.secondary else palette.textMuted
                                 )
                             }
                         }
@@ -13837,8 +13861,8 @@ private fun DesktopSettingsTab(
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isSel) palette.primary else palette.surface)
-                                        .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                        .background(if (isSel) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (isSel) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
                                         .clickable { controller.updateSettings(s.copy(uiScalePercent = presetPct)) }
                                         .padding(horizontal = 9.dp, vertical = 5.dp)
                                 ) {
@@ -13847,7 +13871,7 @@ private fun DesktopSettingsTab(
                                         fontSize = 11.sp,
                                         fontFamily = DesktopMonoFont,
                                         fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (isSel) palette.primaryContent else palette.textPrimary
+                                        color = if (isSel) palette.secondaryActionContent else palette.textPrimary
                                     )
                                 }
                             }
@@ -13861,18 +13885,27 @@ private fun DesktopSettingsTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Акцентный цвет и насыщенность", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Text("Два акцентных цвета и градиент", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                         OutlinedButton(
-                            enabled = s.accentButtonsStrength != 85 || s.accentSurfacesStrength != 55,
+                            enabled = s.accentButtonsStrength != 85 || s.accentSurfacesStrength != 55 || s.accentColorHex2.isNotBlank() || !s.accentGradientEnabled,
                             onClick = {
-                                controller.updateSettings(s.copy(accentButtonsStrength = 85, accentSurfacesStrength = 55))
+                                hexInput2 = ""
+                                controller.updateSettings(
+                                    s.copy(
+                                        accentColorHex2 = "",
+                                        accentGradientEnabled = true,
+                                        accentButtonsStrength = 85,
+                                        accentSurfacesStrength = 55
+                                    )
+                                )
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            Text("Сбросить цвета (85% / 55%)", fontSize = 10.5.sp)
+                            Text("Сбросить цвета", fontSize = 10.5.sp)
                         }
                     }
 
+                    Text("Основной акцент (цвет 1): ${s.accentColorHex}", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -13902,15 +13935,165 @@ private fun DesktopSettingsTab(
                                     controller.updateSettings(s.copy(accentColorHex = norm))
                                 }
                             },
-                            label = { Text("HEX", fontSize = 10.sp) },
+                            label = { Text("HEX 1", fontSize = 10.sp) },
                             singleLine = true,
-                            modifier = Modifier.width(110.dp).align(Alignment.CenterVertically)
+                            modifier = Modifier.width(108.dp).align(Alignment.CenterVertically)
                         )
                         OutlinedButton(
-                            onClick = { showHsvPickerDialog = true },
+                            onClick = { hsvPickerTarget = 1 },
                             modifier = Modifier.align(Alignment.CenterVertically)
                         ) {
                             Text("🎨 Палитра HSV", fontSize = 11.sp)
+                        }
+                    }
+
+                    val isAutoAccent2 = s.accentColorHex2.isBlank()
+                    Text(
+                        text = if (isAutoAccent2) {
+                            "Второй акцент (цвет 2): Авто-пара (${palette.resolvedAccent2Hex})"
+                        } else {
+                            "Второй акцент (цвет 2): ${palette.resolvedAccent2Hex}"
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textSecondary
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isAutoAccent2) palette.secondaryActionBrush else SolidColor(palette.editorBg))
+                                .border(1.dp, if (isAutoAccent2) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                .clickable {
+                                    hexInput2 = ""
+                                    controller.updateSettings(s.copy(accentColorHex2 = ""))
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "Авто-пара",
+                                fontSize = 11.sp,
+                                fontWeight = if (isAutoAccent2) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isAutoAccent2) palette.secondaryActionContent else palette.textPrimary
+                            )
+                        }
+                        DESKTOP_ACCENT_PRESETS.forEach { pr ->
+                            val c = parseHexColor(pr.hex)
+                            val selected = !isAutoAccent2 && s.accentColorHex2.equals(pr.hex, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(c)
+                                    .border(if (selected) 2.5.dp else 1.dp, if (selected) palette.textPrimary else palette.border, CircleShape)
+                                    .clickable {
+                                        hexInput2 = pr.hex
+                                        controller.updateSettings(s.copy(accentColorHex2 = pr.hex))
+                                    }
+                            )
+                        }
+                        OutlinedTextField(
+                            value = hexInput2,
+                            onValueChange = {
+                                hexInput2 = it
+                                val trimmed = it.trim()
+                                if (trimmed.isEmpty()) {
+                                    controller.updateSettings(s.copy(accentColorHex2 = ""))
+                                } else if (trimmed.matches(Regex("^#?[0-9A-Fa-f]{6}$"))) {
+                                    val norm = "#" + trimmed.removePrefix("#").uppercase(Locale.US)
+                                    controller.updateSettings(s.copy(accentColorHex2 = norm))
+                                }
+                            },
+                            label = { Text("HEX 2", fontSize = 10.sp) },
+                            placeholder = { Text(palette.resolvedAccent2Hex, fontSize = 10.sp, color = palette.textMuted) },
+                            singleLine = true,
+                            modifier = Modifier.width(108.dp).align(Alignment.CenterVertically)
+                        )
+                        OutlinedButton(
+                            onClick = { hsvPickerTarget = 2 },
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                        ) {
+                            Text("🎨 Палитра HSV", fontSize = 11.sp)
+                        }
+                    }
+
+                    // Отдельный переключатель "Градиент акцентов" + живое превью направлений
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Градиент акцентов", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                Text(
+                                    text = if (s.accentGradientEnabled) {
+                                        "Вкл: главные кнопки и вкладки переливаются ↙→↗ (цвет 1 → цвет 2), а подвкладки, чипы и шапки — ↖→↘ (цвет 2 → цвет 1)"
+                                    } else {
+                                        "Выкл: ровная заливка — главные кнопки берут цвет 1, подвкладки и чипы берут цвет 2"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = palette.textMuted
+                                )
+                            }
+                            Switch(
+                                checked = s.accentGradientEnabled,
+                                onCheckedChange = { controller.updateSettings(s.copy(accentGradientEnabled = it)) }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(palette.primaryActionBrush, RoundedCornerShape(7.dp))
+                                    .border(1.dp, palette.primaryActionBorderBrush, RoundedCornerShape(7.dp))
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (s.accentGradientEnabled) "↙ → ↗ Главные кнопки" else "Цвет 1 · Главные",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primaryContent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(palette.secondaryActionBrush, RoundedCornerShape(7.dp))
+                                    .border(1.dp, palette.secondaryActionBorderBrush, RoundedCornerShape(7.dp))
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (s.accentGradientEnabled) "↖ → ↘ Подвкладки и чипы" else "Цвет 2 · Подвкладки",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.secondaryActionContent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
@@ -13932,17 +14115,25 @@ private fun DesktopSettingsTab(
                 // Обновление приложения (GitHub Releases) — в Настройках, как на Android
                 DesktopDashboardUpdateCard(controller, palette)
 
-                if (showHsvPickerDialog) {
-                    val initHsv = remember(s.accentColorHex) { hexToHsv(s.accentColorHex) }
-                    var hue by remember { mutableFloatStateOf(initHsv.first) }
-                    var sat by remember { mutableFloatStateOf(initHsv.second) }
-                    var bri by remember { mutableFloatStateOf(initHsv.third) }
+                if (hsvPickerTarget != 0) {
+                    val isPickingSecond = hsvPickerTarget == 2
+                    val startHex = if (isPickingSecond) palette.resolvedAccent2Hex else s.accentColorHex
+                    val initHsv = remember(hsvPickerTarget, startHex) { hexToHsv(startHex) }
+                    var hue by remember(hsvPickerTarget) { mutableFloatStateOf(initHsv.first) }
+                    var sat by remember(hsvPickerTarget) { mutableFloatStateOf(initHsv.second) }
+                    var bri by remember(hsvPickerTarget) { mutableFloatStateOf(initHsv.third) }
                     val currentHex = remember(hue, sat, bri) { hsvToHex(hue, sat, bri) }
                     val previewColor = remember(currentHex) { parseHexColor(currentHex) }
 
                     AlertDialog(
-                        onDismissRequest = { showHsvPickerDialog = false },
-                        title = { Text("Интерактивная палитра HSV", fontSize = 14.sp, fontWeight = FontWeight.Bold) },
+                        onDismissRequest = { hsvPickerTarget = 0 },
+                        title = {
+                            Text(
+                                text = if (isPickingSecond) "Палитра HSV — Второй акцент (цвет 2)" else "Палитра HSV — Основной акцент (цвет 1)",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(
@@ -13972,11 +14163,16 @@ private fun DesktopSettingsTab(
                         },
                         confirmButton = {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                TextButton(onClick = { showHsvPickerDialog = false }) { Text("Отмена") }
+                                TextButton(onClick = { hsvPickerTarget = 0 }) { Text("Отмена") }
                                 Button(onClick = {
-                                    hexInput = currentHex
-                                    controller.updateSettings(s.copy(accentColorHex = currentHex))
-                                    showHsvPickerDialog = false
+                                    if (isPickingSecond) {
+                                        hexInput2 = currentHex
+                                        controller.updateSettings(s.copy(accentColorHex2 = currentHex))
+                                    } else {
+                                        hexInput = currentHex
+                                        controller.updateSettings(s.copy(accentColorHex = currentHex))
+                                    }
+                                    hsvPickerTarget = 0
                                 }) { Text("Применить $currentHex") }
                             }
                         }

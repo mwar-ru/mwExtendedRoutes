@@ -95,6 +95,8 @@ data class CoreUiState(
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val useDynamicColors: Boolean = true,
     val accentColorHex: String = "",
+    val accentColorHex2: String = "",
+    val accentGradientEnabled: Boolean = true,
     val accentApplyToButtons: Boolean = true,
     val accentApplyToSurfaces: Boolean = true,
     val accentButtonsStrength: Int = 85,
@@ -131,6 +133,8 @@ object CoreState {
     private const val KEY_THEME_MODE = "app_theme_mode"
     private const val KEY_USE_DYNAMIC_COLORS = "use_dynamic_colors"
     private const val KEY_ACCENT_COLOR_HEX = "accent_color_hex"
+    private const val KEY_ACCENT_COLOR_HEX_2 = "accent_color_hex_2"
+    private const val KEY_ACCENT_GRADIENT_ENABLED = "accent_gradient_enabled"
     private const val KEY_ACCENT_APPLY_BUTTONS = "accent_apply_buttons"
     private const val KEY_ACCENT_APPLY_SURFACES = "accent_apply_surfaces"
     private const val KEY_ACCENT_BUTTONS_STRENGTH = "accent_buttons_strength"
@@ -193,6 +197,8 @@ object CoreState {
         val savedThemeMode = AppThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.key))
         val savedDynamicColors = prefs.getBoolean(KEY_USE_DYNAMIC_COLORS, true)
         val savedAccentHex = normalizeAccentHex(prefs.getString(KEY_ACCENT_COLOR_HEX, "").orEmpty())
+        val savedAccentHex2 = normalizeAccentHex(prefs.getString(KEY_ACCENT_COLOR_HEX_2, "").orEmpty())
+        val savedAccentGradient = prefs.getBoolean(KEY_ACCENT_GRADIENT_ENABLED, true)
         val savedAccentButtonsBool = prefs.getBoolean(KEY_ACCENT_APPLY_BUTTONS, true)
         val savedAccentSurfacesBool = if (prefs.contains(KEY_ACCENT_APPLY_SURFACES)) {
             prefs.getBoolean(KEY_ACCENT_APPLY_SURFACES, true)
@@ -238,6 +244,8 @@ object CoreState {
                 themeMode = savedThemeMode,
                 useDynamicColors = savedDynamicColors,
                 accentColorHex = savedAccentHex,
+                accentColorHex2 = savedAccentHex2,
+                accentGradientEnabled = savedAccentGradient,
                 accentApplyToButtons = savedButtonsStrength > 0,
                 accentApplyToSurfaces = savedSurfacesStrength > 0,
                 accentButtonsStrength = savedButtonsStrength,
@@ -510,6 +518,23 @@ object CoreState {
             .putString(KEY_ACCENT_COLOR_HEX, normalized)
             .apply()
         _state.update { it.copy(accentColorHex = normalized) }
+    }
+
+    fun setAccentColorHex2(context: Context, rawHex: String) {
+        val normalized = normalizeAccentHex(rawHex)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ACCENT_COLOR_HEX_2, normalized)
+            .apply()
+        _state.update { it.copy(accentColorHex2 = normalized) }
+    }
+
+    fun setAccentGradientEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ACCENT_GRADIENT_ENABLED, enabled)
+            .apply()
+        _state.update { it.copy(accentGradientEnabled = enabled) }
     }
 
     fun setAccentApplyToButtons(context: Context, enabled: Boolean) {

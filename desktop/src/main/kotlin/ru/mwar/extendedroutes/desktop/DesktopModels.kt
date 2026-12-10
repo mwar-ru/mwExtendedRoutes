@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.7.7"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.0"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -470,6 +470,8 @@ data class DesktopSettings(
     val appsOnlyBlacklistProcesses: List<String> = emptyList(),
     val themeMode: DesktopThemeMode = DesktopThemeMode.DARK,
     val accentColorHex: String = "#2563EB",
+    val accentColorHex2: String = "",
+    val accentGradientEnabled: Boolean = true,
     val accentButtonsStrength: Int = 85,
     val accentSurfacesStrength: Int = 55,
     val uiScalePercent: Int = 100,
@@ -619,6 +621,8 @@ object DesktopSettingsStore {
                 appsOnlyBlacklistProcesses = blProcs,
                 themeMode = DesktopThemeMode.fromKey(j.optString("themeMode", "dark")),
                 accentColorHex = j.optString("accentColorHex", "#2563EB"),
+                accentColorHex2 = j.optString("accentColorHex2", ""),
+                accentGradientEnabled = j.optBoolean("accentGradientEnabled", true),
                 accentButtonsStrength = j.optInt("accentButtonsStrength", 85).coerceIn(0, 100),
                 accentSurfacesStrength = j.optInt("accentSurfacesStrength", 55).coerceIn(0, 100),
                 uiScalePercent = j.optInt("uiScalePercent", 100).coerceIn(65, 150),
@@ -693,6 +697,8 @@ object DesktopSettingsStore {
             put("appsOnlyBlacklistProcesses", JSONArray(s.appsOnlyBlacklistProcesses))
             put("themeMode", s.themeMode.key)
             put("accentColorHex", s.accentColorHex)
+            put("accentColorHex2", s.accentColorHex2)
+            put("accentGradientEnabled", s.accentGradientEnabled)
             put("accentButtonsStrength", s.accentButtonsStrength)
             put("accentSurfacesStrength", s.accentSurfacesStrength)
             put("uiScalePercent", s.uiScalePercent)
@@ -825,6 +831,8 @@ object DesktopSettingsStore {
                     put("lanBypassEnabled", settings.lanBypassEnabled)
                     put("themeMode", settings.themeMode.key)
                     put("accentColorHex", settings.accentColorHex)
+                    put("accentColorHex2", settings.accentColorHex2)
+                    put("accentGradientEnabled", settings.accentGradientEnabled)
                     put("accentButtonsStrength", settings.accentButtonsStrength)
                     put("accentSurfacesStrength", settings.accentSurfacesStrength)
                     put("appsOnlyBlacklist", settings.appsOnlyBlacklist)
@@ -899,6 +907,8 @@ object DesktopSettingsStore {
             lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", current.lanBypassEnabled) ?: current.lanBypassEnabled,
             themeMode = DesktopThemeMode.fromKey(sys?.optString("themeMode", current.themeMode.key)),
             accentColorHex = sys?.optString("accentColorHex", current.accentColorHex) ?: current.accentColorHex,
+            accentColorHex2 = sys?.optString("accentColorHex2", current.accentColorHex2) ?: current.accentColorHex2,
+            accentGradientEnabled = sys?.optBoolean("accentGradientEnabled", current.accentGradientEnabled) ?: current.accentGradientEnabled,
             accentButtonsStrength = sys?.optInt("accentButtonsStrength", current.accentButtonsStrength)?.coerceIn(0, 100) ?: current.accentButtonsStrength,
             accentSurfacesStrength = sys?.optInt("accentSurfacesStrength", current.accentSurfacesStrength)?.coerceIn(0, 100) ?: current.accentSurfacesStrength,
             appsOnlyBlacklist = sys?.optBoolean("appsOnlyBlacklist", current.appsOnlyBlacklist) ?: current.appsOnlyBlacklist,

@@ -1065,6 +1065,20 @@ class ZapretManager {
     fun testSingleStrategySpeed(
         dir: File,
         strategy: ZapretStrategyItem,
+        onLog: (String, String) -> Unit = { _, _ -> }
+    ): Double {
+        if (!startStrategy(dir, strategy, onLog, skipConflictScan = true)) return 0.0
+        return try {
+            Thread.sleep(320)
+            measureDownloadMbps()
+        } finally {
+            stop(silent = true)
+        }
+    }
+
+    fun testSingleStrategySpeedAndPing(
+        dir: File,
+        strategy: ZapretStrategyItem,
         testSites: List<String> = DEFAULT_TEST_SITES,
         onLog: (String, String) -> Unit = { _, _ -> }
     ): DesktopSingleSpeedAndPingResult {

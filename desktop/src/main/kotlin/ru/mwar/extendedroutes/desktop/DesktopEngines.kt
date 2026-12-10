@@ -1075,6 +1075,38 @@ class DesktopByeDpiManager {
     fun testSingleStrategySpeed(
         rawArgs: String,
         sni: String,
+        cancelFlag: AtomicBoolean = AtomicBoolean(false)
+    ): Double {
+        val bin = DesktopDirs.resolveBin("ciadpi")
+        if (!bin.exists()) return 0.0
+        if (!DesktopPlatform.isWindows) bin.setExecutable(true)
+        val testPort = TEST_PORT_BASE + 10 + (speedPortSeq.getAndIncrement() and 0x7)
+        val resolved = ensureTtlGuard(applySniToArgs(rawArgs, sni, injectIfMissing = false))
+        val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val p = runCatching {
+            ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
+                .redirectErrorStream(true).start()
+        }.getOrNull() ?: return 0.0
+        return try {
+            Thread { runCatching { p.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
+            val ready = waitForLocalPort(testPort, p, maxWaitMs = 750L)
+            if (!ready || !p.isAlive || cancelFlag.get()) return 0.0
+            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", testPort))
+            measureSpeedViaProxy(proxy, cancelFlag)
+        } finally {
+            runCatching {
+                p.destroy()
+                if (!p.waitFor(120, TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly()
+                    p.waitFor(80, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+    }
+
+    fun testSingleStrategySpeedAndPing(
+        rawArgs: String,
+        sni: String,
         sites: List<String> = ZapretManager.DEFAULT_TEST_SITES,
         cancelFlag: AtomicBoolean = AtomicBoolean(false)
     ): DesktopSingleSpeedAndPingResult {

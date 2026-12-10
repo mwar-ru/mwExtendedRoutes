@@ -636,13 +636,13 @@ class DesktopAppController {
                 byeDpiManager.stop()
                 zapretManager.stop(silent = true)
                 checkRes = when (res.engine) {
-                    DesktopDpiEngineType.BYEDPI -> byeDpiManager.testSingleStrategySpeed(
+                    DesktopDpiEngineType.BYEDPI -> byeDpiManager.testSingleStrategySpeedAndPing(
                         res.resolvedArgs.ifBlank { res.byeDpiPreset?.args.orEmpty() },
                         res.sni.ifBlank { s.byeDpiSni },
                         sites
                     )
                     DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
-                        zapretManager.testSingleStrategySpeed(s.resolvedZapretDir(), it, sites) { lvl, m -> addLog(lvl, "DpiTest", m) }
+                        zapretManager.testSingleStrategySpeedAndPing(s.resolvedZapretDir(), it, sites) { lvl, m -> addLog(lvl, "DpiTest", m) }
                     }
                 }
                 val finalRes = checkRes
@@ -9419,6 +9419,7 @@ private fun DesktopYamlTab(
                     .padding(6.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                val toolbarBtnPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 if (isCompact) {
                     OutlinedTextField(
                         value = yamlState.findFieldValue,

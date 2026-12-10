@@ -12888,7 +12888,7 @@ private fun DesktopSettingsTab(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .clip(RoundedCornerShape(6.dp))
-                                                        .background(if (isLatest) palette.primarySoft else palette.surface)
+                                                        .background(if (isLatest) palette.primarySoftBg else palette.surface)
                                                         .border(
                                                             1.dp,
                                                             if (isLatest) palette.primary.copy(alpha = 0.65f) else palette.border,

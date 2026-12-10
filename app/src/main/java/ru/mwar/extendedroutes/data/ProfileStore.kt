@@ -67,11 +67,38 @@ data class ProxyPatchEntry(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+data class SyncHistoryEntry(
+    val timestampMs: Long,
+    val profileName: String,
+    val deviceName: String,
+    val platform: String = "android"
+) {
+    val actorLabel: String
+        get() = formatActor(profileName, deviceName)
+
+    companion object {
+        fun formatActor(profileName: String, deviceName: String): String {
+            val p = profileName.trim()
+            val d = deviceName.trim()
+            val pClean = p.removePrefix("Профиль ").removePrefix("профиль ").trim()
+            val dClean = d.removePrefix("Профиль ").removePrefix("профиль ").trim()
+            return when {
+                p.isEmpty() && d.isEmpty() -> "Неизвестно"
+                p.isEmpty() -> d
+                d.isEmpty() -> p
+                p.equals(d, ignoreCase = true) || pClean.equals(dClean, ignoreCase = true) -> pClean.ifEmpty { p }
+                else -> "$p · $d"
+            }
+        }
+    }
+}
+
 data class ProfileCollection(
     val schemaVersion: Int = 1,
     val profiles: List<AppProfile>,
     val deviceBindings: Map<String, String> = emptyMap(),
     val proxyPatches: List<ProxyPatchEntry> = emptyList(),
+    val syncHistory: List<SyncHistoryEntry> = emptyList(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -112,6 +139,7 @@ data class ImportBundleResult(
 )
 
 object ProfileStore {
+    const val MAX_SYNC_HISTORY = 50
     private const val PREF_NAME = "mw_profiles_prefs"
     private const val STORE_FILE_NAME = "profiles_store_v1.json"
 
@@ -341,12 +369,14 @@ object ProfileStore {
 
         val extYaml = extractProfileYamlFromBundle(raw, sync.deviceName, sync.activeProfileId)
         if (extYaml.isBlank()) {
+            mergeExternalSyncHistoryOnly(context, raw)
             markSyncedState(context, extHash, currentLocalFp)
             return ExternalSyncCheckResult.NoChange
         }
 
         val localYaml = currentParts.combineToConfigYaml()
         if (normYaml(extYaml) == normYaml(localYaml)) {
+            mergeExternalSyncHistoryOnly(context, raw)
             markSyncedState(context, extHash, currentLocalFp)
             return ExternalSyncCheckResult.NoChange
         }
@@ -557,9 +587,18 @@ object ProfileStore {
         } else {
             col.deviceBindings
         }
+        val activeProfName = updatedProfiles.firstOrNull { it.id == sync.activeProfileId }?.name
+            ?: updatedProfiles.firstOrNull()?.name
+            ?: "Профиль ${sync.deviceName}"
+        val nextHistory = if (bumpTimestamp || triggerAutoSync) {
+            prependSyncHistoryEntry(col.syncHistory, activeProfName, sync.deviceName, now)
+        } else {
+            col.syncHistory
+        }
         val next = col.copy(
             profiles = updatedProfiles,
             deviceBindings = nextBindings,
+            syncHistory = nextHistory,
             updatedAtMs = if (bumpTimestamp) now else col.updatedAtMs
         )
         saveCollection(context, next)
@@ -621,6 +660,7 @@ object ProfileStore {
         val next = col.copy(
             profiles = col.profiles + created,
             deviceBindings = nextBindings,
+            syncHistory = prependSyncHistoryEntry(col.syncHistory, created.name, sync.deviceName, now),
             updatedAtMs = now
         )
         saveCollection(context, next)
@@ -656,7 +696,13 @@ object ProfileStore {
         } else {
             col.deviceBindings
         }
-        val next = col.copy(profiles = updated, deviceBindings = nextBindings, updatedAtMs = now)
+        val targetName = updated.firstOrNull { it.id == profileId }?.name ?: name.trim()
+        val next = col.copy(
+            profiles = updated,
+            deviceBindings = nextBindings,
+            syncHistory = prependSyncHistoryEntry(col.syncHistory, targetName, sync.deviceName, now),
+            updatedAtMs = now
+        )
         saveCollection(context, next)
         maybeAutoWriteSharedFile(context)
         return next
@@ -665,9 +711,12 @@ object ProfileStore {
     fun bindProfileToCurrentDevice(context: Context, profileId: String): ProfileCollection {
         val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
         val (col, sync) = ensureInitialized(context, currentParts)
+        val now = System.currentTimeMillis()
+        val targetName = col.profiles.firstOrNull { it.id == profileId }?.name ?: "Профиль ${sync.deviceName}"
         val next = col.copy(
             deviceBindings = col.deviceBindings + (sync.deviceName to profileId),
-            updatedAtMs = System.currentTimeMillis()
+            syncHistory = prependSyncHistoryEntry(col.syncHistory, targetName, sync.deviceName, now),
+            updatedAtMs = now
         )
         saveCollection(context, next)
         maybeAutoWriteSharedFile(context)
@@ -681,10 +730,13 @@ object ProfileStore {
         val remaining = col.profiles.filterNot { it.id == profileId }
         if (remaining.isEmpty()) return null
         val cleanedBindings = col.deviceBindings.filterValues { it != profileId }
+        val now = System.currentTimeMillis()
+        val activeName = remaining.firstOrNull { it.id == sync.activeProfileId }?.name ?: remaining.first().name
         val next = col.copy(
             profiles = remaining,
             deviceBindings = cleanedBindings,
-            updatedAtMs = System.currentTimeMillis()
+            syncHistory = prependSyncHistoryEntry(col.syncHistory, activeName, sync.deviceName, now),
+            updatedAtMs = now
         )
         saveCollection(context, next)
         if (sync.activeProfileId == profileId) {
@@ -809,18 +861,41 @@ object ProfileStore {
         bumpTimestamp: Boolean = false
     ): String = synchronized(syncIoLock) {
         val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-        val col = snapshotCurrentIntoActiveProfile(
+        val col0 = snapshotCurrentIntoActiveProfile(
             context,
             currentParts,
             triggerAutoSync = false,
             bumpTimestamp = bumpTimestamp
         )
         val sync = loadSyncConfig(context)
+        val activeProfName = col0.profiles.firstOrNull { it.id == sync.activeProfileId }?.name
+            ?: col0.profiles.firstOrNull()?.name
+            ?: "Профиль ${sync.deviceName}"
+        val diskHistory = runCatching {
+            if (sync.syncUri.isNotBlank()) {
+                readFromTarget(context, sync.syncUri).getOrNull()?.let { raw ->
+                    parseSyncHistoryArray(JSONObject(raw).optJSONArray("syncHistory"))
+                } ?: emptyList()
+            } else emptyList()
+        }.getOrDefault(emptyList())
+        val updatedHistory = prependSyncHistoryEntry(
+            existing = mergeSyncHistoryLists(col0.syncHistory, diskHistory),
+            profileName = activeProfName,
+            deviceName = sync.deviceName,
+            timestampMs = System.currentTimeMillis()
+        )
+        val col = if (updatedHistory != col0.syncHistory) {
+            val withHist = col0.copy(syncHistory = updatedHistory)
+            saveCollection(context, withHist)
+            withHist
+        } else col0
         val root = serializeCollectionJson(col)
         root.put("format", "mwExtendedRoutes-config-bundle")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("sourcePlatform", "android")
         root.put("sourceDevice", sync.deviceName)
+        root.put("lastModifiedByProfile", activeProfName)
+        root.put("lastModifiedByDevice", sync.deviceName)
 
         if (includeFullBackup) {
             val extras = JSONObject()
@@ -958,11 +1033,14 @@ object ProfileStore {
                 importedCol.proxyPatches
             }
 
+            val mergedHistory = mergeSyncHistoryLists(localCol.syncHistory, importedCol.syncHistory)
+
             val finalCol = ProfileCollection(
                 schemaVersion = 1,
                 profiles = mergedProfiles,
                 deviceBindings = mergedBindings,
                 proxyPatches = mergedPatches,
+                syncHistory = mergedHistory,
                 updatedAtMs = System.currentTimeMillis()
             )
             saveCollection(context, finalCol)
@@ -1175,6 +1253,97 @@ object ProfileStore {
         Unit
     }
 
+    fun serializeSyncHistoryArray(entries: List<SyncHistoryEntry>): JSONArray {
+        val arr = JSONArray()
+        entries.take(MAX_SYNC_HISTORY).forEach { e ->
+            arr.put(
+                JSONObject().apply {
+                    put("timestampMs", e.timestampMs)
+                    put("profileName", e.profileName)
+                    put("deviceName", e.deviceName)
+                    put("platform", e.platform)
+                }
+            )
+        }
+        return arr
+    }
+
+    fun parseSyncHistoryArray(arr: JSONArray?): List<SyncHistoryEntry> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<SyncHistoryEntry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val ts = o.optLong("timestampMs", 0L)
+            val prof = o.optString("profileName", "").trim()
+            val dev = o.optString("deviceName", "").trim()
+            val plat = o.optString("platform", "").trim().ifBlank { "unknown" }
+            if (ts > 0L && (prof.isNotEmpty() || dev.isNotEmpty())) {
+                out.add(SyncHistoryEntry(ts, prof, dev, plat))
+            }
+        }
+        return dedupAndLimitSyncHistory(out)
+    }
+
+    private fun dedupAndLimitSyncHistory(list: List<SyncHistoryEntry>): List<SyncHistoryEntry> {
+        return list
+            .sortedByDescending { it.timestampMs }
+            .fold(mutableListOf<SyncHistoryEntry>()) { acc, item ->
+                val dup = acc.any {
+                    it.actorLabel.equals(item.actorLabel, ignoreCase = true) &&
+                        kotlin.math.abs(it.timestampMs - item.timestampMs) < 1500L
+                }
+                if (!dup) acc.add(item)
+                acc
+            }
+            .take(MAX_SYNC_HISTORY)
+    }
+
+    fun prependSyncHistoryEntry(
+        existing: List<SyncHistoryEntry>,
+        profileName: String,
+        deviceName: String,
+        timestampMs: Long = System.currentTimeMillis(),
+        platform: String = "android"
+    ): List<SyncHistoryEntry> {
+        val base = dedupAndLimitSyncHistory(existing)
+        val entry = SyncHistoryEntry(
+            timestampMs = timestampMs,
+            profileName = profileName.trim(),
+            deviceName = deviceName.trim(),
+            platform = platform
+        )
+        val top = base.firstOrNull()
+        val combined = if (top != null &&
+            top.actorLabel.equals(entry.actorLabel, ignoreCase = true) &&
+            kotlin.math.abs(timestampMs - top.timestampMs) < 2500L
+        ) {
+            listOf(entry) + base.drop(1)
+        } else {
+            listOf(entry) + base
+        }
+        return dedupAndLimitSyncHistory(combined)
+    }
+
+    fun mergeSyncHistoryLists(
+        local: List<SyncHistoryEntry>,
+        incoming: List<SyncHistoryEntry>
+    ): List<SyncHistoryEntry> = dedupAndLimitSyncHistory(incoming + local)
+
+    fun mergeExternalSyncHistoryOnly(context: Context, rawJson: String): ProfileCollection? = runCatching {
+        val root = JSONObject(rawJson)
+        val incoming = parseCollectionJson(root).syncHistory
+        if (incoming.isEmpty()) return@runCatching loadCollection(context)
+        val local = loadCollection(context) ?: return@runCatching null
+        val merged = mergeSyncHistoryLists(local.syncHistory, incoming)
+        if (merged != local.syncHistory) {
+            val updated = local.copy(syncHistory = merged)
+            saveCollection(context, updated)
+            updated
+        } else {
+            local
+        }
+    }.getOrNull()
+
     private fun serializeCollectionJson(col: ProfileCollection): JSONObject {
         val root = JSONObject()
         root.put("schemaVersion", col.schemaVersion)
@@ -1184,6 +1353,7 @@ object ProfileStore {
         col.deviceBindings.forEach { (dev, profId) -> bindingsObj.put(dev, profId) }
         root.put("deviceBindings", bindingsObj)
         root.put("proxyPatches", serializeProxyPatchesArray(col.proxyPatches))
+        root.put("syncHistory", serializeSyncHistoryArray(col.syncHistory))
 
         val arr = JSONArray()
         col.profiles.forEach { p ->
@@ -1275,11 +1445,24 @@ object ProfileStore {
             }
         }
         val patches = root.optJSONArray("proxyPatches")?.let { parseProxyPatchesArray(it) } ?: emptyList()
+        val parsedHistory = parseSyncHistoryArray(root.optJSONArray("syncHistory"))
+        val effectiveHistory = if (parsedHistory.isNotEmpty()) {
+            parsedHistory
+        } else {
+            val fallbackDev = root.optString("lastModifiedByDevice", root.optString("sourceDevice", "")).trim()
+            val fallbackProf = root.optString("lastModifiedByProfile", profiles.firstOrNull()?.name.orEmpty()).trim()
+            val fallbackTs = root.optLong("updatedAtMs", root.optLong("updatedAt", root.optLong("exportedAtMs", System.currentTimeMillis())))
+            val fallbackPlat = root.optString("sourcePlatform", "unknown").trim()
+            if (fallbackDev.isNotEmpty() || fallbackProf.isNotEmpty()) {
+                listOf(SyncHistoryEntry(fallbackTs, fallbackProf, fallbackDev, fallbackPlat))
+            } else emptyList()
+        }
         return ProfileCollection(
             schemaVersion = root.optInt("schemaVersion", 1),
             profiles = profiles,
             deviceBindings = bindings,
             proxyPatches = patches,
+            syncHistory = effectiveHistory,
             updatedAtMs = root.optLong("updatedAtMs", System.currentTimeMillis())
         )
     }

@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.1"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.2"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -785,7 +785,8 @@ object DesktopSettingsStore {
         settings: DesktopSettings,
         configYaml: String,
         profiles: List<DesktopProfileEntry> = emptyList(),
-        proxyPatches: List<DesktopProxyPatchEntry> = DesktopStoreManager.loadProxyPatches()
+        proxyPatches: List<DesktopProxyPatchEntry> = DesktopStoreManager.loadProxyPatches(),
+        recordHistoryEntry: Boolean = true
     ): String {
         val allProfiles = if (profiles.isNotEmpty()) {
             profiles.map { p ->
@@ -794,6 +795,25 @@ object DesktopSettingsStore {
         } else {
             val devName = settings.deviceName.trim().ifEmpty { DesktopSettings.defaultDeviceName() }
             listOf(DesktopProfileEntry(settings.activeProfileId, "Профиль $devName", configYaml))
+        }
+        val activeProfileName = allProfiles.firstOrNull { it.id == settings.activeProfileId }?.name
+            ?: allProfiles.firstOrNull()?.name
+            ?: "Профиль ${settings.deviceName.trim().ifEmpty { DesktopSettings.defaultDeviceName() }}"
+        val diskHistory = runCatching {
+            val p = settings.autoSyncFilePath.trim()
+            if (p.isNotEmpty() && File(p).isFile) {
+                val existingObj = JSONObject(File(p).readText(Charsets.UTF_8))
+                DesktopStoreManager.parseSyncHistoryArray(existingObj.optJSONArray("syncHistory"))
+            } else emptyList()
+        }.getOrDefault(emptyList())
+        val syncHistoryList = if (recordHistoryEntry) {
+            DesktopStoreManager.recordSyncHistoryModification(
+                profileName = activeProfileName,
+                deviceName = settings.deviceName,
+                existingExternal = diskHistory
+            )
+        } else {
+            DesktopStoreManager.mergeAndSaveExternalSyncHistory(diskHistory)
         }
         val profilesArr = JSONArray()
         allProfiles.forEach { p ->
@@ -828,6 +848,9 @@ object DesktopSettingsStore {
             put("updatedAtMs", System.currentTimeMillis())
             put("sourcePlatform", if (DesktopPlatform.isWindows) "windows" else "linux")
             put("sourceDevice", settings.deviceName)
+            put("lastModifiedByProfile", activeProfileName)
+            put("lastModifiedByDevice", settings.deviceName)
+            put("syncHistory", DesktopStoreManager.serializeSyncHistoryArray(syncHistoryList))
             put("profiles", profilesArr)
             put("deviceBindings", bindingsObj)
             put("proxyPatches", DesktopStoreManager.serializeProxyPatchesArray(proxyPatches))
@@ -882,6 +905,22 @@ object DesktopSettingsStore {
                 }
             }
             if (chosenProfile == null) chosenProfile = profiles.optJSONObject(0)
+        }
+        // Подхватываем историю изменений синхронизируемого конфига (до 50 записей)
+        val parsedSyncHistory = DesktopStoreManager.parseSyncHistoryArray(root.optJSONArray("syncHistory"))
+        val effectiveIncomingHistory = if (parsedSyncHistory.isNotEmpty()) {
+            parsedSyncHistory
+        } else {
+            val fallbackDev = root.optString("lastModifiedByDevice", root.optString("sourceDevice", "")).trim()
+            val fallbackProf = root.optString("lastModifiedByProfile", chosenProfile?.optString("name", "").orEmpty()).trim()
+            val fallbackTs = root.optLong("updatedAtMs", root.optLong("updatedAt", root.optLong("exportedAtMs", System.currentTimeMillis())))
+            val fallbackPlat = root.optString("sourcePlatform", "unknown").trim()
+            if (fallbackDev.isNotEmpty() || fallbackProf.isNotEmpty()) {
+                listOf(DesktopSyncHistoryEntry(fallbackTs, fallbackProf, fallbackDev, fallbackPlat))
+            } else emptyList()
+        }
+        if (effectiveIncomingHistory.isNotEmpty()) {
+            DesktopStoreManager.mergeAndSaveExternalSyncHistory(effectiveIncomingHistory)
         }
         // Подхватываем точечные патчи прокси из JSON v1 (merge по proxyName + profileKey)
         root.optJSONArray("proxyPatches")?.let { arr ->

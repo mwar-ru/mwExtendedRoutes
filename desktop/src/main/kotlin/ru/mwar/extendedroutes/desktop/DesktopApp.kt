@@ -25,6 +25,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -389,6 +390,7 @@ class DesktopAppController {
     var profiles by mutableStateOf(DesktopStoreManager.loadProfiles(configYaml))
     var subscriptions by mutableStateOf(DesktopStoreManager.loadSubscriptions())
     var proxyPatches by mutableStateOf(DesktopStoreManager.loadProxyPatches())
+    var syncHistory by mutableStateOf(DesktopStoreManager.loadSyncHistory())
     var settingsSubTab by mutableIntStateOf(0) // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
     var logsSubTab by mutableIntStateOf(1) // 0: Журнал, 1: Топология, 2: Использование
     var running by mutableStateOf(false)
@@ -1183,15 +1185,39 @@ class DesktopAppController {
 
     fun addLog(level: String, tag: String, msg: String) {
         val item = DesktopLogEntry(timeFmt.format(Date()), level, tag, msg)
-        logs = (listOf(item) + logs).take(settings.logMaxLines)
+        val limit = settings.logMaxLines.coerceIn(50, 20000)
+        logs = (listOf(item) + logs).take(limit)
+    }
+
+    fun recordLocalSyncHistory(forSettings: DesktopSettings = settings) {
+        val activeProfName = profiles.firstOrNull { it.id == forSettings.activeProfileId }?.name
+            ?: profiles.firstOrNull()?.name
+            ?: "Профиль ${forSettings.deviceName}"
+        syncHistory = DesktopStoreManager.recordSyncHistoryModification(
+            profileName = activeProfName,
+            deviceName = forSettings.deviceName
+        )
     }
 
     fun updateSettings(next: DesktopSettings, save: Boolean = true, writeSync: Boolean = true) {
         val prevFp = computeRuntimeFingerprint(settings, configYaml)
+        val prevLogMax = settings.logMaxLines.coerceIn(50, 20000)
+        val nextLogMax = next.logMaxLines.coerceIn(50, 20000)
         settings = next
+        if (logs.size > nextLogMax) {
+            logs = logs.take(nextLogMax)
+        } else if (running && nextLogMax > prevLogMax) {
+            runCatching {
+                val coreLogs = coreClient.fetchLogs()
+                if (coreLogs.isNotEmpty()) {
+                    logs = (coreLogs.reversed() + logs).distinctBy { it.time + it.tag + it.message }.take(nextLogMax)
+                }
+            }
+        }
         if (save) {
             DesktopSettingsStore.save(next)
             if (writeSync) {
+                recordLocalSyncHistory(next)
                 maybeWriteAutoSyncFile(next, configYaml)
             }
         }
@@ -1202,7 +1228,7 @@ class DesktopAppController {
         }
     }
 
-    fun saveConfigYaml(newYaml: String, label: String = "Сохранение YAML"): Boolean {
+    fun saveConfigYaml(newYaml: String, label: String = "Сохранение YAML", writeSync: Boolean = true): Boolean {
         val normalized = DesktopYamlHelper.normalizeYaml(newYaml)
         if (normalized == DesktopYamlHelper.normalizeYaml(configYaml)) {
             refreshConfigNeedsRestart()
@@ -1219,7 +1245,10 @@ class DesktopAppController {
         }
         profiles = updatedProfiles
         DesktopStoreManager.saveProfiles(updatedProfiles)
-        maybeWriteAutoSyncFile(settings, normalized)
+        if (writeSync) {
+            recordLocalSyncHistory(settings)
+            maybeWriteAutoSyncFile(settings, normalized)
+        }
         if (running) {
             applyHotReloadIfPossible(label)
         } else {
@@ -1278,6 +1307,7 @@ class DesktopAppController {
             if (f.exists() && f.isDirectory) error("Указанный путь — папка, а не файл")
             f.parentFile?.mkdirs()
             val payload = DesktopSettingsStore.exportSharedJsonV1(s, configYaml, profiles, proxyPatches)
+            syncHistory = DesktopStoreManager.loadSyncHistory()
             f.writeText(payload, Charsets.UTF_8)
             lastSyncedFileHash = sha256Text(payload)
             lastSyncedLocalFingerprint = computeRuntimeFingerprint(s, configYaml)
@@ -1299,6 +1329,7 @@ class DesktopAppController {
             if (f.exists() && f.isDirectory) error("Указанный путь — папка, а не файл")
             f.parentFile?.mkdirs()
             val payload = DesktopSettingsStore.exportSharedJsonV1(s, yaml, profiles, proxyPatches)
+            syncHistory = DesktopStoreManager.loadSyncHistory()
             f.writeText(payload, Charsets.UTF_8)
             lastSyncedFileHash = sha256Text(payload)
             lastSyncedLocalFingerprint = computeRuntimeFingerprint(s, yaml)
@@ -1356,6 +1387,7 @@ class DesktopAppController {
             return
         }
         syncLastError = ""
+        syncHistory = DesktopStoreManager.loadSyncHistory()
         val (extSettings, extYaml) = parsed
         val resolvedExtYaml = extYaml ?: configYaml
         if (resolvedExtYaml == configYaml && extSettings.routingMode == settings.routingMode &&
@@ -1395,6 +1427,7 @@ class DesktopAppController {
         )
         profiles = DesktopStoreManager.loadProfiles(extYaml)
         proxyPatches = DesktopStoreManager.loadProxyPatches()
+        syncHistory = DesktopStoreManager.loadSyncHistory()
         settings = mergedSettings
         DesktopSettingsStore.save(mergedSettings)
         configYaml = extYaml
@@ -1795,8 +1828,11 @@ fun DesktopAppRoot(controller: DesktopAppController) {
             if (!controller.speedHistoryPaused) {
                 controller.speedHistory = (controller.speedHistory + (snap.downSpeed to snap.upSpeed)).takeLast(60)
             }
+            val currentLogLimit = controller.settings.logMaxLines.coerceIn(50, 20000)
             if (coreLogs.isNotEmpty()) {
-                controller.logs = (coreLogs.reversed() + controller.logs).distinctBy { it.time + it.tag + it.message }.take(s.logMaxLines)
+                controller.logs = (coreLogs.reversed() + controller.logs).distinctBy { it.time + it.tag + it.message }.take(currentLogLimit)
+            } else if (controller.logs.size > currentLogLimit) {
+                controller.logs = controller.logs.take(currentLogLimit)
             }
             if (tick % 3 == 0) {
                 controller.liveProxyGroups = withContext(Dispatchers.IO) { controller.coreClient.getProxyGroupsLive() }
@@ -10747,10 +10783,7 @@ private fun DesktopLogAndTopologyTab(
             0 -> {
                 val applyLogLimit: (Int) -> Unit = { newLimit ->
                     val clamped = newLimit.coerceIn(50, 20000)
-                    controller.updateSettings(controller.settings.copy(logMaxLines = clamped))
-                    if (controller.logs.size > clamped) {
-                        controller.logs = controller.logs.take(clamped)
-                    }
+                    controller.updateSettings(controller.settings.copy(logMaxLines = clamped), save = true, writeSync = false)
                 }
                 val logLimitPresets = listOf(100, 300, 500, 1000, 3000, 5000)
                 val isCustomLogLimit = logMaxLimit !in logLimitPresets
@@ -12738,6 +12771,178 @@ private fun DesktopSettingsTab(
                             color = syncLineColor
                         )
                     }
+                    // Блок последнего изменения конфига (профиль + устройство без дублей) и кнопка модалки на 50 записей
+                    var showSyncHistoryModal by remember { mutableStateOf(false) }
+                    val syncHistoryList = controller.syncHistory
+                    val latestHistoryEntry = syncHistoryList.firstOrNull()
+                    val fullDateFmt = remember { SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()) }
+                    val shortDateFmt = remember { SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()) }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (latestHistoryEntry != null) {
+                                        "Последние изменения конфига: ${fullDateFmt.format(Date(latestHistoryEntry.timestampMs))}"
+                                    } else {
+                                        "Последние изменения конфига: пока нет записей"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = if (latestHistoryEntry != null) {
+                                        "От имени: ${latestHistoryEntry.actorLabel} · хранится записей: ${syncHistoryList.size} из ${DesktopStoreManager.MAX_SYNC_HISTORY}"
+                                    } else {
+                                        "История изменений (до ${DesktopStoreManager.MAX_SYNC_HISTORY} записей) автоматически сохраняется в синхронизируемый конфиг"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { showSyncHistoryModal = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (latestHistoryEntry != null) {
+                                    "🕒 Последнее изменение: ${latestHistoryEntry.actorLabel} · ${shortDateFmt.format(Date(latestHistoryEntry.timestampMs))} (${syncHistoryList.size}/${DesktopStoreManager.MAX_SYNC_HISTORY})"
+                                } else {
+                                    "🕒 История изменений конфига (нет записей)"
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primarySoftText
+                            )
+                        }
+                    }
+                    if (showSyncHistoryModal) {
+                        AlertDialog(
+                            onDismissRequest = { showSyncHistoryModal = false },
+                            title = {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "История изменений конфига (${syncHistoryList.size} / ${DesktopStoreManager.MAX_SYNC_HISTORY})",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.textPrimary
+                                    )
+                                    if (latestHistoryEntry != null) {
+                                        Text(
+                                            text = "Последнее изменение: ${latestHistoryEntry.actorLabel} (${fullDateFmt.format(Date(latestHistoryEntry.timestampMs))})",
+                                            fontSize = 11.sp,
+                                            color = palette.primarySoftText
+                                        )
+                                    }
+                                }
+                            },
+                            text = {
+                                Column(
+                                    modifier = Modifier.widthIn(min = 420.dp, max = 560.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Отображается до 50 последних правок конфига с указанием времени, профиля и устройства (если имя профиля и устройства совпадает — выводится одно имя).",
+                                        fontSize = 11.sp,
+                                        color = palette.textSecondary
+                                    )
+                                    if (syncHistoryList.isEmpty()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(palette.editorBg)
+                                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                                .padding(14.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("Записей об изменениях конфига пока нет", fontSize = 12.sp, color = palette.textMuted)
+                                        }
+                                    } else {
+                                        LazyColumn(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 360.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(palette.editorBg)
+                                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            itemsIndexed(syncHistoryList) { idx, entry ->
+                                                val isLatest = idx == 0
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(if (isLatest) palette.primarySoft else palette.surface)
+                                                        .border(
+                                                            1.dp,
+                                                            if (isLatest) palette.primary.copy(alpha = 0.65f) else palette.border,
+                                                            RoundedCornerShape(6.dp)
+                                                        )
+                                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.weight(1f),
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(4.dp))
+                                                                .background(if (isLatest) palette.primary else palette.editorBg)
+                                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = if (isLatest) "#1 · Последнее" else "#${idx + 1}",
+                                                                fontSize = 10.sp,
+                                                                fontFamily = DesktopMonoFont,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = if (isLatest) palette.primaryContent else palette.textMuted
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = entry.actorLabel,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = if (isLatest) FontWeight.Bold else FontWeight.Medium,
+                                                            color = palette.textPrimary
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = fullDateFmt.format(Date(entry.timestampMs)),
+                                                        fontSize = 11.sp,
+                                                        fontFamily = DesktopMonoFont,
+                                                        color = if (isLatest) palette.primarySoftText else palette.textSecondary
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(onClick = { showSyncHistoryModal = false }) {
+                                    Text("Закрыть", fontSize = 12.sp)
+                                }
+                            }
+                        )
+                    }
                     if (resolvedFullSyncPath.isNotEmpty()) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -12812,6 +13017,7 @@ private fun DesktopSettingsTab(
                         Button(onClick = {
                             runCatching {
                                 val json = DesktopSettingsStore.exportSharedJsonV1(s, controller.configYaml, controller.profiles, controller.proxyPatches)
+                                controller.syncHistory = DesktopStoreManager.loadSyncHistory()
                                 val savedFile = DesktopSettingsStore.exportJsonToDownloads(json)
                                 syncStatus = "Сохранено в Загрузки: ${savedFile.absolutePath}"
                             }.onFailure { err ->
@@ -12828,13 +13034,14 @@ private fun DesktopSettingsTab(
                                     val (nextSettings, importedYaml) = DesktopSettingsStore.importSharedJsonV1(chooser.selectedFile.readText(Charsets.UTF_8), s)
                                     controller.profiles = DesktopStoreManager.loadProfiles(importedYaml ?: controller.configYaml)
                                     controller.proxyPatches = DesktopStoreManager.loadProxyPatches()
+                                    controller.syncHistory = DesktopStoreManager.loadSyncHistory()
                                     controller.updateSettings(nextSettings.copy(
                                         autoSyncFilePath = s.autoSyncFilePath,
                                         autoSyncEnabled = s.autoSyncEnabled,
                                         syncAutoOverwriteConflicts = s.syncAutoOverwriteConflicts
-                                    ))
+                                    ), save = true, writeSync = false)
                                     if (importedYaml != null) {
-                                        controller.saveConfigYaml(importedYaml, "Импорт JSON")
+                                        controller.saveConfigYaml(importedYaml, "Импорт JSON", writeSync = false)
                                     }
                                     controller.refreshConfigNeedsRestart()
                                     controller.pendingChangesFromExternalSync = controller.configNeedsRestart

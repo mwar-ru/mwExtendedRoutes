@@ -40,8 +40,8 @@ func appendCoreLog(tag, level, message string) {
 		Tag:     tag,
 		Message: message,
 	})
-	if len(logRing) > 500 {
-		logRing = logRing[len(logRing)-500:]
+	if len(logRing) > 5000 {
+		logRing = logRing[len(logRing)-5000:]
 	}
 }
 

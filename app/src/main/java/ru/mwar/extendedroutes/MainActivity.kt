@@ -3110,6 +3110,10 @@ private fun MwAppRoot(
                         if (syncConfig.lastSyncError.isNotBlank()) {
                             syncConfig = ProfileStore.clearSyncError(context)
                         }
+                        val diskCol = withContext(Dispatchers.IO) { ProfileStore.loadCollection(context) }
+                        if (diskCol != null && diskCol.syncHistory != profileCollection.syncHistory) {
+                            profileCollection = diskCol
+                        }
                     }
                     is ExternalSyncCheckResult.Error -> {
                         if (syncConfig.lastSyncError != res.message) {

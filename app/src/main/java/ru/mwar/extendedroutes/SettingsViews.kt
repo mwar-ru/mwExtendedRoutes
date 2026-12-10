@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -1103,6 +1105,146 @@ internal fun SettingsTab(
                             }
                         }
 
+                        var showSyncHistoryModal by remember { mutableStateOf(false) }
+                        val syncHistoryList = collection.syncHistory
+                        val latestHistoryEntry = syncHistoryList.firstOrNull()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.border.copy(alpha = 0.8f), RoundedCornerShape(8.dp))
+                                .padding(9.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = if (latestHistoryEntry != null) {
+                                    "Последние изменения конфига: ${ProfileStore.formatTimestamp(latestHistoryEntry.timestampMs)}"
+                                } else {
+                                    "Последние изменения конфига: пока нет записей"
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = if (latestHistoryEntry != null) {
+                                    "От имени: ${latestHistoryEntry.actorLabel} · записей: ${syncHistoryList.size} из ${ProfileStore.MAX_SYNC_HISTORY}"
+                                } else {
+                                    "История (до ${ProfileStore.MAX_SYNC_HISTORY} записей) сохраняется в синхронизируемый конфиг"
+                                },
+                                fontSize = 10.sp,
+                                color = palette.textSecondary
+                            )
+                            OutlinedButton(
+                                onClick = { showSyncHistoryModal = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.fillMaxWidth().height(34.dp)
+                            ) {
+                                Text(
+                                    text = if (latestHistoryEntry != null) {
+                                        "🕒 Последнее: ${latestHistoryEntry.actorLabel} · ${ProfileStore.formatTimestamp(latestHistoryEntry.timestampMs)} (${syncHistoryList.size}/${ProfileStore.MAX_SYNC_HISTORY})"
+                                    } else {
+                                        "🕒 История изменений конфига (нет записей)"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (showSyncHistoryModal) {
+                            AlertDialog(
+                                onDismissRequest = { showSyncHistoryModal = false },
+                                title = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "История изменений конфига (${syncHistoryList.size}/${ProfileStore.MAX_SYNC_HISTORY})",
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.textPrimary
+                                        )
+                                        if (latestHistoryEntry != null) {
+                                            Text(
+                                                text = "Последнее: ${latestHistoryEntry.actorLabel} (${ProfileStore.formatTimestamp(latestHistoryEntry.timestampMs)})",
+                                                fontSize = 11.sp,
+                                                color = palette.primary
+                                            )
+                                        }
+                                    }
+                                },
+                                text = {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 360.dp)
+                                            .verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "Хранится до 50 последних записей об изменениях в конфиге с указанием профиля и устройства (при совпадении имени выводится одно).",
+                                            fontSize = 10.5.sp,
+                                            color = palette.textSecondary
+                                        )
+                                        if (syncHistoryList.isEmpty()) {
+                                            Text(
+                                                text = "Записей об изменениях конфига пока нет",
+                                                fontSize = 12.sp,
+                                                color = palette.textMuted,
+                                                modifier = Modifier.padding(vertical = 10.dp)
+                                            )
+                                        } else {
+                                            syncHistoryList.forEachIndexed { idx, entry ->
+                                                val isLatest = idx == 0
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(
+                                                            if (isLatest) palette.primary.copy(alpha = 0.14f) else palette.editorBg,
+                                                            RoundedCornerShape(7.dp)
+                                                        )
+                                                        .border(
+                                                            1.dp,
+                                                            if (isLatest) palette.primary.copy(alpha = 0.65f) else palette.border,
+                                                            RoundedCornerShape(7.dp)
+                                                        )
+                                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        Text(
+                                                            text = (if (isLatest) "#1 · Последнее: " else "#${idx + 1} · ") + entry.actorLabel,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = if (isLatest) FontWeight.Bold else FontWeight.SemiBold,
+                                                            color = palette.textPrimary
+                                                        )
+                                                        Text(
+                                                            text = ProfileStore.formatTimestamp(entry.timestampMs),
+                                                            fontSize = 10.sp,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            color = if (isLatest) palette.primary else palette.textMuted
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = { showSyncHistoryModal = false },
+                                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White)
+                                    ) {
+                                        Text("Закрыть", fontSize = 12.sp, color = Color.White)
+                                    }
+                                },
+                                containerColor = palette.surface
+                            )
+                        }
+
                         if (syncConfig.syncUri.isNotBlank()) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1133,7 +1275,8 @@ internal fun SettingsTab(
                                                     ProfileStore.recordSyncStatus(context, "Ошибка записи", errorMsg = err.message ?: "ошибка записи")
                                                 }
                                             )
-                                            onCollectionChanged(collection, rec)
+                                            val refreshedCol = ProfileStore.loadCollection(context) ?: collection
+                                            onCollectionChanged(refreshedCol, rec)
                                         }
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
@@ -1255,6 +1398,8 @@ internal fun SettingsTab(
                                             ProfileStore.exportJsonToDownloads(context, json)
                                         }
                                         syncBusy = false
+                                        val refreshedCol = ProfileStore.loadCollection(context) ?: collection
+                                        onCollectionChanged(refreshedCol, syncConfig)
                                         syncMessage = res.fold(
                                             onSuccess = { path -> "Экспортировано в Загрузки: $path" },
                                             onFailure = { err -> "Ошибка экспорта: ${err.message}" }

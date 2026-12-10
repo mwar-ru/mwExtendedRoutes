@@ -2045,11 +2045,127 @@ data class DesktopYamlSnapshot(
     val isNamed: Boolean = false
 )
 
+data class DesktopSyncHistoryEntry(
+    val timestampMs: Long,
+    val profileName: String,
+    val deviceName: String,
+    val platform: String = if (DesktopPlatform.isWindows) "windows" else "linux"
+) {
+    val actorLabel: String
+        get() = formatActor(profileName, deviceName)
+
+    companion object {
+        fun formatActor(profileName: String, deviceName: String): String {
+            val p = profileName.trim()
+            val d = deviceName.trim()
+            val pClean = p.removePrefix("Профиль ").removePrefix("профиль ").trim()
+            val dClean = d.removePrefix("Профиль ").removePrefix("профиль ").trim()
+            return when {
+                p.isEmpty() && d.isEmpty() -> "Неизвестно"
+                p.isEmpty() -> d
+                d.isEmpty() -> p
+                p.equals(d, ignoreCase = true) || pClean.equals(dClean, ignoreCase = true) -> pClean.ifEmpty { p }
+                else -> "$p · $d"
+            }
+        }
+    }
+}
+
 object DesktopStoreManager {
+    const val MAX_SYNC_HISTORY = 50
     private val profilesFile: File get() = File(DesktopDirs.dataDir, "profiles.json")
     private val subsFile: File get() = File(DesktopDirs.dataDir, "subscriptions.json")
     private val historyFile: File get() = File(DesktopDirs.dataDir, "yaml_history.json")
     private val proxyPatchesFile: File get() = File(DesktopDirs.dataDir, "proxy_patches.json")
+    private val syncHistoryFile: File get() = File(DesktopDirs.dataDir, "sync_history.json")
+
+    fun loadSyncHistory(): List<DesktopSyncHistoryEntry> {
+        if (!syncHistoryFile.exists()) return emptyList()
+        return runCatching {
+            parseSyncHistoryArray(JSONArray(syncHistoryFile.readText(Charsets.UTF_8)))
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveSyncHistory(entries: List<DesktopSyncHistoryEntry>) {
+        val trimmed = entries.take(MAX_SYNC_HISTORY)
+        syncHistoryFile.writeText(serializeSyncHistoryArray(trimmed).toString(2), Charsets.UTF_8)
+    }
+
+    fun serializeSyncHistoryArray(entries: List<DesktopSyncHistoryEntry>): JSONArray {
+        val arr = JSONArray()
+        entries.take(MAX_SYNC_HISTORY).forEach { e ->
+            arr.put(JSONObject().apply {
+                put("timestampMs", e.timestampMs)
+                put("profileName", e.profileName)
+                put("deviceName", e.deviceName)
+                put("platform", e.platform)
+            })
+        }
+        return arr
+    }
+
+    fun parseSyncHistoryArray(arr: JSONArray?): List<DesktopSyncHistoryEntry> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<DesktopSyncHistoryEntry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val ts = o.optLong("timestampMs", 0L)
+            val prof = o.optString("profileName", "").trim()
+            val dev = o.optString("deviceName", "").trim()
+            val plat = o.optString("platform", "").trim().ifBlank { "unknown" }
+            if (ts > 0L && (prof.isNotEmpty() || dev.isNotEmpty())) {
+                out.add(DesktopSyncHistoryEntry(ts, prof, dev, plat))
+            }
+        }
+        return dedupAndLimitSyncHistory(out)
+    }
+
+    private fun dedupAndLimitSyncHistory(list: List<DesktopSyncHistoryEntry>): List<DesktopSyncHistoryEntry> {
+        return list
+            .sortedByDescending { it.timestampMs }
+            .fold(mutableListOf<DesktopSyncHistoryEntry>()) { acc, item ->
+                val dup = acc.any {
+                    it.actorLabel.equals(item.actorLabel, ignoreCase = true) &&
+                        kotlin.math.abs(it.timestampMs - item.timestampMs) < 1500L
+                }
+                if (!dup) acc.add(item)
+                acc
+            }
+            .take(MAX_SYNC_HISTORY)
+    }
+
+    fun recordSyncHistoryModification(
+        profileName: String,
+        deviceName: String,
+        timestampMs: Long = System.currentTimeMillis(),
+        existingExternal: List<DesktopSyncHistoryEntry> = emptyList()
+    ): List<DesktopSyncHistoryEntry> {
+        val base = dedupAndLimitSyncHistory(existingExternal + loadSyncHistory())
+        val entry = DesktopSyncHistoryEntry(
+            timestampMs = timestampMs,
+            profileName = profileName.trim(),
+            deviceName = deviceName.trim(),
+            platform = if (DesktopPlatform.isWindows) "windows" else "linux"
+        )
+        val top = base.firstOrNull()
+        val combined = if (top != null &&
+            top.actorLabel.equals(entry.actorLabel, ignoreCase = true) &&
+            kotlin.math.abs(timestampMs - top.timestampMs) < 2500L
+        ) {
+            listOf(entry) + base.drop(1)
+        } else {
+            listOf(entry) + base
+        }
+        val finalHistory = dedupAndLimitSyncHistory(combined)
+        saveSyncHistory(finalHistory)
+        return finalHistory
+    }
+
+    fun mergeAndSaveExternalSyncHistory(incoming: List<DesktopSyncHistoryEntry>): List<DesktopSyncHistoryEntry> {
+        val merged = dedupAndLimitSyncHistory(incoming + loadSyncHistory())
+        saveSyncHistory(merged)
+        return merged
+    }
 
     fun loadProxyPatches(): List<DesktopProxyPatchEntry> {
         if (!proxyPatchesFile.exists()) return emptyList()

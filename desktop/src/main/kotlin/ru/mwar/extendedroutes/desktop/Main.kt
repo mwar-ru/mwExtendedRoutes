@@ -28,6 +28,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
+import java.util.Locale
 import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 

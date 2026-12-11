@@ -13026,6 +13026,26 @@ private fun DesktopSettingsTab(
                         }) { Text("Экспорт JSON (в Загрузки)", fontSize = 11.sp) }
 
                         OutlinedButton(onClick = {
+                            runCatching {
+                                val rawJson = DesktopSettingsStore.exportSharedJsonV1(
+                                    s,
+                                    controller.configYaml,
+                                    controller.profiles,
+                                    controller.proxyPatches,
+                                    recordHistoryEntry = false
+                                )
+                                val anonJson = DesktopConfigAnonymizer.anonymizeSharedJson(rawJson)
+                                val savedFile = DesktopSettingsStore.exportJsonToDownloads(
+                                    anonJson,
+                                    filePrefix = "mwExtendedRoutes-anonymized"
+                                )
+                                syncStatus = "Обезличенный JSON сохранён в Загрузки: ${savedFile.absolutePath}"
+                            }.onFailure { err ->
+                                syncStatus = "Ошибка обезличенного экспорта: ${err.message}"
+                            }
+                        }) { Text("🛡 Обезличенный JSON (в Загрузки)", fontSize = 11.sp) }
+
+                        OutlinedButton(onClick = {
                             val chooser = JFileChooser(DesktopSettingsStore.resolveDownloadsDir()).apply {
                                 fileFilter = FileNameExtensionFilter("JSON", "json")
                             }
@@ -13055,6 +13075,11 @@ private fun DesktopSettingsTab(
                             }
                         }) { Text("Импорт JSON", fontSize = 11.sp) }
                     }
+                    Text(
+                        text = "Обезличенный JSON вырезает все комментарии, заменяет ключи, серверы, порты, AWG-параметры и пароли на A/a/0 (с сохранением формата) и переименовывает прокси, группы, профили и устройства (Proxy1, ProxyGroup1, Profile1, Device1).",
+                        fontSize = 10.sp,
+                        color = palette.textMuted
+                    )
                     HorizontalDivider(color = palette.divider)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(

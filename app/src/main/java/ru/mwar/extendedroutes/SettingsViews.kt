@@ -68,6 +68,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import ru.mwar.extendedroutes.data.AppProfile
 import ru.mwar.extendedroutes.data.AppThemeMode
+import ru.mwar.extendedroutes.data.ConfigAnonymizer
 import ru.mwar.extendedroutes.data.ConfigHistoryManager
 import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.CoreState
@@ -1421,6 +1422,42 @@ internal fun SettingsTab(
                                 Text("Импорт JSON", fontSize = 11.sp, color = palette.primary, maxLines = 1)
                             }
                         }
+
+                        OutlinedButton(
+                            enabled = !syncBusy,
+                            onClick = {
+                                scope.launch {
+                                    syncBusy = true
+                                    val res = withContext(Dispatchers.IO) {
+                                        val rawJson = ProfileStore.exportSharedBundleJson(
+                                            context,
+                                            includeFullBackup = true,
+                                            recordHistoryEntry = false
+                                        )
+                                        val anonJson = ConfigAnonymizer.anonymizeSharedJson(rawJson)
+                                        ProfileStore.exportJsonToDownloads(
+                                            context,
+                                            anonJson,
+                                            filePrefix = "mwExtendedRoutes-anonymized"
+                                        )
+                                    }
+                                    syncBusy = false
+                                    syncMessage = res.fold(
+                                        onSuccess = { path -> "Обезличенный JSON в Загрузках: $path" },
+                                        onFailure = { err -> "Ошибка обезличенного экспорта: ${err.message}" }
+                                    )
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.fillMaxWidth().height(34.dp)
+                        ) {
+                            Text("🛡 Обезличенный JSON (в Загрузки)", fontSize = 11.sp, color = palette.primary, maxLines = 1)
+                        }
+                        Text(
+                            text = "Вырезает все комментарии, маскирует ключи, серверы, порты, AWG-параметры и пароли символами A/a/0 и переименовывает прокси, группы, профили и устройства (Proxy1, ProxyGroup1, Profile1, Device1).",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
 
                         HorizontalDivider(color = palette.divider)
 

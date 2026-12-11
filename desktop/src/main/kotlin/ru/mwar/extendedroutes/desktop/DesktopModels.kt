@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.2"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.3"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -773,10 +773,10 @@ object DesktopSettingsStore {
         return if (fallback.exists()) fallback else DesktopDirs.dataDir
     }
 
-    fun exportJsonToDownloads(jsonText: String): File {
+    fun exportJsonToDownloads(jsonText: String, filePrefix: String = "mwExtendedRoutes"): File {
         val dir = resolveDownloadsDir()
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(java.util.Date())
-        val outFile = File(dir, "mwExtendedRoutes-$stamp.json")
+        val outFile = File(dir, "$filePrefix-$stamp.json")
         outFile.writeText(jsonText, Charsets.UTF_8)
         return outFile
     }
@@ -985,6 +985,960 @@ object DesktopSettingsStore {
             }
         }
         return next to importedYaml
+    }
+}
+
+object DesktopConfigAnonymizer {
+    private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")
+    private val LOCAL_ENGINE_NAMES = setOf("ByeDPI", "TG-WS", "PWDTT")
+    private val PUBLIC_DNS_IPS = setOf(
+        "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9",
+        "149.112.112.112", "77.88.8.8", "77.88.8.1", "223.5.5.5", "114.114.114.114"
+    )
+    private val PUBLIC_HEALTH_HOSTS = listOf(
+        "gstatic.com", "cp.cloudflare.com", "connectivitycheck", "captive.apple.com", "msftconnecttest.com"
+    )
+    private val MASK_SCALAR_KEYS = setOf(
+        "private-key", "public-key", "pre-shared-key", "preshared-key",
+        "uuid", "password", "username", "user", "secret", "token",
+        "auth", "auth-str", "obfs-password", "short-id", "sid",
+        "service-name", "grpc-service-name", "fingerprint-sha256",
+        "ca-str", "ca", "certificate", "private-key-path", "client-id",
+        "sni", "servername", "peer", "host", "path", "ws-path",
+        "obfs-param", "obfs-host", "authorization", "cookie", "x-api-key",
+        "endpoint", "ssh-private-key", "private-key-passphrase", "host-key"
+    )
+    private val AWG_NUM_KEYS = setOf("jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4")
+    private val AWG_CPS_KEYS = setOf("i1", "i2", "i3", "i4", "i5")
+    private val RULE_MODIFIERS = setOf("no-resolve", "src", "src-ip-cidr")
+
+    fun maskDeterministic(raw: String): String {
+        if (raw.isEmpty()) return raw
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            sb.append(
+                when {
+                    ch in 'A'..'Z' -> 'A'
+                    ch in 'a'..'z' -> 'a'
+                    ch in '0'..'9' -> '0'
+                    ch.isLetter() && ch.isUpperCase() -> 'A'
+                    ch.isLetter() -> 'a'
+                    else -> ch
+                }
+            )
+        }
+        return sb.toString()
+    }
+
+    private fun splitQuotes(rawToken: String): Triple<String, String, String> {
+        val t = rawToken.trim()
+        if (t.length >= 2 && ((t.startsWith("\"") && t.endsWith("\"")) || (t.startsWith("'") && t.endsWith("'")))) {
+            val q = t.substring(0, 1)
+            return Triple(q, t.substring(1, t.length - 1), q)
+        }
+        return Triple("", t, "")
+    }
+
+    private fun maskTokenPreservingQuotes(rawToken: String): String {
+        val (lq, inner, rq) = splitQuotes(rawToken)
+        if (inner.isEmpty()) return lq + rq
+        return lq + maskDeterministic(inner) + rq
+    }
+
+    private fun maskCidrToken(rawToken: String): String {
+        val (lq, inner, rq) = splitQuotes(rawToken)
+        if (inner.isEmpty()) return lq + rq
+        val slash = inner.indexOf('/')
+        val masked = if (slash > 0) {
+            maskDeterministic(inner.substring(0, slash)) + inner.substring(slash)
+        } else {
+            maskDeterministic(inner)
+        }
+        return lq + masked + rq
+    }
+
+    private fun maskUrlToken(rawToken: String): String {
+        val (lq, inner, rq) = splitQuotes(rawToken)
+        if (inner.isEmpty()) return lq + rq
+        val schemeIdx = inner.indexOf("://")
+        val masked = if (schemeIdx > 0) {
+            inner.substring(0, schemeIdx + 3) + maskDeterministic(inner.substring(schemeIdx + 3))
+        } else {
+            maskDeterministic(inner)
+        }
+        return lq + masked + rq
+    }
+
+    private fun maskAwgCpsToken(rawToken: String): String {
+        val (lq, inner, rq) = splitQuotes(rawToken)
+        if (inner.isEmpty()) return lq + rq
+        val out = StringBuilder(inner.length)
+        var i = 0
+        while (i < inner.length) {
+            if (inner[i] == '<') {
+                val end = inner.indexOf('>', i + 1)
+                if (end > i) {
+                    val inside = inner.substring(i + 1, end)
+                    val spaceIdx = inside.indexOf(' ')
+                    if (spaceIdx < 0) {
+                        out.append('<').append(inside).append('>')
+                    } else {
+                        val tag = inside.substring(0, spaceIdx)
+                        val body = inside.substring(spaceIdx)
+                        out.append('<').append(tag)
+                        var j = 0
+                        while (j < body.length) {
+                            if (j + 1 < body.length && body[j] == '0' && (body[j + 1] == 'x' || body[j + 1] == 'X')) {
+                                out.append("0x")
+                                j += 2
+                            } else {
+                                val c = body[j]
+                                out.append(
+                                    when {
+                                        c in '0'..'9' -> '0'
+                                        c in 'A'..'Z' -> 'A'
+                                        c in 'a'..'z' -> 'a'
+                                        else -> c
+                                    }
+                                )
+                                j++
+                            }
+                        }
+                        out.append('>')
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+            val c = inner[i]
+            out.append(
+                when {
+                    c in '0'..'9' -> '0'
+                    c in 'A'..'Z' -> 'A'
+                    c in 'a'..'z' -> 'a'
+                    else -> c
+                }
+            )
+            i++
+        }
+        return lq + out.toString() + rq
+    }
+
+    private fun isLocalLoopback(rawVal: String): Boolean {
+        val (_, inner, _) = splitQuotes(rawVal)
+        val low = inner.trim().lowercase(Locale.US)
+        return low == "127.0.0.1" || low == "localhost" || low == "::1" || low == "0.0.0.0"
+    }
+
+    private fun isPersonalPath(rawVal: String): Boolean {
+        val (_, inner, _) = splitQuotes(rawVal)
+        val t = inner.trim()
+        if (t.isEmpty() || t.startsWith("./") || t.startsWith("../")) return false
+        return t.contains(":\\") || t.contains(":/") || t.startsWith("/home/") ||
+            t.startsWith("/Users/") || t.startsWith("/root/") || t.contains("Users", ignoreCase = true)
+    }
+
+    fun stripCommentsAndCompress(yaml: String): String {
+        val out = mutableListOf<String>()
+        var prevBlank = true
+        for (rawLine in yaml.replace("\r\n", "\n").replace("\r", "\n").lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("#")) continue
+            val stripped = stripInlineComment(rawLine).trimEnd()
+            if (stripped.isBlank()) {
+                if (!prevBlank) {
+                    out.add("")
+                    prevBlank = true
+                }
+            } else {
+                out.add(stripped)
+                prevBlank = false
+            }
+        }
+        while (out.isNotEmpty() && out.last().isBlank()) out.removeAt(out.lastIndex)
+        return out.joinToString("\n")
+    }
+
+    private fun stripInlineComment(line: String): String {
+        var inSingle = false
+        var inDouble = false
+        var i = 0
+        while (i < line.length) {
+            val c = line[i]
+            if (c == '\\' && inDouble && i + 1 < line.length) {
+                i += 2
+                continue
+            }
+            if (c == '\'' && !inDouble) {
+                inSingle = !inSingle
+            } else if (c == '\"' && !inSingle) {
+                inDouble = !inDouble
+            } else if (c == '#' && !inSingle && !inDouble) {
+                if (i == 0 || line[i - 1].isWhitespace()) {
+                    return line.substring(0, i)
+                }
+            }
+            i++
+        }
+        return line
+    }
+
+    private fun splitTopLevelCommas(raw: String): List<String> {
+        val out = mutableListOf<String>()
+        val cur = StringBuilder()
+        var inSingle = false
+        var inDouble = false
+        var depth = 0
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (c == '\\' && inDouble && i + 1 < raw.length) {
+                cur.append(c).append(raw[i + 1])
+                i += 2
+                continue
+            }
+            if (c == '\'' && !inDouble) inSingle = !inSingle
+            else if (c == '\"' && !inSingle) inDouble = !inDouble
+            else if (!inSingle && !inDouble) {
+                if (c == '{' || c == '[') depth++
+                else if (c == '}' || c == ']') depth = (depth - 1).coerceAtLeast(0)
+                else if (c == ',' && depth == 0) {
+                    out.add(cur.toString())
+                    cur.clear()
+                    i++
+                    continue
+                }
+            }
+            cur.append(c)
+            i++
+        }
+        if (cur.isNotEmpty()) out.add(cur.toString())
+        return out
+    }
+
+    private fun extractYamlKeyValue(line: String): Pair<String, String>? {
+        val t = line.trim().removePrefix("-").trim()
+        val colon = t.indexOf(':')
+        if (colon <= 0) return null
+        val key = t.substring(0, colon).trim().removeSurrounding("\"").removeSurrounding("'")
+        val value = t.substring(colon + 1).trim()
+        return key to value
+    }
+
+    private fun parseFlowMapNameAndServer(flowContent: String): Pair<String?, String?> {
+        var name: String? = null
+        var server: String? = null
+        for (part in splitTopLevelCommas(flowContent)) {
+            val colon = part.indexOf(':')
+            if (colon <= 0) continue
+            val k = part.substring(0, colon).trim().lowercase(Locale.US).removeSurrounding("\"").removeSurrounding("'")
+            val (_, v, _) = splitQuotes(part.substring(colon + 1).trim())
+            if (k == "name" && v.isNotEmpty()) name = v
+            if (k == "server" && v.isNotEmpty()) server = v
+        }
+        return name to server
+    }
+
+    private fun collectYamlNames(
+        cleanYaml: String,
+        proxyMap: MutableMap<String, String>,
+        groupMap: MutableMap<String, String>
+    ) {
+        val lines = cleanYaml.lines()
+        var section = ""
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val t = line.trim()
+            if (line.isNotEmpty() && !line[0].isWhitespace() && t.contains(":")) {
+                section = t.substringBefore(":").trim().lowercase(Locale.US)
+                i++
+                continue
+            }
+            if (section == "proxies" && t.startsWith("-")) {
+                val afterDash = t.removePrefix("-").trim()
+                if (afterDash.startsWith("{") && afterDash.endsWith("}")) {
+                    val (nm, srv) = parseFlowMapNameAndServer(afterDash.substring(1, afterDash.length - 1))
+                    if (!nm.isNullOrBlank()) registerProxyName(nm, srv, proxyMap)
+                    i++
+                    continue
+                }
+                val itemIndent = line.indexOf('-')
+                var nm: String? = null
+                var srv: String? = null
+                extractYamlKeyValue(line)?.let { (k, v) ->
+                    val kl = k.lowercase(Locale.US)
+                    if (kl == "name") nm = splitQuotes(v).second
+                    if (kl == "server") srv = splitQuotes(v).second
+                }
+                var j = i + 1
+                while (j < lines.size) {
+                    val nl = lines[j]
+                    val nt = nl.trim()
+                    if (nt.isEmpty()) { j++; continue }
+                    if (!nl[0].isWhitespace() && nt.contains(":")) break
+                    val nIndent = nl.indexOfFirst { !it.isWhitespace() }
+                    if (nt.startsWith("-") && nIndent <= itemIndent) break
+                    extractYamlKeyValue(nl)?.let { (k, v) ->
+                        val kl = k.lowercase(Locale.US)
+                        if (kl == "name" && nm == null) nm = splitQuotes(v).second
+                        if (kl == "server" && srv == null) srv = splitQuotes(v).second
+                    }
+                    j++
+                }
+                if (!nm.isNullOrBlank()) registerProxyName(nm!!, srv, proxyMap)
+                i = j
+                continue
+            }
+            if (section == "proxy-groups" && t.startsWith("-")) {
+                val afterDash = t.removePrefix("-").trim()
+                if (afterDash.startsWith("{") && afterDash.endsWith("}")) {
+                    val (nm, _) = parseFlowMapNameAndServer(afterDash.substring(1, afterDash.length - 1))
+                    if (!nm.isNullOrBlank()) registerGroupName(nm, groupMap)
+                    i++
+                    continue
+                }
+                val itemIndent = line.indexOf('-')
+                var nm: String? = null
+                extractYamlKeyValue(line)?.let { (k, v) ->
+                    if (k.equals("name", ignoreCase = true)) nm = splitQuotes(v).second
+                }
+                var j = i + 1
+                while (j < lines.size) {
+                    val nl = lines[j]
+                    val nt = nl.trim()
+                    if (nt.isEmpty()) { j++; continue }
+                    if (!nl[0].isWhitespace() && nt.contains(":")) break
+                    val nIndent = nl.indexOfFirst { !it.isWhitespace() }
+                    if (nt.startsWith("-") && nIndent <= itemIndent) break
+                    extractYamlKeyValue(nl)?.let { (k, v) ->
+                        if (k.equals("name", ignoreCase = true) && nm == null) nm = splitQuotes(v).second
+                    }
+                    j++
+                }
+                if (!nm.isNullOrBlank()) registerGroupName(nm!!, groupMap)
+                i = j
+                continue
+            }
+            i++
+        }
+    }
+
+    private fun registerProxyName(rawName: String, server: String?, proxyMap: MutableMap<String, String>) {
+        val clean = rawName.trim()
+        if (clean.isEmpty()) return
+        val key = clean.lowercase(Locale.US)
+        if (proxyMap.containsKey(key)) return
+        if (clean.uppercase(Locale.US) in BUILTIN_TARGETS) return
+        if (LOCAL_ENGINE_NAMES.any { it.equals(clean, ignoreCase = true) } &&
+            (server == null || isLocalLoopback(server))
+        ) {
+            proxyMap[key] = LOCAL_ENGINE_NAMES.first { it.equals(clean, ignoreCase = true) }
+            return
+        }
+        val nextNum = proxyMap.values.count { it.startsWith("Proxy") && it.removePrefix("Proxy").all(Char::isDigit) } + 1
+        proxyMap[key] = "Proxy$nextNum"
+    }
+
+    private fun registerGroupName(rawName: String, groupMap: MutableMap<String, String>) {
+        val clean = rawName.trim()
+        if (clean.isEmpty()) return
+        val key = clean.lowercase(Locale.US)
+        if (groupMap.containsKey(key)) return
+        if (clean.uppercase(Locale.US) in BUILTIN_TARGETS) return
+        val nextNum = groupMap.values.count { it.startsWith("ProxyGroup") && it.removePrefix("ProxyGroup").all(Char::isDigit) } + 1
+        groupMap[key] = "ProxyGroup$nextNum"
+    }
+
+    private fun resolveTarget(rawTarget: String, allTargets: Map<String, String>): String {
+        val (lq, inner, rq) = splitQuotes(rawTarget)
+        val trimmed = inner.trim()
+        if (trimmed.isEmpty()) return rawTarget
+        if (trimmed.uppercase(Locale.US) in BUILTIN_TARGETS) return lq + trimmed + rq
+        val mapped = allTargets[trimmed.lowercase(Locale.US)]
+        return if (mapped != null) lq + mapped + rq else lq + trimmed + rq
+    }
+
+    private fun anonymizeFlowProxyMap(
+        flowContent: String,
+        proxyMap: Map<String, String>,
+        allTargets: Map<String, String>,
+        isLocalOverride: Boolean? = null,
+        inAwg: Boolean = false,
+        inHeaders: Boolean = false
+    ): String {
+        val (_, srv) = parseFlowMapNameAndServer(flowContent)
+        val isLocal = isLocalOverride ?: (srv != null && isLocalLoopback(srv))
+        val parts = splitTopLevelCommas(flowContent).map { part ->
+            val colon = part.indexOf(':')
+            if (colon <= 0) return@map part
+            val keyRaw = part.substring(0, colon)
+            val keyClean = keyRaw.trim().lowercase(Locale.US).removeSurrounding("\"").removeSurrounding("'")
+            val valRaw = part.substring(colon + 1).trim()
+            val newVal = if (valRaw.startsWith("{") && valRaw.endsWith("}")) {
+                anonymizeFlowProxyMap(
+                    flowContent = valRaw.substring(1, valRaw.length - 1),
+                    proxyMap = proxyMap,
+                    allTargets = allTargets,
+                    isLocalOverride = isLocal,
+                    inAwg = inAwg || keyClean == "amnezia-wg-option",
+                    inHeaders = inHeaders || keyClean == "headers" || keyClean == "ws-headers"
+                )
+            } else if (inHeaders) {
+                maskTokenPreservingQuotes(valRaw)
+            } else {
+                anonymizeProxyScalar(keyClean, valRaw, isLocal, inAwg = inAwg, proxyMap = proxyMap, allTargets = allTargets)
+            }
+            "$keyRaw: $newVal"
+        }
+        return "{ " + parts.joinToString(", ") + " }"
+    }
+
+    private fun anonymizeFlowGroupMap(
+        flowContent: String,
+        groupMap: Map<String, String>,
+        allTargets: Map<String, String>
+    ): String {
+        val parts = splitTopLevelCommas(flowContent).map { part ->
+            val colon = part.indexOf(':')
+            if (colon <= 0) return@map part
+            val keyRaw = part.substring(0, colon)
+            val keyClean = keyRaw.trim().lowercase(Locale.US).removeSurrounding("\"").removeSurrounding("'")
+            val valRaw = part.substring(colon + 1).trim()
+            val newVal = when {
+                keyClean == "name" && valRaw.isNotEmpty() -> {
+                    val (lq, inner, rq) = splitQuotes(valRaw)
+                    val mapped = groupMap[inner.trim().lowercase(Locale.US)]
+                    if (mapped != null) lq + mapped + rq else maskTokenPreservingQuotes(valRaw)
+                }
+                keyClean == "proxies" && valRaw.startsWith("[") && valRaw.endsWith("]") -> {
+                    val items = splitTopLevelCommas(valRaw.substring(1, valRaw.length - 1)).map { resolveTarget(it, allTargets) }
+                    "[ " + items.joinToString(", ") + " ]"
+                }
+                keyClean == "url" && valRaw.isNotEmpty() -> {
+                    val (_, inner, _) = splitQuotes(valRaw)
+                    val isPublicHealth = PUBLIC_HEALTH_HOSTS.any { inner.contains(it, ignoreCase = true) }
+                    if (isPublicHealth) valRaw else maskUrlToken(valRaw)
+                }
+                else -> valRaw
+            }
+            "$keyRaw: $newVal"
+        }
+        return "{ " + parts.joinToString(", ") + " }"
+    }
+
+    private fun anonymizeProxyScalar(
+        keyLower: String,
+        valRaw: String,
+        isLocal: Boolean,
+        inAwg: Boolean,
+        proxyMap: Map<String, String>,
+        allTargets: Map<String, String>
+    ): String {
+        if (valRaw.isEmpty()) return valRaw
+        if (keyLower == "name") {
+            val (lq, inner, rq) = splitQuotes(valRaw)
+            val mapped = proxyMap[inner.trim().lowercase(Locale.US)]
+            return if (mapped != null) lq + mapped + rq else maskTokenPreservingQuotes(valRaw)
+        }
+        if (keyLower == "dialer-proxy") {
+            return resolveTarget(valRaw, allTargets)
+        }
+        if (inAwg) {
+            if (keyLower == "version") return valRaw
+            if (keyLower in AWG_CPS_KEYS) return maskAwgCpsToken(valRaw)
+            if (keyLower in AWG_NUM_KEYS) return maskTokenPreservingQuotes(valRaw)
+        }
+        if (keyLower == "server") {
+            return if (isLocalLoopback(valRaw)) valRaw else maskTokenPreservingQuotes(valRaw)
+        }
+        if (keyLower == "port" || keyLower == "ports" || keyLower == "mport") {
+            return if (isLocal) valRaw else maskTokenPreservingQuotes(valRaw)
+        }
+        if (keyLower == "ip" || keyLower == "ipv6") {
+            return maskCidrToken(valRaw)
+        }
+        if (keyLower == "reserved") {
+            return maskTokenPreservingQuotes(valRaw)
+        }
+        if (keyLower == "dns" || keyLower == "nameserver") {
+            if (valRaw.startsWith("[") && valRaw.endsWith("]")) {
+                val inner = valRaw.substring(1, valRaw.length - 1)
+                val items = splitTopLevelCommas(inner).map { item ->
+                    val (_, clean, _) = splitQuotes(item)
+                    if (clean.trim() in PUBLIC_DNS_IPS) item.trim() else maskTokenPreservingQuotes(item)
+                }
+                return "[ " + items.joinToString(", ") + " ]"
+            }
+            val (_, clean, _) = splitQuotes(valRaw)
+            return if (clean.trim() in PUBLIC_DNS_IPS) valRaw else maskTokenPreservingQuotes(valRaw)
+        }
+        if (keyLower in MASK_SCALAR_KEYS) {
+            return maskTokenPreservingQuotes(valRaw)
+        }
+        return valRaw
+    }
+
+    private fun replaceYamlLineValue(line: String, newValue: String): String {
+        val colon = line.indexOf(':')
+        if (colon < 0) return line
+        return line.substring(0, colon + 1) + " " + newValue
+    }
+
+    fun anonymizeProxyBlock(
+        blockYaml: String,
+        proxyMap: Map<String, String>,
+        allTargets: Map<String, String>
+    ): String {
+        val cleaned = stripCommentsAndCompress(blockYaml)
+        if (cleaned.isBlank()) return ""
+        val lines = cleaned.lines()
+        val isLocal = lines.any { ln ->
+            val kv = extractYamlKeyValue(ln)
+            kv != null && kv.first.equals("server", ignoreCase = true) && isLocalLoopback(kv.second)
+        }
+        val out = mutableListOf<String>()
+        var subBlock = ""
+        var subBlockIndent = -1
+        for (line in lines) {
+            val t = line.trim()
+            if (t.isEmpty()) { out.add(""); continue }
+            val indent = line.indexOfFirst { !it.isWhitespace() }
+            if (subBlock.isNotEmpty() && indent <= subBlockIndent && !t.startsWith("-")) {
+                subBlock = ""
+                subBlockIndent = -1
+            }
+            if (t.startsWith("-") && t.removePrefix("-").trim().startsWith("{") && t.endsWith("}")) {
+                val prefix = line.substring(0, line.indexOf('{'))
+                val flow = t.removePrefix("-").trim()
+                out.add(prefix + anonymizeFlowProxyMap(flow.substring(1, flow.length - 1), proxyMap, allTargets))
+                continue
+            }
+            if ((subBlock == "nameserver" || subBlock == "dns") && t.startsWith("-")) {
+                val dashIdx = line.indexOf('-')
+                val itemVal = line.substring(dashIdx + 1).trim()
+                val (_, clean, _) = splitQuotes(itemVal)
+                val newItem = if (clean.trim() in PUBLIC_DNS_IPS) itemVal else maskTokenPreservingQuotes(itemVal)
+                out.add(line.substring(0, dashIdx + 1) + " " + newItem)
+                continue
+            }
+            val kv = extractYamlKeyValue(line)
+            if (kv != null) {
+                val keyLower = kv.first.lowercase(Locale.US)
+                val valRaw = kv.second
+                if (valRaw.isEmpty()) {
+                    if (keyLower == "amnezia-wg-option" || keyLower == "nameserver" || keyLower == "dns" ||
+                        keyLower == "reality-opts" || keyLower == "headers" || keyLower == "ws-headers"
+                    ) {
+                        subBlock = keyLower
+                        subBlockIndent = indent
+                    }
+                    out.add(line)
+                    continue
+                }
+                val inAwg = subBlock == "amnezia-wg-option"
+                val newVal = if (subBlock == "headers" || subBlock == "ws-headers") {
+                    maskTokenPreservingQuotes(valRaw)
+                } else {
+                    anonymizeProxyScalar(keyLower, valRaw, isLocal, inAwg, proxyMap, allTargets)
+                }
+                out.add(if (newVal == valRaw) line else replaceYamlLineValue(line, newVal))
+            } else {
+                out.add(line)
+            }
+        }
+        return out.joinToString("\n").trim()
+    }
+
+    fun anonymizeYaml(
+        rawYaml: String,
+        proxyMap: Map<String, String>,
+        groupMap: Map<String, String>
+    ): String {
+        val cleaned = stripCommentsAndCompress(rawYaml)
+        if (cleaned.isBlank()) return ""
+        val allTargets = LinkedHashMap<String, String>().apply {
+            putAll(proxyMap)
+            putAll(groupMap)
+        }
+        val lines = cleaned.lines()
+        val out = mutableListOf<String>()
+        var section = ""
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val t = line.trim()
+            if (t.isEmpty()) {
+                out.add("")
+                i++
+                continue
+            }
+            if (!line[0].isWhitespace() && t.contains(":")) {
+                section = t.substringBefore(":").trim().lowercase(Locale.US)
+                val valRaw = t.substringAfter(":").trim()
+                if (section == "secret" && valRaw.isNotEmpty()) {
+                    out.add(replaceYamlLineValue(line, maskTokenPreservingQuotes(valRaw)))
+                } else if (section == "external-ui" && isPersonalPath(valRaw)) {
+                    out.add(replaceYamlLineValue(line, maskTokenPreservingQuotes(valRaw)))
+                } else {
+                    out.add(line)
+                }
+                i++
+                continue
+            }
+            when (section) {
+                "authentication" -> {
+                    if (t.startsWith("-")) {
+                        val dashIdx = line.indexOf('-')
+                        val itemVal = line.substring(dashIdx + 1).trim()
+                        out.add(line.substring(0, dashIdx + 1) + " " + maskTokenPreservingQuotes(itemVal))
+                    } else {
+                        out.add(line)
+                    }
+                    i++
+                }
+                "proxies" -> {
+                    if (t.startsWith("-")) {
+                        val afterDash = t.removePrefix("-").trim()
+                        if (afterDash.startsWith("{") && afterDash.endsWith("}")) {
+                            val prefix = line.substring(0, line.indexOf('{'))
+                            out.add(prefix + anonymizeFlowProxyMap(afterDash.substring(1, afterDash.length - 1), proxyMap, allTargets))
+                            i++
+                            continue
+                        }
+                        val itemIndent = line.indexOf('-')
+                        val block = mutableListOf(line)
+                        var j = i + 1
+                        while (j < lines.size) {
+                            val nl = lines[j]
+                            val nt = nl.trim()
+                            if (nt.isEmpty()) break
+                            if (!nl[0].isWhitespace() && nt.contains(":")) break
+                            val nIndent = nl.indexOfFirst { !it.isWhitespace() }
+                            if (nt.startsWith("-") && nIndent <= itemIndent) break
+                            block.add(nl)
+                            j++
+                        }
+                        out.add(anonymizeProxyBlock(block.joinToString("\n"), proxyMap, allTargets))
+                        i = j
+                    } else {
+                        out.add(line)
+                        i++
+                    }
+                }
+                "proxy-groups" -> {
+                    if (t.startsWith("-") && t.removePrefix("-").trim().startsWith("{") && t.endsWith("}")) {
+                        val prefix = line.substring(0, line.indexOf('{'))
+                        val flow = t.removePrefix("-").trim()
+                        out.add(prefix + anonymizeFlowGroupMap(flow.substring(1, flow.length - 1), groupMap, allTargets))
+                        i++
+                        continue
+                    }
+                    val kv = extractYamlKeyValue(line)
+                    if (kv != null) {
+                        val keyLower = kv.first.lowercase(Locale.US)
+                        val valRaw = kv.second
+                        if (keyLower == "name" && valRaw.isNotEmpty()) {
+                            val (lq, inner, rq) = splitQuotes(valRaw)
+                            val mapped = groupMap[inner.trim().lowercase(Locale.US)]
+                            out.add(replaceYamlLineValue(line, if (mapped != null) lq + mapped + rq else maskTokenPreservingQuotes(valRaw)))
+                        } else if (keyLower == "proxies" && valRaw.startsWith("[") && valRaw.endsWith("]")) {
+                            val items = splitTopLevelCommas(valRaw.substring(1, valRaw.length - 1)).map { item ->
+                                resolveTarget(item, allTargets)
+                            }
+                            out.add(replaceYamlLineValue(line, "[ " + items.joinToString(", ") + " ]"))
+                        } else if (keyLower == "url" && valRaw.isNotEmpty()) {
+                            val (_, inner, _) = splitQuotes(valRaw)
+                            val isPublicHealth = PUBLIC_HEALTH_HOSTS.any { inner.contains(it, ignoreCase = true) }
+                            out.add(if (isPublicHealth) line else replaceYamlLineValue(line, maskUrlToken(valRaw)))
+                        } else {
+                            out.add(line)
+                        }
+                    } else if (t.startsWith("-")) {
+                        val dashIdx = line.indexOf('-')
+                        val member = line.substring(dashIdx + 1).trim()
+                        out.add(line.substring(0, dashIdx + 1) + " " + resolveTarget(member, allTargets))
+                    } else {
+                        out.add(line)
+                    }
+                    i++
+                }
+                "proxy-providers", "rule-providers" -> {
+                    val kv = extractYamlKeyValue(line)
+                    if (kv != null && kv.second.isNotEmpty()) {
+                        val kl = kv.first.lowercase(Locale.US)
+                        when {
+                            kl == "url" -> out.add(replaceYamlLineValue(line, maskUrlToken(kv.second)))
+                            kl == "path" && isPersonalPath(kv.second) -> out.add(replaceYamlLineValue(line, maskTokenPreservingQuotes(kv.second)))
+                            kl in MASK_SCALAR_KEYS -> out.add(replaceYamlLineValue(line, maskTokenPreservingQuotes(kv.second)))
+                            else -> out.add(line)
+                        }
+                    } else {
+                        out.add(line)
+                    }
+                    i++
+                }
+                "rules" -> {
+                    if (t.startsWith("-")) {
+                        val dashIdx = line.indexOf('-')
+                        val rawRule = line.substring(dashIdx + 1).trim()
+                        val (lq, inner, rq) = splitQuotes(rawRule)
+                        val parts = inner.split(",").toMutableList()
+                        if (parts.size >= 2) {
+                            val firstUpper = parts[0].trim().uppercase(Locale.US)
+                            val targetIdx = if (firstUpper == "MATCH") {
+                                1
+                            } else if (parts.size >= 3) {
+                                val lastLower = parts.last().trim().lowercase(Locale.US)
+                                if (parts.size >= 4 && lastLower in RULE_MODIFIERS) parts.size - 2 else 2
+                            } else -1
+                            if (targetIdx in parts.indices) {
+                                parts[targetIdx] = resolveTarget(parts[targetIdx], allTargets)
+                            }
+                        }
+                        out.add(line.substring(0, dashIdx + 1) + " " + lq + parts.joinToString(",") + rq)
+                    } else {
+                        out.add(line)
+                    }
+                    i++
+                }
+                else -> {
+                    out.add(line)
+                    i++
+                }
+            }
+        }
+        return stripCommentsAndCompress(out.joinToString("\n"))
+    }
+
+    fun anonymizeSharedJson(rawJson: String): String {
+        val root = JSONObject(rawJson)
+        val proxyMap = LinkedHashMap<String, String>()
+        val groupMap = LinkedHashMap<String, String>()
+        val deviceMap = LinkedHashMap<String, String>()
+        val profileIdMap = LinkedHashMap<String, String>()
+        val profileNameMap = LinkedHashMap<String, String>()
+        val wifiMap = LinkedHashMap<String, String>()
+
+        fun mapDevice(raw: String): String {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return ""
+            return deviceMap.getOrPut(clean.lowercase(Locale.US)) { "Device${deviceMap.size + 1}" }
+        }
+
+        fun mapProfileId(raw: String): String {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return ""
+            return profileIdMap.getOrPut(clean.lowercase(Locale.US)) { "profile-${profileIdMap.size + 1}" }
+        }
+
+        fun mapProfileName(raw: String): String {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return ""
+            return profileNameMap.getOrPut(clean.lowercase(Locale.US)) { "Profile${profileNameMap.size + 1}" }
+        }
+
+        fun mapWifi(raw: String): String {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return ""
+            return wifiMap.getOrPut(clean.lowercase(Locale.US)) { "WiFi${wifiMap.size + 1}" }
+        }
+
+        // Pass 1: собираем имена всех прокси, групп, профилей и устройств
+        root.optString("sourceDevice", "").takeIf { it.isNotBlank() }?.let { mapDevice(it) }
+        root.optString("lastModifiedByDevice", "").takeIf { it.isNotBlank() }?.let { mapDevice(it) }
+        root.optString("lastModifiedByProfile", "").takeIf { it.isNotBlank() }?.let { mapProfileName(it) }
+
+        val profilesArr = root.optJSONArray("profiles")
+        if (profilesArr != null) {
+            for (i in 0 until profilesArr.length()) {
+                val p = profilesArr.optJSONObject(i) ?: continue
+                p.optString("id", "").takeIf { it.isNotBlank() }?.let { mapProfileId(it) }
+                p.optString("name", "").takeIf { it.isNotBlank() }?.let { mapProfileName(it) }
+                p.optJSONArray("deviceNames")?.let { dArr ->
+                    for (d in 0 until dArr.length()) mapDevice(dArr.optString(d, ""))
+                }
+                p.optJSONArray("wifiSsids")?.let { wArr ->
+                    for (w in 0 until wArr.length()) mapWifi(wArr.optString(w, ""))
+                }
+                val fullYaml = p.optString("configYaml", "").ifBlank {
+                    DesktopYamlHelper.mergeYaml3Parts(
+                        p.optString("baseYaml", ""),
+                        p.optString("proxiesYaml", ""),
+                        p.optString("rulesYaml", "")
+                    )
+                }
+                if (fullYaml.isNotBlank()) {
+                    collectYamlNames(stripCommentsAndCompress(fullYaml), proxyMap, groupMap)
+                }
+            }
+        }
+        root.optJSONArray("proxyPatches")?.let { patches ->
+            for (i in 0 until patches.length()) {
+                val o = patches.optJSONObject(i) ?: continue
+                val pName = o.optString("proxyName", "").trim()
+                if (pName.isNotEmpty()) registerProxyName(pName, null, proxyMap)
+            }
+        }
+        val allTargets = LinkedHashMap<String, String>().apply {
+            putAll(proxyMap)
+            putAll(groupMap)
+        }
+
+        // Pass 2: обезличиваем корневые поля и все разделы JSON
+        root.put("anonymized", true)
+        if (root.has("sourceDevice")) root.put("sourceDevice", mapDevice(root.optString("sourceDevice", "")))
+        if (root.has("lastModifiedByDevice")) root.put("lastModifiedByDevice", mapDevice(root.optString("lastModifiedByDevice", "")))
+        if (root.has("lastModifiedByProfile")) root.put("lastModifiedByProfile", mapProfileName(root.optString("lastModifiedByProfile", "")))
+
+        if (profilesArr != null) {
+            for (i in 0 until profilesArr.length()) {
+                val p = profilesArr.optJSONObject(i) ?: continue
+                p.put("id", mapProfileId(p.optString("id", "profile-${i + 1}")))
+                p.put("name", mapProfileName(p.optString("name", "Profile${i + 1}")))
+                p.optJSONArray("deviceNames")?.let { dArr ->
+                    val mapped = JSONArray()
+                    for (d in 0 until dArr.length()) {
+                        val v = mapDevice(dArr.optString(d, ""))
+                        if (v.isNotEmpty()) mapped.put(v)
+                    }
+                    p.put("deviceNames", mapped)
+                }
+                p.optJSONArray("wifiSsids")?.let { wArr ->
+                    val mapped = JSONArray()
+                    for (w in 0 until wArr.length()) {
+                        val v = mapWifi(wArr.optString(w, ""))
+                        if (v.isNotEmpty()) mapped.put(v)
+                    }
+                    p.put("wifiSsids", mapped)
+                }
+                if (p.has("globalProxyGroup")) {
+                    val g = p.optString("globalProxyGroup", "")
+                    if (g.isNotBlank()) p.put("globalProxyGroup", resolveTarget(g, allTargets))
+                }
+                p.optJSONArray("globalProxyChain")?.let { chArr ->
+                    val mapped = JSONArray()
+                    for (c in 0 until chArr.length()) {
+                        val item = chArr.optString(c, "").trim()
+                        if (item.isNotEmpty()) mapped.put(resolveTarget(item, allTargets))
+                    }
+                    p.put("globalProxyChain", mapped)
+                }
+                val fullYaml = p.optString("configYaml", "").ifBlank {
+                    DesktopYamlHelper.mergeYaml3Parts(
+                        p.optString("baseYaml", ""),
+                        p.optString("proxiesYaml", ""),
+                        p.optString("rulesYaml", "")
+                    )
+                }
+                val anonYaml = anonymizeYaml(fullYaml, proxyMap, groupMap)
+                val parts = DesktopYamlHelper.splitYamlInto3Parts(anonYaml)
+                if (p.has("configYaml")) p.put("configYaml", anonYaml)
+                p.put("baseYaml", parts.first)
+                p.put("proxiesYaml", parts.second)
+                p.put("rulesYaml", parts.third)
+            }
+        }
+
+        root.optJSONObject("deviceBindings")?.let { oldB ->
+            val newB = JSONObject()
+            val keys = oldB.keys()
+            while (keys.hasNext()) {
+                val devKey = keys.next()
+                val profIdVal = oldB.optString(devKey, "")
+                val newDev = mapDevice(devKey)
+                val newProfId = mapProfileId(profIdVal)
+                if (newDev.isNotEmpty() && newProfId.isNotEmpty()) {
+                    newB.put(newDev, newProfId)
+                }
+            }
+            root.put("deviceBindings", newB)
+        }
+
+        root.optJSONArray("syncHistory")?.let { hArr ->
+            for (i in 0 until hArr.length()) {
+                val o = hArr.optJSONObject(i) ?: continue
+                val origProf = o.optString("profileName", "").trim()
+                val origDev = o.optString("deviceName", "").trim()
+                val origProfClean = origProf.removePrefix("Профиль ").removePrefix("профиль ").trim()
+                val mappedDev = mapDevice(origDev)
+                val mappedProf = if (origProf.equals(origDev, ignoreCase = true) || origProfClean.equals(origDev, ignoreCase = true)) {
+                    mappedDev
+                } else {
+                    mapProfileName(origProf)
+                }
+                o.put("profileName", mappedProf)
+                o.put("deviceName", mappedDev)
+            }
+        }
+
+        root.optJSONArray("proxyPatches")?.let { patches ->
+            for (i in 0 until patches.length()) {
+                val o = patches.optJSONObject(i) ?: continue
+                val origProxy = o.optString("proxyName", "").trim()
+                val mappedProxy = proxyMap[origProxy.lowercase(Locale.US)] ?: origProxy
+                o.put("proxyName", mappedProxy)
+                val origKey = o.optString("profileKey", "").trim()
+                val mappedKey = profileIdMap[origKey.lowercase(Locale.US)]
+                    ?: profileNameMap[origKey.lowercase(Locale.US)]
+                    ?: deviceMap[origKey.lowercase(Locale.US)]
+                    ?: mapProfileId(origKey)
+                o.put("profileKey", mappedKey)
+                val origLabel = o.optString("profileLabel", "").trim()
+                val mappedLabel = profileNameMap[origLabel.lowercase(Locale.US)]
+                    ?: deviceMap[origLabel.lowercase(Locale.US)]
+                    ?: mapProfileName(origLabel)
+                o.put("profileLabel", mappedLabel)
+                val blk = o.optString("proxyYamlBlock", "")
+                if (blk.isNotBlank()) {
+                    o.put("proxyYamlBlock", anonymizeProxyBlock(blk, proxyMap, allTargets))
+                }
+            }
+        }
+
+        root.optJSONObject("backupExtras")?.let { extras ->
+            extras.optJSONObject("systemSettings")?.let { sys ->
+                val target = sys.optString("appsOnlyProxyTarget", "").trim()
+                if (target.isNotEmpty()) {
+                    sys.put("appsOnlyProxyTarget", resolveTarget(target, allTargets))
+                }
+            }
+            extras.optJSONObject("zapretSettings")?.let { zap ->
+                val dirPath = zap.optString("dirPath", "").trim()
+                if (dirPath.isNotEmpty() && isPersonalPath(dirPath)) {
+                    zap.put("dirPath", maskDeterministic(dirPath))
+                }
+            }
+            extras.optJSONArray("subscriptions")?.let { subs ->
+                for (i in 0 until subs.length()) {
+                    val s = subs.optJSONObject(i) ?: continue
+                    s.put("name", "Subscription${i + 1}")
+                    val url = s.optString("url", "")
+                    if (url.isNotBlank()) s.put("url", maskUrlToken(url))
+                }
+            }
+            extras.optJSONArray("pwdttProfiles")?.let { pwds ->
+                for (i in 0 until pwds.length()) {
+                    val p = pwds.optJSONObject(i) ?: continue
+                    p.put("id", "pwdtt-${i + 1}")
+                    val pn = p.optString("proxyName", "")
+                    if (pn.isNotBlank()) p.put("proxyName", resolveTarget(pn, allTargets))
+                    val gn = p.optString("groupName", "")
+                    if (gn.isNotBlank()) p.put("groupName", resolveTarget(gn, allTargets))
+                    if (p.has("peerAddr")) p.put("peerAddr", maskDeterministic(p.optString("peerAddr", "")))
+                    if (p.has("password")) p.put("password", maskDeterministic(p.optString("password", "")))
+                    if (p.has("deviceId")) p.put("deviceId", maskDeterministic(p.optString("deviceId", "")))
+                    if (p.has("rawLink")) p.put("rawLink", maskUrlToken(p.optString("rawLink", "")))
+                    p.optJSONArray("hashes")?.let { hArr ->
+                        val mh = JSONArray()
+                        for (h in 0 until hArr.length()) mh.put(maskDeterministic(hArr.optString(h, "")))
+                        p.put("hashes", mh)
+                    }
+                }
+            }
+        }
+
+        return root.toString(2)
     }
 }
 

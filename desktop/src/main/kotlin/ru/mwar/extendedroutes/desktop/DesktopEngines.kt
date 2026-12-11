@@ -4482,6 +4482,7 @@ object DesktopYamlHelper {
         val out = mutableListOf<String>()
         var replacedName = false
         var fieldIndent = "    "
+        var hasDetectedFieldIndent = false
         for (rawLine in lines) {
             val t = rawLine.trim()
             if (t.startsWith("dialer-proxy:")) continue
@@ -4498,7 +4499,10 @@ object DesktopYamlHelper {
             } else {
                 if (t.isNotEmpty() && !t.startsWith("-") && !t.startsWith("#")) {
                     val sp = rawLine.takeWhile { it == ' ' || it == '\t' }
-                    if (sp.length > fieldIndent.length || fieldIndent == "    ") fieldIndent = sp
+                    if (sp.length >= 2 && (!hasDetectedFieldIndent || sp.length < fieldIndent.length)) {
+                        fieldIndent = sp
+                        hasDetectedFieldIndent = true
+                    }
                 }
                 out.add(rawLine)
             }
@@ -4580,7 +4584,8 @@ object DesktopYamlHelper {
             val finalTarget = targetByKey[key] ?: run {
                 counter++
                 if (priorityMode) {
-                    val synthGroup = "__mw_prio_$counter"
+                    val baseGroup = "Приоритет: " + hops.joinToString(" | ")
+                    val synthGroup = if (baseGroup in proxyBlocks || baseGroup in groupMembers) "$baseGroup #$counter" else baseGroup
                     val membersYaml = hops.joinToString("\n") { "      - ${yamlQuoteSafe(it)}" }
                     val block = buildString {
                         append("  - name: ${yamlQuoteSafe(synthGroup)}\n")
@@ -4605,7 +4610,8 @@ object DesktopYamlHelper {
                             valid = false
                             break
                         }
-                        val synthName = "__mw_chain_${counter}_h${hopIdx + 1}"
+                        val baseChainName = "Цепочка: " + hops.take(hopIdx + 1).joinToString(" » ")
+                        val synthName = if (baseChainName in proxyBlocks || baseChainName in groupMembers) "$baseChainName #$counter" else baseChainName
                         val cloned = cloneDesktopProxyBlockWithDialer(concrete, synthName, prevDialer)
                         generatedProxyBlocks.add(synthName to cloned)
                         prevDialer = synthName

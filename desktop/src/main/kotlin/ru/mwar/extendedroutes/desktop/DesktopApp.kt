@@ -763,7 +763,19 @@ class DesktopAppController {
         oldChainPaths: Set<String>,
         newLeftChain: String
     ): String {
-        val newTargetProxy = newLeftChain.substringBefore(" → ").trim().ifBlank { "DIRECT" }
+        fun extractRuleTarget(leftChain: String): String {
+            val head = leftChain.substringBefore(" → ").trim()
+            return when {
+                head.startsWith("Цепочка:") -> head.removePrefix("Цепочка:").trim()
+                    .replace(Regex("\\s+#\\d+$"), "")
+                    .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+                head.startsWith("Приоритет:") -> head.removePrefix("Приоритет:").trim()
+                    .replace(Regex("\\s+#\\d+$"), "")
+                    .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+                else -> head
+            }.ifBlank { "DIRECT" }
+        }
+        val newTargetProxy = extractRuleTarget(newLeftChain)
         val res = DesktopYamlHelper.applyTopologyRerouteRule(
             yaml = configYaml,
             targetValue = targetValue,
@@ -775,7 +787,7 @@ class DesktopAppController {
             saveConfigYaml(res.yaml, "Топология: ${res.ruleType},${res.ruleValue} → ${res.targetProxy}")
             val baseOldChains = pendingTopologyReroutes[rightKey]?.oldChainPaths ?: oldChainPaths
             val revertedToOriginal = baseOldChains.isNotEmpty() &&
-                baseOldChains.all { it.substringBefore(" → ").trim().equals(newTargetProxy, ignoreCase = true) }
+                baseOldChains.all { extractRuleTarget(it).equals(newTargetProxy, ignoreCase = true) }
             pendingTopologyReroutes = if (revertedToOriginal) {
                 pendingTopologyReroutes - rightKey
             } else {
@@ -11418,7 +11430,16 @@ private fun DesktopLogAndTopologyTab(
                         // Авто-расширяемый блок схемы без фиксированной высоты и без обрезки
                         val topoProxyColors = LocalDesktopProxyColors.current
                         fun chainPrimaryColor(chainStr: String): Color {
-                            val token = chainStr.split("→").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: chainStr
+                            val rawToken = chainStr.split("→").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: chainStr
+                            val token = when {
+                                rawToken.startsWith("Цепочка:") -> rawToken.removePrefix("Цепочка:").trim()
+                                    .replace(Regex("\\s+#\\d+$"), "")
+                                    .split("»").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: rawToken
+                                rawToken.startsWith("Приоритет:") -> rawToken.removePrefix("Приоритет:").trim()
+                                    .replace(Regex("\\s+#\\d+$"), "")
+                                    .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: rawToken
+                                else -> rawToken
+                            }
                             return DesktopProxyColorPalette.colorFor(token, topoProxyColors, palette.isDark)
                         }
                         Box(modifier = Modifier.fillMaxWidth().onGloballyPositioned { boxCoords = it }) {
@@ -11678,7 +11699,7 @@ private fun DesktopLogAndTopologyTab(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text(displayChain, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = nodeColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(displayChain, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = nodeColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                                 Text(
                                                     text = if (totalCnt > 0) {
                                                         "Акт: $activeCnt / Всего: $totalCnt · ${formatBytesDesktop(totalBytes)}"

@@ -4220,7 +4220,19 @@ private fun MwAppRoot(
                         topologyRerouteNotice = topologyRerouteNotice,
                         onClearTopologyRerouteNotice = { topologyRerouteNotice = "" },
                         onTopologyReroute = { rightKey, targetValue, isProcess, oldChainPaths, newLeftChain ->
-                            val newTargetProxy = newLeftChain.substringBefore(" → ").trim().ifBlank { "DIRECT" }
+                            fun extractRuleTarget(leftChain: String): String {
+                                val head = leftChain.substringBefore(" → ").trim()
+                                return when {
+                                    head.startsWith("Цепочка:") -> head.removePrefix("Цепочка:").trim()
+                                        .replace(Regex("\\s+#\\d+$"), "")
+                                        .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+                                    head.startsWith("Приоритет:") -> head.removePrefix("Приоритет:").trim()
+                                        .replace(Regex("\\s+#\\d+$"), "")
+                                        .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+                                    else -> head
+                                }.ifBlank { "DIRECT" }
+                            }
+                            val newTargetProxy = extractRuleTarget(newLeftChain)
                             val res = ProxyLinkParser.applyTopologyRerouteRule(
                                 rulesYaml = rulesField.text,
                                 targetValue = targetValue,
@@ -4240,7 +4252,7 @@ private fun MwAppRoot(
                                 savedParts = updatedParts
                                 val baseOldChains = pendingTopologyReroutes[rightKey]?.oldChainPaths ?: oldChainPaths
                                 val revertedToOriginal = baseOldChains.isNotEmpty() &&
-                                    baseOldChains.all { it.substringBefore(" → ").trim().equals(newTargetProxy, ignoreCase = true) }
+                                    baseOldChains.all { extractRuleTarget(it).equals(newTargetProxy, ignoreCase = true) }
                                 pendingTopologyReroutes = if (revertedToOriginal) {
                                     pendingTopologyReroutes - rightKey
                                 } else {

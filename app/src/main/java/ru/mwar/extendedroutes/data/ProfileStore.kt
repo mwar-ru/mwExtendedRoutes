@@ -2015,6 +2015,43 @@ object ConfigAnonymizer {
         return name to server
     }
 
+    private fun isTopLevelSectionLine(line: String, trimmed: String): Boolean {
+        return line.isNotEmpty() && !line[0].isWhitespace() && !trimmed.startsWith("-") && trimmed.contains(":")
+    }
+
+    private fun splitRuleParts(inner: String): MutableList<String> {
+        val out = mutableListOf<String>()
+        val cur = StringBuilder()
+        var parenDepth = 0
+        var inSingle = false
+        var inDouble = false
+        var i = 0
+        while (i < inner.length) {
+            val c = inner[i]
+            if (c == '\\' && inDouble && i + 1 < inner.length) {
+                cur.append(c).append(inner[i + 1])
+                i += 2
+                continue
+            }
+            if (c == '\'' && !inDouble) inSingle = !inSingle
+            else if (c == '\"' && !inSingle) inDouble = !inDouble
+            else if (!inSingle && !inDouble) {
+                if (c == '(') parenDepth++
+                else if (c == ')') parenDepth = (parenDepth - 1).coerceAtLeast(0)
+                else if (c == ',' && parenDepth == 0) {
+                    out.add(cur.toString())
+                    cur.clear()
+                    i++
+                    continue
+                }
+            }
+            cur.append(c)
+            i++
+        }
+        out.add(cur.toString())
+        return out
+    }
+
     private fun collectYamlNames(
         cleanYaml: String,
         proxyMap: MutableMap<String, String>,
@@ -2026,7 +2063,7 @@ object ConfigAnonymizer {
         while (i < lines.size) {
             val line = lines[i]
             val t = line.trim()
-            if (line.isNotEmpty() && !line[0].isWhitespace() && t.contains(":")) {
+            if (isTopLevelSectionLine(line, t)) {
                 section = t.substringBefore(":").trim().lowercase(Locale.US)
                 i++
                 continue
@@ -2052,7 +2089,7 @@ object ConfigAnonymizer {
                     val nl = lines[j]
                     val nt = nl.trim()
                     if (nt.isEmpty()) { j++; continue }
-                    if (!nl[0].isWhitespace() && nt.contains(":")) break
+                    if (isTopLevelSectionLine(nl, nt)) break
                     val nIndent = nl.indexOfFirst { !it.isWhitespace() }
                     if (nt.startsWith("-") && nIndent <= itemIndent) break
                     extractYamlKeyValue(nl)?.let { (k, v) ->
@@ -2084,7 +2121,7 @@ object ConfigAnonymizer {
                     val nl = lines[j]
                     val nt = nl.trim()
                     if (nt.isEmpty()) { j++; continue }
-                    if (!nl[0].isWhitespace() && nt.contains(":")) break
+                    if (isTopLevelSectionLine(nl, nt)) break
                     val nIndent = nl.indexOfFirst { !it.isWhitespace() }
                     if (nt.startsWith("-") && nIndent <= itemIndent) break
                     extractYamlKeyValue(nl)?.let { (k, v) ->
@@ -2313,7 +2350,16 @@ object ConfigAnonymizer {
                     continue
                 }
                 val inAwg = subBlock == "amnezia-wg-option"
-                val newVal = if (subBlock == "headers" || subBlock == "ws-headers") {
+                val newVal = if (valRaw.startsWith("{") && valRaw.endsWith("}")) {
+                    anonymizeFlowProxyMap(
+                        flowContent = valRaw.substring(1, valRaw.length - 1),
+                        proxyMap = proxyMap,
+                        allTargets = allTargets,
+                        isLocalOverride = isLocal,
+                        inAwg = inAwg || keyLower == "amnezia-wg-option",
+                        inHeaders = subBlock == "headers" || subBlock == "ws-headers" || keyLower == "headers" || keyLower == "ws-headers"
+                    )
+                } else if (subBlock == "headers" || subBlock == "ws-headers") {
                     maskTokenPreservingQuotes(valRaw)
                 } else {
                     anonymizeProxyScalar(keyLower, valRaw, isLocal, inAwg, proxyMap, allTargets)
@@ -2323,7 +2369,7 @@ object ConfigAnonymizer {
                 out.add(line)
             }
         }
-        return out.joinToString("\n").trim()
+        return out.joinToString("\n").trimEnd()
     }
 
     fun anonymizeYaml(
@@ -2337,6 +2383,13 @@ object ConfigAnonymizer {
             putAll(proxyMap)
             putAll(groupMap)
         }
+        val groupPropKeys = setOf(
+            "name", "type", "proxies", "url", "interval", "tolerance", "lazy",
+            "timeout", "filter", "exclude-filter", "exclude-type", "use",
+            "strategy", "interface-name", "routing-mark", "icon", "hidden",
+            "include-all", "include-all-proxies", "include-all-providers",
+            "disable-udp", "expected-status", "max-failed-times"
+        )
         val lines = cleaned.lines()
         val out = mutableListOf<String>()
         var section = ""
@@ -2349,7 +2402,7 @@ object ConfigAnonymizer {
                 i++
                 continue
             }
-            if (!line[0].isWhitespace() && t.contains(":")) {
+            if (isTopLevelSectionLine(line, t)) {
                 section = t.substringBefore(":").trim().lowercase(Locale.US)
                 val valRaw = t.substringAfter(":").trim()
                 if (section == "secret" && valRaw.isNotEmpty()) {
@@ -2388,14 +2441,24 @@ object ConfigAnonymizer {
                         while (j < lines.size) {
                             val nl = lines[j]
                             val nt = nl.trim()
-                            if (nt.isEmpty()) break
-                            if (!nl[0].isWhitespace() && nt.contains(":")) break
+                            if (nt.isEmpty()) {
+                                block.add(nl)
+                                j++
+                                continue
+                            }
+                            if (isTopLevelSectionLine(nl, nt)) break
                             val nIndent = nl.indexOfFirst { !it.isWhitespace() }
                             if (nt.startsWith("-") && nIndent <= itemIndent) break
                             block.add(nl)
                             j++
                         }
+                        var trailingBlanks = 0
+                        while (block.size > 1 && block.last().isBlank()) {
+                            block.removeAt(block.lastIndex)
+                            trailingBlanks++
+                        }
                         out.add(anonymizeProxyBlock(block.joinToString("\n"), proxyMap, allTargets))
+                        if (trailingBlanks > 0) out.add("")
                         i = j
                     } else {
                         out.add(line)
@@ -2411,7 +2474,8 @@ object ConfigAnonymizer {
                         continue
                     }
                     val kv = extractYamlKeyValue(line)
-                    if (kv != null) {
+                    val isGroupProp = kv != null && (!t.startsWith("-") || kv.first.lowercase(Locale.US) in groupPropKeys)
+                    if (isGroupProp && kv != null) {
                         val keyLower = kv.first.lowercase(Locale.US)
                         val valRaw = kv.second
                         if (keyLower == "name" && valRaw.isNotEmpty()) {
@@ -2459,17 +2523,16 @@ object ConfigAnonymizer {
                         val dashIdx = line.indexOf('-')
                         val rawRule = line.substring(dashIdx + 1).trim()
                         val (lq, inner, rq) = splitQuotes(rawRule)
-                        val parts = inner.split(",").toMutableList()
+                        val parts = splitRuleParts(inner)
                         if (parts.size >= 2) {
                             val firstUpper = parts[0].trim().uppercase(Locale.US)
-                            val targetIdx = if (firstUpper == "MATCH") {
-                                1
-                            } else if (parts.size >= 3) {
-                                val lastLower = parts.last().trim().lowercase(Locale.US)
-                                if (parts.size >= 4 && lastLower in RULE_MODIFIERS) parts.size - 2 else 2
-                            } else -1
-                            if (targetIdx in parts.indices) {
-                                parts[targetIdx] = resolveTarget(parts[targetIdx], allTargets)
+                            val startIdx = if (firstUpper == "MATCH") 1 else 2
+                            var endExclusive = parts.size
+                            while (endExclusive > startIdx && parts[endExclusive - 1].trim().lowercase(Locale.US) in RULE_MODIFIERS) {
+                                endExclusive--
+                            }
+                            for (idx in startIdx until endExclusive) {
+                                parts[idx] = resolveTarget(parts[idx], allTargets)
                             }
                         }
                         out.add(line.substring(0, dashIdx + 1) + " " + lq + parts.joinToString(",") + rq)

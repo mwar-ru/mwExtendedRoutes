@@ -104,7 +104,17 @@ private fun nodeAccentColor(
     palette: MwPalette,
     proxyColors: Map<String, Color> = emptyMap()
 ): Color {
-    return ProxyColorPalette.colorFor(nodeName, proxyColors, palette.isDark)
+    val clean = nodeName.trim()
+    val resolved = when {
+        clean.startsWith("Цепочка:") -> clean.removePrefix("Цепочка:").trim()
+            .replace(Regex("\\s+#\\d+$"), "")
+            .split("»").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: clean
+        clean.startsWith("Приоритет:") -> clean.removePrefix("Приоритет:").trim()
+            .replace(Regex("\\s+#\\d+$"), "")
+            .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: clean
+        else -> clean
+    }
+    return ProxyColorPalette.colorFor(resolved, proxyColors, palette.isDark)
 }
 
 private fun shortProcessLabel(proc: String): String {
@@ -1718,7 +1728,7 @@ private fun LiveTopologyCanvasCard(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = accent,
-                                    maxLines = 1,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(

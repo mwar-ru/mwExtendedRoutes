@@ -1908,8 +1908,9 @@ object ProxyLinkParser {
                 append(cleanMods)
             }
         }
+        val safeBody = if (body.contains(": ") || body.contains(" #") || body.endsWith(":")) yamlQuote(body) else body
         val prefix = if (enabled) "  - " else "  # - "
-        return "$prefix$body$inlineComment"
+        return "$prefix$safeBody$inlineComment"
     }
 
     fun updateRuleLineAt(
@@ -2096,7 +2097,7 @@ object ProxyLinkParser {
                         )
                     }
                     chainCounter++
-                    val baseGroupName = "Приоритет: " + hops.joinToString(" | ")
+                    val baseGroupName = "Приоритет · " + hops.joinToString(" | ")
                     val synthGroupName = if (baseGroupName in proxyByName || baseGroupName in groupByName) "$baseGroupName #$chainCounter" else baseGroupName
                     val proxiesListYaml = hops.joinToString("\n") { "      - ${yamlQuote(it)}" }
                     val groupBlock = buildString {
@@ -2140,7 +2141,7 @@ object ProxyLinkParser {
                         if (concrete.server == "127.0.0.1" || concrete.server.equals("localhost", ignoreCase = true)) {
                             warnings.add("Узел #${hopIdx + 1} «$hopName» локальный (127.0.0.1) — локальные ByeDPI/PWDTT работают только первым звеном цепочки")
                         }
-                        val baseChainName = "Цепочка: " + hops.take(hopIdx + 1).joinToString(" » ")
+                        val baseChainName = "Цепочка · " + hops.take(hopIdx + 1).joinToString(" » ")
                         val syntheticName = if (baseChainName in proxyByName || baseChainName in groupByName) "$baseChainName #$chainCounter" else baseChainName
                         val cloned = cloneProxyBlockWithDialer(
                             uncommentedBlock = concrete.uncommentedBlock,

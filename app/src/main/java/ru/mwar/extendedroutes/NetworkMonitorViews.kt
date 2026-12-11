@@ -106,10 +106,12 @@ private fun nodeAccentColor(
 ): Color {
     val clean = nodeName.trim()
     val resolved = when {
-        clean.startsWith("Цепочка:") -> clean.removePrefix("Цепочка:").trim()
+        clean.startsWith("Цепочка ·") || clean.startsWith("Цепочка:") -> clean
+            .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
             .replace(Regex("\\s+#\\d+$"), "")
             .split("»").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: clean
-        clean.startsWith("Приоритет:") -> clean.removePrefix("Приоритет:").trim()
+        clean.startsWith("Приоритет ·") || clean.startsWith("Приоритет:") -> clean
+            .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
             .replace(Regex("\\s+#\\d+$"), "")
             .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: clean
         else -> clean

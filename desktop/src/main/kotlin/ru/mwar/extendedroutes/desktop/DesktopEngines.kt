@@ -4584,7 +4584,7 @@ object DesktopYamlHelper {
             val finalTarget = targetByKey[key] ?: run {
                 counter++
                 if (priorityMode) {
-                    val baseGroup = "Приоритет: " + hops.joinToString(" | ")
+                    val baseGroup = "Приоритет · " + hops.joinToString(" | ")
                     val synthGroup = if (baseGroup in proxyBlocks || baseGroup in groupMembers) "$baseGroup #$counter" else baseGroup
                     val membersYaml = hops.joinToString("\n") { "      - ${yamlQuoteSafe(it)}" }
                     val block = buildString {
@@ -4610,7 +4610,7 @@ object DesktopYamlHelper {
                             valid = false
                             break
                         }
-                        val baseChainName = "Цепочка: " + hops.take(hopIdx + 1).joinToString(" » ")
+                        val baseChainName = "Цепочка · " + hops.take(hopIdx + 1).joinToString(" » ")
                         val synthName = if (baseChainName in proxyBlocks || baseChainName in groupMembers) "$baseChainName #$counter" else baseChainName
                         val cloned = cloneDesktopProxyBlockWithDialer(concrete, synthName, prevDialer)
                         generatedProxyBlocks.add(synthName to cloned)
@@ -4623,7 +4623,12 @@ object DesktopYamlHelper {
             }
 
             val rebuilt = (parts.take(targetStart) + listOf(finalTarget) + modifiers).joinToString(",")
-            lines[i] = "  - $rebuilt"
+            val safeRebuilt = if (rebuilt.contains(": ") || rebuilt.contains(" #") || rebuilt.endsWith(":")) {
+                yamlQuoteSafe(rebuilt)
+            } else {
+                rebuilt
+            }
+            lines[i] = "  - $safeRebuilt"
         }
 
         var updated = lines.joinToString("\n")

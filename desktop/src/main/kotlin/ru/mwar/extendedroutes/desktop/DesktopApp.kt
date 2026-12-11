@@ -766,10 +766,12 @@ class DesktopAppController {
         fun extractRuleTarget(leftChain: String): String {
             val head = leftChain.substringBefore(" → ").trim()
             return when {
-                head.startsWith("Цепочка:") -> head.removePrefix("Цепочка:").trim()
+                head.startsWith("Цепочка ·") || head.startsWith("Цепочка:") -> head
+                    .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
                     .replace(Regex("\\s+#\\d+$"), "")
                     .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
-                head.startsWith("Приоритет:") -> head.removePrefix("Приоритет:").trim()
+                head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> head
+                    .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
                     .replace(Regex("\\s+#\\d+$"), "")
                     .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
                 else -> head
@@ -11432,10 +11434,12 @@ private fun DesktopLogAndTopologyTab(
                         fun chainPrimaryColor(chainStr: String): Color {
                             val rawToken = chainStr.split("→").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: chainStr
                             val token = when {
-                                rawToken.startsWith("Цепочка:") -> rawToken.removePrefix("Цепочка:").trim()
+                                rawToken.startsWith("Цепочка ·") || rawToken.startsWith("Цепочка:") -> rawToken
+                                    .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
                                     .replace(Regex("\\s+#\\d+$"), "")
                                     .split("»").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: rawToken
-                                rawToken.startsWith("Приоритет:") -> rawToken.removePrefix("Приоритет:").trim()
+                                rawToken.startsWith("Приоритет ·") || rawToken.startsWith("Приоритет:") -> rawToken
+                                    .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
                                     .replace(Regex("\\s+#\\d+$"), "")
                                     .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: rawToken
                                 else -> rawToken

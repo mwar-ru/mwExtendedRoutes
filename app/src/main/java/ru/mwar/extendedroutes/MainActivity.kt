@@ -4223,10 +4223,12 @@ private fun MwAppRoot(
                             fun extractRuleTarget(leftChain: String): String {
                                 val head = leftChain.substringBefore(" → ").trim()
                                 return when {
-                                    head.startsWith("Цепочка:") -> head.removePrefix("Цепочка:").trim()
+                                    head.startsWith("Цепочка ·") || head.startsWith("Цепочка:") -> head
+                                        .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
                                         .replace(Regex("\\s+#\\d+$"), "")
                                         .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
-                                    head.startsWith("Приоритет:") -> head.removePrefix("Приоритет:").trim()
+                                    head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> head
+                                        .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
                                         .replace(Regex("\\s+#\\d+$"), "")
                                         .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
                                     else -> head

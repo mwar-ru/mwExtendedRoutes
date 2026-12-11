@@ -2610,9 +2610,9 @@ object ConfigAnonymizer {
                 val anonYaml = anonymizeYaml(fullYaml, proxyMap, groupMap)
                 val parts = ProfileStore.parseModularYaml(anonYaml)
                 if (p.has("configYaml")) p.put("configYaml", anonYaml)
-                p.put("baseYaml", parts.baseYaml)
-                p.put("proxiesYaml", parts.proxiesYaml)
-                p.put("rulesYaml", parts.rulesYaml)
+                p.put("baseYaml", parts.first.orEmpty())
+                p.put("proxiesYaml", parts.second.orEmpty())
+                p.put("rulesYaml", parts.third.orEmpty())
             }
         }
 

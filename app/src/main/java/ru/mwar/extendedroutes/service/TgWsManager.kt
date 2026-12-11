@@ -137,47 +137,32 @@ class TgWsManager(private val context: Context) {
 
         fun checkLatestRelease(): TgWsReleaseCheck {
             val current = TgWsSettings.RECOMMENDED_VERSION
-            val apiUrl = "https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest"
-            var conn: HttpURLConnection? = null
-            return try {
-                conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 7000
-                    readTimeout = 7000
-                    setRequestProperty("User-Agent", "mwExtendedRoutes/0.6.0")
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                }
-                if (conn.responseCode in 200..299) {
-                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val json = JSONObject(body)
-                    val tag = json.optString("tag_name", "").trim().removePrefix("v")
-                    val htmlUrl = json.optString("html_url", "https://github.com/Flowseal/tg-ws-proxy/releases")
-                    val newer = tag.isNotBlank() && compareSemver(tag, current) > 0
-                    TgWsReleaseCheck(
-                        currentVersion = current,
-                        latestVersion = tag.ifBlank { current },
-                        hasUpdate = newer,
-                        releaseUrl = htmlUrl,
-                        message = if (newer) {
-                            "Доступна новая версия Flowseal/tg-ws-proxy v$tag (встроена v$current)"
-                        } else {
-                            "Используется актуальная база v$current"
-                        }
-                    )
-                } else {
-                    TgWsReleaseCheck(
-                        currentVersion = current,
-                        message = "GitHub HTTP ${conn.responseCode}"
-                    )
-                }
-            } catch (t: Throwable) {
-                TgWsReleaseCheck(
-                    currentVersion = current,
-                    message = "Ошибка проверки: ${t.message ?: t.javaClass.simpleName}"
+            return ru.mwar.extendedroutes.update.UpdateManager
+                .fetchLatestGitHubTagWithFailover("Flowseal/tg-ws-proxy")
+                .fold(
+                    onSuccess = { (rawTag, htmlUrl, route) ->
+                        val tag = rawTag.removePrefix("v").removePrefix("V")
+                        val newer = tag.isNotBlank() && compareSemver(tag, current) > 0
+                        val viaNote = if (route.isNotBlank() && !route.equals("DIRECT", ignoreCase = true)) " (через $route)" else ""
+                        TgWsReleaseCheck(
+                            currentVersion = current,
+                            latestVersion = tag.ifBlank { current },
+                            hasUpdate = newer,
+                            releaseUrl = htmlUrl.ifBlank { "https://github.com/Flowseal/tg-ws-proxy/releases" },
+                            message = if (newer) {
+                                "Доступна новая версия Flowseal/tg-ws-proxy v$tag (встроена v$current)$viaNote"
+                            } else {
+                                "Используется актуальная база v$current$viaNote"
+                            }
+                        )
+                    },
+                    onFailure = { t ->
+                        TgWsReleaseCheck(
+                            currentVersion = current,
+                            message = "Ошибка проверки: ${t.message ?: t.javaClass.simpleName}"
+                        )
+                    }
                 )
-            } finally {
-                runCatching { conn?.disconnect() }
-            }
         }
 
         fun compareSemver(a: String, b: String): Int {

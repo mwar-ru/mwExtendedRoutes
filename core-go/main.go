@@ -131,4 +131,21 @@ func mwFlushDnsAndFakeIp() *C.char {
 	return C.CString(mihomo_embed.FlushDnsAndFakeIP())
 }
 
+//export mwGetUpdateRoutesJson
+func mwGetUpdateRoutesJson() *C.char {
+	return C.CString(mihomo_embed.GetUpdateRouteCandidatesJSON())
+}
+
+//export mwFetchUrlViaProxy
+func mwFetchUrlViaProxy(proxyName *C.char, method *C.char, targetUrl *C.char, headersJson *C.char, timeoutMs C.int, followRedirects C.bool) *C.char {
+	return C.CString(mihomo_embed.FetchURLViaProxyJSON(
+		C.GoString(proxyName),
+		C.GoString(method),
+		C.GoString(targetUrl),
+		C.GoString(headersJson),
+		int(timeoutMs),
+		bool(followRedirects),
+	))
+}
+
 func main() {}

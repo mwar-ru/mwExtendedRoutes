@@ -2643,10 +2643,13 @@ private fun MwAppRoot(
                     releaseNotesExpanded = true
                 }
                 downloadedApk = null
+                val viaSuffix = if (info.checkedVia.isNotBlank() && !info.checkedVia.equals("DIRECT", ignoreCase = true)) {
+                    " · через ${info.checkedVia}"
+                } else ""
                 val baseMsg = if (info.isNewer) {
-                    "Доступна новая версия ${info.latestTag} (установлена v${BuildConfig.VERSION_NAME})"
+                    "Доступна новая версия ${info.latestTag} (установлена v${BuildConfig.VERSION_NAME})$viaSuffix"
                 } else {
-                    "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${info.latestTag})"
+                    "Установлена актуальная версия v${BuildConfig.VERSION_NAME} (релиз ${info.latestTag})$viaSuffix"
                 }
                 updateStatus = if (info.rateLimitNotice.isNotBlank()) {
                     "$baseMsg · ${info.rateLimitNotice}"

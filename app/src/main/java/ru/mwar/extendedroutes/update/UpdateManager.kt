@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import ru.mwar.extendedroutes.BuildConfig
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.jni.CoreBridge
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -25,7 +26,8 @@ data class ReleaseUpdateInfo(
     val assetName: String,
     val assetSizeBytes: Long,
     val releaseNotes: String,
-    val rateLimitNotice: String = ""
+    val rateLimitNotice: String = "",
+    val checkedVia: String = ""
 )
 
 object UpdateManager {
@@ -169,27 +171,214 @@ object UpdateManager {
         }
     }
 
+    private data class ProxyHttpResult(
+        val ok: Boolean,
+        val statusCode: Int = 0,
+        val body: String = "",
+        val location: String = "",
+        val etag: String = "",
+        val retryAfter: String = "",
+        val rateLimitReset: String = "",
+        val routeUsed: String = "DIRECT",
+        val error: String = ""
+    )
+
+    private fun getUpdateRoutes(): Pair<Boolean, List<String>> = runCatching {
+        val raw = CoreBridge.getUpdateRoutesJson()
+        val j = JSONObject(raw)
+        val running = j.optBoolean("running", false)
+        val arr = j.optJSONArray("routes")
+        val list = if (arr != null) {
+            (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).trim().takeIf { it.isNotEmpty() } }
+        } else {
+            listOf("DIRECT")
+        }
+        running to list.ifEmpty { listOf("DIRECT") }
+    }.getOrDefault(false to listOf("DIRECT"))
+
+    private fun directHttpRequest(
+        method: String,
+        url: String,
+        headers: Map<String, String>,
+        timeoutMs: Int,
+        followRedirects: Boolean
+    ): ProxyHttpResult = runCatching {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            instanceFollowRedirects = followRedirects
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        try {
+            val code = conn.responseCode
+            val body = if (method == "HEAD") {
+                ""
+            } else {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            }
+            ProxyHttpResult(
+                ok = true,
+                statusCode = code,
+                body = body,
+                location = conn.getHeaderField("Location").orEmpty(),
+                etag = conn.getHeaderField("ETag").orEmpty(),
+                retryAfter = conn.getHeaderField("Retry-After").orEmpty(),
+                rateLimitReset = conn.getHeaderField("X-RateLimit-Reset").orEmpty(),
+                routeUsed = "DIRECT"
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrElse { err ->
+        ProxyHttpResult(ok = false, routeUsed = "DIRECT", error = err.message ?: err.javaClass.simpleName)
+    }
+
+    private fun executeRequestOnRoute(
+        coreRunning: Boolean,
+        route: String,
+        method: String,
+        url: String,
+        headers: Map<String, String>,
+        timeoutMs: Int,
+        followRedirects: Boolean
+    ): ProxyHttpResult {
+        if (!coreRunning) {
+            return directHttpRequest(method, url, headers, timeoutMs, followRedirects)
+        }
+        return runCatching {
+            val hObj = JSONObject()
+            headers.forEach { (k, v) -> hObj.put(k, v) }
+            val raw = CoreBridge.fetchUrlViaProxy(
+                proxyName = route,
+                method = method,
+                targetUrl = url,
+                headersJson = hObj.toString(),
+                timeoutMs = timeoutMs,
+                followRedirects = followRedirects
+            )
+            val j = JSONObject(raw)
+            ProxyHttpResult(
+                ok = j.optBoolean("ok", false),
+                statusCode = j.optInt("statusCode", 0),
+                body = j.optString("body", ""),
+                location = j.optString("location", ""),
+                etag = j.optString("etag", ""),
+                retryAfter = j.optString("retryAfter", ""),
+                rateLimitReset = j.optString("rateLimitReset", ""),
+                routeUsed = j.optString("proxyUsed", route).ifBlank { route },
+                error = j.optString("error", "")
+            )
+        }.getOrElse { err ->
+            ProxyHttpResult(ok = false, routeUsed = route, error = err.message ?: "Ошибка JNI")
+        }
+    }
+
+    /**
+     * Принудительный приоритетный перебор для проверки обновлений любого GitHub-репозитория:
+     * DIRECT → активные proxy-groups → оставшиеся активные прокси (не входящие в группы), игнорируя все правила.
+     */
+    fun fetchLatestGitHubTagWithFailover(repoPath: String): Result<Triple<String, String, String>> {
+        val (coreRunning, routes) = getUpdateRoutes()
+        val apiUrl = "https://api.github.com/repos/$repoPath/releases/latest"
+        val headers = mapOf(
+            "User-Agent" to userAgent,
+            "Accept" to "application/vnd.github+json"
+        )
+        val tried = mutableListOf<String>()
+        var lastError = ""
+        var sawRateLimit = false
+
+        for (route in routes) {
+            tried.add(route)
+            val resp = executeRequestOnRoute(coreRunning, route, "GET", apiUrl, headers, 7000, true)
+            if (resp.ok && resp.statusCode in 200..299) {
+                val parsed = runCatching {
+                    val json = JSONObject(resp.body)
+                    val tag = json.optString("tag_name", "").trim()
+                    val htmlUrl = json.optString("html_url", "https://github.com/$repoPath/releases").trim()
+                    if (tag.isBlank()) error("Пустой tag_name")
+                    Triple(tag, htmlUrl, route)
+                }
+                if (parsed.isSuccess) {
+                    if (!route.equals("DIRECT", ignoreCase = true)) {
+                        CoreState.appendLog("INFO", "Updater", "Проверка $repoPath выполнена через $route")
+                    }
+                    return parsed
+                }
+            }
+            if (resp.ok && (resp.statusCode == 403 || resp.statusCode == 429)) {
+                sawRateLimit = true
+            }
+            lastError = if (!resp.ok) resp.error.ifBlank { "ошибка соединения" } else "HTTP ${resp.statusCode}"
+        }
+
+        if (sawRateLimit) {
+            val latestUrl = "https://github.com/$repoPath/releases/latest"
+            for (route in routes) {
+                for (method in listOf("HEAD", "GET")) {
+                    val resp = executeRequestOnRoute(
+                        coreRunning, route, method, latestUrl,
+                        mapOf("User-Agent" to userAgent), 7000, false
+                    )
+                    if (!resp.ok) break
+                    val marker = "/releases/tag/"
+                    if (resp.statusCode in listOf(301, 302, 303, 307, 308) && resp.location.isNotBlank()) {
+                        val absLoc = runCatching { URL(URL(latestUrl), resp.location).toString() }.getOrDefault(resp.location)
+                        val idx = absLoc.indexOf(marker)
+                        if (idx >= 0) {
+                            val tag = absLoc.substring(idx + marker.length).substringBefore("?").substringBefore("#").trim('/')
+                            if (tag.isNotBlank()) return Result.success(Triple(tag, absLoc, route))
+                        }
+                        break
+                    } else if (method == "GET" && resp.statusCode == 200) {
+                        val m = Regex("/releases/tag/([^\"'?#/<>\\s]+)").find(resp.body)
+                        val tag = m?.groupValues?.getOrNull(1).orEmpty().trim()
+                        if (tag.isNotBlank()) {
+                            return Result.success(Triple(tag, "https://github.com/$repoPath/releases/tag/$tag", route))
+                        }
+                    }
+                }
+            }
+        }
+
+        val routeSummary = if (tried.size > 1) "проверены: ${tried.joinToString(" → ")}" else "маршрут: ${tried.firstOrNull() ?: "DIRECT"}"
+        return Result.failure(IllegalStateException("$lastError ($routeSummary)"))
+    }
+
     private fun resolveViaLatestRedirect(): ReleaseUpdateInfo {
         val owner = BuildConfig.GITHUB_OWNER
         val repo = BuildConfig.GITHUB_REPO
         val latestUrl = "https://github.com/$owner/$repo/releases/latest"
-        var resolvedTag = ""
-        var releasePageUrl = latestUrl
+        val (coreRunning, routes) = getUpdateRoutes()
+        val tried = mutableListOf<String>()
+        var lastError = "нет ответа от github.com"
 
-        // Сначала лёгкий HEAD без редиректа; если сервер не отдаёт Location на HEAD — пробуем GET
-        for (method in listOf("HEAD", "GET")) {
-            val conn = (URL(latestUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = method
-                instanceFollowRedirects = false
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty("User-Agent", userAgent)
-            }
-            try {
-                val code = conn.responseCode
-                val loc = conn.getHeaderField("Location").orEmpty()
+        for (route in routes) {
+            tried.add(route)
+            var resolvedTag = ""
+            var releasePageUrl = latestUrl
+            var routeErr = ""
+
+            for (method in listOf("HEAD", "GET")) {
+                val resp = executeRequestOnRoute(
+                    coreRunning = coreRunning,
+                    route = route,
+                    method = method,
+                    url = latestUrl,
+                    headers = mapOf("User-Agent" to userAgent),
+                    timeoutMs = 7500,
+                    followRedirects = false
+                )
+                if (!resp.ok) {
+                    routeErr = resp.error.ifBlank { "ошибка соединения" }
+                    break
+                }
+                val code = resp.statusCode
+                val loc = resp.location
                 if (code in listOf(301, 302, 303, 307, 308) && loc.isNotBlank()) {
-                    val absLoc = URL(URL(latestUrl), loc).toString()
+                    val absLoc = runCatching { URL(URL(latestUrl), loc).toString() }.getOrDefault(loc)
                     releasePageUrl = absLoc
                     val tagMarker = "/releases/tag/"
                     val idx = absLoc.indexOf(tagMarker)
@@ -201,37 +390,50 @@ object UpdateManager {
                     }
                     break
                 } else if (method == "GET" && code == 200) {
-                    val html = conn.inputStream.bufferedReader().use { it.readText() }
-                    val m = Regex("/releases/tag/([^\"'?#/<>\\s]+)").find(html)
+                    val m = Regex("/releases/tag/([^\"'?#/<>\\s]+)").find(resp.body)
                     if (m != null) {
                         resolvedTag = m.groupValues[1]
                         releasePageUrl = "https://github.com/$owner/$repo/releases/tag/$resolvedTag"
+                    } else {
+                        routeErr = "тег релиза не найден в ответе"
                     }
                     break
                 } else if (method == "GET") {
-                    error("Проверка github.com/releases/latest вернула HTTP $code")
+                    routeErr = "HTTP $code"
                 }
-            } finally {
-                conn.disconnect()
+            }
+
+            if (resolvedTag.isNotBlank()) {
+                if (!route.equals("DIRECT", ignoreCase = true)) {
+                    CoreState.appendLog("INFO", "Updater", "Проверка обновлений выполнена через $route (после сбоя предыдущих маршрутов)")
+                }
+                val versionedName = "$repo-$resolvedTag-release.apk"
+                val versionedUrl = "https://github.com/$owner/$repo/releases/download/$resolvedTag/$versionedName"
+                return ReleaseUpdateInfo(
+                    latestTag = resolvedTag,
+                    isNewer = isRemoteVersionNewer(resolvedTag, BuildConfig.VERSION_NAME),
+                    directApkUrl = predictableLatestDownloadUrl,
+                    fallbackApkUrl = versionedUrl,
+                    releasePageUrl = releasePageUrl,
+                    assetName = versionedName,
+                    assetSizeBytes = 0L,
+                    releaseNotes = "",
+                    checkedVia = route
+                )
+            }
+
+            lastError = routeErr.ifBlank { "не удалось получить тег релиза" }
+            if (routes.size > 1) {
+                CoreState.appendLog("WARN", "Updater", "Проверка обновлений через $route не удалась ($lastError), пробуем следующий...")
             }
         }
 
-        if (resolvedTag.isBlank()) {
-            error("Не удалось определить тег последнего релиза на github.com (откройте Releases в браузере)")
+        val routeSummary = if (tried.size > 1) {
+            "проверены: ${tried.joinToString(" → ")}"
+        } else {
+            "маршрут: ${tried.firstOrNull() ?: "DIRECT"}"
         }
-
-        val versionedName = "$repo-$resolvedTag-release.apk"
-        val versionedUrl = "https://github.com/$owner/$repo/releases/download/$resolvedTag/$versionedName"
-        return ReleaseUpdateInfo(
-            latestTag = resolvedTag,
-            isNewer = isRemoteVersionNewer(resolvedTag, BuildConfig.VERSION_NAME),
-            directApkUrl = predictableLatestDownloadUrl,
-            fallbackApkUrl = versionedUrl,
-            releasePageUrl = releasePageUrl,
-            assetName = versionedName,
-            assetSizeBytes = 0L,
-            releaseNotes = ""
-        )
+        error("Ошибка поиска обновлений: $lastError ($routeSummary)")
     }
 
     private fun tryFetchReleaseNotesFromApi(
@@ -241,31 +443,40 @@ object UpdateManager {
         cached: ReleaseUpdateInfo?
     ): Pair<ReleaseUpdateInfo, String?>? {
         return runCatching {
-            val conn = (URL(latestReleaseApiUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-                setRequestProperty("User-Agent", userAgent)
+            val (coreRunning, routes) = getUpdateRoutes()
+            val headers = buildMap {
+                put("Accept", "application/vnd.github+json")
+                put("X-GitHub-Api-Version", "2022-11-28")
+                put("User-Agent", userAgent)
                 if (!savedEtag.isNullOrBlank()) {
-                    setRequestProperty("If-None-Match", savedEtag)
+                    put("If-None-Match", savedEtag)
                 }
             }
-            try {
-                val code = conn.responseCode
+            var lastRateLimitResp: ProxyHttpResult? = null
+
+            for (route in routes) {
+                val resp = executeRequestOnRoute(
+                    coreRunning = coreRunning,
+                    route = route,
+                    method = "GET",
+                    url = latestReleaseApiUrl,
+                    headers = headers,
+                    timeoutMs = 7000,
+                    followRedirects = true
+                )
+                if (!resp.ok) continue
+                val code = resp.statusCode
                 if (code == 304) {
                     val notes = cached?.releaseNotes.orEmpty()
                     val size = cached?.assetSizeBytes ?: baseInfo.assetSizeBytes
                     return@runCatching Pair(
-                        baseInfo.copy(releaseNotes = notes, assetSizeBytes = size),
+                        baseInfo.copy(releaseNotes = notes, assetSizeBytes = size, checkedVia = baseInfo.checkedVia.ifBlank { route }),
                         savedEtag
                     )
                 }
                 if (code == 200) {
-                    val etag = conn.getHeaderField("ETag")
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val json = JSONObject(body)
+                    val etag = resp.etag.takeIf { it.isNotBlank() }
+                    val json = JSONObject(resp.body)
                     val notes = json.optString("body", "")
                     val htmlUrl = json.optString("html_url", baseInfo.releasePageUrl)
                     val assets = json.optJSONArray("assets")
@@ -295,37 +506,42 @@ object UpdateManager {
                             releasePageUrl = htmlUrl,
                             assetName = assetName,
                             assetSizeBytes = assetSize,
-                            releaseNotes = notes
+                            releaseNotes = notes,
+                            checkedVia = baseInfo.checkedVia.ifBlank { route }
                         ),
                         etag
                     )
                 }
                 if (code == 403 || code == 429) {
-                    val retryAfterSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
-                    val resetEpochSec = conn.getHeaderField("X-RateLimit-Reset")?.trim()?.toLongOrNull()
-                    val now = System.currentTimeMillis()
-                    val untilMs = when {
-                        retryAfterSec != null && retryAfterSec > 0 -> now + retryAfterSec * 1000L
-                        resetEpochSec != null && resetEpochSec * 1000L > now -> resetEpochSec * 1000L
-                        else -> now + 30L * 60L * 1000L
-                    }
-                    prefs.edit().putLong(KEY_RATE_LIMIT_UNTIL_MS, untilMs).apply()
-                    CoreState.appendLog(
-                        "WARN",
-                        "Updater",
-                        "GitHub API вернул HTTP $code — квота ограничена; используется прямой канал releases/latest"
-                    )
-                    return@runCatching Pair(
-                        baseInfo.copy(
-                            rateLimitNotice = "Лимит GitHub API (HTTP $code): версия и прямая ссылка на APK получены без API, подробности доступны на странице Releases."
-                        ),
-                        savedEtag
-                    )
+                    lastRateLimitResp = resp
+                    // Пробуем следующий активный маршрут — возможно, у него лимит GitHub API не исчерпан
+                    continue
                 }
-                null
-            } finally {
-                conn.disconnect()
             }
+
+            if (lastRateLimitResp != null) {
+                val retryAfterSec = lastRateLimitResp.retryAfter.trim().toLongOrNull()
+                val resetEpochSec = lastRateLimitResp.rateLimitReset.trim().toLongOrNull()
+                val now = System.currentTimeMillis()
+                val untilMs = when {
+                    retryAfterSec != null && retryAfterSec > 0 -> now + retryAfterSec * 1000L
+                    resetEpochSec != null && resetEpochSec * 1000L > now -> resetEpochSec * 1000L
+                    else -> now + 30L * 60L * 1000L
+                }
+                prefs.edit().putLong(KEY_RATE_LIMIT_UNTIL_MS, untilMs).apply()
+                CoreState.appendLog(
+                    "WARN",
+                    "Updater",
+                    "GitHub API вернул HTTP ${lastRateLimitResp.statusCode} на всех маршрутах — используется прямой канал releases/latest"
+                )
+                return@runCatching Pair(
+                    baseInfo.copy(
+                        rateLimitNotice = "Лимит GitHub API (HTTP ${lastRateLimitResp.statusCode}): версия и прямая ссылка на APK получены без API, подробности доступны на странице Releases."
+                    ),
+                    savedEtag
+                )
+            }
+            null
         }.getOrNull()
     }
 

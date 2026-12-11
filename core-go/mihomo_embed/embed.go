@@ -4,9 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,11 +28,13 @@ import (
 type LogFunc func(level, message string)
 
 var (
-	mu            sync.Mutex
-	activeTunFd   int
-	desktopActive bool
-	logCallback   atomic.Value
-	logSubStarted sync.Once
+	mu             sync.Mutex
+	activeTunFd    int
+	desktopActive  bool
+	lastGroupOrder []string
+	lastProxyOrder []string
+	logCallback    atomic.Value
+	logSubStarted  sync.Once
 )
 
 func SetLogger(fn LogFunc) {
@@ -56,6 +63,8 @@ func stopLocked() {
 	wasAndroid := activeTunFd > 0
 	activeTunFd = 0
 	desktopActive = false
+	lastGroupOrder = nil
+	lastProxyOrder = nil
 	if wasDesktop && !wasAndroid {
 		// На Desktop применяем минимальный конфиг отключения через executor.ApplyConfig:
 		// это штатно закрывает Mixed/HTTP/SOCKS, DNS (TCP+UDP) и WinTUN, а также сбрасывает lastTunConf.
@@ -94,6 +103,7 @@ func Start(tunFd int, homeDir string, configYaml string) error {
 	}
 	activeTunFd = tunFd
 	executor.ApplyConfig(cfg, true)
+	recordYamlOrderLocked(configYaml)
 	return nil
 }
 
@@ -113,6 +123,7 @@ func StartDesktop(homeDir string, configYaml string) error {
 	}
 	desktopActive = true
 	executor.ApplyConfig(cfg, true)
+	recordYamlOrderLocked(configYaml)
 	return nil
 }
 
@@ -126,6 +137,7 @@ func Reload(configYaml string) error {
 		return fmt.Errorf("reload parse config.yaml: %w", err)
 	}
 	executor.ApplyConfig(cfg, true)
+	recordYamlOrderLocked(configYaml)
 	return nil
 }
 
@@ -138,6 +150,7 @@ func ReloadDesktop(configYaml string) error {
 		return fmt.Errorf("reload parse config.yaml: %w", err)
 	}
 	executor.ApplyConfig(cfg, true)
+	recordYamlOrderLocked(configYaml)
 	return nil
 }
 
@@ -470,6 +483,382 @@ func TestProxyDelay(proxyName, testUrl string, timeoutMs int) int {
 		return -1
 	}
 	return delay
+}
+
+func extractYamlSectionNames(yamlText, sectionKey string) []string {
+	normalized := strings.ReplaceAll(yamlText, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	inSection := false
+	seen := make(map[string]bool)
+	out := make([]string, 0, 16)
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		isTopLevel := raw[0] != ' ' && raw[0] != '\t'
+		if isTopLevel {
+			inSection = strings.HasPrefix(trimmed, sectionKey+":")
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		idx := strings.Index(trimmed, "name:")
+		if idx < 0 {
+			continue
+		}
+		prefix := strings.TrimSpace(trimmed[:idx])
+		if prefix != "-" && prefix != "- {" && prefix != "{" {
+			continue
+		}
+		val := strings.TrimSpace(trimmed[idx+len("name:"):])
+		if strings.HasPrefix(val, "\"") {
+			if end := strings.Index(val[1:], "\""); end >= 0 {
+				val = val[1 : 1+end]
+			}
+		} else if strings.HasPrefix(val, "'") {
+			if end := strings.Index(val[1:], "'"); end >= 0 {
+				val = val[1 : 1+end]
+			}
+		} else {
+			if cIdx := strings.IndexAny(val, ",}#"); cIdx >= 0 {
+				val = val[:cIdx]
+			}
+			val = strings.TrimSpace(val)
+		}
+		if val != "" && !seen[val] {
+			seen[val] = true
+			out = append(out, val)
+		}
+	}
+	return out
+}
+
+func recordYamlOrderLocked(configYaml string) {
+	lastGroupOrder = extractYamlSectionNames(configYaml, "proxy-groups")
+	lastProxyOrder = extractYamlSectionNames(configYaml, "proxies")
+}
+
+func isSyntheticOrBuiltInProxy(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return true
+	}
+	upper := strings.ToUpper(trimmed)
+	switch upper {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "TG-WS", "TG_WS":
+		return true
+	}
+	return strings.HasPrefix(trimmed, "Цепочка ·") ||
+		strings.HasPrefix(trimmed, "Цепочка:") ||
+		strings.HasPrefix(trimmed, "Приоритет ·") ||
+		strings.HasPrefix(trimmed, "Приоритет:") ||
+		strings.HasPrefix(trimmed, "mw_chain_") ||
+		strings.HasPrefix(trimmed, "mw_prio_") ||
+		strings.HasPrefix(trimmed, "__mw_chain_") ||
+		strings.HasPrefix(trimmed, "__mw_prio_")
+}
+
+func resolveLeafProxyName(proxies map[string]constant.Proxy, name string) string {
+	cur := strings.TrimSpace(name)
+	for depth := 0; depth < 6; depth++ {
+		p, ok := proxies[cur]
+		if !ok || p == nil {
+			return cur
+		}
+		nowFn := findProxyMethod(p, "Now")
+		if !nowFn.IsValid() || nowFn.Type().NumIn() != 0 {
+			return cur
+		}
+		nr := nowFn.Call(nil)
+		if len(nr) == 0 || nr[0].Kind() != reflect.String {
+			return cur
+		}
+		next := strings.TrimSpace(nr[0].String())
+		if next == "" || next == cur {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+// GetUpdateRouteCandidatesJSON возвращает принудительный список приоритета подключений для проверки обновлений:
+// 1) DIRECT, 2) активные proxy-groups в порядке конфига, 3) оставшиеся активные прокси, не входящие в proxy-groups.
+func GetUpdateRouteCandidatesJSON() string {
+	mu.Lock()
+	running := desktopActive || activeTunFd > 0
+	groupOrder := append([]string(nil), lastGroupOrder...)
+	proxyOrder := append([]string(nil), lastProxyOrder...)
+	mu.Unlock()
+
+	type routesPayload struct {
+		Running bool     `json:"running"`
+		Routes  []string `json:"routes"`
+	}
+
+	if !running {
+		b, _ := json.Marshal(routesPayload{Running: false, Routes: []string{"DIRECT"}})
+		return string(b)
+	}
+
+	proxies := tunnel.Proxies()
+	allGroupSet := make(map[string]bool)
+	userGroupSet := make(map[string]bool)
+	inUserGroup := make(map[string]bool)
+
+	for name, p := range proxies {
+		if p == nil {
+			continue
+		}
+		allFn := findProxyMethod(p, "All")
+		if !allFn.IsValid() || allFn.Type().NumIn() != 0 {
+			continue
+		}
+		allRes := allFn.Call(nil)
+		if len(allRes) == 0 {
+			continue
+		}
+		allSlice, ok := allRes[0].Interface().([]string)
+		if !ok || len(allSlice) == 0 {
+			continue
+		}
+		allGroupSet[name] = true
+		if isSyntheticOrBuiltInProxy(name) {
+			continue
+		}
+		userGroupSet[name] = true
+		for _, member := range allSlice {
+			if m := strings.TrimSpace(member); m != "" {
+				inUserGroup[m] = true
+			}
+		}
+	}
+
+	routes := []string{"DIRECT"}
+	triedLeaf := map[string]bool{"DIRECT": true}
+
+	// 1. Активные proxy-groups (сначала в порядке YAML, затем оставшиеся по алфавиту)
+	orderedGroups := make([]string, 0, len(userGroupSet))
+	seenGroup := make(map[string]bool)
+	for _, g := range groupOrder {
+		if userGroupSet[g] && !seenGroup[g] {
+			seenGroup[g] = true
+			orderedGroups = append(orderedGroups, g)
+		}
+	}
+	extraGroups := make([]string, 0)
+	for g := range userGroupSet {
+		if !seenGroup[g] {
+			extraGroups = append(extraGroups, g)
+		}
+	}
+	sort.Strings(extraGroups)
+	orderedGroups = append(orderedGroups, extraGroups...)
+
+	for _, g := range orderedGroups {
+		leaf := resolveLeafProxyName(proxies, g)
+		leafUpper := strings.ToUpper(leaf)
+		if leafUpper == "REJECT" || leafUpper == "REJECT-DROP" || leafUpper == "TG-WS" || leafUpper == "TG_WS" {
+			continue
+		}
+		if leaf != "" && triedLeaf[leaf] {
+			continue
+		}
+		routes = append(routes, g)
+		if leaf != "" {
+			triedLeaf[leaf] = true
+		}
+	}
+
+	// 2. Оставшиеся активные прокси, которых не было в активных proxy-groups
+	standaloneSet := make(map[string]bool)
+	for name, p := range proxies {
+		if p == nil || allGroupSet[name] || isSyntheticOrBuiltInProxy(name) || inUserGroup[name] {
+			continue
+		}
+		standaloneSet[name] = true
+	}
+	orderedStandalone := make([]string, 0, len(standaloneSet))
+	seenStandalone := make(map[string]bool)
+	for _, pn := range proxyOrder {
+		if standaloneSet[pn] && !seenStandalone[pn] {
+			seenStandalone[pn] = true
+			orderedStandalone = append(orderedStandalone, pn)
+		}
+	}
+	extraStandalone := make([]string, 0)
+	for pn := range standaloneSet {
+		if !seenStandalone[pn] {
+			extraStandalone = append(extraStandalone, pn)
+		}
+	}
+	sort.Strings(extraStandalone)
+	orderedStandalone = append(orderedStandalone, extraStandalone...)
+
+	for _, pn := range orderedStandalone {
+		if triedLeaf[pn] {
+			continue
+		}
+		routes = append(routes, pn)
+		triedLeaf[pn] = true
+	}
+
+	b, err := json.Marshal(routesPayload{Running: true, Routes: routes})
+	if err != nil {
+		return `{"running":true,"routes":["DIRECT"]}`
+	}
+	return string(b)
+}
+
+func dialViaProxy(ctx context.Context, p constant.Proxy, addr string) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	md := &constant.Metadata{
+		NetWork: constant.TCP,
+		Host:    host,
+		DstPort: uint16(portNum),
+	}
+	if ip, ipErr := netip.ParseAddr(host); ipErr == nil {
+		md.DstIP = ip
+		md.Host = ""
+	}
+	conn, err := p.DialContext(ctx, md)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// FetchURLViaProxyJSON выполняет HTTP-запрос напрямую через выбранный outbound ядра mihomo (игнорируя все правила).
+func FetchURLViaProxyJSON(proxyName, method, targetURL, headersJSON string, timeoutMs int, followRedirects bool) string {
+	type proxyHTTPResp struct {
+		OK             bool   `json:"ok"`
+		StatusCode     int    `json:"statusCode"`
+		Body           string `json:"body"`
+		Location       string `json:"location,omitempty"`
+		ETag           string `json:"etag,omitempty"`
+		RetryAfter     string `json:"retryAfter,omitempty"`
+		RateLimitReset string `json:"rateLimitReset,omitempty"`
+		ProxyUsed      string `json:"proxyUsed,omitempty"`
+		Error          string `json:"error,omitempty"`
+	}
+	marshalResp := func(r proxyHTTPResp) string {
+		b, err := json.Marshal(r)
+		if err != nil {
+			return `{"ok":false,"error":"json marshal failed"}`
+		}
+		return string(b)
+	}
+
+	if strings.TrimSpace(targetURL) == "" {
+		return marshalResp(proxyHTTPResp{OK: false, ProxyUsed: proxyName, Error: "empty url"})
+	}
+	if strings.TrimSpace(method) == "" {
+		method = http.MethodGet
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 7000
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+
+	mu.Lock()
+	running := desktopActive || activeTunFd > 0
+	mu.Unlock()
+
+	var targetProxy constant.Proxy
+	usedName := strings.TrimSpace(proxyName)
+	if usedName == "" {
+		usedName = "DIRECT"
+	}
+	if running {
+		if p, ok := tunnel.Proxies()[usedName]; ok && p != nil {
+			targetProxy = p
+		} else if !strings.EqualFold(usedName, "DIRECT") {
+			return marshalResp(proxyHTTPResp{
+				OK:        false,
+				ProxyUsed: usedName,
+				Error:     "proxy not found: " + usedName,
+			})
+		}
+	}
+
+	baseDialer := &net.Dialer{Timeout: timeout}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if targetProxy != nil {
+				return dialViaProxy(ctx, targetProxy, addr)
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		},
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		ForceAttemptHTTP2:     false,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+	if !followRedirects {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+	if err != nil {
+		return marshalResp(proxyHTTPResp{OK: false, ProxyUsed: usedName, Error: err.Error()})
+	}
+	if strings.TrimSpace(headersJSON) != "" && strings.TrimSpace(headersJSON) != "{}" {
+		var hdrs map[string]string
+		if json.Unmarshal([]byte(headersJSON), &hdrs) == nil {
+			for k, v := range hdrs {
+				if strings.TrimSpace(k) != "" {
+					req.Header.Set(k, v)
+				}
+			}
+		}
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return marshalResp(proxyHTTPResp{OK: false, ProxyUsed: usedName, Error: err.Error()})
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if readErr != nil && method != http.MethodHead {
+		return marshalResp(proxyHTTPResp{
+			OK:         false,
+			StatusCode: resp.StatusCode,
+			ProxyUsed:  usedName,
+			Error:      readErr.Error(),
+		})
+	}
+
+	return marshalResp(proxyHTTPResp{
+		OK:             true,
+		StatusCode:     resp.StatusCode,
+		Body:           string(bodyBytes),
+		Location:       resp.Header.Get("Location"),
+		ETag:           resp.Header.Get("ETag"),
+		RetryAfter:     resp.Header.Get("Retry-After"),
+		RateLimitReset: resp.Header.Get("X-RateLimit-Reset"),
+		ProxyUsed:      usedName,
+	})
 }
 
 // injectAndroidTunBlock гарантирует корректный блок tun: с file-descriptor от Android VpnService.

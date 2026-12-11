@@ -70,6 +70,15 @@ object CoreBridge {
     external fun nativeStopTgWs()
     external fun nativeGetTgWsInfo(): String
     external fun nativeFlushDnsAndFakeIp(): String
+    external fun nativeGetUpdateRoutesJson(): String
+    external fun nativeFetchUrlViaProxy(
+        proxyName: String,
+        method: String,
+        targetUrl: String,
+        headersJson: String,
+        timeoutMs: Int,
+        followRedirects: Boolean
+    ): String
 
     fun flushDnsAndFakeIp(): String {
         if (!isNativeLoaded()) return "libmwcore.so не загружен"
@@ -123,5 +132,28 @@ object CoreBridge {
     ): Int {
         if (!isNativeLoaded() || proxyName.isBlank()) return -1
         return runCatching { nativeTestProxyDelay(proxyName, testUrl, timeoutMs) }.getOrDefault(-1)
+    }
+
+    fun getUpdateRoutesJson(): String {
+        if (!isNativeLoaded()) return """{"running":false,"routes":["DIRECT"]}"""
+        return runCatching { nativeGetUpdateRoutesJson() }
+            .getOrDefault("""{"running":false,"routes":["DIRECT"]}""")
+    }
+
+    fun fetchUrlViaProxy(
+        proxyName: String,
+        method: String = "GET",
+        targetUrl: String,
+        headersJson: String = "{}",
+        timeoutMs: Int = 7000,
+        followRedirects: Boolean = true
+    ): String {
+        if (!isNativeLoaded()) return """{"ok":false,"error":"libmwcore.so не загружен"}"""
+        return runCatching {
+            nativeFetchUrlViaProxy(proxyName, method, targetUrl, headersJson, timeoutMs, followRedirects)
+        }.getOrElse { err ->
+            val safe = (err.message ?: "Ошибка JNI").replace("\\", "\\\\").replace("\"", "\\\"")
+            """{"ok":false,"error":"$safe"}"""
+        }
     }
 }

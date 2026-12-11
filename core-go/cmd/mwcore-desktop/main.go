@@ -181,6 +181,47 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"delay": ms})
 	}))
 
+	mux.HandleFunc("/api/proxies/update-routes", auth(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(mihomo_embed.GetUpdateRouteCandidatesJSON()))
+	}))
+
+	mux.HandleFunc("/api/http/fetch", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Proxy           string            `json:"proxy"`
+			Method          string            `json:"method"`
+			URL             string            `json:"url"`
+			Headers         map[string]string `json:"headers"`
+			TimeoutMs       int               `json:"timeoutMs"`
+			FollowRedirects *bool             `json:"followRedirects"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		headersJSON := "{}"
+		if len(req.Headers) > 0 {
+			if hb, err := json.Marshal(req.Headers); err == nil {
+				headersJSON = string(hb)
+			}
+		}
+		follow := true
+		if req.FollowRedirects != nil {
+			follow = *req.FollowRedirects
+		}
+		_, _ = w.Write([]byte(mihomo_embed.FetchURLViaProxyJSON(
+			req.Proxy,
+			req.Method,
+			req.URL,
+			headersJSON,
+			req.TimeoutMs,
+			follow,
+		)))
+	}))
+
 	mux.HandleFunc("/api/tgws/start", auth(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ListenAddr string `json:"listenAddr"`

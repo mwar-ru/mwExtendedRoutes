@@ -36,32 +36,252 @@ data class DesktopReleaseInfo(
     val htmlUrl: String,
     val assetName: String,
     val downloadUrl: String?,
-    val downloadSizeMb: Double
+    val downloadSizeMb: Double,
+    val checkedVia: String = ""
+)
+
+data class DesktopUpdateFetchResult(
+    val statusCode: Int,
+    val body: String,
+    val location: String = "",
+    val routeUsed: String = "DIRECT",
+    val attemptedRoutes: List<String> = emptyList()
 )
 
 object DesktopUpdateManager {
+    @Volatile
+    private var boundCoreClient: DesktopCoreClient? = null
+
+    @Volatile
+    private var boundLogger: ((String, String) -> Unit)? = null
+
+    fun bindCoreClient(client: DesktopCoreClient) {
+        boundCoreClient = client
+    }
+
+    fun bindLogger(logger: (String, String) -> Unit) {
+        boundLogger = logger
+    }
+
+    private fun logUpdater(level: String, message: String) {
+        runCatching { boundLogger?.invoke(level, message) }
+    }
+
+    private fun directHttpFetch(
+        url: String,
+        method: String,
+        headers: Map<String, String>,
+        timeoutMs: Int,
+        followRedirects: Boolean
+    ): DesktopProxyHttpResponse {
+        return runCatching {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                instanceFollowRedirects = followRedirects
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            }
+            try {
+                val code = conn.responseCode
+                val body = if (method == "HEAD") {
+                    ""
+                } else {
+                    (if (code in 200..299) conn.inputStream else conn.errorStream)
+                        ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                }
+                DesktopProxyHttpResponse(
+                    ok = true,
+                    statusCode = code,
+                    body = body,
+                    location = conn.getHeaderField("Location").orEmpty(),
+                    etag = conn.getHeaderField("ETag").orEmpty(),
+                    retryAfter = conn.getHeaderField("Retry-After").orEmpty(),
+                    rateLimitReset = conn.getHeaderField("X-RateLimit-Reset").orEmpty(),
+                    proxyUsed = "DIRECT"
+                )
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrElse { err ->
+            DesktopProxyHttpResponse(
+                ok = false,
+                proxyUsed = "DIRECT",
+                error = err.message ?: err.javaClass.simpleName
+            )
+        }
+    }
+
+    /**
+     * Принудительный режим приоритета ТОЛЬКО для проверки обновлений (игнорирует все правила):
+     * перебирает по порядку: DIRECT → активные proxy-groups → оставшиеся активные прокси (не входящие в группы).
+     */
+    fun fetchUrlWithFailover(
+        url: String,
+        method: String = "GET",
+        headers: Map<String, String> = mapOf(
+            "User-Agent" to "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}",
+            "Accept" to "application/vnd.github+json"
+        ),
+        timeoutMs: Int = 6500,
+        followRedirects: Boolean = true,
+        acceptStatus: (Int) -> Boolean = { it in 200..299 }
+    ): Result<DesktopUpdateFetchResult> {
+        val client = boundCoreClient
+        val (coreRunning, candidates) = client?.getUpdateRouteCandidates() ?: (false to listOf("DIRECT"))
+        val routes = candidates.ifEmpty { listOf("DIRECT") }
+        val tried = mutableListOf<String>()
+        var lastError = ""
+
+        for (route in routes) {
+            tried.add(route)
+            val resp = if (coreRunning && client != null) {
+                client.fetchUrlViaProxy(
+                    proxyName = route,
+                    method = method,
+                    url = url,
+                    headers = headers,
+                    timeoutMs = timeoutMs,
+                    followRedirects = followRedirects
+                )
+            } else {
+                directHttpFetch(url, method, headers, timeoutMs, followRedirects)
+            }
+
+            if (resp.ok && acceptStatus(resp.statusCode)) {
+                if (!route.equals("DIRECT", ignoreCase = true)) {
+                    logUpdater("INFO", "Обновления: запрос к ${URL(url).host} выполнен через $route (после ошибки DIRECT)")
+                }
+                return Result.success(
+                    DesktopUpdateFetchResult(
+                        statusCode = resp.statusCode,
+                        body = resp.body,
+                        location = resp.location,
+                        routeUsed = route,
+                        attemptedRoutes = tried.toList()
+                    )
+                )
+            }
+
+            lastError = if (!resp.ok) {
+                resp.error.ifBlank { "ошибка соединения" }
+            } else {
+                "HTTP ${resp.statusCode}"
+            }
+            if (routes.size > 1) {
+                logUpdater("WARN", "Обновления: маршрут $route не ответил ($lastError), пробуем следующий...")
+            }
+        }
+
+        val routeSummary = if (tried.size > 1) {
+            "проверены: ${tried.joinToString(" → ")}"
+        } else {
+            "маршрут: ${tried.firstOrNull() ?: "DIRECT"}"
+        }
+        return Result.failure(IllegalStateException("$lastError ($routeSummary)"))
+    }
+
+    private fun resolveTagViaWebRedirectWithFailover(repoPath: String): Result<Triple<String, String, String>> {
+        val latestUrl = "https://github.com/$repoPath/releases/latest"
+        val headers = mapOf("User-Agent" to "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
+        val headRes = fetchUrlWithFailover(
+            url = latestUrl,
+            method = "HEAD",
+            headers = headers,
+            timeoutMs = 6500,
+            followRedirects = false,
+            acceptStatus = { it in listOf(301, 302, 303, 307, 308) }
+        )
+        headRes.onSuccess { res ->
+            val absLoc = runCatching { URL(URL(latestUrl), res.location).toString() }.getOrDefault(res.location)
+            val marker = "/releases/tag/"
+            val idx = absLoc.indexOf(marker)
+            if (idx >= 0) {
+                val tag = absLoc.substring(idx + marker.length).substringBefore("?").substringBefore("#").trim('/')
+                if (tag.isNotBlank()) {
+                    return Result.success(Triple(tag, absLoc, res.routeUsed))
+                }
+            }
+        }
+        val getRes = fetchUrlWithFailover(
+            url = latestUrl,
+            method = "GET",
+            headers = headers,
+            timeoutMs = 6500,
+            followRedirects = false,
+            acceptStatus = { it in listOf(200, 301, 302, 303, 307, 308) }
+        )
+        return getRes.mapCatching { res ->
+            val marker = "/releases/tag/"
+            if (res.location.isNotBlank()) {
+                val absLoc = runCatching { URL(URL(latestUrl), res.location).toString() }.getOrDefault(res.location)
+                val idx = absLoc.indexOf(marker)
+                if (idx >= 0) {
+                    val tag = absLoc.substring(idx + marker.length).substringBefore("?").substringBefore("#").trim('/')
+                    if (tag.isNotBlank()) return@mapCatching Triple(tag, absLoc, res.routeUsed)
+                }
+            }
+            val m = Regex("/releases/tag/([^\"'?#/<>\\s]+)").find(res.body)
+            val tag = m?.groupValues?.getOrNull(1).orEmpty().trim()
+            if (tag.isBlank()) error("Не удалось извлечь тег релиза из ответа github.com")
+            Triple(tag, "https://github.com/$repoPath/releases/tag/$tag", res.routeUsed)
+        }
+    }
+
+    fun fetchLatestGitHubTagWithFailover(repoPath: String): Result<Triple<String, String, String>> {
+        val apiRes = fetchUrlWithFailover(
+            url = "https://api.github.com/repos/$repoPath/releases/latest",
+            method = "GET",
+            headers = mapOf(
+                "User-Agent" to "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}",
+                "Accept" to "application/vnd.github+json"
+            ),
+            timeoutMs = 6000,
+            followRedirects = true,
+            acceptStatus = { it in 200..299 }
+        )
+        apiRes.onSuccess { res ->
+            val parsed = runCatching {
+                val obj = JSONObject(res.body)
+                val tag = obj.optString("tag_name", "").trim()
+                val htmlUrl = obj.optString("html_url", "https://github.com/$repoPath/releases").trim()
+                if (tag.isBlank()) error("Пустой tag_name в ответе GitHub API")
+                Triple(tag, htmlUrl, res.routeUsed)
+            }
+            if (parsed.isSuccess) return parsed
+        }
+        val apiErr = apiRes.exceptionOrNull()?.message.orEmpty()
+        // Если на всех маршрутах сработал лимит GitHub REST API (403/429), пробуем лёгкий web-редирект по тому же приоритету
+        if (apiErr.contains("HTTP 403") || apiErr.contains("HTTP 429")) {
+            val webRes = resolveTagViaWebRedirectWithFailover(repoPath)
+            if (webRes.isSuccess) return webRes
+        }
+        return Result.failure(apiRes.exceptionOrNull() ?: IllegalStateException("Ошибка проверки $repoPath"))
+    }
+
     fun checkLatestRelease(): Result<DesktopReleaseInfo> = runCatching {
         val owner = DesktopPlatform.githubOwner
         val repo = DesktopPlatform.githubRepo
         val apiUrl = "https://api.github.com/repos/$owner/$repo/releases/latest"
-        val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 9000
-            readTimeout = 9000
-            setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
-        }
-        try {
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (code !in 200..299) {
-                error("GitHub API вернул HTTP $code")
-            }
-            val json = JSONObject(body)
+        val current = DesktopPlatform.appVersion.removePrefix("v").removePrefix("V").trim()
+
+        val apiRes = fetchUrlWithFailover(
+            url = apiUrl,
+            method = "GET",
+            headers = mapOf(
+                "Accept" to "application/vnd.github+json",
+                "User-Agent" to "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}"
+            ),
+            timeoutMs = 7000,
+            followRedirects = true,
+            acceptStatus = { it in 200..299 }
+        )
+
+        if (apiRes.isSuccess) {
+            val res = apiRes.getOrThrow()
+            val json = JSONObject(res.body)
             val tagName = json.optString("tag_name", "").trim()
             val cleanLatest = tagName.removePrefix("v").removePrefix("V").trim()
-            val current = DesktopPlatform.appVersion.removePrefix("v").removePrefix("V").trim()
             val releaseTitle = json.optString("name", tagName).ifBlank { tagName }
             val releaseNotes = json.optString("body", "").trim()
             val htmlUrl = json.optString("html_url", "https://github.com/$owner/$repo/releases")
@@ -91,7 +311,7 @@ object DesktopUpdateManager {
                 }
             }
 
-            DesktopReleaseInfo(
+            return@runCatching DesktopReleaseInfo(
                 tagName = tagName,
                 cleanVersion = cleanLatest,
                 currentVersion = current,
@@ -101,11 +321,40 @@ object DesktopUpdateManager {
                 htmlUrl = htmlUrl,
                 assetName = assetName,
                 downloadUrl = assetUrl,
-                downloadSizeMb = (assetBytes.toDouble() / (1024.0 * 1024.0))
+                downloadSizeMb = (assetBytes.toDouble() / (1024.0 * 1024.0)),
+                checkedVia = res.routeUsed
             )
-        } finally {
-            conn.disconnect()
         }
+
+        val apiErr = apiRes.exceptionOrNull()?.message.orEmpty()
+        if (apiErr.contains("HTTP 403") || apiErr.contains("HTTP 429")) {
+            val webRes = resolveTagViaWebRedirectWithFailover("$owner/$repo")
+            if (webRes.isSuccess) {
+                val (tagName, htmlUrl, routeUsed) = webRes.getOrThrow()
+                val cleanLatest = tagName.removePrefix("v").removePrefix("V").trim()
+                val assetName = if (DesktopPlatform.isWindows) {
+                    "mwExtendedRoutes-windows-x64-$tagName.zip"
+                } else {
+                    "mwExtendedRoutes-linux-x64-$tagName.tar.gz"
+                }
+                val assetUrl = "https://github.com/$owner/$repo/releases/download/$tagName/$assetName"
+                return@runCatching DesktopReleaseInfo(
+                    tagName = tagName,
+                    cleanVersion = cleanLatest,
+                    currentVersion = current,
+                    isNewer = isSemverNewer(cleanLatest, current),
+                    releaseTitle = tagName,
+                    releaseNotes = "",
+                    htmlUrl = htmlUrl,
+                    assetName = assetName,
+                    downloadUrl = assetUrl,
+                    downloadSizeMb = 0.0,
+                    checkedVia = routeUsed
+                )
+            }
+        }
+
+        throw apiRes.exceptionOrNull() ?: IllegalStateException("Ошибка проверки GitHub Releases")
     }
 
     fun openReleasePage(url: String) {
@@ -1824,36 +2073,26 @@ class DesktopTgWsManager(private val coreClient: DesktopCoreClient) {
     }
 
     fun checkLatestRelease(): DesktopTgWsVersionCheck {
-        return try {
-            val conn = (URL("https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 7000
-                readTimeout = 7000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
-                setRequestProperty("Accept", "application/vnd.github+json")
+        return DesktopUpdateManager.fetchLatestGitHubTagWithFailover("Flowseal/tg-ws-proxy").fold(
+            onSuccess = { (rawTag, _, route) ->
+                val tag = rawTag.removePrefix("v").removePrefix("V")
+                val newer = tag.isNotBlank() && compareSemver(tag, RECOMMENDED_VERSION) > 0
+                val viaNote = if (route.isNotBlank() && !route.equals("DIRECT", ignoreCase = true)) " (через $route)" else ""
+                DesktopTgWsVersionCheck(
+                    currentVersion = RECOMMENDED_VERSION,
+                    latestVersion = tag,
+                    hasUpdate = newer,
+                    message = if (newer) {
+                        "Доступна новая версия Flowseal/tg-ws-proxy v$tag (встроена v$RECOMMENDED_VERSION)$viaNote"
+                    } else {
+                        "Актуальная встроенная версия v$RECOMMENDED_VERSION$viaNote"
+                    }
+                )
+            },
+            onFailure = { t ->
+                DesktopTgWsVersionCheck(RECOMMENDED_VERSION, "", false, "Ошибка проверки: ${t.message}")
             }
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            conn.disconnect()
-            if (code !in 200..299) {
-                return DesktopTgWsVersionCheck(RECOMMENDED_VERSION, "", false, "GitHub HTTP $code")
-            }
-            val tag = JSONObject(body).optString("tag_name", "").trim().removePrefix("v")
-            val newer = tag.isNotBlank() && compareSemver(tag, RECOMMENDED_VERSION) > 0
-            DesktopTgWsVersionCheck(
-                currentVersion = RECOMMENDED_VERSION,
-                latestVersion = tag,
-                hasUpdate = newer,
-                message = if (newer) {
-                    "Доступна новая версия Flowseal/tg-ws-proxy v$tag (встроена v$RECOMMENDED_VERSION)"
-                } else {
-                    "Актуальная встроенная версия v$RECOMMENDED_VERSION"
-                }
-            )
-        } catch (t: Throwable) {
-            DesktopTgWsVersionCheck(RECOMMENDED_VERSION, "", false, "Ошибка проверки: ${t.message}")
-        }
+        )
     }
 
     private fun compareSemver(a: String, b: String): Int {
@@ -1876,7 +2115,8 @@ data class DesktopModuleVersionItem(
     val hasUpdate: Boolean = false,
     val canSelfUpdate: Boolean = false,
     val checked: Boolean = false,
-    val releaseUrl: String = ""
+    val releaseUrl: String = "",
+    val errorMsg: String = ""
 )
 
 object DesktopModuleVersionChecker {
@@ -1942,27 +2182,9 @@ object DesktopModuleVersionChecker {
         )
     }
 
-    private fun fetchLatestReleaseTag(repoPath: String): Pair<String, String> {
-        return try {
-            val conn = (URL("https://api.github.com/repos/$repoPath/releases/latest").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
-                setRequestProperty("Accept", "application/vnd.github+json")
-            }
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            conn.disconnect()
-            if (code in 200..299) {
-                val obj = JSONObject(body)
-                val tag = obj.optString("tag_name", "").trim().removePrefix("v").removePrefix("V")
-                val htmlUrl = obj.optString("html_url", "").trim()
-                tag to htmlUrl
-            } else "" to ""
-        } catch (_: Throwable) {
-            "" to ""
+    private fun fetchLatestReleaseTag(repoPath: String): Result<Pair<String, String>> {
+        return DesktopUpdateManager.fetchLatestGitHubTagWithFailover(repoPath).map { (tag, htmlUrl, _) ->
+            tag.removePrefix("v").removePrefix("V") to htmlUrl
         }
     }
 
@@ -1985,26 +2207,42 @@ object DesktopModuleVersionChecker {
                 val instClean = if (zInfo.installedVersion.firstOrNull()?.isDigit() == true) {
                     cleanVer(zInfo.installedVersion, item.currentVersion)
                 } else item.currentVersion
+                val failed = zInfo.latestVersion.isBlank()
                 val latestClean = zInfo.latestVersion.removePrefix("v").removePrefix("V").ifBlank { instClean }
-                val hasUpd = zInfo.hasUpdate && latestClean.isNotBlank() && latestClean != instClean
+                val hasUpd = !failed && zInfo.hasUpdate && latestClean.isNotBlank() && latestClean != instClean
                 item.copy(
                     currentVersion = instClean,
                     latestVersion = latestClean,
                     hasUpdate = hasUpd,
                     canSelfUpdate = true,
-                    checked = true,
-                    releaseUrl = releasesUrlFor("zapret", latest = hasUpd)
+                    checked = !failed,
+                    releaseUrl = releasesUrlFor("zapret", latest = hasUpd),
+                    errorMsg = if (failed) zInfo.message.ifBlank { "Ошибка проверки" } else ""
                 )
             } else {
                 val repo = REPO_BY_ID[item.id].orEmpty()
-                val (tag, htmlUrl) = if (repo.isNotBlank()) fetchLatestReleaseTag(repo) else ("" to "")
-                val latestClean = if (tag.isNotBlank()) cleanVer(tag, item.currentVersion) else item.currentVersion
-                val newer = tag.isNotBlank() && compareSemver(latestClean, item.currentVersion) > 0
-                item.copy(
-                    latestVersion = latestClean,
-                    hasUpdate = newer,
-                    checked = true,
-                    releaseUrl = htmlUrl.ifBlank { releasesUrlFor(item.id, latest = newer) }
+                val res = if (repo.isNotBlank()) fetchLatestReleaseTag(repo) else Result.failure(IllegalStateException("Нет репозитория"))
+                res.fold(
+                    onSuccess = { (tag, htmlUrl) ->
+                        val latestClean = if (tag.isNotBlank()) cleanVer(tag, item.currentVersion) else item.currentVersion
+                        val newer = tag.isNotBlank() && compareSemver(latestClean, item.currentVersion) > 0
+                        item.copy(
+                            latestVersion = latestClean,
+                            hasUpdate = newer,
+                            checked = true,
+                            releaseUrl = htmlUrl.ifBlank { releasesUrlFor(item.id, latest = newer) },
+                            errorMsg = ""
+                        )
+                    },
+                    onFailure = { err ->
+                        item.copy(
+                            latestVersion = item.currentVersion,
+                            hasUpdate = false,
+                            checked = false,
+                            releaseUrl = releasesUrlFor(item.id, latest = false),
+                            errorMsg = err.message ?: "Ошибка проверки"
+                        )
+                    }
                 )
             }
         }

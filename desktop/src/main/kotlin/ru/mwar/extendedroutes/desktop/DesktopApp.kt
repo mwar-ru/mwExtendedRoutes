@@ -385,6 +385,11 @@ class DesktopAppController {
     val tgWsManager = DesktopTgWsManager(coreClient)
     val pwdttManager = DesktopPwdttManager()
 
+    init {
+        DesktopUpdateManager.bindCoreClient(coreClient)
+        DesktopUpdateManager.bindLogger { lvl, msg -> addLog(lvl, "Updater", msg) }
+    }
+
     var settings by mutableStateOf(DesktopSettingsStore.load())
     var configYaml by mutableStateOf(loadOrCreateConfig())
     var profiles by mutableStateOf(DesktopStoreManager.loadProfiles(configYaml))
@@ -445,6 +450,7 @@ class DesktopAppController {
         )
     )
     var moduleVersionsChecking by mutableStateOf(false)
+    var moduleVersionsError by mutableStateOf("")
     var zapretUpdatingInline by mutableStateOf(false)
     var zapretUpdateInlineMsg by mutableStateOf("")
 
@@ -453,6 +459,7 @@ class DesktopAppController {
     fun refreshModuleVersions() {
         if (moduleVersionsChecking) return
         moduleVersionsChecking = true
+        moduleVersionsError = ""
         controllerScope.launch {
             try {
                 val appUpdateDeferred = async { DesktopUpdateManager.checkLatestRelease() }
@@ -463,9 +470,32 @@ class DesktopAppController {
                     coreInfo = coreInfo
                 )
                 moduleVersions = checked
-                appUpdateDeferred.await().onSuccess { info ->
+                val appRes = appUpdateDeferred.await()
+                appRes.onSuccess { info ->
                     releaseInfo = info
+                    if (updateStatusMsg.startsWith("Ошибка")) {
+                        updateStatusMsg = ""
+                    }
+                }.onFailure { err ->
+                    val errText = err.message ?: "Ошибка проверки обновлений"
+                    updateStatusMsg = "Ошибка проверки: $errText"
+                    moduleVersionsError = "Ошибка поиска: $errText"
                 }
+                if (moduleVersionsError.isBlank()) {
+                    val failedModules = checked.filter { !it.checked && it.errorMsg.isNotBlank() }
+                    if (failedModules.isNotEmpty()) {
+                        val firstErr = failedModules.first().errorMsg
+                        moduleVersionsError = if (failedModules.size == checked.size) {
+                            "Ошибка поиска: $firstErr"
+                        } else {
+                            "Не проверено (${failedModules.size}): $firstErr"
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                val errText = t.message ?: "Ошибка проверки обновлений"
+                moduleVersionsError = "Ошибка поиска: $errText"
+                updateStatusMsg = "Ошибка проверки: $errText"
             } finally {
                 moduleVersionsChecking = false
             }
@@ -2293,7 +2323,8 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             val anyModuleUpdate = controller.moduleVersions.any { it.hasUpdate }
                             val hasAppUpdate = controller.releaseInfo?.isNewer == true
                             val anyUpdateAvailable = anyModuleUpdate || hasAppUpdate
-                            val allModulesChecked = controller.moduleVersions.all { it.checked }
+                            val hasCheckError = controller.moduleVersionsError.isNotBlank()
+                            val allModulesChecked = controller.moduleVersions.all { it.checked } && !hasCheckError
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2301,7 +2332,11 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     .background(palette.editorBg)
                                     .border(
                                         1.dp,
-                                        if (anyUpdateAvailable) palette.warning.copy(alpha = 0.6f) else palette.border,
+                                        when {
+                                            anyUpdateAvailable -> palette.warning.copy(alpha = 0.6f)
+                                            hasCheckError -> palette.danger.copy(alpha = 0.6f)
+                                            else -> palette.border
+                                        },
                                         RoundedCornerShape(6.dp)
                                     )
                                     .padding(horizontal = 7.dp, vertical = 5.dp),
@@ -2322,15 +2357,17 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         text = when {
                                             controller.moduleVersionsChecking -> "проверка…"
                                             anyUpdateAvailable -> "↑ есть обновл."
+                                            hasCheckError -> "⚠ ошибка"
                                             allModulesChecked -> "✓ актуальные"
                                             else -> "встроенные"
                                         },
                                         fontSize = 9.sp,
                                         fontFamily = DesktopMonoFont,
-                                        fontWeight = if (anyUpdateAvailable) FontWeight.Bold else FontWeight.Medium,
+                                        fontWeight = if (anyUpdateAvailable || hasCheckError) FontWeight.Bold else FontWeight.Medium,
                                         color = when {
                                             controller.moduleVersionsChecking -> palette.textMuted
                                             anyUpdateAvailable -> palette.warning
+                                            hasCheckError -> palette.danger
                                             allModulesChecked -> palette.success
                                             else -> palette.textMuted
                                         },
@@ -2421,6 +2458,14 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                                     }
                                                 }
                                             }
+                                        } else if (mod.errorMsg.isNotBlank()) {
+                                            Text(
+                                                text = "!",
+                                                fontSize = 9.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                fontWeight = FontWeight.Bold,
+                                                color = palette.danger
+                                            )
                                         } else if (mod.checked) {
                                             Text(
                                                 text = "✓",
@@ -2430,6 +2475,16 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                             )
                                         }
                                     }
+                                }
+                                if (controller.moduleVersionsError.isNotBlank() && !controller.moduleVersionsChecking) {
+                                    Text(
+                                        text = controller.moduleVersionsError,
+                                        fontSize = 9.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = palette.danger,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                                 if (controller.zapretUpdateInlineMsg.isNotBlank()) {
                                     Text(
@@ -7422,15 +7477,24 @@ private fun DesktopDashboardUpdateCard(
                         color = palette.textPrimary
                     )
                     val rel = controller.releaseInfo
+                    val viaSuffix = rel?.checkedVia?.takeIf { it.isNotBlank() && !it.equals("DIRECT", ignoreCase = true) }?.let { " · через $it" }.orEmpty()
+                    val isErrMsg = controller.updateStatusMsg.startsWith("Ошибка")
                     Text(
                         text = when {
                             controller.updateStatusMsg.isNotBlank() -> controller.updateStatusMsg
                             rel == null -> "Нажмите «Проверить обновления» для сверки с GitHub Releases"
-                            rel.isNewer -> "Доступна новая версия ${rel.tagName} (${String.format(Locale.US, "%.1f", rel.downloadSizeMb)} МБ) — ваши настройки и конфиги сохраняются"
-                            else -> "Установлена актуальная версия (${rel.tagName})"
+                            rel.isNewer -> {
+                                val sizeStr = if (rel.downloadSizeMb > 0.0) " (${String.format(Locale.US, "%.1f", rel.downloadSizeMb)} МБ)" else ""
+                                "Доступна новая версия ${rel.tagName}$sizeStr$viaSuffix — ваши настройки и конфиги сохраняются"
+                            }
+                            else -> "Установлена актуальная версия (${rel.tagName})$viaSuffix"
                         },
                         fontSize = 11.sp,
-                        color = if (rel?.isNewer == true) palette.warning else palette.textSecondary
+                        color = when {
+                            isErrMsg -> palette.danger
+                            rel?.isNewer == true -> palette.warning
+                            else -> palette.textSecondary
+                        }
                     )
                 }
                 FlowRow(
@@ -7442,8 +7506,10 @@ private fun DesktopDashboardUpdateCard(
                         onClick = {
                             scope.launch(Dispatchers.IO) {
                                 checkingAppUpdate = true
+                                controller.updateStatusMsg = ""
                                 DesktopUpdateManager.checkLatestRelease().onSuccess { info ->
                                     controller.releaseInfo = info
+                                    controller.updateStatusMsg = ""
                                 }.onFailure { err ->
                                     controller.updateStatusMsg = "Ошибка проверки: ${err.message}"
                                 }

@@ -23,6 +23,18 @@ data class DesktopProxyGroupLive(
     val all: List<String>
 )
 
+data class DesktopProxyHttpResponse(
+    val ok: Boolean,
+    val statusCode: Int = 0,
+    val body: String = "",
+    val location: String = "",
+    val etag: String = "",
+    val retryAfter: String = "",
+    val rateLimitReset: String = "",
+    val proxyUsed: String = "DIRECT",
+    val error: String = ""
+)
+
 data class DesktopConnectionItem(
     val id: String,
     val host: String,
@@ -545,6 +557,66 @@ class DesktopCoreClient {
         j.optInt("delay", -1)
     }.getOrDefault(-1)
 
+    fun getUpdateRouteCandidates(): Pair<Boolean, List<String>> = runCatching {
+        val p = process
+        if (p == null || !p.isAlive) return@runCatching false to listOf("DIRECT")
+        val j = JSONObject(request("GET", "/api/proxies/update-routes", null, readTimeoutMs = 4000))
+        val running = j.optBoolean("running", false)
+        val arr = j.optJSONArray("routes")
+        val list = if (arr != null) {
+            (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).trim().takeIf { it.isNotEmpty() } }
+        } else {
+            listOf("DIRECT")
+        }
+        running to list.ifEmpty { listOf("DIRECT") }
+    }.getOrDefault(false to listOf("DIRECT"))
+
+    fun fetchUrlViaProxy(
+        proxyName: String,
+        method: String = "GET",
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Int = 6500,
+        followRedirects: Boolean = true
+    ): DesktopProxyHttpResponse = runCatching {
+        val payload = JSONObject().apply {
+            put("proxy", proxyName)
+            put("method", method)
+            put("url", url)
+            put("timeoutMs", timeoutMs)
+            put("followRedirects", followRedirects)
+            if (headers.isNotEmpty()) {
+                val hObj = JSONObject()
+                headers.forEach { (k, v) -> hObj.put(k, v) }
+                put("headers", hObj)
+            }
+        }
+        val raw = request(
+            method = "POST",
+            path = "/api/http/fetch",
+            body = payload.toString(),
+            readTimeoutMs = (timeoutMs + 4000).coerceAtLeast(10_000)
+        )
+        val j = JSONObject(raw)
+        DesktopProxyHttpResponse(
+            ok = j.optBoolean("ok", false),
+            statusCode = j.optInt("statusCode", 0),
+            body = j.optString("body", ""),
+            location = j.optString("location", ""),
+            etag = j.optString("etag", ""),
+            retryAfter = j.optString("retryAfter", ""),
+            rateLimitReset = j.optString("rateLimitReset", ""),
+            proxyUsed = j.optString("proxyUsed", proxyName).ifBlank { proxyName },
+            error = j.optString("error", "")
+        )
+    }.getOrElse { err ->
+        DesktopProxyHttpResponse(
+            ok = false,
+            proxyUsed = proxyName,
+            error = err.message ?: "Ошибка запроса к ядру"
+        )
+    }
+
     fun fetchLogs(): List<DesktopLogEntry> = runCatching {
         val arr = JSONArray(request("GET", "/api/logs", null))
         (0 until arr.length()).mapNotNull { idx ->
@@ -573,11 +645,11 @@ class DesktopCoreClient {
         runCatching { pidFile.delete() }
     }
 
-    private fun request(method: String, path: String, body: String?): String {
-        val conn = (URL(baseUrl(path)).openConnection() as HttpURLConnection).apply {
+    private fun request(method: String, path: String, body: String?, readTimeoutMs: Int = 8000): String {
+        val conn = (URL(baseUrl(path)).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 5000
-            readTimeout = 8000
+            readTimeout = readTimeoutMs
             setRequestProperty("X-Mw-Token", token)
             if (body != null) {
                 doOutput = true

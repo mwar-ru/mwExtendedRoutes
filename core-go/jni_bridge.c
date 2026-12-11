@@ -18,6 +18,8 @@ extern char* mwStartTgWs(char* listenAddr, char* dcIpsCsv, bool verbose);
 extern void  mwStopTgWs(void);
 extern char* mwGetTgWsInfo(void);
 extern char* mwFlushDnsAndFakeIp(void);
+extern char* mwGetUpdateRoutesJson(void);
+extern char* mwFetchUrlViaProxy(char* proxyName, char* method, char* targetUrl, char* headersJson, int timeoutMs, bool followRedirects);
 
 static JavaVM* g_jvm = NULL;
 static jclass g_bridge_cls = NULL;
@@ -229,6 +231,37 @@ Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeTestProxyDelay(
     (*env)->ReleaseStringUTFChars(env, proxyName, cProxy);
     if (testUrl && cUrl) (*env)->ReleaseStringUTFChars(env, testUrl, cUrl);
     return (jint)ms;
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeGetUpdateRoutesJson(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, mwGetUpdateRoutesJson());
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeFetchUrlViaProxy(
+    JNIEnv* env, jobject thiz, jstring proxyName, jstring method, jstring targetUrl,
+    jstring headersJson, jint timeoutMs, jboolean followRedirects
+) {
+    (void)thiz;
+    const char* cProxy = proxyName ? (*env)->GetStringUTFChars(env, proxyName, NULL) : NULL;
+    const char* cMethod = method ? (*env)->GetStringUTFChars(env, method, NULL) : NULL;
+    const char* cUrl = targetUrl ? (*env)->GetStringUTFChars(env, targetUrl, NULL) : NULL;
+    const char* cHeaders = headersJson ? (*env)->GetStringUTFChars(env, headersJson, NULL) : NULL;
+    char* res = mwFetchUrlViaProxy(
+        (char*)(cProxy ? cProxy : ""),
+        (char*)(cMethod ? cMethod : "GET"),
+        (char*)(cUrl ? cUrl : ""),
+        (char*)(cHeaders ? cHeaders : "{}"),
+        (int)timeoutMs,
+        followRedirects == JNI_TRUE
+    );
+    if (proxyName && cProxy) (*env)->ReleaseStringUTFChars(env, proxyName, cProxy);
+    if (method && cMethod) (*env)->ReleaseStringUTFChars(env, method, cMethod);
+    if (targetUrl && cUrl) (*env)->ReleaseStringUTFChars(env, targetUrl, cUrl);
+    if (headersJson && cHeaders) (*env)->ReleaseStringUTFChars(env, headersJson, cHeaders);
+    return cstr_to_jstring_and_free(env, res);
 }
 
 JNIEXPORT jstring JNICALL

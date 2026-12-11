@@ -953,34 +953,25 @@ class ZapretManager {
     fun checkLatestVersion(dir: File): ZapretVersionInfo {
         val installed = readInstalledVersion(dir)
         val exists = dir.exists() && dir.isDirectory
-        return try {
-            val conn = (URL("https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 7000
-                readTimeout = 7000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
-                setRequestProperty("Accept", "application/vnd.github+json")
+        val res = DesktopUpdateManager.fetchLatestGitHubTagWithFailover("$REPO_OWNER/$REPO_NAME")
+        return res.fold(
+            onSuccess = { (tag, _, route) ->
+                val cleanTag = tag.removePrefix("v").removePrefix("V")
+                val newer = cleanTag.isNotBlank() && compareSemver(cleanTag, installed) > 0
+                val viaNote = if (route.isNotBlank() && !route.equals("DIRECT", ignoreCase = true)) " (через $route)" else ""
+                ZapretVersionInfo(
+                    installedVersion = installed,
+                    recommendedVersion = RECOMMENDED_VERSION,
+                    latestVersion = cleanTag,
+                    hasUpdate = newer,
+                    folderExists = exists,
+                    message = if (newer) "Доступна v$cleanTag (установлена $installed)$viaNote" else "Актуально: $installed (последняя v$cleanTag)$viaNote"
+                )
+            },
+            onFailure = { t ->
+                ZapretVersionInfo(installed, RECOMMENDED_VERSION, "", false, exists, t.message ?: "Ошибка проверки")
             }
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            conn.disconnect()
-            if (code !in 200..299) {
-                return ZapretVersionInfo(installed, RECOMMENDED_VERSION, "", false, exists, "GitHub HTTP $code")
-            }
-            val tag = JSONObject(body).optString("tag_name", "").trim().removePrefix("v")
-            val newer = tag.isNotBlank() && compareSemver(tag, installed) > 0
-            ZapretVersionInfo(
-                installedVersion = installed,
-                recommendedVersion = RECOMMENDED_VERSION,
-                latestVersion = tag,
-                hasUpdate = newer,
-                folderExists = exists,
-                message = if (newer) "Доступна v$tag (установлена $installed)" else "Актуально: $installed (последняя v$tag)"
-            )
-        } catch (t: Throwable) {
-            ZapretVersionInfo(installed, RECOMMENDED_VERSION, "", false, exists, "Ошибка проверки: ${t.message}")
-        }
+        )
     }
 
     // Скачивает и распаковывает выбранную версию (рекомендуемую 2.0.0 или latest) в целевую папку zapret,

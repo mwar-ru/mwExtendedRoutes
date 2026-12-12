@@ -2183,7 +2183,7 @@ data class DesktopModuleVersionItem(
 )
 
 object DesktopModuleVersionChecker {
-    const val DEFAULT_MIHOMO_VERSION = "1.19.21"
+    const val DEFAULT_MIHOMO_VERSION = "1.19.35"
     const val DEFAULT_TGWS_VERSION = DesktopTgWsManager.RECOMMENDED_VERSION
     const val DEFAULT_BYEDPI_VERSION = "0.17.3"
     const val DEFAULT_ZAPRET_VERSION = ZapretManager.RECOMMENDED_VERSION

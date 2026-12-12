@@ -8,7 +8,7 @@ New-Item -ItemType Directory -Force -Path $BinDir, $ZapretDir | Out-Null
 
 Write-Host "[1/5] Building mwcore-desktop.exe (mihomo + tg-ws-proxy v1.12.0) for windows/amd64..."
 Push-Location (Join-Path $RootDir "core-go")
-go get github.com/metacubex/mihomo@latest
+go get github.com/metacubex/mihomo@v1.19.35
 go mod tidy
 $MihomoVer = (go list -m -f '{{.Version}}' github.com/metacubex/mihomo).Trim()
 $env:CGO_ENABLED = "0"

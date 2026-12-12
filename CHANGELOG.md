@@ -2,6 +2,10 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v0.9.1] — Обновление встроенного ядра MetaCubeX/mihomo до v1.19.35
+### Обновлено (дельта относительно v0.9.0)
+- **Ядро `MetaCubeX/mihomo v1.19.35` (`core-go/go.mod`, `scripts/build-core.sh`, `scripts/build-desktop-linux.sh`, `scripts/build-desktop-windows.ps1`, `DesktopEngines.kt`)**: закреплена и синхронизирована версия `v1.19.35` для сборок Android, Windows и Linux. Подтягиваются исправления `PROCESS-NAME`/`PROCESS-PATH` на Linux, DIRECT UDP self-loop, IPv6 в `sing-tun`, сниффера, XHTTP, Hysteria2, DNS `ResetConnection` и оптимизация `wazero` на Android без ломающих изменений в конфигурации.
+
 ## [v0.9.0] — Симуляция обезличенного JSON (ПК), Умный режим ByeDPI/Zapret и Минимальный режим (Android)
 ### Добавлено и исправлено (дельта относительно v0.8.8)
 - **Песочница симуляции обезличенного JSON на ПК (`DesktopEngines.kt`, `DesktopApp.kt`)**: изолированная загрузка JSON из файла или буфера обмена в память без записи на диск и остановки VPN; валидация с допуском обезличенных заглушек (`A`/`a`/`0`, `0000`, `Proxy1`) и диагностикой реальных ошибок структуры/YAML/REALITY/ссылок; имитация живых групп, пингов и Топологии; верхний баннер режима и диалог отчёта валидации с живой перепроверкой.

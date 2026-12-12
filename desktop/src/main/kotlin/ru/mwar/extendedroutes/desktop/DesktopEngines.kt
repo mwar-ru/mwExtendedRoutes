@@ -5684,7 +5684,7 @@ object DesktopAnonymizedSimulator {
     private val ANON_TOKEN_RX = Regex("""(?:^|[^A-Za-z0-9])(?:Proxy\d+|ProxyGroup\d+|Profile\d+|Device\d+|WiFi\d+|AAAA{3,}|aaaa{3,}|0000{2,})(?:$|[^A-Za-z0-9])""")
 
     private fun isAnonymizedPlaceholder(rawVal: String): Boolean {
-        val v = rawVal.trim().trim('"', ''')
+        val v = rawVal.trim().trim('"', '\'')
         if (v.isEmpty()) return false
         if (v == "0" || v == "00" || v == "000" || v == "0000" || v == "00000") return true
         if (v.all { it == 'A' || it == 'a' || it == '0' || it == '=' || it == '-' || it == '.' || it == ':' || it == '/' || it == '+' }) {
@@ -5855,8 +5855,8 @@ object DesktopAnonymizedSimulator {
                     if (isAnonymizedPlaceholder(v)) acceptedAnonCount++
                 }
             }
-            val type = kvMap["type"]?.trim('"', ''')?.lowercase(Locale.US).orEmpty()
-            val tlsVal = kvMap["tls"]?.trim('"', ''')?.lowercase(Locale.US).orEmpty()
+            val type = kvMap["type"]?.trim('"', '\'')?.lowercase(Locale.US).orEmpty()
+            val tlsVal = kvMap["tls"]?.trim('"', '\'')?.lowercase(Locale.US).orEmpty()
             if (type.isBlank()) {
                 diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): не указан обязательный параметр type"))
             }
@@ -5870,8 +5870,8 @@ object DesktopAnonymizedSimulator {
                     )
                 )
             }
-            val serverVal = kvMap["server"]?.trim('"', ''').orEmpty()
-            val portVal = kvMap["port"]?.trim('"', ''').orEmpty()
+            val serverVal = kvMap["server"]?.trim('"', '\'').orEmpty()
+            val portVal = kvMap["port"]?.trim('"', '\'').orEmpty()
             if (serverVal.isBlank() && type != "direct" && type != "reject") {
                 diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): отсутствует поле server"))
             }
@@ -5891,7 +5891,7 @@ object DesktopAnonymizedSimulator {
                     diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): WireGuard без public-key / peers"))
                 }
             }
-            val dialer = kvMap["dialer-proxy"]?.trim('"', ''').orEmpty()
+            val dialer = kvMap["dialer-proxy"]?.trim('"', '\'').orEmpty()
             if (dialer.isNotBlank()) {
                 proxyDialerRefs.add(entry.name to dialer)
             }
@@ -5938,7 +5938,7 @@ object DesktopAnonymizedSimulator {
         for (i in lines.indices) {
             val line = lines[i]
             val t = line.trim()
-            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '	' && !t.startsWith("#") && t.contains(":")
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
             if (isTop) {
                 inRules = t.startsWith("rules:")
                 continue
@@ -5946,7 +5946,7 @@ object DesktopAnonymizedSimulator {
             if (!inRules || t.isEmpty() || t.startsWith("#")) continue
             if (!t.startsWith("-")) continue
             val rawRule = t.removePrefix("-").trim()
-            val isQuoted = (rawRule.startsWith(""") && rawRule.endsWith(""")) || (rawRule.startsWith("'") && rawRule.endsWith("'"))
+            val isQuoted = (rawRule.startsWith('"') && rawRule.endsWith('"')) || (rawRule.startsWith('\'') && rawRule.endsWith('\''))
             if (!isQuoted && (rawRule.contains(": ") || rawRule.endsWith(":"))) {
                 diagnostics.add(
                     DesktopSimDiagnostic(
@@ -5957,7 +5957,7 @@ object DesktopAnonymizedSimulator {
                     )
                 )
             }
-            val cleanRule = rawRule.trim('"', ''').substringBefore(" #").trim()
+            val cleanRule = rawRule.trim('"', '\'').substringBefore(" #").trim()
             val parts = cleanRule.split(",").map { it.trim() }.filter { it.isNotEmpty() }
             if (parts.size < 2) {
                 diagnostics.add(DesktopSimDiagnostic("ERROR", "Правила", "Строка ${i + 1}: некорректное правило «$cleanRule»"))

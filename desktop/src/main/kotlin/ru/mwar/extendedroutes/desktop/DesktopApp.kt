@@ -781,7 +781,7 @@ class DesktopAppController {
                             zapretEnabled = false
                         )
                         updateSettings(liveNext, save = true, writeSync = false)
-                        byeDpiManager.startIfActive(liveNext) { lvl, m -> addLog(lvl, "ByeDPI-Smart", m) }
+                        byeDpiManager.start(liveNext) { lvl, m -> addLog(lvl, "ByeDPI-Smart", m) }
                         byeDpiRunning = byeDpiManager.isRunning
                         byeDpiStatus = byeDpiManager.statusText
                         addLog("INFO", "DpiSmart", "Живое переключение на лидера: ${leader.title} (🎯 $hits/${effectiveSmartTargets.size}, $msText)")

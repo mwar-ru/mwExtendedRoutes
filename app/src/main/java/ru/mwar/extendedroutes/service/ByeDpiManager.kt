@@ -19,6 +19,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 
 enum class ByeDpiTestScope(val label: String) {
     ALL("Все"),
@@ -1459,7 +1460,186 @@ object ByeDpiTester {
         }
     }
 
-    private fun checkSiteThroughSocks(domain: String, socksHost: String, socksPort: Int): ByeDpiSiteCheckResult {
+    fun probeTargetsThroughRunningProxy(
+        targets: List<String>,
+        socksHost: String = ByeDpiSettings.LISTEN_HOST,
+        socksPort: Int = ByeDpiSettings.LISTEN_PORT,
+        connectTimeoutMs: Int = 2600,
+        readTimeoutMs: Int = 2600
+    ): List<ByeDpiSiteCheckResult> {
+        val cleanTargets = targets.map { ByeDpiSettings.normalizeTargetDomain(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+        if (!ByeDpiManager.probePortStatic(socksHost, socksPort)) {
+            return cleanTargets.map { ByeDpiSiteCheckResult(it, false, "SOCKS5 не слушает", 0L) }
+        }
+        val pool = Executors.newFixedThreadPool(cleanTargets.size.coerceIn(1, 4))
+        return try {
+            val tasks = cleanTargets.map { domain ->
+                Callable {
+                    checkSiteThroughSocks(domain, socksHost, socksPort, connectTimeoutMs, readTimeoutMs)
+                }
+            }
+            pool.invokeAll(tasks, 5800, TimeUnit.MILLISECONDS).mapIndexed { idx, fut ->
+                runCatching { fut.get() }.getOrElse {
+                    ByeDpiSiteCheckResult(cleanTargets[idx], false, "Таймаут", connectTimeoutMs.toLong())
+                }
+            }
+        } catch (_: Throwable) {
+            cleanTargets.map { ByeDpiSiteCheckResult(it, false, "Сбой проверки", 0L) }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    fun buildSmartPlan(
+        context: Context,
+        overrideSnis: List<String> = emptyList()
+    ): List<ByeDpiTestPlanItem> {
+        val cur = ByeDpiPrefs.load(context)
+        val currentSni = cur.selectedSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        val targetSnis = overrideSnis
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .ifEmpty { listOf(currentSni) }
+
+        val currentPreset = ByeDpiPreset(
+            title = "Текущая стратегия",
+            description = "Активные аргументы",
+            args = cur.args.ifBlank { ByeDpiSettings.DEFAULT_ARGS }
+        )
+        val candidates = buildList {
+            add(currentPreset)
+            addAll(ByeDpiPrefs.loadCustomPresets(context))
+            addAll(ByeDpiSettings.PRESETS)
+            addAll(ByeDpiPrefs.loadSyncedPresets(context))
+        }.distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
+
+        return buildList {
+            for (preset in candidates) {
+                val strategyKey = ByeDpiSettings.normalizeStrategyTemplate(preset.args)
+                val usesSni = ByeDpiSettings.usesFakeSni(preset.args)
+                if (usesSni) {
+                    for (sni in targetSnis) {
+                        add(
+                            ByeDpiTestPlanItem(
+                                strategyKey = strategyKey,
+                                title = preset.title,
+                                rawArgs = preset.args,
+                                sni = sni,
+                                usesSni = true
+                            )
+                        )
+                    }
+                } else if (overrideSnis.isEmpty()) {
+                    add(
+                        ByeDpiTestPlanItem(
+                            strategyKey = strategyKey,
+                            title = preset.title,
+                            rawArgs = preset.args,
+                            sni = currentSni,
+                            usesSni = false
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun speedRankScore(st: ByeDpiSpeedTestResult?): Int = when {
+        st == null -> 0
+        st.ok && !st.youtubeStalled && st.effectiveMbps > 0.0 -> (st.effectiveMbps * 10.0).roundToInt().coerceAtLeast(1)
+        st.youtubeStalled || st.cdnStalled -> -100
+        else -> -50
+    }
+
+    fun aggregateResults(
+        entries: List<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>,
+        smartTargets: List<String> = emptyList()
+    ): Pair<List<ByeDpiStrategyGroupResult>, List<ByeDpiSniSummaryItem>> {
+        val runComparator = compareByDescending<ByeDpiStrategyTestResult> {
+            if (smartTargets.isNotEmpty()) it.targetHitsCount(smartTargets) else 0
+        }
+            .thenBy {
+                if (smartTargets.isNotEmpty() && it.targetHitsCount(smartTargets) > 0) {
+                    it.targetAvgLatencyMs(smartTargets)
+                } else {
+                    Long.MAX_VALUE
+                }
+            }
+            .thenByDescending { it.scorePercent }
+            .thenByDescending { it.successCount }
+            .thenByDescending { speedRankScore(it.speedTest) }
+            .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
+
+        val grouped = entries
+            .groupBy { it.first.strategyKey }
+            .values
+            .map { bucket ->
+                val firstItem = bucket.first().first
+                val sortedRuns = bucket.map { it.second }.sortedWith(runComparator)
+                ByeDpiStrategyGroupResult(
+                    strategyKey = firstItem.strategyKey,
+                    title = firstItem.title,
+                    templateArgs = firstItem.rawArgs,
+                    usesSni = firstItem.usesSni,
+                    bestResult = sortedRuns.first(),
+                    sniResults = sortedRuns
+                )
+            }
+            .sortedWith(
+                compareByDescending<ByeDpiStrategyGroupResult> {
+                    if (smartTargets.isNotEmpty()) it.bestResult.targetHitsCount(smartTargets) else 0
+                }
+                    .thenBy {
+                        if (smartTargets.isNotEmpty() && it.bestResult.targetHitsCount(smartTargets) > 0) {
+                            it.bestResult.targetAvgLatencyMs(smartTargets)
+                        } else {
+                            Long.MAX_VALUE
+                        }
+                    }
+                    .thenByDescending { it.bestResult.scorePercent }
+                    .thenByDescending { it.bestResult.successCount }
+                    .thenByDescending { speedRankScore(it.bestResult.speedTest) }
+                    .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
+            )
+
+        val sniSummaries = entries
+            .filter { it.first.usesSni && it.second.sni.isNotBlank() }
+            .groupBy { it.second.sni.lowercase() }
+            .map { (_, list) ->
+                val displaySni = list.first().second.sni
+                val scores = list.map { it.second.scorePercent }
+                val latencies = list.map { it.second.avgLatencyMs }.filter { it > 0L }
+                val speeds = list.mapNotNull { it.second.speedTest?.effectiveMbps?.takeIf { sp -> sp > 0.0 } }
+                ByeDpiSniSummaryItem(
+                    sni = displaySni,
+                    runsCount = list.size,
+                    avgScorePercent = if (scores.isNotEmpty()) scores.sum() / scores.size else 0,
+                    bestScorePercent = scores.maxOrNull() ?: 0,
+                    avgLatencyMs = if (latencies.isNotEmpty()) latencies.sum() / latencies.size else 0L,
+                    avgSpeedMbps = if (speeds.isNotEmpty()) speeds.sum() / speeds.size else 0.0
+                )
+            }
+            .sortedWith(
+                compareByDescending<ByeDpiSniSummaryItem> { it.avgScorePercent }
+                    .thenByDescending { it.bestScorePercent }
+                    .thenByDescending { (it.avgSpeedMbps * 10.0).roundToInt() }
+                    .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
+            )
+
+        return grouped to sniSummaries
+    }
+
+    private fun checkSiteThroughSocks(
+        domain: String,
+        socksHost: String,
+        socksPort: Int,
+        connectTimeoutMs: Int = 2200,
+        readTimeoutMs: Int = 2200
+    ): ByeDpiSiteCheckResult {
         val startNs = System.nanoTime()
         var conn: HttpURLConnection? = null
         return try {
@@ -1473,8 +1653,8 @@ object ByeDpiTester {
             conn = (url.openConnection(proxy) as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
-                connectTimeout = 2200
-                readTimeout = 2200
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36")
                 setRequestProperty("Connection", "close")
             }

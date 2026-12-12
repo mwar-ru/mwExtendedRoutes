@@ -144,6 +144,21 @@ internal object ByeDpiLiveTesterState {
         }
     }
 
+    fun reloadFromCache(context: Context) {
+        if (running || speedTestingKey != null) return
+        val appCtx = context.applicationContext
+        smartModeEnabled = ByeDpiPrefs.loadSmartModeEnabled(appCtx)
+        smartTargets = ByeDpiPrefs.loadSmartTargets(appCtx)
+        smartAutoTested = ByeDpiPrefs.loadSmartAutoTested(appCtx)
+        sniTestStatsMap = ByeDpiPrefs.loadSniTestStats(appCtx)
+        val cached = ByeDpiPrefs.loadLastTestResults(appCtx)
+        if (cached.groupedResults.isNotEmpty()) {
+            groupedResults = cached.groupedResults
+            sniSummaries = cached.sniSummaries
+            savedAtMs = cached.savedAtMs
+        }
+    }
+
     private fun persistCache(
         context: Context,
         groups: List<ByeDpiStrategyGroupResult>,
@@ -193,6 +208,7 @@ internal object ByeDpiLiveTesterState {
         testerJob = null
         speedPhase = false
         speedTestingKey = null
+        CoreState.uiByeDpiTestRunning = false
         if (running) {
             running = false
             if (groupedResults.isNotEmpty() || sniSummaries.isNotEmpty()) {
@@ -225,10 +241,12 @@ internal object ByeDpiLiveTesterState {
         val runSni = targetRun.sni.ifBlank { fallbackSni }
         val sniNote = if (group.usesSni && targetRun.sni.isNotBlank()) " · SNI: ${targetRun.sni}" else ""
         cancelFlag.set(false)
+        CoreState.uiByeDpiTestRunning = true
         speedTestingKey = "$key::${targetRun.sni.lowercase()}"
         currentLabel = "Проверка пинга и скорости (YT + CDN): ${group.title}$sniNote..."
 
         testerJob = testerScope.launch {
+            try {
             val (pingRes, speedRes) = withContext(Dispatchers.IO) {
                 val sites = ByeDpiPrefs.loadTestSites(appCtx)
                 val freshPing = ByeDpiTester.testSingleStrategy(
@@ -302,7 +320,10 @@ internal object ByeDpiLiveTesterState {
                 val pingLabel = if (pingRes.avgLatencyMs > 0L) "${pingRes.avgLatencyMs} мс" else "—"
                 currentLabel = "«${group.title}»$sniNote → ${speedRes.summaryLabel} · ${pingRes.successCount}/${pingRes.totalCount} · $pingLabel"
             }
-            speedTestingKey = null
+            } finally {
+                speedTestingKey = null
+                CoreState.uiByeDpiTestRunning = false
+            }
         }
     }
 
@@ -339,6 +360,7 @@ internal object ByeDpiLiveTesterState {
         }
 
         cancelFlag.set(false)
+        CoreState.uiByeDpiTestRunning = true
         running = true
         speedPhase = false
         speedTestingKey = null
@@ -358,6 +380,7 @@ internal object ByeDpiLiveTesterState {
         currentLabel = "${stagePrefix}Запуск проверки: ${plan.size} тестов в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока..."
 
         testerJob = testerScope.launch {
+            try {
             val targetSites = (effectiveSmartTargets + sites).distinct().take(18).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
             val resultLock = Any()
             val collected = mutableListOf<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>()
@@ -527,13 +550,14 @@ internal object ByeDpiLiveTesterState {
                     val bestGroup = finalSnapshot.first.firstOrNull()
                     val bestSni = finalSnapshot.second.firstOrNull()
                     if (smartMode) {
-                        smartAutoTested = true
-                        ByeDpiPrefs.saveSmartAutoTested(appCtx, true)
                         if (bestGroup != null) {
                             val br = bestGroup.bestResult
                             val hits = br.targetHitsCount(effectiveSmartTargets)
                             val tLat = br.targetAvgLatencyMs(effectiveSmartTargets)
                             if (hits > 0 || br.successCount > 0) {
+                                // Фиксируем smartAutoTested только когда реально найдена рабочая стратегия
+                                smartAutoTested = true
+                                ByeDpiPrefs.saveSmartAutoTested(appCtx, true)
                                 val effectiveSni = br.sni.ifBlank { fallbackSni }
                                 val latDisp = if (tLat in 1 until Long.MAX_VALUE) "${tLat} мс" else "${br.avgLatencyMs} мс"
                                 liveBestLabel = "${bestGroup.title} (🎯 $hits/${effectiveSmartTargets.size} · $latDisp)"
@@ -564,6 +588,12 @@ internal object ByeDpiLiveTesterState {
                         else -> "Проверка завершена без результатов"
                     }
                 }
+            }
+            } finally {
+                running = false
+                speedPhase = false
+                speedTestingKey = null
+                CoreState.uiByeDpiTestRunning = false
             }
         }
     }
@@ -625,6 +655,10 @@ internal data class DashboardByeDpiUiState(
     val smartModeEnabled: Boolean = true,
     val smartTargets: List<String> = ByeDpiSettings.DEFAULT_SMART_TARGETS,
     val smartLiveLeaderLabel: String = "",
+    val smartWatchdogRunning: Boolean = false,
+    val smartWatchdogStatus: String = "",
+    val smartWatchdogDone: Int = 0,
+    val smartWatchdogTotal: Int = 0,
     val newSmartTargetInput: String = ""
 )
 
@@ -1004,6 +1038,41 @@ private fun ByeDpiSmartModeSection(
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 color = palette.primarySoftText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        } else if (ui.smartWatchdogRunning) {
+            if (ui.smartWatchdogTotal > 0) {
+                val wFrac = (ui.smartWatchdogDone.toFloat() / ui.smartWatchdogTotal.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { wFrac },
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                    color = palette.primary,
+                    trackColor = palette.surface
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                    color = palette.primary,
+                    trackColor = palette.surface
+                )
+            }
+            if (ui.smartWatchdogStatus.isNotBlank()) {
+                Text(
+                    text = ui.smartWatchdogStatus,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.primarySoftText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        } else if (ui.smartWatchdogStatus.isNotBlank()) {
+            Text(
+                text = ui.smartWatchdogStatus,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                color = if (ui.smartWatchdogStatus.startsWith("⚠")) palette.warning else palette.success,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
@@ -3112,9 +3181,38 @@ internal fun DashboardByeDpiSection(
         )
     }
 
-    LaunchedEffect(byeDpiEnabled, testerState.smartModeEnabled, testerState.smartAutoTested) {
-        if (byeDpiEnabled && testerState.smartModeEnabled && !testerState.smartAutoTested && !testerState.running && testerState.groupedResults.isEmpty()) {
+    LaunchedEffect(state.byeDpiStrategyRevision) {
+        if (state.byeDpiStrategyRevision > 0L) {
+            val fresh = ByeDpiPrefs.load(context)
+            byeDpiEnabled = fresh.enabled
+            byeDpiArgs = fresh.args
+            byeDpiSavedArgs = fresh.args
+            byeDpiSni = fresh.selectedSni
+            recentPresets = ByeDpiPrefs.loadRecentPresets(context)
+            testerState.reloadFromCache(context)
+            onByeDpiSummaryChange(fresh.enabled, fresh.selectedSni)
+        }
+    }
+
+    LaunchedEffect(byeDpiEnabled, testerState.smartModeEnabled, testerState.smartAutoTested, state.running, state.routingMode) {
+        val handledByServiceWatchdog = state.running && state.routingMode == ru.mwar.extendedroutes.data.RoutingMode.GLOBAL
+        if (!handledByServiceWatchdog &&
+            byeDpiEnabled &&
+            testerState.smartModeEnabled &&
+            !testerState.smartAutoTested &&
+            !testerState.running &&
+            !state.byeDpiSmartAutoRunning
+        ) {
             triggerSmartStrategyTest()
+        }
+    }
+
+    fun notifySmartWatchdogCheck() {
+        if (state.running) {
+            context.startService(
+                Intent(context, MwVpnService::class.java)
+                    .setAction(MwVpnService.ACTION_SMART_WATCHDOG_CHECK)
+            )
         }
     }
 
@@ -3177,6 +3275,10 @@ internal fun DashboardByeDpiSection(
             smartModeEnabled = testerState.smartModeEnabled,
             smartTargets = testerState.smartTargets,
             smartLiveLeaderLabel = testerState.liveBestLabel,
+            smartWatchdogRunning = state.byeDpiSmartAutoRunning,
+            smartWatchdogStatus = state.byeDpiSmartStatus,
+            smartWatchdogDone = state.byeDpiLiveTestProgressDone,
+            smartWatchdogTotal = state.byeDpiLiveTestProgressTotal,
             newSmartTargetInput = newSmartTargetInput
         ),
         actions = DashboardByeDpiActions(
@@ -3369,9 +3471,11 @@ internal fun DashboardByeDpiSection(
             onToggleSmartMode = { enabled ->
                 testerState.smartModeEnabled = enabled
                 ByeDpiPrefs.saveSmartModeEnabled(context, enabled)
+                notifySmartWatchdogCheck()
             },
             onSetSmartTargets = { list ->
                 testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, list)
+                notifySmartWatchdogCheck()
             },
             onNewSmartTargetInputChange = { newSmartTargetInput = it },
             onAddSmartTarget = { raw ->
@@ -3379,12 +3483,14 @@ internal fun DashboardByeDpiSection(
                 if (clean.contains(".")) {
                     testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, testerState.smartTargets + clean)
                     newSmartTargetInput = ""
+                    notifySmartWatchdogCheck()
                 }
             },
             onRemoveSmartTarget = { domain ->
                 val updated = testerState.smartTargets.filterNot { it.equals(domain, ignoreCase = true) }
                 if (updated.isNotEmpty()) {
                     testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, updated)
+                    notifySmartWatchdogCheck()
                 }
             },
             onStartSmartTest = { triggerSmartStrategyTest() }

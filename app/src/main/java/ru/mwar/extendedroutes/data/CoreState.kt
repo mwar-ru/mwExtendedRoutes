@@ -74,6 +74,11 @@ data class CoreUiState(
     val cachedPackages: Int = 0,
     val byeDpiRunning: Boolean = false,
     val byeDpiStatus: String = "Остановлен",
+    val byeDpiSmartAutoRunning: Boolean = false,
+    val byeDpiSmartStatus: String = "",
+    val byeDpiLiveTestProgressDone: Int = 0,
+    val byeDpiLiveTestProgressTotal: Int = 0,
+    val byeDpiStrategyRevision: Long = 0L,
     val tgWsRunning: Boolean = false,
     val tgWsStatus: String = "Отключён (v1.12.0)",
     val pwdttRunning: Boolean = false,
@@ -596,8 +601,31 @@ object CoreState {
         _state.update { it.copy(running = running, statusText = status) }
     }
 
+    @Volatile
+    var uiByeDpiTestRunning: Boolean = false
+
     fun setByeDpiState(running: Boolean, status: String) {
         _state.update { it.copy(byeDpiRunning = running, byeDpiStatus = status) }
+    }
+
+    fun setByeDpiSmartState(
+        autoRunning: Boolean,
+        status: String,
+        progressDone: Int = 0,
+        progressTotal: Int = 0
+    ) {
+        _state.update {
+            it.copy(
+                byeDpiSmartAutoRunning = autoRunning,
+                byeDpiSmartStatus = status,
+                byeDpiLiveTestProgressDone = progressDone,
+                byeDpiLiveTestProgressTotal = progressTotal
+            )
+        }
+    }
+
+    fun bumpByeDpiStrategyRevision() {
+        _state.update { it.copy(byeDpiStrategyRevision = it.byeDpiStrategyRevision + 1L) }
     }
 
     fun setTgWsState(running: Boolean, status: String) {

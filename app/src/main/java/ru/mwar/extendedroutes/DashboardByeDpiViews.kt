@@ -30,6 +30,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -106,6 +107,10 @@ internal object ByeDpiLiveTesterState {
     var expandedSniKey by mutableStateOf<String?>(null)
     var selectedSniByStrategy by mutableStateOf<Map<String, String>>(emptyMap())
     var sniTestStatsMap by mutableStateOf<Map<String, ByeDpiSniSummaryItem>>(emptyMap())
+    var smartModeEnabled by mutableStateOf(true)
+    var smartTargets by mutableStateOf<List<String>>(ByeDpiSettings.DEFAULT_SMART_TARGETS)
+    var smartAutoTested by mutableStateOf(false)
+    var liveBestLabel by mutableStateOf("")
 
     val isBusy: Boolean
         get() = running || speedTestingKey != null
@@ -125,6 +130,9 @@ internal object ByeDpiLiveTesterState {
         val appCtx = context.applicationContext
         speedTestEnabled = ByeDpiPrefs.loadSpeedTestEnabled(appCtx)
         speedTestTopN = ByeDpiPrefs.loadSpeedTestTopN(appCtx)
+        smartModeEnabled = ByeDpiPrefs.loadSmartModeEnabled(appCtx)
+        smartTargets = ByeDpiPrefs.loadSmartTargets(appCtx)
+        smartAutoTested = ByeDpiPrefs.loadSmartAutoTested(appCtx)
         sniTestStatsMap = ByeDpiPrefs.loadSniTestStats(appCtx)
         val cached = ByeDpiPrefs.loadLastTestResults(appCtx)
         groupedResults = cached.groupedResults
@@ -302,7 +310,10 @@ internal object ByeDpiLiveTesterState {
         context: Context,
         plan: List<ByeDpiTestPlanItem>,
         sites: List<String>,
-        fallbackSni: String
+        fallbackSni: String,
+        smartMode: Boolean = false,
+        smartTargetSites: List<String> = emptyList(),
+        onLiveBestStrategy: ((title: String, resolvedArgs: String, sni: String, hits: Int, total: Int, avgMs: Long, isFinal: Boolean) -> Unit)? = null
     ) {
         val appCtx = context.applicationContext
         stop(appCtx)
@@ -318,11 +329,20 @@ internal object ByeDpiLiveTesterState {
         val scopeAtStart = scopeMode
         val speedEnabledAtStart = speedTestEnabled
         val speedTopNAtStart = if (speedTestTopN <= 0) 0 else speedTestTopN.coerceIn(1, 100)
+        val effectiveSmartTargets = if (smartMode) {
+            smartTargetSites.map { ByeDpiSettings.normalizeTargetDomain(it) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+        } else {
+            emptyList()
+        }
 
         cancelFlag.set(false)
         running = true
         speedPhase = false
         speedTestingKey = null
+        liveBestLabel = ""
         progressDone = 0
         progressTotal = plan.size
         groupedResults = emptyList()
@@ -334,13 +354,17 @@ internal object ByeDpiLiveTesterState {
             plan.firstOrNull()?.strategyKey
         } else null
         expandedSniKey = null
-        val stagePrefix = if (speedEnabledAtStart) "Этап 1/2 · " else ""
+        val stagePrefix = if (smartMode) "🧠 Умный подбор · " else if (speedEnabledAtStart) "Этап 1/2 · " else ""
         currentLabel = "${stagePrefix}Запуск проверки: ${plan.size} тестов в ${ByeDpiSettings.TEST_PARALLEL_WORKERS} потока..."
 
         testerJob = testerScope.launch {
-            val targetSites = sites.distinct().take(18).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
+            val targetSites = (effectiveSmartTargets + sites).distinct().take(18).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
             val resultLock = Any()
             val collected = mutableListOf<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>()
+            var liveBestHits = 0
+            var liveBestTargetLat = Long.MAX_VALUE
+            var liveBestScore = -1
+            var liveBestAppliedKey = ""
 
             withContext(Dispatchers.IO) {
                 ByeDpiTester.runParallelPlan(
@@ -350,11 +374,34 @@ internal object ByeDpiLiveTesterState {
                     cancelFlag = cancelFlag,
                     workerCount = ByeDpiSettings.TEST_PARALLEL_WORKERS
                 ) { done, total, item, res ->
+                    var promotedLeader: Triple<ByeDpiStrategyGroupResult, Int, Long>? = null
                     val snapshot = synchronized(resultLock) {
                         collected.add(item to res)
-                        buildByeDpiAggregatedResults(collected.toList())
+                        val agg = buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets)
+                        if (smartMode && effectiveSmartTargets.isNotEmpty()) {
+                            val topGrp = agg.first.firstOrNull()
+                            if (topGrp != null) {
+                                val br = topGrp.bestResult
+                                val hits = br.targetHitsCount(effectiveSmartTargets)
+                                val tLat = br.targetAvgLatencyMs(effectiveSmartTargets)
+                                val isBetter = hits > 0 && (
+                                    hits > liveBestHits ||
+                                        (hits == liveBestHits && tLat < liveBestTargetLat) ||
+                                        (hits == liveBestHits && tLat == liveBestTargetLat && br.scorePercent > liveBestScore)
+                                    )
+                                if (isBetter && br.resolvedArgs != liveBestAppliedKey) {
+                                    liveBestHits = hits
+                                    liveBestTargetLat = tLat
+                                    liveBestScore = br.scorePercent
+                                    liveBestAppliedKey = br.resolvedArgs
+                                    promotedLeader = Triple(topGrp, hits, tLat)
+                                }
+                            }
+                        }
+                        agg
                     }
                     val sniLabel = if (item.usesSni && res.sni.isNotBlank()) " · SNI: ${res.sni}" else ""
+                    val promoted = promotedLeader
                     testerScope.launch {
                         if (!cancelFlag.get()) {
                             progressDone = done
@@ -364,6 +411,22 @@ internal object ByeDpiLiveTesterState {
                             if (snapshot.second.isNotEmpty()) {
                                 sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(appCtx, snapshot.second)
                             }
+                            if (promoted != null) {
+                                val (grp, hits, tLat) = promoted
+                                val br = grp.bestResult
+                                val effectiveSni = br.sni.ifBlank { fallbackSni }
+                                val latDisp = if (tLat in 1 until Long.MAX_VALUE) "${tLat} мс" else "${br.avgLatencyMs} мс"
+                                liveBestLabel = "${grp.title} (🎯 $hits/${effectiveSmartTargets.size} · $latDisp)"
+                                onLiveBestStrategy?.invoke(
+                                    grp.title,
+                                    br.resolvedArgs,
+                                    effectiveSni,
+                                    hits,
+                                    effectiveSmartTargets.size,
+                                    if (tLat in 1 until Long.MAX_VALUE) tLat else br.avgLatencyMs,
+                                    false
+                                )
+                            }
                             currentLabel = "${stagePrefix}[$done/$total] ${item.title}$sniLabel → ${res.scorePercent}% (${res.avgLatencyMs} мс)"
                         }
                     }
@@ -372,7 +435,7 @@ internal object ByeDpiLiveTesterState {
 
             if (!cancelFlag.get()) {
                 val stage1Snapshot = synchronized(resultLock) {
-                    buildByeDpiAggregatedResults(collected.toList())
+                    buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets)
                 }
                 groupedResults = stage1Snapshot.first
                 sniSummaries = stage1Snapshot.second
@@ -434,7 +497,7 @@ internal object ByeDpiLiveTesterState {
                                     val pair = collected[matchIdx]
                                     collected[matchIdx] = pair.first to pair.second.copy(speedTest = speedRes)
                                 }
-                                buildByeDpiAggregatedResults(collected.toList())
+                                buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets)
                             }
                             groupedResults = updatedSnapshot.first
                             sniSummaries = updatedSnapshot.second
@@ -451,7 +514,7 @@ internal object ByeDpiLiveTesterState {
 
                 if (!cancelFlag.get()) {
                     val finalSnapshot = synchronized(resultLock) {
-                        buildByeDpiAggregatedResults(collected.toList())
+                        buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets)
                     }
                     groupedResults = finalSnapshot.first
                     sniSummaries = finalSnapshot.second
@@ -463,6 +526,29 @@ internal object ByeDpiLiveTesterState {
                     running = false
                     val bestGroup = finalSnapshot.first.firstOrNull()
                     val bestSni = finalSnapshot.second.firstOrNull()
+                    if (smartMode) {
+                        smartAutoTested = true
+                        ByeDpiPrefs.saveSmartAutoTested(appCtx, true)
+                        if (bestGroup != null) {
+                            val br = bestGroup.bestResult
+                            val hits = br.targetHitsCount(effectiveSmartTargets)
+                            val tLat = br.targetAvgLatencyMs(effectiveSmartTargets)
+                            if (hits > 0 || br.successCount > 0) {
+                                val effectiveSni = br.sni.ifBlank { fallbackSni }
+                                val latDisp = if (tLat in 1 until Long.MAX_VALUE) "${tLat} мс" else "${br.avgLatencyMs} мс"
+                                liveBestLabel = "${bestGroup.title} (🎯 $hits/${effectiveSmartTargets.size} · $latDisp)"
+                                onLiveBestStrategy?.invoke(
+                                    bestGroup.title,
+                                    br.resolvedArgs,
+                                    effectiveSni,
+                                    hits,
+                                    effectiveSmartTargets.size,
+                                    if (tLat in 1 until Long.MAX_VALUE) tLat else br.avgLatencyMs,
+                                    true
+                                )
+                            }
+                        }
+                    }
                     currentLabel = when {
                         scopeAtStart == ByeDpiTestScope.SNI_ONLY && bestSni != null ->
                             "Тест SNI завершён (${finalSnapshot.second.size} SNI) · Лучший: ${bestSni.sni} (${bestSni.avgScorePercent}% · ${bestSni.avgLatencyMs} мс)"
@@ -470,7 +556,10 @@ internal object ByeDpiLiveTesterState {
                             val best = bestGroup.bestResult
                             val bestSniNote = if (bestGroup.usesSni && best.sni.isNotBlank()) " · SNI: ${best.sni}" else ""
                             val bestSpeedNote = best.speedTest?.let { " · ${it.summaryLabel}" } ?: ""
-                            "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$bestSpeedNote$bestSniNote)"
+                            val smartNote = if (smartMode && effectiveSmartTargets.isNotEmpty()) {
+                                " · 🎯 ${best.targetHitsCount(effectiveSmartTargets)}/${effectiveSmartTargets.size}"
+                            } else ""
+                            "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$smartNote$bestSpeedNote$bestSniNote)"
                         }
                         else -> "Проверка завершена без результатов"
                     }
@@ -531,7 +620,12 @@ internal data class DashboardByeDpiUiState(
     val byeDpiDelayMs: Int?,
     val isPingingByeDpi: Boolean,
     val detailedProxyGroups: List<ProxyGroupYamlEntry>,
-    val rulesYaml: String
+    val rulesYaml: String,
+    val minimalMode: Boolean = false,
+    val smartModeEnabled: Boolean = true,
+    val smartTargets: List<String> = ByeDpiSettings.DEFAULT_SMART_TARGETS,
+    val smartLiveLeaderLabel: String = "",
+    val newSmartTargetInput: String = ""
 )
 
 internal class DashboardByeDpiActions(
@@ -582,7 +676,13 @@ internal class DashboardByeDpiActions(
     val onToggleGroup: (String, Boolean) -> Unit,
     val onEditGroup: (ProxyGroupYamlEntry) -> Unit,
     val onCreateGroupForByeDpi: () -> Unit,
-    val onMutateRulesYaml: (String, String) -> Unit
+    val onMutateRulesYaml: (String, String) -> Unit,
+    val onToggleSmartMode: (Boolean) -> Unit,
+    val onSetSmartTargets: (List<String>) -> Unit,
+    val onNewSmartTargetInputChange: (String) -> Unit,
+    val onAddSmartTarget: (String) -> Unit,
+    val onRemoveSmartTarget: (String) -> Unit,
+    val onStartSmartTest: () -> Unit
 )
 
 internal fun sortSniDomainsByTestsOrAlphabet(
@@ -705,6 +805,17 @@ internal fun DashboardByeDpiConnectionCard(
                                 .padding(horizontal = 4.dp, vertical = 1.dp)
                         )
                     }
+                    if (ui.smartModeEnabled && ui.byeDpiEnabled) {
+                        Text(
+                            text = "🧠 Умный",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primary,
+                            modifier = Modifier
+                                .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
                     Text(
                         text = if (ui.byeDpiBlockExpanded) "▴" else "▾",
                         fontSize = 11.sp,
@@ -753,11 +864,29 @@ internal fun DashboardByeDpiConnectionCard(
             )
         }
 
+        if (ui.minimalMode && ui.byeDpiEnabled) {
+            ByeDpiSmartModeSection(
+                palette = palette,
+                ui = ui,
+                actions = actions,
+                compact = true
+            )
+        }
+
         if (ui.byeDpiBlockExpanded) {
             HorizontalDivider(color = palette.divider)
 
             if (ui.byeDpiHint.isNotEmpty()) {
                 Text(ui.byeDpiHint, fontSize = 11.sp, color = palette.primarySoftText)
+            }
+
+            if (!ui.minimalMode) {
+                ByeDpiSmartModeSection(
+                    palette = palette,
+                    ui = ui,
+                    actions = actions,
+                    compact = false
+                )
             }
 
             ByeDpiStrategiesSection(
@@ -790,6 +919,247 @@ internal fun DashboardByeDpiConnectionCard(
                 ui = ui,
                 actions = actions
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ByeDpiSmartModeSection(
+    palette: MwPalette,
+    ui: DashboardByeDpiUiState,
+    actions: DashboardByeDpiActions,
+    compact: Boolean
+) {
+    var targetsEditorExpanded by remember { mutableStateOf(false) }
+    val targetSummary = remember(ui.smartTargets) {
+        val t = ui.smartTargets.ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+        if (t.contains("youtube.com") && t.contains("googlevideo.com") && t.size == 2) {
+            "YouTube (youtube.com, googlevideo.com)"
+        } else {
+            t.joinToString(", ")
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                if (ui.smartModeEnabled) palette.primarySoftBg.copy(alpha = 0.45f) else palette.surface,
+                RoundedCornerShape(8.dp)
+            )
+            .border(
+                1.dp,
+                if (ui.smartModeEnabled) palette.primary.copy(alpha = 0.55f) else palette.border,
+                RoundedCornerShape(8.dp)
+            )
+            .padding(horizontal = 9.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "🧠 Умный режим стратегий",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (ui.smartModeEnabled) palette.primary else palette.textSecondary
+                )
+                Text(
+                    text = "Цель: $targetSummary",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (!compact) {
+                Switch(
+                    checked = ui.smartModeEnabled,
+                    onCheckedChange = actions.onToggleSmartMode
+                )
+            }
+        }
+
+        if (ui.testerRunning) {
+            val frac = if (ui.testerProgressTotal > 0) {
+                (ui.testerProgressDone.toFloat() / ui.testerProgressTotal.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+            LinearProgressIndicator(
+                progress = { frac },
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                color = palette.primary,
+                trackColor = palette.surface
+            )
+            Text(
+                text = if (ui.smartLiveLeaderLabel.isNotBlank()) {
+                    "⚡ На лету: ${ui.smartLiveLeaderLabel} · ${ui.testerProgressDone}/${ui.testerProgressTotal}"
+                } else {
+                    ui.testerCurrentLabel
+                },
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                color = palette.primarySoftText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        } else if (ui.smartLiveLeaderLabel.isNotBlank()) {
+            Text(
+                text = "✓ Подобрано: ${ui.smartLiveLeaderLabel}",
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                color = palette.success,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (ui.testerRunning) {
+                OutlinedButton(
+                    onClick = actions.onStopTest,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text("⏹ Стоп", fontSize = 11.sp, color = palette.danger)
+                }
+            } else {
+                Button(
+                    onClick = actions.onStartSmartTest,
+                    enabled = ui.byeDpiEnabled,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary)
+                ) {
+                    Text("🧠 Умный подбор", fontSize = 11.sp)
+                }
+            }
+            OutlinedButton(
+                onClick = { targetsEditorExpanded = !targetsEditorExpanded },
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
+                modifier = Modifier.height(30.dp)
+            ) {
+                Text(
+                    text = if (targetsEditorExpanded) "🎯 Цели ▴" else "🎯 Цели ▾",
+                    fontSize = 11.sp,
+                    color = palette.textPrimary
+                )
+            }
+        }
+
+        if (targetsEditorExpanded) {
+            HorizontalDivider(color = palette.divider)
+            if (compact) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Автоподбор и переключение на лету",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                    Switch(
+                        checked = ui.smartModeEnabled,
+                        onCheckedChange = actions.onToggleSmartMode
+                    )
+                }
+            }
+            Text(
+                text = "Быстрые цели (стратегии ранжируются по их доступности и минимальной задержке):",
+                fontSize = 10.sp,
+                color = palette.textSecondary
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                ByeDpiSettings.SMART_TARGET_PRESETS.forEach { (presetLabel, presetDomains) ->
+                    val allSelected = presetDomains.all { d ->
+                        ui.smartTargets.any { it.equals(d, ignoreCase = true) }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (allSelected) palette.primary else palette.surface)
+                            .border(1.dp, if (allSelected) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .clickable {
+                                val next = if (allSelected) {
+                                    ui.smartTargets.filterNot { cur ->
+                                        presetDomains.any { it.equals(cur, ignoreCase = true) }
+                                    }
+                                } else {
+                                    (ui.smartTargets + presetDomains).distinct()
+                                }
+                                if (next.isNotEmpty()) {
+                                    actions.onSetSmartTargets(next)
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = (if (allSelected) "✓ " else "+ ") + presetLabel,
+                            fontSize = 10.sp,
+                            fontWeight = if (allSelected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (allSelected) palette.primaryContent else palette.textPrimary
+                        )
+                    }
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ui.smartTargets.forEach { domain ->
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.primary.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                            .clickable(enabled = ui.smartTargets.size > 1) {
+                                actions.onRemoveSmartTarget(domain)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = if (ui.smartTargets.size > 1) "$domain ✕" else domain,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.primary
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = ui.newSmartTargetInput,
+                    onValueChange = actions.onNewSmartTargetInputChange,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    placeholder = { Text("свой сайт, напр. rutracker.org", fontSize = 11.sp) },
+                    textStyle = TextStyle(fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary)
+                )
+                OutlinedButton(
+                    onClick = { actions.onAddSmartTarget(ui.newSmartTargetInput) },
+                    enabled = ui.newSmartTargetInput.trim().contains("."),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text("+", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 }
@@ -2413,9 +2783,20 @@ private fun speedRankScoreForByeDpi(st: ByeDpiSpeedTestResult?): Int = when {
 }
 
 private fun buildByeDpiAggregatedResults(
-    entries: List<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>
+    entries: List<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>,
+    smartTargets: List<String> = emptyList()
 ): Pair<List<ByeDpiStrategyGroupResult>, List<ByeDpiSniSummaryItem>> {
-    val runComparator = compareByDescending<ByeDpiStrategyTestResult> { it.scorePercent }
+    val runComparator = compareByDescending<ByeDpiStrategyTestResult> {
+        if (smartTargets.isNotEmpty()) it.targetHitsCount(smartTargets) else 0
+    }
+        .thenBy {
+            if (smartTargets.isNotEmpty() && it.targetHitsCount(smartTargets) > 0) {
+                it.targetAvgLatencyMs(smartTargets)
+            } else {
+                Long.MAX_VALUE
+            }
+        }
+        .thenByDescending { it.scorePercent }
         .thenByDescending { it.successCount }
         .thenByDescending { speedRankScoreForByeDpi(it.speedTest) }
         .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
@@ -2436,7 +2817,17 @@ private fun buildByeDpiAggregatedResults(
             )
         }
         .sortedWith(
-            compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.scorePercent }
+            compareByDescending<ByeDpiStrategyGroupResult> {
+                if (smartTargets.isNotEmpty()) it.bestResult.targetHitsCount(smartTargets) else 0
+            }
+                .thenBy {
+                    if (smartTargets.isNotEmpty() && it.bestResult.targetHitsCount(smartTargets) > 0) {
+                        it.bestResult.targetAvgLatencyMs(smartTargets)
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                }
+                .thenByDescending { it.bestResult.scorePercent }
                 .thenByDescending { it.bestResult.successCount }
                 .thenByDescending { speedRankScoreForByeDpi(it.bestResult.speedTest) }
                 .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
@@ -2482,7 +2873,8 @@ internal fun DashboardByeDpiSection(
     onToggleGroup: (String, Boolean) -> Unit,
     onEditGroup: (ProxyGroupYamlEntry) -> Unit,
     onCreateGroupForByeDpi: () -> Unit,
-    onMutateRulesYaml: (String, String) -> Unit
+    onMutateRulesYaml: (String, String) -> Unit,
+    minimalMode: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2540,6 +2932,7 @@ internal fun DashboardByeDpiSection(
 
     var testSites by remember { mutableStateOf(ByeDpiPrefs.loadTestSites(context)) }
     var newTestSiteInput by remember { mutableStateOf("") }
+    var newSmartTargetInput by remember { mutableStateOf("") }
 
     fun applyByeDpiSettings(enabled: Boolean, args: String, sni: String, message: String) {
         val cleanSni = sni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
@@ -2694,6 +3087,37 @@ internal fun DashboardByeDpiSection(
         buildTestPlan(testerState.scopeMode, testerState.sniMode).size
     }
 
+    fun triggerSmartStrategyTest() {
+        val smartPlan = buildTestPlan(ByeDpiTestScope.ALL, ByeDpiTestSniMode.CURRENT)
+        if (smartPlan.isEmpty()) return
+        val targetsNow = testerState.smartTargets.ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+        testerState.startConfiguredTest(
+            context = context,
+            plan = smartPlan,
+            sites = (targetsNow + testSites).distinct(),
+            fallbackSni = byeDpiSni,
+            smartMode = true,
+            smartTargetSites = targetsNow,
+            onLiveBestStrategy = { title, resolvedArgs, targetSni, hits, total, _, isFinal ->
+                if (isFinal) {
+                    recentPresets = ByeDpiPrefs.recordRecentPreset(context, title, resolvedArgs)
+                }
+                val msg = if (isFinal) {
+                    "🧠 Умный выбор: $title (🎯 $hits/$total)"
+                } else {
+                    "⚡ На лету: $title (🎯 $hits/$total)"
+                }
+                applyByeDpiSettings(true, resolvedArgs, targetSni, msg)
+            }
+        )
+    }
+
+    LaunchedEffect(byeDpiEnabled, testerState.smartModeEnabled, testerState.smartAutoTested) {
+        if (byeDpiEnabled && testerState.smartModeEnabled && !testerState.smartAutoTested && !testerState.running && testerState.groupedResults.isEmpty()) {
+            triggerSmartStrategyTest()
+        }
+    }
+
     DashboardByeDpiConnectionCard(
         state = state,
         palette = palette,
@@ -2748,7 +3172,12 @@ internal fun DashboardByeDpiSection(
             byeDpiDelayMs = byeDpiDelayMs,
             isPingingByeDpi = isPingingByeDpi,
             detailedProxyGroups = detailedProxyGroups,
-            rulesYaml = rulesYaml
+            rulesYaml = rulesYaml,
+            minimalMode = minimalMode,
+            smartModeEnabled = testerState.smartModeEnabled,
+            smartTargets = testerState.smartTargets,
+            smartLiveLeaderLabel = testerState.liveBestLabel,
+            newSmartTargetInput = newSmartTargetInput
         ),
         actions = DashboardByeDpiActions(
             onToggleBlockExpanded = { next ->
@@ -2896,7 +3325,29 @@ internal fun DashboardByeDpiSection(
                     byeDpiTestResultsExpanded = true
                     UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_RESULTS_EXPANDED, true)
                 }
-                testerState.startConfiguredTest(context, plan, testSites, byeDpiSni)
+                val smartOn = testerState.smartModeEnabled
+                val targetsNow = testerState.smartTargets.ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+                testerState.startConfiguredTest(
+                    context = context,
+                    plan = plan,
+                    sites = testSites,
+                    fallbackSni = byeDpiSni,
+                    smartMode = smartOn,
+                    smartTargetSites = if (smartOn) targetsNow else emptyList(),
+                    onLiveBestStrategy = if (smartOn) {
+                        { title, resolvedArgs, targetSni, hits, total, _, isFinal ->
+                            if (isFinal) {
+                                recentPresets = ByeDpiPrefs.recordRecentPreset(context, title, resolvedArgs)
+                            }
+                            applyByeDpiSettings(
+                                true,
+                                resolvedArgs,
+                                targetSni,
+                                if (isFinal) "🧠 Умный выбор: $title (🎯 $hits/$total)" else "⚡ На лету: $title (🎯 $hits/$total)"
+                            )
+                        }
+                    } else null
+                )
             },
             onStopTest = { testerState.stop(context) },
             onClearTestResults = { testerState.clearResults(context) },
@@ -2914,7 +3365,29 @@ internal fun DashboardByeDpiSection(
             onToggleGroup = onToggleGroup,
             onEditGroup = onEditGroup,
             onCreateGroupForByeDpi = onCreateGroupForByeDpi,
-            onMutateRulesYaml = onMutateRulesYaml
+            onMutateRulesYaml = onMutateRulesYaml,
+            onToggleSmartMode = { enabled ->
+                testerState.smartModeEnabled = enabled
+                ByeDpiPrefs.saveSmartModeEnabled(context, enabled)
+            },
+            onSetSmartTargets = { list ->
+                testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, list)
+            },
+            onNewSmartTargetInputChange = { newSmartTargetInput = it },
+            onAddSmartTarget = { raw ->
+                val clean = ByeDpiSettings.normalizeTargetDomain(raw)
+                if (clean.contains(".")) {
+                    testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, testerState.smartTargets + clean)
+                    newSmartTargetInput = ""
+                }
+            },
+            onRemoveSmartTarget = { domain ->
+                val updated = testerState.smartTargets.filterNot { it.equals(domain, ignoreCase = true) }
+                if (updated.isNotEmpty()) {
+                    testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, updated)
+                }
+            },
+            onStartSmartTest = { triggerSmartStrategyTest() }
         )
     )
 

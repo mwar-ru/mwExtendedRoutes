@@ -681,28 +681,70 @@ class MwVpnService : VpnService() {
                 val validChain = globalProxyChain.filter { hop ->
                     hop in activeGroups || hop in activeProxyNames
                 }
-                val chosen = globalGroup.takeIf { it.isNotBlank() && it in activeGroups }
+                val byeDpiEnabledNow = ByeDpiPrefs.load(this).enabled
+                val tgWsEnabledNow = TgWsPrefs.load(this).enabled
+                val rawChosen = globalGroup.takeIf { it.isNotBlank() && (it in activeGroups || it in activeProxyNames) }
                     ?: activeGroups.firstOrNull()
                     ?: "DIRECT"
+                val chosen = if (
+                    !byeDpiEnabledNow &&
+                    (rawChosen.equals("Proxy-ByeDPI", ignoreCase = true) || rawChosen.equals("ByeDPI", ignoreCase = true))
+                ) {
+                    "DIRECT"
+                } else {
+                    rawChosen
+                }
                 val useChain = validChain.size >= 2
                 val targetExpr = if (useChain) validChain.joinToString(",") else chosen
                 val chainDisplay = validChain.joinToString(" → ")
                 val baseRuleYaml = replaceOrPrependTopLevelMode(preparedYaml, "rule")
+                val shouldInjectTgWsGlobal = tgWsEnabledNow &&
+                    !targetExpr.equals(TgWsSettings.PROXY_NAME, ignoreCase = true) &&
+                    (TgWsSettings.PROXY_NAME in activeProxyNames || TgWsSettings.PROXY_NAME in activeGroups)
+                val tgWsGlobalRules = if (shouldInjectTgWsGlobal) {
+                    listOf(
+                        "PROCESS-NAME,org.telegram.messenger,${TgWsSettings.PROXY_NAME}",
+                        "PROCESS-NAME,org.telegram.messenger.web,${TgWsSettings.PROXY_NAME}",
+                        "PROCESS-NAME,org.thunderdog.challegram,${TgWsSettings.PROXY_NAME}",
+                        "PROCESS-NAME,org.telegram.plus,${TgWsSettings.PROXY_NAME}",
+                        "DOMAIN-SUFFIX,telegram.org,${TgWsSettings.PROXY_NAME}",
+                        "DOMAIN-SUFFIX,t.me,${TgWsSettings.PROXY_NAME}",
+                        "DOMAIN-SUFFIX,tdesktop.com,${TgWsSettings.PROXY_NAME}",
+                        "IP-CIDR,91.108.4.0/22,${TgWsSettings.PROXY_NAME},no-resolve",
+                        "IP-CIDR,91.108.8.0/22,${TgWsSettings.PROXY_NAME},no-resolve",
+                        "IP-CIDR,91.108.12.0/22,${TgWsSettings.PROXY_NAME},no-resolve",
+                        "IP-CIDR,91.108.16.0/22,${TgWsSettings.PROXY_NAME},no-resolve",
+                        "IP-CIDR,91.108.56.0/22,${TgWsSettings.PROXY_NAME},no-resolve",
+                        "IP-CIDR,149.154.160.0/20,${TgWsSettings.PROXY_NAME},no-resolve"
+                    )
+                } else {
+                    emptyList()
+                }
                 if (globalSelectedAppsOnly) {
                     val apps = extractActiveNonDirectProcessApps(preparedYaml)
-                    val syntheticRules = ArrayList<String>(apps.size + 1)
+                    val syntheticRules = ArrayList<String>(tgWsGlobalRules.size + apps.size + 1)
+                    syntheticRules.addAll(tgWsGlobalRules)
                     apps.forEach { pkg -> syntheticRules.add("PROCESS-NAME,$pkg,$targetExpr") }
                     syntheticRules.add("MATCH,DIRECT")
                     val globalAppsYaml = replaceTopLevelRulesSection(baseRuleYaml, syntheticRules)
                     val lbl = if (useChain) {
                         "Global (прил. ${apps.size} · цепь): $chainDisplay"
                     } else {
-                        "Global (прил. ${apps.size}): $chosen"
+                        "Global (прил. ${apps.size}): $chosen" + if (shouldInjectTgWsGlobal) " + TG-WS" else ""
                     }
                     globalAppsYaml to lbl
                 } else {
-                    val globalYaml = replaceTopLevelRulesSection(baseRuleYaml, listOf("MATCH,$targetExpr"))
-                    val lbl = if (useChain) "Global (цепь): $chainDisplay" else "Global: $chosen"
+                    val syntheticRules = ArrayList<String>(tgWsGlobalRules.size + 1)
+                    syntheticRules.addAll(tgWsGlobalRules)
+                    syntheticRules.add("MATCH,$targetExpr")
+                    val globalYaml = replaceTopLevelRulesSection(baseRuleYaml, syntheticRules)
+                    val lbl = if (useChain) {
+                        "Global (цепь): $chainDisplay"
+                    } else if (shouldInjectTgWsGlobal) {
+                        "Global: $chosen + TG-WS"
+                    } else {
+                        "Global: $chosen"
+                    }
                     globalYaml to lbl
                 }
             }

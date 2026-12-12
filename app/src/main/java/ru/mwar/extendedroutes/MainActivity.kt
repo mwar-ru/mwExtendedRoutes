@@ -1511,7 +1511,26 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Edge-to-edge: точный WindowInsets.ime + нижняя навигация всегда остаётся под клавиатурой
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        val isFreshInstall = !File(filesDir, MwVpnService.CONFIG_FILE_NAME).exists() &&
+            !File(filesDir, "base.yaml").exists() &&
+            !UiPersistPrefs.hasKey(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE)
+
         CoreState.initPrefs(this)
+
+        if (isFreshInstall) {
+            // Для новых пользователей на Android включаем Минимальный режим + Global (ByeDPI Умный режим + TG-WS)
+            UiPersistPrefs.setBool(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, true)
+            CoreState.setRoutingMode(this, RoutingMode.GLOBAL)
+            CoreState.setGlobalProxyGroup(this, "Proxy-ByeDPI")
+            val curBye = ByeDpiPrefs.load(this)
+            ByeDpiPrefs.save(this, curBye.copy(enabled = true))
+            ByeDpiPrefs.saveSmartModeEnabled(this, true)
+            val curTg = TgWsPrefs.load(this)
+            TgWsPrefs.save(this, curTg.copy(enabled = true))
+        } else if (!UiPersistPrefs.hasKey(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE)) {
+            // Существующие пользователи при обновлении сохраняют Полный режим
+            UiPersistPrefs.setBool(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, false)
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -1975,12 +1994,16 @@ internal object UiPersistPrefs {
     const val KEY_TOPOLOGY_GRAPH_EXPANDED = "topology_graph_expanded"
     const val KEY_SETTINGS_SUB_TAB = "settings_sub_tab"
     const val KEY_LIVE_GROUPS_EXPANDED = "live_groups_expanded"
+    const val KEY_ANDROID_MINIMAL_MODE = "android_minimal_mode"
 
     private const val KEY_LAST_APP_VERSION_CODE = "last_app_version_code"
     private const val KEY_LAST_AUTO_EXPANDED_TAG = "last_auto_expanded_update_tag"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun hasKey(context: Context, key: String): Boolean =
+        prefs(context).contains(key)
 
     fun getBool(context: Context, key: String, default: Boolean): Boolean =
         prefs(context).getBoolean(key, default)
@@ -5429,6 +5452,11 @@ private fun DashboardTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var minimalMode by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, false))
+    }
+    var minimalExtraExpanded by remember { mutableStateOf(false) }
+
     // Все состояния сворачиваемых блоков загружаются и сохраняются навсегда в SharedPreferences
     var globalListExpanded by remember {
         mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_GLOBAL_LIST_EXPANDED, true))
@@ -5905,12 +5933,425 @@ private fun DashboardTab(
         }
     }
 
+    // В Минимальном режиме скрываем закомментированные шаблонные демо-прокси, чтобы строка «Дополнительные подключения» начиналась пустой
+    val minimalExtraProxies = remember(nonPwdttYamlProxies) {
+        nonPwdttYamlProxies.filterNot { p ->
+            val srv = p.server.trim().lowercase()
+            !p.enabled && (
+                srv.startsWith("198.51.100.") ||
+                    srv.endsWith(".example.com") ||
+                    srv == "example.com" ||
+                    srv.isEmpty()
+                )
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(scroll),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (minimalMode) {
+            // Компактная шапка Минимального режима с переключением в Полный режим в 1 нажатие
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surface, RoundedCornerShape(12.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = "Минимальный режим",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = "Global · ByeDPI + TG-WS" + if (state.activeNetworkLabel.isNotBlank()) " · ${state.activeNetworkLabel}" else "",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.primarySoftBg)
+                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                        .clickable {
+                            minimalMode = false
+                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, false)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Полный режим ↗",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primary
+                    )
+                }
+            }
+
+            DashboardQuickUpdateBanner(
+                palette = palette,
+                updateInfo = updateInfo,
+                downloadingUpdate = downloadingUpdate,
+                downloadProgress = downloadProgress,
+                downloadProgressText = downloadProgressText,
+                downloadedApk = downloadedApk,
+                onDownloadOrInstallUpdate = onDownloadOrInstallUpdate,
+                onOpenSettingsUpdate = onOpenSettingsUpdate
+            )
+
+            // Лаконичная главная карточка запуска VPN в Минимальном режиме
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surface, RoundedCornerShape(14.dp))
+                    .border(
+                        1.dp,
+                        if (state.running) palette.success.copy(alpha = 0.65f) else palette.border,
+                        RoundedCornerShape(14.dp)
+                    )
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = if (state.running) "● VPN подключён" else "○ VPN отключён",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (state.running) palette.success else palette.textPrimary
+                        )
+                        Text(
+                            text = if (state.running) {
+                                state.statusText.ifBlank { "Global: ByeDPI + TG-WS" }
+                            } else {
+                                "Включите VPN — ByeDPI и TG-WS запустятся автоматически"
+                            },
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (state.running) {
+                        OutlinedButton(
+                            onClick = onRestartVpn,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Text("↻", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = { onToggleVpn(!state.running) },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.running) palette.danger else palette.primary
+                    )
+                ) {
+                    Text(
+                        text = if (state.running) "⏹ Остановить VPN" else "▶ Включить VPN",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (state.running && state.configNeedsRestart) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Есть изменения конфига — примените перезапуском",
+                            fontSize = 10.sp,
+                            color = palette.warning,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onRestartVpn) {
+                            Text("Применить ↻", fontSize = 11.sp, color = palette.warning)
+                        }
+                    }
+                }
+            }
+
+            // 1. Встроенный ByeDPI (Умный режим включён по умолчанию)
+            DashboardByeDpiSection(
+                state = state,
+                palette = palette,
+                byeDpiDelayMs = proxyDelays["ByeDPI"],
+                isPingingByeDpi = "ByeDPI" in pingingProxies,
+                detailedProxyGroups = detailedProxyGroups,
+                rulesYaml = rulesYaml,
+                onByeDpiSummaryChange = { enabled, sni ->
+                    byeDpiEnabled = enabled
+                    byeDpiSni = sni
+                },
+                onPingByeDpi = { pingSingleProxy("ByeDPI") },
+                onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
+                onEditGroup = { grp -> openGroupEditorFor(grp) },
+                onCreateGroupForByeDpi = { openNewGroupEditorForProxy("ByeDPI") },
+                onMutateRulesYaml = onMutateRulesYaml,
+                minimalMode = true
+            )
+
+            // 2. Встроенный TG-WS-Proxy (включён по умолчанию)
+            DashboardTgWsRow(
+                settings = tgWsSettings,
+                coreState = state,
+                palette = palette,
+                expanded = tgWsExpanded,
+                delayMs = proxyDelays[TgWsSettings.PROXY_NAME],
+                isTestingDelay = TgWsSettings.PROXY_NAME in pingingProxies,
+                checkingUpdate = tgWsCheckingUpdate,
+                updateCheck = tgWsUpdateCheck,
+                detailedProxyGroups = detailedProxyGroups,
+                rulesYaml = rulesYaml,
+                onToggleExpanded = { tgWsExpanded = !tgWsExpanded },
+                onToggleEnabled = { checked ->
+                    applyTgWsSettings(
+                        next = tgWsSettings.copy(enabled = checked),
+                        syncYamlToggle = true,
+                        note = if (checked) {
+                            "TG-WS-Proxy v${TgWsSettings.RECOMMENDED_VERSION} включён (127.0.0.1:${tgWsSettings.port})"
+                        } else {
+                            "TG-WS-Proxy выключен (ресурсы освобождены)"
+                        }
+                    )
+                },
+                onSaveSettings = { updated ->
+                    applyTgWsSettings(
+                        next = updated,
+                        syncYamlToggle = false,
+                        note = "Настройки TG-WS-Proxy сохранены (127.0.0.1:${updated.port})"
+                    )
+                },
+                onOpenInTelegram = { openTelegramSocksProxy(tgWsSettings.port) },
+                onCopyTelegramLink = {
+                    (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                        ?.setPrimaryClip(ClipData.newPlainText("tg-ws-proxy", tgWsSettings.tgSocksLink))
+                    unifiedProxyHint = "Ссылка скопирована: ${tgWsSettings.tgSocksLink}"
+                },
+                onPing = { pingSingleProxy(TgWsSettings.PROXY_NAME) },
+                onCheckUpdates = {
+                    if (!tgWsCheckingUpdate) {
+                        scope.launch {
+                            tgWsCheckingUpdate = true
+                            val res = withContext(Dispatchers.IO) { TgWsManager.checkLatestRelease() }
+                            tgWsUpdateCheck = res
+                            tgWsCheckingUpdate = false
+                        }
+                    }
+                },
+                onMutateRulesYaml = onMutateRulesYaml
+            )
+
+            // 3. Отдельная свёрнутая строка «➕ Дополнительные подключения» (пустая по умолчанию)
+            val extraCount = minimalExtraProxies.size + pwdttProfiles.size
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surface, RoundedCornerShape(12.dp))
+                    .border(
+                        1.dp,
+                        if (minimalExtraExpanded) palette.primary.copy(alpha = 0.6f) else palette.border,
+                        RoundedCornerShape(12.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { minimalExtraExpanded = !minimalExtraExpanded }
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = "➕ Дополнительные подключения",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = if (extraCount == 0) "Пусто · нажмите, чтобы добавить свой прокси" else "Добавлено: $extraCount",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                    Text(
+                        text = if (minimalExtraExpanded) "▴" else "▾",
+                        fontSize = 13.sp,
+                        color = palette.textSecondary
+                    )
+                }
+
+                if (minimalExtraExpanded) {
+                    HorizontalDivider(color = palette.divider)
+                    DashboardAddProxyPanel(
+                        palette = palette,
+                        unifiedLinkInput = unifiedLinkInput,
+                        groupsCount = detailedProxyGroups.size,
+                        onLinkInputChange = { unifiedLinkInput = it },
+                        onPasteFromClipboard = {
+                            val clip = readClipboardText()
+                            if (clip.isNotEmpty()) {
+                                unifiedLinkInput = clip
+                                unifiedProxyHint = ""
+                            } else {
+                                unifiedProxyHint = "Буфер обмена пуст"
+                            }
+                        },
+                        onSubmitLink = { handleUnifiedLinkSubmit(unifiedLinkInput) },
+                        onAddManualProxy = {
+                            proxyEditorOldName = null
+                            proxyEditorQuickName = "MyProxy"
+                            proxyEditorQuickType = "socks5"
+                            proxyEditorQuickServer = "127.0.0.1"
+                            proxyEditorQuickPort = "1080"
+                            proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml("MyProxy", "socks5", "127.0.0.1", 1080)
+                            proxyEditorEnabled = true
+                            proxyEditorAutoGroup = true
+                            showProxyEditorModal = true
+                        },
+                        onOpenGroupsManager = { showGroupsManagerModal = true }
+                    )
+
+                    if (extraCount == 0) {
+                        Text(
+                            text = "Дополнительных подключений пока нет.",
+                            fontSize = 11.sp,
+                            color = palette.textMuted
+                        )
+                    } else {
+                        pwdttProfiles.forEach { profile ->
+                            DashboardPwdttProfileRow(
+                                profile = profile,
+                                palette = palette,
+                                proxiesBlockExpanded = true,
+                                delayMs = proxyDelays[profile.proxyName],
+                                isTestingDelay = profile.proxyName in pingingProxies,
+                                onPing = { pingSingleProxy(profile.proxyName) },
+                                onEdit = {
+                                    editingPwdttProfile = profile
+                                    editPwdttHashes = profile.hashes.joinToString(", ")
+                                    editPwdttObfs = profile.obfsMode
+                                    editPwdttTurnTcp = profile.turnTcp
+                                    editPwdttWorkers = profile.workers.toString()
+                                },
+                                onDelete = {
+                                    val updated = pwdttProfiles.filterNot { it.id == profile.id }
+                                    pwdttProfiles = updated
+                                    PwdttPrefs.saveProfiles(context, updated)
+                                    notifyServiceRestartPwdtt()
+                                    onDeleteProxyAndGroup(
+                                        profile.proxyName,
+                                        profile.groupName,
+                                        "Удалён PWDTT: ${profile.proxyName}"
+                                    )
+                                    unifiedProxyHint = "Профиль ${profile.proxyName} удалён"
+                                },
+                                onToggleEnabled = { checked ->
+                                    requestToggleProxy(profile.proxyName, checked) {
+                                        val updated = pwdttProfiles.map {
+                                            if (it.id == profile.id) it.copy(enabled = checked) else it
+                                        }
+                                        pwdttProfiles = updated
+                                        PwdttPrefs.saveProfiles(context, updated)
+                                        notifyServiceRestartPwdtt()
+                                    }
+                                }
+                            )
+                        }
+                        if (minimalExtraProxies.isNotEmpty()) {
+                            DashboardStandaloneProxiesSection(
+                                palette = palette,
+                                expanded = true,
+                                proxiesBlockExpanded = true,
+                                nonPwdttYamlProxies = minimalExtraProxies,
+                                proxyDelays = proxyDelays,
+                                pingingProxies = pingingProxies,
+                                onToggleExpanded = {},
+                                onPingProxy = { pingSingleProxy(it) },
+                                onEditProxy = { entry ->
+                                    proxyEditorOldName = entry.name
+                                    proxyEditorQuickName = entry.name
+                                    proxyEditorQuickType = entry.type
+                                    proxyEditorQuickServer = entry.server
+                                    proxyEditorQuickPort = if (entry.port > 0) entry.port.toString() else ""
+                                    proxyEditorYaml = entry.uncommentedBlock
+                                    proxyEditorEnabled = entry.enabled
+                                    proxyEditorAutoGroup = false
+                                    showProxyEditorModal = true
+                                },
+                                onDeleteProxy = { entry ->
+                                    onDeleteProxyAndGroup(
+                                        entry.name,
+                                        "Proxy-${entry.name}",
+                                        "Удалён прокси: ${entry.name}"
+                                    )
+                                    unifiedProxyHint = "Прокси ${entry.name} удалён из конфига"
+                                },
+                                onToggleProxy = { entry, checked ->
+                                    requestToggleProxy(entry.name, checked)
+                                }
+                            )
+                        }
+                    }
+
+                    if (unifiedProxyHint.isNotEmpty()) {
+                        Text(unifiedProxyHint, fontSize = 11.sp, color = palette.primarySoftText)
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+        } else {
+        // Быстрый переключатель в Минимальный режим (только Android)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                    .clickable {
+                        minimalMode = true
+                        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, true)
+                    }
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "✨ Минимальный режим",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.primary
+                )
+            }
+        }
+
         // Компактная плашка активного профиля, устройства, сети и индикатора обновления
         ActiveProfileTopBar(
             palette = palette,
@@ -6364,6 +6805,7 @@ private fun DashboardTab(
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
+        }
     }
 
     val wdttDialogState = pendingWdttLink

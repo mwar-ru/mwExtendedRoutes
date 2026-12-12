@@ -416,6 +416,23 @@ class DesktopAppController {
     var pendingChangesFromExternalSync by mutableStateOf(false)
     var pendingTopologyReroutes by mutableStateOf<Map<String, DesktopTopologyPendingReroute>>(emptyMap())
     var topologyRerouteNotice by mutableStateOf("")
+    // Режим симуляции обезличенного JSON (песочница без записи на диск и без запуска реального ядра)
+    var simModeActive by mutableStateOf(false)
+    var simReport by mutableStateOf<DesktopSimValidationReport?>(null)
+    var simShowReportDialog by mutableStateOf(false)
+    var simShowPasteDialog by mutableStateOf(false)
+    private var simSavedSettings: DesktopSettings? = null
+    private var simSavedConfigYaml: String? = null
+    private var simSavedProfiles: List<DesktopProfileEntry>? = null
+    private var simSavedProxyPatches: List<DesktopProxyPatchEntry>? = null
+    private var simSavedSyncHistory: List<DesktopSyncHistoryEntry>? = null
+    private var simSavedRunning: Boolean = false
+    private var simSavedStatusText: String = "Остановлен"
+    private var simSavedSnapshot: DesktopConnectionsSnapshot? = null
+    private var simSavedLiveGroups: List<DesktopProxyGroupLive>? = null
+    private var simSavedProxyDelays: Map<String, Int>? = null
+    private var simSavedLogs: List<DesktopLogEntry>? = null
+    private var simSavedBannerText: String = ""
     private var lastSyncedFileHash: String? = null
     private var lastSyncedLocalFingerprint: String? = null
     private val restartGuard = AtomicBoolean(false)
@@ -547,10 +564,121 @@ class DesktopAppController {
     var dpiResultsSort by mutableStateOf(DesktopDpiResultSort.SCORE)
     var dpiResultsEngineFilter by mutableStateOf<DesktopDpiEngineType?>(null)
     var dpiRequiredSites by mutableStateOf<Set<String>>(emptySet())
+    var dpiLiveLeaderLabel by mutableStateOf("")
     var dpiExpandedResultKey by mutableStateOf<String?>(null)
     var dpiExpandedSniKey by mutableStateOf<String?>(null)
     private var dpiCancelFlag = AtomicBoolean(false)
     private var dpiTestJob: Job? = null
+
+    fun enterAnonymizedSimulation(rawJson: String, sourceName: String): Result<DesktopSimValidationReport> {
+        return runCatching {
+            val baseSettings = if (simModeActive) (simSavedSettings ?: settings) else settings
+            val bundle = DesktopAnonymizedSimulator.parseAndValidate(rawJson, sourceName, baseSettings)
+            if (!simModeActive) {
+                simSavedSettings = settings
+                simSavedConfigYaml = configYaml
+                simSavedProfiles = profiles
+                simSavedProxyPatches = proxyPatches
+                simSavedSyncHistory = syncHistory
+                simSavedRunning = running
+                simSavedStatusText = statusText
+                simSavedSnapshot = snapshot
+                simSavedLiveGroups = liveProxyGroups
+                simSavedProxyDelays = proxyDelays
+                simSavedLogs = logs
+                simSavedBannerText = bannerText
+            }
+            simModeActive = true
+            settings = bundle.settings
+            configYaml = bundle.configYaml
+            profiles = bundle.profiles
+            proxyPatches = bundle.proxyPatches
+            syncHistory = bundle.syncHistory
+            simReport = bundle.report
+            val (simSnap, simGroups, simDelays) = DesktopAnonymizedSimulator.buildSimulatedRuntime(
+                bundle.configYaml,
+                bundle.settings
+            )
+            snapshot = simSnap
+            liveProxyGroups = simGroups
+            proxyDelays = simDelays
+            running = bundle.report.errorCount == 0
+            statusText = if (bundle.report.errorCount == 0) {
+                "🧪 Симуляция активна · ${bundle.settings.routingMode.label} (${bundle.report.anonymizedFieldsAccepted} обезл. полей)"
+            } else {
+                "🧪 Симуляция: найдено ошибок: ${bundle.report.errorCount}"
+            }
+            bannerText = if (bundle.report.errorCount > 0) {
+                "Симуляция ($sourceName): найдено ${bundle.report.errorCount} реальных ошибок в необезличенных данных (нажмите «📋 Отчёт»)."
+            } else ""
+            val timeNow = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+            val diagLogs = bundle.report.diagnostics.map { d ->
+                val suffix = if (d.detail.isNotBlank()) " — ${d.detail}" else ""
+                DesktopLogEntry(timeNow, d.level, "Sim/${d.category}", "${d.message}$suffix")
+            }
+            logs = diagLogs.reversed().take(bundle.settings.logMaxLines.coerceIn(50, 20000))
+            simShowReportDialog = true
+            bundle.report
+        }
+    }
+
+    fun revalidateSimulation() {
+        if (!simModeActive) return
+        val prevRep = simReport
+        val report = DesktopAnonymizedSimulator.validateSimulatedYaml(
+            yaml = configYaml,
+            sourceName = prevRep?.sourceName ?: "Симуляция JSON",
+            isAnonymizedDetected = prevRep?.isAnonymizedDetected ?: true,
+            settings = settings
+        )
+        simReport = report
+        val (simSnap, simGroups, simDelays) = DesktopAnonymizedSimulator.buildSimulatedRuntime(configYaml, settings)
+        snapshot = simSnap
+        liveProxyGroups = simGroups
+        proxyDelays = simDelays
+        running = report.errorCount == 0
+        statusText = if (report.errorCount == 0) {
+            "🧪 Симуляция активна · ${settings.routingMode.label} (${report.anonymizedFieldsAccepted} обезл. полей)"
+        } else {
+            "🧪 Симуляция: найдено ошибок: ${report.errorCount}"
+        }
+        bannerText = if (report.errorCount > 0) {
+            "Симуляция (${report.sourceName}): найдено ${report.errorCount} реальных ошибок (нажмите «📋 Отчёт»)."
+        } else ""
+        val timeNow = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        logs = report.diagnostics.map { d ->
+            val suffix = if (d.detail.isNotBlank()) " — ${d.detail}" else ""
+            DesktopLogEntry(timeNow, d.level, "Sim/${d.category}", "${d.message}$suffix")
+        }.reversed().take(settings.logMaxLines.coerceIn(50, 20000))
+    }
+
+    fun exitAnonymizedSimulation() {
+        if (!simModeActive) return
+        simModeActive = false
+        simReport = null
+        simShowReportDialog = false
+        simSavedSettings?.let { settings = it }
+        simSavedConfigYaml?.let { configYaml = it }
+        simSavedProfiles?.let { profiles = it }
+        simSavedProxyPatches?.let { proxyPatches = it }
+        simSavedSyncHistory?.let { syncHistory = it }
+        running = simSavedRunning
+        statusText = simSavedStatusText
+        simSavedSnapshot?.let { snapshot = it }
+        simSavedLiveGroups?.let { liveProxyGroups = it }
+        simSavedProxyDelays?.let { proxyDelays = it }
+        simSavedLogs?.let { logs = it }
+        bannerText = simSavedBannerText
+        simSavedSettings = null
+        simSavedConfigYaml = null
+        simSavedProfiles = null
+        simSavedProxyPatches = null
+        simSavedSyncHistory = null
+        simSavedSnapshot = null
+        simSavedLiveGroups = null
+        simSavedProxyDelays = null
+        simSavedLogs = null
+    }
 
     // Сохранение состояния сворачивания блоков главной страницы при переключении вкладок
     var homeProxiesCardExpanded by mutableStateOf(true)
@@ -592,21 +720,33 @@ class DesktopAppController {
         sites: List<String>,
         speedTopCount: Int,
         injectSniIfMissing: Boolean = false,
-        initialResultsTab: Int = 0
+        initialResultsTab: Int = 0,
+        smartMode: Boolean = settings.dpiSmartMode,
+        smartTargets: List<String> = if (smartMode) settings.resolvedSmartTargets() else emptyList()
     ) {
-        if (dpiTesting) return
+        if (dpiTesting || simModeActive) return
         val s = settings
+        val effectiveSmartTargets = if (smartMode && !injectSniIfMissing) {
+            smartTargets.ifEmpty { s.resolvedSmartTargets() }
+        } else emptyList()
         val flag = AtomicBoolean(false)
         dpiCancelFlag = flag
         dpiTesting = true
         dpiSpeedPhase = false
         dpiProgressDone = 0
         dpiProgressTotal = (byeDpiPresets.size + zapretStrategies.size).coerceAtLeast(1)
-        dpiBusyMsg = if (injectSniIfMissing) "Подготовка теста SNI..." else "Подготовка тестирования..."
+        dpiLiveLeaderLabel = ""
+        dpiBusyMsg = when {
+            injectSniIfMissing -> "Подготовка теста SNI..."
+            effectiveSmartTargets.isNotEmpty() -> "🧠 Умный подбор (${effectiveSmartTargets.joinToString(", ")})..."
+            else -> "Подготовка тестирования..."
+        }
         dpiResultsTab = initialResultsTab
         homeTestResultsExpanded = true
         dpiTestJob = controllerScope.launch(Dispatchers.IO) {
-            byeDpiManager.stop()
+            if (!smartMode) {
+                byeDpiManager.stop()
+            }
             zapretManager.stop(silent = true)
             var accSniScores = lastDpiSniScores
             val prevNonSniResults = if (injectSniIfMissing) lastDpiTestResults else emptyList()
@@ -621,7 +761,32 @@ class DesktopAppController {
                 speedTopCount = speedTopCount,
                 cancelFlag = flag,
                 injectSniIfMissing = injectSniIfMissing,
-                onLog = { lvl, m -> addLog(lvl, "DpiTest", m) }
+                smartTargets = effectiveSmartTargets,
+                onLog = { lvl, m -> addLog(lvl, "DpiTest", m) },
+                onLiveLeader = if (effectiveSmartTargets.isNotEmpty()) { leader ->
+                    val hits = leader.targetHitsCount(effectiveSmartTargets)
+                    val tMs = leader.targetAvgLatencyMs(effectiveSmartTargets)
+                    val msText = if (tMs in 1..9998) "${tMs}мс" else "—"
+                    dpiLiveLeaderLabel = "[${leader.engine.badge}] ${leader.title} (🎯 $hits/${effectiveSmartTargets.size} · $msText)"
+                    // Прямо во время теста активируем лучшую рабочую ByeDPI-стратегию на основном порту :10809
+                    if (leader.engine == DesktopDpiEngineType.BYEDPI && !flag.get()) {
+                        val cur = settings
+                        val nextSni = leader.sni.ifBlank { cur.byeDpiSni }
+                        val nextArgs = leader.byeDpiPreset?.args ?: leader.resolvedArgs
+                        val liveNext = cur.copy(
+                            byeDpiEnabled = true,
+                            dpiActiveEngine = "BYEDPI",
+                            byeDpiArgs = nextArgs,
+                            byeDpiSni = nextSni,
+                            zapretEnabled = false
+                        )
+                        updateSettings(liveNext, save = true, writeSync = false)
+                        byeDpiManager.startIfActive(liveNext) { lvl, m -> addLog(lvl, "ByeDPI-Smart", m) }
+                        byeDpiRunning = byeDpiManager.isRunning
+                        byeDpiStatus = byeDpiManager.statusText
+                        addLog("INFO", "DpiSmart", "Живое переключение на лидера: ${leader.title} (🎯 $hits/${effectiveSmartTargets.size}, $msText)")
+                    }
+                } else null
             ) { done, total, status, liveResults, liveSniScores ->
                 dpiProgressDone = done
                 dpiProgressTotal = total
@@ -646,12 +811,48 @@ class DesktopAppController {
                 finalRes
             }
             saveDpiTestCache(mergedFinal, accSniScores)
+
+            var autoSelectedNote = ""
+            if (effectiveSmartTargets.isNotEmpty() && !flag.get() && mergedFinal.isNotEmpty()) {
+                val winner = mergedFinal.first()
+                val winHits = winner.targetHitsCount(effectiveSmartTargets)
+                val winMs = winner.targetAvgLatencyMs(effectiveSmartTargets)
+                val cur = settings
+                if (winHits > 0 || winner.passed > 0) {
+                    val nextSettings = when (winner.engine) {
+                        DesktopDpiEngineType.BYEDPI -> cur.copy(
+                            byeDpiEnabled = true,
+                            dpiActiveEngine = "BYEDPI",
+                            byeDpiArgs = winner.byeDpiPreset?.args ?: winner.resolvedArgs,
+                            byeDpiSni = winner.sni.ifBlank { cur.byeDpiSni },
+                            zapretEnabled = false,
+                            dpiSmartAutoTested = true
+                        )
+                        DesktopDpiEngineType.ZAPRET -> cur.copy(
+                            byeDpiEnabled = true,
+                            dpiActiveEngine = "ZAPRET",
+                            zapretEnabled = true,
+                            zapretStrategy = winner.zapretStrategy?.fileName ?: cur.zapretStrategy,
+                            dpiSmartAutoTested = true
+                        )
+                    }
+                    updateSettings(nextSettings, save = true, writeSync = false)
+                    val msTxt = if (winMs in 1..9998) "${winMs}мс" else "—"
+                    autoSelectedNote = " · Выбрана лучшая: [${winner.engine.badge}] ${winner.title} (🎯 $winHits/${effectiveSmartTargets.size} · $msTxt)"
+                    dpiLiveLeaderLabel = "[${winner.engine.badge}] ${winner.title} (🎯 $winHits/${effectiveSmartTargets.size} · $msTxt)"
+                    addLog("INFO", "DpiSmart", "Умный подбор завершён$autoSelectedNote")
+                } else if (!cur.dpiSmartAutoTested) {
+                    updateSettings(cur.copy(dpiSmartAutoTested = true), save = true, writeSync = false)
+                }
+            }
+
             syncDpiEngine(settings)
             dpiTesting = false
             dpiSpeedPhase = false
             dpiBusyMsg = when {
                 flag.get() -> "Тест остановлен пользователем (результаты сохранены)"
                 injectSniIfMissing -> "Тест SNI завершён (${finalRes.size} проверок)"
+                autoSelectedNote.isNotBlank() -> "🧠 Умный подбор завершён$autoSelectedNote"
                 else -> "Тестирование завершено (${finalRes.size} стратегий)"
             }
         }
@@ -913,6 +1114,10 @@ class DesktopAppController {
     }
 
     fun applyHotReloadIfPossible(reason: String = "") {
+        if (simModeActive) {
+            revalidateSimulation()
+            return
+        }
         if (!running) {
             refreshConfigNeedsRestart()
             return
@@ -1271,6 +1476,11 @@ class DesktopAppController {
     }
 
     fun updateSettings(next: DesktopSettings, save: Boolean = true, writeSync: Boolean = true) {
+        if (simModeActive) {
+            settings = next
+            revalidateSimulation()
+            return
+        }
         val prevFp = computeRuntimeFingerprint(settings, configYaml)
         val prevLogMax = settings.logMaxLines.coerceIn(50, 20000)
         val nextLogMax = next.logMaxLines.coerceIn(50, 20000)
@@ -1301,6 +1511,15 @@ class DesktopAppController {
 
     fun saveConfigYaml(newYaml: String, label: String = "Сохранение YAML", writeSync: Boolean = true): Boolean {
         val normalized = DesktopYamlHelper.normalizeYaml(newYaml)
+        if (simModeActive) {
+            if (normalized == DesktopYamlHelper.normalizeYaml(configYaml)) return false
+            configYaml = normalized
+            profiles = profiles.map { p ->
+                if (p.id == settings.activeProfileId) p.copy(configYaml = normalized, updatedAt = System.currentTimeMillis()) else p
+            }
+            revalidateSimulation()
+            return true
+        }
         if (normalized == DesktopYamlHelper.normalizeYaml(configYaml)) {
             refreshConfigNeedsRestart()
             return false
@@ -1411,6 +1630,7 @@ class DesktopAppController {
     }
 
     fun checkExternalSyncFile() {
+        if (simModeActive) return
         val path = settings.autoSyncFilePath.trim()
         if (!settings.autoSyncEnabled || path.isEmpty()) {
             lastSyncedFileHash = null
@@ -1536,6 +1756,10 @@ class DesktopAppController {
     }
 
     fun startAll(): Boolean {
+        if (simModeActive) {
+            revalidateSimulation()
+            return simReport?.errorCount == 0
+        }
         bannerText = ""
         val s = settings
 
@@ -1682,6 +1906,11 @@ class DesktopAppController {
     }
 
     fun stopAll(forRestart: Boolean = false) {
+        if (simModeActive) {
+            running = false
+            statusText = "🧪 Симуляция остановлена"
+            return
+        }
         val wasTun = settings.trafficMode == DesktopTrafficMode.TUN
         SystemProxyHelper.disable()
         if (!settings.tgWsEnabled) {
@@ -1890,9 +2119,20 @@ fun DesktopAppRoot(controller: DesktopAppController) {
         }
     }
 
-    LaunchedEffect(controller.running) {
+    LaunchedEffect(controller.running, controller.simModeActive) {
         var tick = 0
         while (controller.running) {
+            if (controller.simModeActive) {
+                val baseDown = controller.snapshot.downSpeed.coerceAtLeast(12_000L)
+                val baseUp = controller.snapshot.upSpeed.coerceAtLeast(3_000L)
+                if (!controller.speedHistoryPaused) {
+                    val jitter = ((tick % 5) - 2) * 1400L
+                    controller.speedHistory = (controller.speedHistory + ((baseDown + jitter).coerceAtLeast(1024L) to baseUp)).takeLast(60)
+                }
+                tick++
+                delay(1000)
+                continue
+            }
             val snap = withContext(Dispatchers.IO) { controller.coreClient.getConnectionsSnapshot() }
             val coreLogs = withContext(Dispatchers.IO) { controller.coreClient.fetchLogs() }
             controller.snapshot = snap
@@ -2012,6 +2252,57 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                     }
                 }
                 val mainContent: @Composable ColumnScope.() -> Unit = {
+                    val activeSimRep = controller.simReport
+                    if (controller.simModeActive && activeSimRep != null) {
+                        val hasErr = activeSimRep.errorCount > 0
+                        val simTint = if (hasErr) palette.danger else palette.warning
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(simTint.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                                .border(1.dp, simTint.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "🧪 РЕЖИМ СИМУЛЯЦИИ ОБЕЗЛИЧЕННОГО JSON · ${activeSimRep.sourceName}",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = simTint
+                                )
+                                Text(
+                                    text = "${activeSimRep.summaryLine} (песочница: ваш реальный конфиг и VPN не затронуты)",
+                                    fontSize = 10.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(onClick = { controller.simShowReportDialog = true }) {
+                                    Text(
+                                        if (hasErr) "📋 Ошибки (${activeSimRep.errorCount})" else "📋 Отчёт валидации",
+                                        fontSize = 10.5.sp,
+                                        color = simTint
+                                    )
+                                }
+                                Button(
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
+                                    onClick = { controller.exitAnonymizedSimulation() }
+                                ) {
+                                    Text("✕ Выйти из симуляции", fontSize = 10.5.sp)
+                                }
+                            }
+                        }
+                    }
+
                     if (controller.bannerText.isNotBlank()) {
                         if (isCompact) {
                             Column(
@@ -2779,6 +3070,32 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         palette = palette,
                         onAcceptExternal = { controller.resolveSyncConflictAcceptExternal() },
                         onKeepLocal = { controller.resolveSyncConflictKeepLocal() }
+                    )
+                }
+                if (controller.simShowReportDialog) {
+                    controller.simReport?.let { simRep ->
+                        DesktopSimValidationReportDialog(
+                            report = simRep,
+                            palette = palette,
+                            onDismiss = { controller.simShowReportDialog = false },
+                            onRevalidate = { controller.revalidateSimulation() },
+                            onExitSimulation = { controller.exitAnonymizedSimulation() }
+                        )
+                    }
+                }
+                if (controller.simShowPasteDialog) {
+                    DesktopSimPasteJsonDialog(
+                        palette = palette,
+                        onDismiss = { controller.simShowPasteDialog = false },
+                        onRunSimulation = { rawJson ->
+                            val res = controller.enterAnonymizedSimulation(rawJson, "вставленный JSON")
+                            if (res.isSuccess) {
+                                controller.simShowPasteDialog = false
+                                null
+                            } else {
+                                res.exceptionOrNull()?.message ?: "Не удалось разобрать JSON"
+                            }
+                        }
                     )
                 }
             }
@@ -5778,6 +6095,187 @@ private fun DesktopDashboardByeDpiCard(
                 }
             }
 
+            // Умный режим выбора стратегий (ByeDPI + Zapret): по умолчанию цель YouTube (youtube.com, googlevideo.com),
+            // во время тестов переключает активную стратегию на лучшего лидера, а по завершении выбирает №1 по цели.
+            var smartTargetsExpanded by remember { mutableStateOf(false) }
+            var newSmartTargetInput by remember { mutableStateOf("") }
+            val smartTargets = remember(s.dpiSmartTargets) { s.resolvedSmartTargets() }
+            LaunchedEffect(s.byeDpiEnabled, s.dpiSmartMode, s.dpiSmartAutoTested, controller.running, controller.simModeActive) {
+                if (s.byeDpiEnabled && s.dpiSmartMode && !s.dpiSmartAutoTested && !controller.simModeActive &&
+                    controller.running && !controller.dpiTesting && controller.lastDpiTestResults.isEmpty()
+                ) {
+                    val autoZapret = if (!DesktopPlatform.isWindows || controller.isAdmin) zapretStrategies else emptyList()
+                    controller.startUnifiedDpiTest(
+                        byeDpiPresets = allPresets,
+                        zapretStrategies = autoZapret,
+                        snis = listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI }),
+                        sites = activeTestSites,
+                        speedTopCount = 3,
+                        injectSniIfMissing = false,
+                        initialResultsTab = 0,
+                        smartMode = true,
+                        smartTargets = smartTargets
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surface, RoundedCornerShape(8.dp))
+                    .border(1.dp, if (s.dpiSmartMode) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(8.dp))
+                    .padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "🧠 Умный режим стратегий (ByeDPI + Zapret)",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "Цели: ${smartTargets.joinToString(", ")} · в реальном времени включает лучшего лидера по цели",
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Switch(
+                        checked = s.dpiSmartMode,
+                        onCheckedChange = { enabled ->
+                            controller.updateSettings(s.copy(dpiSmartMode = enabled))
+                        }
+                    )
+                }
+                if (controller.dpiLiveLeaderLabel.isNotBlank()) {
+                    Text(
+                        text = "⚡ Активный лидер по цели: ${controller.dpiLiveLeaderLabel}",
+                        fontSize = 10.5.sp,
+                        fontFamily = DesktopMonoFont,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.success
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (controller.dpiTesting) {
+                        Button(
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
+                            onClick = { controller.stopDpiTest() }
+                        ) { Text("⏹ Остановить подбор", fontSize = 11.sp) }
+                    } else {
+                        Button(
+                            enabled = !controller.simModeActive,
+                            onClick = {
+                                val smartZapret = if (!DesktopPlatform.isWindows || controller.isAdmin) zapretStrategies else emptyList()
+                                controller.homeTesterExpanded = true
+                                controller.startUnifiedDpiTest(
+                                    byeDpiPresets = allPresets,
+                                    zapretStrategies = smartZapret,
+                                    snis = listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI }),
+                                    sites = activeTestSites,
+                                    speedTopCount = controller.dpiSpeedTop,
+                                    injectSniIfMissing = false,
+                                    initialResultsTab = 0,
+                                    smartMode = true,
+                                    smartTargets = smartTargets
+                                )
+                            }
+                        ) { Text("🧠 Умный подбор сейчас", fontSize = 11.sp) }
+                    }
+                    OutlinedButton(onClick = { smartTargetsExpanded = !smartTargetsExpanded }) {
+                        Text(if (smartTargetsExpanded) "🎯 Цели (ручной выбор) ▴" else "🎯 Свои цели (${smartTargets.size}) ▾", fontSize = 11.sp)
+                    }
+                }
+                if (smartTargetsExpanded) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        DesktopSettings.SMART_TARGET_PRESETS.forEach { (presetLabel, domains) ->
+                            val allIncluded = domains.all { d -> smartTargets.any { it.equals(d, ignoreCase = true) } }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (allIncluded) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (allIncluded) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .clickable {
+                                        val nextTargets = if (allIncluded) {
+                                            smartTargets.filterNot { t -> domains.any { it.equals(t, ignoreCase = true) } }
+                                                .ifEmpty { DesktopSettings.DEFAULT_SMART_TARGETS }
+                                        } else {
+                                            (smartTargets + domains).distinctBy { it.lowercase(Locale.US) }
+                                        }
+                                        controller.updateSettings(s.copy(dpiSmartTargets = nextTargets))
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(presetLabel, fontSize = 10.5.sp, color = if (allIncluded) palette.primaryContent else palette.textPrimary)
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = newSmartTargetInput,
+                            onValueChange = { newSmartTargetInput = it },
+                            label = { Text("Добавить целевой сайт (напр. discord.com)", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            enabled = newSmartTargetInput.isNotBlank(),
+                            onClick = {
+                                val clean = ZapretManager.displaySiteName(newSmartTargetInput.trim())
+                                if (clean.isNotBlank()) {
+                                    controller.updateSettings(s.copy(dpiSmartTargets = (smartTargets + clean).distinctBy { it.lowercase(Locale.US) }))
+                                    newSmartTargetInput = ""
+                                }
+                            }
+                        ) { Text("+ Цель", fontSize = 10.sp) }
+                        TextButton(onClick = {
+                            controller.updateSettings(s.copy(dpiSmartTargets = DesktopSettings.DEFAULT_SMART_TARGETS))
+                        }) { Text("YouTube по умолч.", fontSize = 10.sp) }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        smartTargets.forEach { tgt ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.editorBg)
+                                    .border(1.dp, palette.primary.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("🎯 $tgt", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.primary)
+                                if (smartTargets.size > 1) {
+                                    Text(
+                                        text = "✕",
+                                        fontSize = 10.sp,
+                                        color = palette.danger,
+                                        modifier = Modifier.clickable {
+                                            controller.updateSettings(s.copy(dpiSmartTargets = smartTargets.filterNot { it == tgt }))
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (localActionMsg.isNotBlank()) {
                 Text(localActionMsg, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.primary)
             }
@@ -6813,11 +7311,15 @@ private fun DesktopByeDpiTesterAndResultsSection(
                     val fromResults = unifiedTestResults.flatMap { r -> r.siteChecks.map { it.domain } }.distinct()
                     fromResults.ifEmpty { activeTestSites.map { ZapretManager.displaySiteName(it) }.distinct() }
                 }
+                val smartTargetsForList = remember(s.dpiSmartMode, s.dpiSmartTargets) {
+                    if (s.dpiSmartMode) s.resolvedSmartTargets() else emptyList()
+                }
                 val filteredSortedResults = remember(
                     unifiedTestResults,
                     controller.dpiRequiredSites,
                     controller.dpiResultsEngineFilter,
-                    controller.dpiResultsSort
+                    controller.dpiResultsSort,
+                    smartTargetsForList
                 ) {
                     val base = unifiedTestResults.filter { res ->
                         (controller.dpiResultsEngineFilter == null || res.engine == controller.dpiResultsEngineFilter) &&
@@ -6825,7 +7327,17 @@ private fun DesktopByeDpiTesterAndResultsSection(
                     }
                     when (controller.dpiResultsSort) {
                         DesktopDpiResultSort.SCORE -> base.sortedWith(
-                            compareByDescending<DesktopUnifiedDpiResult> { it.scorePercent }
+                            compareByDescending<DesktopUnifiedDpiResult> {
+                                if (smartTargetsForList.isNotEmpty()) it.targetHitsCount(smartTargetsForList) else 0
+                            }
+                                .thenBy {
+                                    if (smartTargetsForList.isNotEmpty() && it.targetHitsCount(smartTargetsForList) > 0) {
+                                        it.targetAvgLatencyMs(smartTargetsForList)
+                                    } else {
+                                        Int.MAX_VALUE
+                                    }
+                                }
+                                .thenByDescending { it.scorePercent }
                                 .thenByDescending { it.passed }
                                 .thenByDescending { it.speedMbps ?: -1.0 }
                                 .thenBy { it.avgLatencyForSites(controller.dpiRequiredSites) }
@@ -7163,6 +7675,31 @@ private fun DesktopDpiResultCard(
                             color = palette.primary,
                             modifier = Modifier
                                 .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                    if (s.dpiSmartMode) {
+                        val smartTargets = s.resolvedSmartTargets()
+                        val tHits = res.targetHitsCount(smartTargets)
+                        val tTotal = smartTargets.size
+                        val tLat = res.targetAvgLatencyMs(smartTargets)
+                        val tColor = when {
+                            tTotal > 0 && tHits >= tTotal -> palette.success
+                            tHits > 0 -> palette.warning
+                            else -> palette.danger
+                        }
+                        Text(
+                            text = if (tHits > 0 && tLat in 1 until Int.MAX_VALUE) {
+                                "🎯 $tHits/$tTotal · ${tLat}ms"
+                            } else {
+                                "🎯 $tHits/$tTotal"
+                            },
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tColor,
+                            modifier = Modifier
+                                .background(tColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
                                 .padding(horizontal = 5.dp, vertical = 1.dp)
                         )
                     }
@@ -8173,6 +8710,266 @@ private fun DesktopSyncConflictDialog(
                 Button(onClick = onAcceptExternal) {
                     Text("Принять из файла", fontSize = 11.sp)
                 }
+            }
+        }
+    )
+}
+
+@Composable
+private fun DesktopSimValidationReportDialog(
+    report: DesktopSimValidationReport,
+    palette: DesktopPalette,
+    onDismiss: () -> Unit,
+    onRevalidate: () -> Unit,
+    onExitSimulation: () -> Unit
+) {
+    val scroll = rememberScrollState()
+    var filterLevel by remember { mutableStateOf("ALL") } // ALL | ERROR | WARN | INFO
+    val filteredDiags = remember(report.diagnostics, filterLevel) {
+        if (filterLevel == "ALL") report.diagnostics else report.diagnostics.filter { it.level == filterLevel }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = "🧪 Отчёт симуляции обезличенного JSON",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (report.errorCount > 0) palette.danger else palette.primary
+                )
+                Text(
+                    text = "Источник: ${report.sourceName} · ${report.summaryLine}",
+                    fontSize = 11.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.textSecondary
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 520.dp, max = 760.dp)
+                    .heightIn(max = 460.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    val infoCount = report.diagnostics.count { it.level == "INFO" }
+                    listOf(
+                        "ALL" to "Все (${report.diagnostics.size})",
+                        "ERROR" to "Ошибки (${report.errorCount})",
+                        "WARN" to "Предупр. (${report.warnCount})",
+                        "INFO" to "Инфо ($infoCount)"
+                    ).forEach { (lvl, lbl) ->
+                        val active = filterLevel == lvl
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) palette.primary else palette.editorBg)
+                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable { filterLevel = lvl }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = lbl,
+                                fontSize = 10.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) palette.primaryContent else palette.textPrimary
+                            )
+                        }
+                    }
+                    if (report.isAnonymizedDetected) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.success.copy(alpha = 0.14f))
+                                .border(1.dp, palette.success.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "✓ Обезличенные поля валидны (${report.anonymizedFieldsAccepted})",
+                                fontSize = 10.sp,
+                                fontFamily = DesktopMonoFont,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.success
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "Реальные файлы на диске и рабочий VPN не изменены. Обезличенные серверы, порты и ключи (A/a/0, 0000, Proxy1…) считаются валидными; ниже показаны реальные ошибки в структуре и необезличенных полях.",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .verticalScroll(scroll)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (filteredDiags.isEmpty()) {
+                        Text(
+                            text = if (report.errorCount == 0 && filterLevel == "ERROR") {
+                                "✓ Реальных структурных ошибок в необезличенных данных не найдено!"
+                            } else {
+                                "Нет записей для выбранного фильтра."
+                            },
+                            fontSize = 11.sp,
+                            color = palette.success,
+                            modifier = Modifier.padding(4.dp)
+                        )
+                    } else {
+                        filteredDiags.forEach { d ->
+                            val accent = when (d.level) {
+                                "ERROR" -> palette.danger
+                                "WARN" -> palette.warning
+                                else -> palette.primary
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(accent.copy(alpha = 0.09f), RoundedCornerShape(6.dp))
+                                    .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "[${d.level}]",
+                                        fontSize = 10.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        fontWeight = FontWeight.Bold,
+                                        color = accent
+                                    )
+                                    Text(
+                                        text = d.category,
+                                        fontSize = 10.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                                Text(
+                                    text = d.message,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textPrimary
+                                )
+                                if (d.detail.isNotBlank()) {
+                                    Text(
+                                        text = d.detail,
+                                        fontSize = 10.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = palette.textMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onExitSimulation) {
+                Text("✕ Выйти из симуляции", fontSize = 11.sp, color = palette.danger)
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = onRevalidate) {
+                    Text("↻ Перепроверить", fontSize = 11.sp)
+                }
+                Button(onClick = onDismiss) {
+                    Text("Смотреть в интерфейсе", fontSize = 11.sp)
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun DesktopSimPasteJsonDialog(
+    palette: DesktopPalette,
+    onDismiss: () -> Unit,
+    onRunSimulation: (String) -> String?
+) {
+    var jsonText by remember { mutableStateOf("") }
+    var parseErr by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        title = {
+            Text(
+                text = "🧪 Вставить обезличенный JSON в симуляцию",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.primary
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.widthIn(min = 500.dp, max = 720.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Вставьте содержимое экспортированного (или обезличенного) JSON-бэкапа. Программа откроет его в изолированной песочнице в памяти без изменения ваших файлов и настроек.",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
+                )
+                OutlinedTextField(
+                    value = jsonText,
+                    onValueChange = {
+                        jsonText = it
+                        parseErr = null
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(240.dp),
+                    placeholder = {
+                        Text(
+                            "{ \"schemaVersion\": 2, \"configYaml\": \"...\" }",
+                            fontSize = 11.sp,
+                            fontFamily = DesktopMonoFont
+                        )
+                    },
+                    textStyle = TextStyle(fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary)
+                )
+                if (!parseErr.isNullOrBlank()) {
+                    Text(
+                        text = "⚠ $parseErr",
+                        fontSize = 11.sp,
+                        color = palette.danger
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text("Отмена", fontSize = 11.sp)
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = jsonText.isNotBlank(),
+                onClick = {
+                    val err = onRunSimulation(jsonText)
+                    if (!err.isNullOrBlank()) {
+                        parseErr = err
+                    }
+                }
+            ) {
+                Text("🧪 Запустить симуляцию", fontSize = 11.sp)
             }
         }
     )
@@ -13974,6 +14771,31 @@ private fun DesktopSettingsTab(
                                 fileFilter = FileNameExtensionFilter("JSON", "json")
                             }
                             if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
+                                val file = chooser.selectedFile
+                                val res = controller.enterAnonymizedSimulation(
+                                    rawJson = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault(""),
+                                    sourceName = file.name
+                                )
+                                res.fold(
+                                    onSuccess = { rep ->
+                                        syncStatus = "🧪 Симуляция запущена (${file.name}): ${rep.summaryLine}"
+                                    },
+                                    onFailure = { err ->
+                                        syncStatus = "Ошибка симуляции JSON: ${err.message}"
+                                    }
+                                )
+                            }
+                        }) { Text("🧪 Симуляция JSON (песочница)", fontSize = 11.sp) }
+
+                        OutlinedButton(onClick = {
+                            controller.simShowPasteDialog = true
+                        }) { Text("📋 Вставить JSON в симуляцию", fontSize = 11.sp) }
+
+                        OutlinedButton(onClick = {
+                            val chooser = JFileChooser(DesktopSettingsStore.resolveDownloadsDir()).apply {
+                                fileFilter = FileNameExtensionFilter("JSON", "json")
+                            }
+                            if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
                                 runCatching {
                                     val (nextSettings, importedYaml) = DesktopSettingsStore.importSharedJsonV1(chooser.selectedFile.readText(Charsets.UTF_8), s)
                                     controller.profiles = DesktopStoreManager.loadProfiles(importedYaml ?: controller.configYaml)
@@ -14000,7 +14822,7 @@ private fun DesktopSettingsTab(
                         }) { Text("Импорт JSON", fontSize = 11.sp) }
                     }
                     Text(
-                        text = "Обезличенный JSON вырезает все комментарии, заменяет ключи, серверы, порты, AWG-параметры и пароли на A/a/0 (с сохранением формата) и переименовывает прокси, группы, профили и устройства (Proxy1, ProxyGroup1, Profile1, Device1).",
+                        text = "Обезличенный JSON вырезает комментарии, заменяет ключи, серверы, порты, AWG-параметры и пароли на A/a/0 и переименовывает сущности (Proxy1, ProxyGroup1, Profile1). Режим «🧪 Симуляция JSON» загружает такой файл в изолированную песочницу: обезличенные заглушки считаются валидными, а реальные ошибки в структуре YAML/правилах/группах отображаются в отчёте и логах без изменения вашего конфига.",
                         fontSize = 10.sp,
                         color = palette.textMuted
                     )

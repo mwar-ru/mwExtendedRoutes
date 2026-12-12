@@ -702,14 +702,31 @@ data class DesktopUnifiedDpiResult(
     val scorePercent: Int get() = if (total <= 0) 0 else ((passed * 100.0) / total).toInt().coerceIn(0, 100)
     fun matchesRequiredSites(requiredDomains: Set<String>): Boolean {
         if (requiredDomains.isEmpty()) return true
-        val passedSet = siteChecks.filter { it.ok }.map { it.domain.lowercase() }.toSet()
-        return requiredDomains.all { it.lowercase() in passedSet }
+        return targetHitsCount(requiredDomains.toList()) >= requiredDomains.size
+    }
+    fun targetHitsCount(targets: List<String>): Int {
+        if (targets.isEmpty()) return 0
+        val passedDomains = siteChecks.filter { it.ok }.map { it.domain.lowercase(Locale.US) }
+        return targets.count { rawTarget ->
+            val clean = ZapretManager.displaySiteName(rawTarget).lowercase(Locale.US)
+            passedDomains.any { d -> d == clean || d.endsWith(".$clean") || clean.endsWith(".$d") }
+        }
+    }
+    fun targetAvgLatencyMs(targets: List<String>): Int {
+        if (targets.isEmpty()) return avgLatencyMs
+        val matchedLatencies = targets.mapNotNull { rawTarget ->
+            val clean = ZapretManager.displaySiteName(rawTarget).lowercase(Locale.US)
+            siteChecks.filter { c ->
+                if (!c.ok) return@filter false
+                val d = c.domain.lowercase(Locale.US)
+                d == clean || d.endsWith(".$clean") || clean.endsWith(".$d")
+            }.map { it.latencyMs }.minOrNull()
+        }
+        return if (matchedLatencies.isNotEmpty()) matchedLatencies.average().toInt() else 9999
     }
     fun avgLatencyForSites(requiredDomains: Set<String>): Int {
         if (requiredDomains.isEmpty()) return avgLatencyMs
-        val reqLow = requiredDomains.map { it.lowercase() }.toSet()
-        return siteChecks.filter { it.ok && it.domain.lowercase() in reqLow }
-            .map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: avgLatencyMs
+        return targetAvgLatencyMs(requiredDomains.toList())
     }
 }
 
@@ -1609,10 +1626,20 @@ class DesktopByeDpiManager {
         speedTopCount: Int, // -1 = выкл, 0 = все, 3/5/10 = топ-N каждого движка
         cancelFlag: AtomicBoolean,
         injectSniIfMissing: Boolean = false,
+        smartTargets: List<String> = emptyList(),
         onLog: (String, String) -> Unit,
+        onLiveLeader: ((DesktopUnifiedDpiResult) -> Unit)? = null,
         onUpdate: (done: Int, total: Int, status: String, results: List<DesktopUnifiedDpiResult>, sniScores: Map<String, Int>) -> Unit
     ): List<DesktopUnifiedDpiResult> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val activeSites = sites.map { ZapretManager.normalizeTestUrl(it) }.distinct().ifEmpty { ZapretManager.DEFAULT_TEST_SITES }
+        val cleanSmartTargets = smartTargets.map { ZapretManager.displaySiteName(it).lowercase(Locale.US) }.filter { it.isNotBlank() }.distinct()
+        fun smartProbeUrl(domain: String): String = when (domain.lowercase(Locale.US)) {
+            "googlevideo.com" -> "https://redirector.googlevideo.com"
+            else -> ZapretManager.normalizeTestUrl(domain)
+        }
+        val baseSites = sites.map { ZapretManager.normalizeTestUrl(it) }.distinct().ifEmpty { ZapretManager.DEFAULT_TEST_SITES }
+        val activeSites = (cleanSmartTargets.map { smartProbeUrl(it) } + baseSites).distinctBy {
+            ZapretManager.displaySiteName(it).lowercase(Locale.US)
+        }
         val effectiveSnis = snis.distinct().ifEmpty { listOf(fallbackSni.ifBlank { DEFAULT_FAKE_SNI }) }
 
         data class ByePlan(val preset: DesktopByeDpiPreset, val sni: String, val usesSni: Boolean)
@@ -1633,14 +1660,41 @@ class DesktopByeDpiManager {
             return@withContext emptyList()
         }
 
-        val unifiedComp = compareByDescending<DesktopUnifiedDpiResult> { it.passed }
-            .thenByDescending { it.speedMbps ?: -1.0 }
-            .thenBy { it.avgLatencyMs }
+        val unifiedComp = if (cleanSmartTargets.isNotEmpty()) {
+            compareByDescending<DesktopUnifiedDpiResult> { it.targetHitsCount(cleanSmartTargets) }
+                .thenBy { if (it.targetHitsCount(cleanSmartTargets) > 0) it.targetAvgLatencyMs(cleanSmartTargets) else Int.MAX_VALUE }
+                .thenByDescending { it.passed }
+                .thenByDescending { it.speedMbps ?: -1.0 }
+                .thenBy { it.avgLatencyMs }
+        } else {
+            compareByDescending<DesktopUnifiedDpiResult> { it.passed }
+                .thenByDescending { it.speedMbps ?: -1.0 }
+                .thenBy { it.avgLatencyMs }
+        }
 
         val collected = mutableListOf<DesktopUnifiedDpiResult>()
         val sniPassAcc = linkedMapOf<String, MutableList<Int>>()
         val lock = Any()
         var doneCount = 0
+        var liveBestCandidate: DesktopUnifiedDpiResult? = null
+
+        fun maybeEmitLiveLeader(candidate: DesktopUnifiedDpiResult) {
+            if (onLiveLeader == null || cleanSmartTargets.isEmpty()) return
+            val hits = candidate.targetHitsCount(cleanSmartTargets)
+            if (hits <= 0) return
+            val prev = liveBestCandidate
+            val isStrictlyBetter = when {
+                prev == null -> true
+                hits > prev.targetHitsCount(cleanSmartTargets) -> true
+                hits == prev.targetHitsCount(cleanSmartTargets) &&
+                    candidate.targetAvgLatencyMs(cleanSmartTargets) + 25 < prev.targetAvgLatencyMs(cleanSmartTargets) -> true
+                else -> false
+            }
+            if (isStrictlyBetter) {
+                liveBestCandidate = candidate
+                runCatching { onLiveLeader(candidate) }
+            }
+        }
 
         // 1. Этап 1A: параллельный прогон ByeDPI (не трогает глобальный стек ОС)
         if (byePlan.isNotEmpty() && !cancelFlag.get()) {
@@ -1649,7 +1703,8 @@ class DesktopByeDpiManager {
                 if (!DesktopPlatform.isWindows) bin.setExecutable(true)
                 val queue = ConcurrentLinkedQueue<ByePlan>(byePlan)
                 val workers = minOf(TEST_PARALLEL_WORKERS, byePlan.size.coerceAtLeast(1))
-                onUpdate(0, totalTests, "Этап 1/2 · ByeDPI: параллельная проверка ${byePlan.size} тестов (${activeSites.size} сайтов)...", emptyList(), emptyMap())
+                val smartSuffix = if (cleanSmartTargets.isNotEmpty()) " · 🎯 ${cleanSmartTargets.joinToString(", ")}" else ""
+                onUpdate(0, totalTests, "Этап 1/2 · ByeDPI: параллельная проверка ${byePlan.size} тестов (${activeSites.size} сайтов)$smartSuffix...", emptyList(), emptyMap())
                 val threads = (0 until workers).map { wi ->
                     val port = TEST_PORT_BASE + wi
                     Thread({
@@ -1696,11 +1751,15 @@ class DesktopByeDpiManager {
                                 if (item.usesSni && item.sni.isNotBlank()) {
                                     sniPassAcc.getOrPut(item.sni) { mutableListOf() }.add(passed)
                                 }
+                                maybeEmitLiveLeader(uRes)
                                 val sniBest = sniPassAcc.mapValues { (_, list) -> list.maxOrNull() ?: 0 }
                                 Triple(doneCount, collected.sortedWith(unifiedComp), sniBest)
                             }
                             val sniTag = if (item.usesSni) " · ${item.sni}" else ""
-                            onUpdate(dNow, totalTests, "Этап 1/2 [$dNow/$totalTests] [ByeDPI] ${item.preset.title}$sniTag → $passed/${activeSites.size} (${avgMs}ms)", sortedSnap, sniSnap)
+                            val tgtTag = if (cleanSmartTargets.isNotEmpty()) {
+                                " · 🎯 ${uRes.targetHitsCount(cleanSmartTargets)}/${cleanSmartTargets.size}"
+                            } else ""
+                            onUpdate(dNow, totalTests, "Этап 1/2 [$dNow/$totalTests] [ByeDPI] ${item.preset.title}$sniTag → $passed/${activeSites.size}$tgtTag (${avgMs}ms)", sortedSnap, sniSnap)
                         }
                     }, "unified-byedpi-$wi").apply { isDaemon = true; start() }
                 }
@@ -1745,10 +1804,14 @@ class DesktopByeDpiManager {
                 val (dNow, sortedSnap, sniSnap) = synchronized(lock) {
                     doneCount++
                     collected.add(uRes)
+                    maybeEmitLiveLeader(uRes)
                     val sniBest = sniPassAcc.mapValues { (_, list) -> list.maxOrNull() ?: 0 }
                     Triple(doneCount, collected.sortedWith(unifiedComp), sniBest)
                 }
-                onUpdate(dNow, totalTests, "Этап 1/2 [$dNow/$totalTests] [Zapret] ${strat.displayName} → $passed/${activeSites.size} (${avgMs}ms)", sortedSnap, sniSnap)
+                val tgtTag = if (cleanSmartTargets.isNotEmpty()) {
+                    " · 🎯 ${uRes.targetHitsCount(cleanSmartTargets)}/${cleanSmartTargets.size}"
+                } else ""
+                onUpdate(dNow, totalTests, "Этап 1/2 [$dNow/$totalTests] [Zapret] ${strat.displayName} → $passed/${activeSites.size}$tgtTag (${avgMs}ms)", sortedSnap, sniSnap)
             }
         }
 
@@ -5573,3 +5636,467 @@ data class DesktopSimulatedRoute(
     val targetProxy: String,
     val resolvedChain: List<String>
 )
+
+data class DesktopSimDiagnostic(
+    val level: String, // "ERROR" | "WARN" | "INFO"
+    val category: String,
+    val message: String,
+    val detail: String = ""
+)
+
+data class DesktopSimValidationReport(
+    val sourceName: String,
+    val isAnonymizedDetected: Boolean,
+    val anonymizedFieldsAccepted: Int,
+    val errorCount: Int,
+    val warnCount: Int,
+    val diagnostics: List<DesktopSimDiagnostic>,
+    val summaryLine: String
+)
+
+data class DesktopSimParsedBundle(
+    val settings: DesktopSettings,
+    val configYaml: String,
+    val profiles: List<DesktopProfileEntry>,
+    val proxyPatches: List<DesktopProxyPatchEntry>,
+    val syncHistory: List<DesktopSyncHistoryEntry>,
+    val report: DesktopSimValidationReport
+)
+
+/**
+ * Песочница симуляции обезличенного JSON (только Desktop):
+ * - Разбирает JSON полностью в памяти, не затрагивая локальные файлы пользователя и запущенное ядро;
+ * - Принимает обезличенные значения (A/a/0, a00.a00.a00.a00, 0000, Proxy1, AAAA...=) как валидные заглушки;
+ * - Выявляет реальные структурные и синтаксические ошибки в необезличенных данных (YAML, REALITY+TLS,
+ *   ссылки в rules/proxy-groups, незакавыченные двоеточия, битые dialer-proxy, дубликаты и т.д.);
+ * - Строит имитацию активных групп, задержек и живых соединений для просмотра Главной и Топологии.
+ */
+object DesktopAnonymizedSimulator {
+    private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")
+    private val KNOWN_RULE_TYPES = setOf(
+        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "GEOSITE",
+        "IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR", "GEOIP", "DST-PORT", "SRC-PORT",
+        "PROCESS-NAME", "PROCESS-PATH", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX",
+        "RULE-SET", "NETWORK", "UID", "IN-TYPE", "IN-USER", "IN-NAME",
+        "AND", "OR", "NOT", "SUB-RULE", "MATCH"
+    )
+    private val KNOWN_GROUP_TYPES = setOf("select", "url-test", "fallback", "load-balance", "relay")
+    private val ANON_TOKEN_RX = Regex("""(?:^|[^A-Za-z0-9])(?:Proxy\d+|ProxyGroup\d+|Profile\d+|Device\d+|WiFi\d+|AAAA{3,}|aaaa{3,}|0000{2,})(?:$|[^A-Za-z0-9])""")
+
+    private fun isAnonymizedPlaceholder(rawVal: String): Boolean {
+        val v = rawVal.trim().trim('"', ''')
+        if (v.isEmpty()) return false
+        if (v == "0" || v == "00" || v == "000" || v == "0000" || v == "00000") return true
+        if (v.all { it == 'A' || it == 'a' || it == '0' || it == '=' || it == '-' || it == '.' || it == ':' || it == '/' || it == '+' }) {
+            if (v.any { it == 'A' || it == 'a' || it == '0' } && v.length >= 2) return true
+        }
+        if (v.startsWith("Proxy", ignoreCase = false) && v.drop(5).all { it.isDigit() } && v.length > 5) return true
+        if (v.startsWith("ProxyGroup", ignoreCase = false) && v.drop(10).all { it.isDigit() } && v.length > 10) return true
+        if (v.endsWith(".example") || v.contains("a00.a00")) return true
+        return false
+    }
+
+    fun parseAndValidate(
+        rawJson: String,
+        sourceName: String,
+        baseSettings: DesktopSettings
+    ): DesktopSimParsedBundle {
+        val diagnostics = mutableListOf<DesktopSimDiagnostic>()
+        val root = JSONObject(rawJson)
+        val isAnonMarked = root.optBoolean("anonymized", false) ||
+            ANON_TOKEN_RX.containsMatchIn(rawJson)
+
+        val profilesArr = root.optJSONArray("profiles")
+        val parsedProfiles = mutableListOf<DesktopProfileEntry>()
+        if (profilesArr != null) {
+            for (i in 0 until profilesArr.length()) {
+                val o = profilesArr.optJSONObject(i) ?: continue
+                val yaml = o.optString("configYaml").trim().ifEmpty {
+                    val p1 = o.optString("baseYaml").trim()
+                    val p2 = o.optString("proxiesYaml").trim()
+                    val p3 = o.optString("rulesYaml").trim()
+                    if (p1.isNotEmpty() || p2.isNotEmpty() || p3.isNotEmpty()) {
+                        DesktopYamlHelper.mergeYaml3Parts(p1, p2, p3)
+                    } else ""
+                }
+                parsedProfiles.add(
+                    DesktopProfileEntry(
+                        id = o.optString("id", "sim-prof-${i + 1}").ifBlank { "sim-prof-${i + 1}" },
+                        name = o.optString("name", "Profile${i + 1}").ifBlank { "Profile${i + 1}" },
+                        configYaml = yaml,
+                        updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
+                    )
+                )
+            }
+        }
+        val chosenProfileObj = profilesArr?.optJSONObject(0)
+        val parsedSyncHistory = DesktopStoreManager.parseSyncHistoryArray(root.optJSONArray("syncHistory"))
+        val parsedPatches = root.optJSONArray("proxyPatches")?.let { DesktopStoreManager.parseProxyPatchesArray(it) } ?: emptyList()
+
+        val extras = root.optJSONObject("backupExtras")
+        val sys = extras?.optJSONObject("systemSettings")
+        val tg = extras?.optJSONObject("tgWsSettings")
+        val zap = extras?.optJSONObject("zapretSettings")
+
+        val simSettings = baseSettings.copy(
+            activeProfileId = parsedProfiles.firstOrNull()?.id ?: baseSettings.activeProfileId,
+            routingMode = DesktopRoutingMode.fromKey(chosenProfileObj?.optString("routingMode", baseSettings.routingMode.key)),
+            byeDpiEnabled = chosenProfileObj?.optBoolean("byeDpiEnabled", baseSettings.byeDpiEnabled) ?: baseSettings.byeDpiEnabled,
+            byeDpiArgs = chosenProfileObj?.optString("byeDpiArgs", baseSettings.byeDpiArgs)?.ifBlank { baseSettings.byeDpiArgs } ?: baseSettings.byeDpiArgs,
+            byeDpiSni = chosenProfileObj?.optString("byeDpiSni", baseSettings.byeDpiSni)?.ifBlank { baseSettings.byeDpiSni } ?: baseSettings.byeDpiSni,
+            lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", baseSettings.lanBypassEnabled) ?: baseSettings.lanBypassEnabled,
+            tgWsEnabled = tg?.optBoolean("enabled", baseSettings.tgWsEnabled) ?: baseSettings.tgWsEnabled,
+            tgWsPort = tg?.optInt("port", baseSettings.tgWsPort)?.coerceIn(1024, 65535) ?: baseSettings.tgWsPort,
+            dpiActiveEngine = zap?.optString("dpiActiveEngine", baseSettings.dpiActiveEngine)?.ifBlank { baseSettings.dpiActiveEngine } ?: baseSettings.dpiActiveEngine,
+            zapretEnabled = zap?.optBoolean("enabled", baseSettings.zapretEnabled) ?: baseSettings.zapretEnabled,
+            zapretStrategy = zap?.optString("strategy", baseSettings.zapretStrategy)?.ifBlank { baseSettings.zapretStrategy } ?: baseSettings.zapretStrategy
+        )
+
+        val rawYaml = parsedProfiles.firstOrNull()?.configYaml
+            ?: root.optString("configYaml").trim()
+        if (rawYaml.isBlank()) {
+            diagnostics.add(DesktopSimDiagnostic("ERROR", "JSON", "В JSON не найден configYaml (ни в profiles[], ни в корне)"))
+        }
+        val effectiveYaml = if (rawYaml.isNotBlank()) DesktopYamlHelper.normalizeYaml(rawYaml) else ""
+        val effectiveProfiles = if (parsedProfiles.isNotEmpty()) {
+            parsedProfiles
+        } else {
+            listOf(DesktopProfileEntry("sim-1", "Simulated Profile", effectiveYaml))
+        }
+
+        val report = validateSimulatedYaml(
+            yaml = effectiveYaml,
+            sourceName = sourceName,
+            isAnonymizedDetected = isAnonMarked,
+            extraDiagnostics = diagnostics,
+            settings = simSettings
+        )
+        return DesktopSimParsedBundle(
+            settings = simSettings,
+            configYaml = effectiveYaml,
+            profiles = effectiveProfiles,
+            proxyPatches = parsedPatches,
+            syncHistory = parsedSyncHistory,
+            report = report
+        )
+    }
+
+    fun validateSimulatedYaml(
+        yaml: String,
+        sourceName: String,
+        isAnonymizedDetected: Boolean = true,
+        extraDiagnostics: List<DesktopSimDiagnostic> = emptyList(),
+        settings: DesktopSettings = DesktopSettings()
+    ): DesktopSimValidationReport {
+        val diagnostics = extraDiagnostics.toMutableList()
+        var acceptedAnonCount = 0
+
+        if (yaml.isBlank()) {
+            val errs = diagnostics.count { it.level == "ERROR" }
+            val warns = diagnostics.count { it.level == "WARN" }
+            return DesktopSimValidationReport(
+                sourceName = sourceName,
+                isAnonymizedDetected = isAnonymizedDetected,
+                anonymizedFieldsAccepted = 0,
+                errorCount = errs,
+                warnCount = warns,
+                diagnostics = diagnostics,
+                summaryLine = "Пустой YAML · Ошибок: $errs"
+            )
+        }
+
+        // 1. Базовая проверка синтаксиса YAML (отступы, табы, незакрытые кавычки)
+        DesktopYamlHelper.validateYaml(yaml).forEach { issue ->
+            val lvl = if (issue.severity == DesktopYamlIssueSeverity.ERROR) "ERROR" else "WARN"
+            diagnostics.add(DesktopSimDiagnostic(lvl, "YAML", "Строка ${issue.line}: ${issue.message}"))
+        }
+
+        val lines = yaml.lines()
+        val hasProxiesSection = lines.any { it.startsWith("proxies:") }
+        val hasGroupsSection = lines.any { it.startsWith("proxy-groups:") }
+        val hasRulesSection = lines.any { it.startsWith("rules:") }
+        if (!hasProxiesSection) diagnostics.add(DesktopSimDiagnostic("WARN", "Секции", "Отсутствует корневая секция proxies:"))
+        if (!hasGroupsSection) diagnostics.add(DesktopSimDiagnostic("WARN", "Секции", "Отсутствует корневая секция proxy-groups:"))
+        if (!hasRulesSection) diagnostics.add(DesktopSimDiagnostic("ERROR", "Секции", "Отсутствует корневая секция rules:"))
+
+        // 2. Разбор прокси и проверка реальных ошибок (REALITY без TLS, отсутствующие поля, дубли, битый dialer-proxy)
+        val proxyEntries = DesktopYamlHelper.parseProxyEntries(yaml)
+        val activeProxyNames = linkedSetOf<String>()
+        val seenActiveProxies = linkedSetOf<String>()
+        val allKnownProxyNames = linkedSetOf("ByeDPI", "TG-WS-Proxy", "PWDTT")
+        if (settings.byeDpiEnabled) activeProxyNames.add("ByeDPI")
+        if (settings.tgWsEnabled) activeProxyNames.add("TG-WS-Proxy")
+        if (settings.pwdttEnabled) activeProxyNames.add("PWDTT")
+
+        val proxyDialerRefs = mutableListOf<Pair<String, String>>()
+        var activeProxyIdx = 0
+        for (entry in proxyEntries) {
+            allKnownProxyNames.add(entry.name)
+            if (entry.commented) continue
+            val proxyOrdinal = activeProxyIdx++
+            if (!seenActiveProxies.add(entry.name.lowercase(Locale.US))) {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "Дубликат активного прокси «${entry.name}» (proxy $proxyOrdinal)"))
+            }
+            activeProxyNames.add(entry.name)
+
+            val blockLines = entry.rawBlock.lines()
+            val kvMap = linkedMapOf<String, String>()
+            var hasRealityOpts = false
+            for (bl in blockLines) {
+                val trimmed = bl.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                val clean = if (trimmed.startsWith("- ")) trimmed.removePrefix("- ").trim() else trimmed
+                val colon = clean.indexOf(':')
+                if (colon > 0) {
+                    val k = clean.substring(0, colon).trim().lowercase(Locale.US)
+                    val v = clean.substring(colon + 1).trim()
+                    if (k == "reality-opts") hasRealityOpts = true
+                    kvMap[k] = v
+                    if (isAnonymizedPlaceholder(v)) acceptedAnonCount++
+                }
+            }
+            val type = kvMap["type"]?.trim('"', ''')?.lowercase(Locale.US).orEmpty()
+            val tlsVal = kvMap["tls"]?.trim('"', ''')?.lowercase(Locale.US).orEmpty()
+            if (type.isBlank()) {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): не указан обязательный параметр type"))
+            }
+            if (hasRealityOpts && tlsVal != "true") {
+                diagnostics.add(
+                    DesktopSimDiagnostic(
+                        "ERROR",
+                        "Прокси (mihomo)",
+                        "proxy $proxyOrdinal («${entry.name}»): REALITY requires TLS",
+                        "В блоке указан reality-opts, но отсутствует tls: true — mihomo откажется загружать конфиг."
+                    )
+                )
+            }
+            val serverVal = kvMap["server"]?.trim('"', ''').orEmpty()
+            val portVal = kvMap["port"]?.trim('"', ''').orEmpty()
+            if (serverVal.isBlank() && type != "direct" && type != "reject") {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): отсутствует поле server"))
+            }
+            if (portVal.isBlank() && type != "direct" && type != "reject") {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): отсутствует поле port"))
+            } else if (portVal.isNotBlank() && !isAnonymizedPlaceholder(portVal)) {
+                val pNum = portVal.toIntOrNull()
+                if (pNum == null || pNum !in 1..65535) {
+                    diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): некорректный порт «$portVal»"))
+                }
+            }
+            if (type == "wireguard") {
+                if (kvMap["private-key"].isNullOrBlank()) {
+                    diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): WireGuard без private-key"))
+                }
+                if (kvMap["public-key"].isNullOrBlank() && !entry.rawBlock.contains("peers:", ignoreCase = true)) {
+                    diagnostics.add(DesktopSimDiagnostic("ERROR", "Прокси", "proxy $proxyOrdinal («${entry.name}»): WireGuard без public-key / peers"))
+                }
+            }
+            val dialer = kvMap["dialer-proxy"]?.trim('"', ''').orEmpty()
+            if (dialer.isNotBlank()) {
+                proxyDialerRefs.add(entry.name to dialer)
+            }
+        }
+
+        // 3. Проверка proxy-groups
+        val groupEntries = DesktopYamlHelper.parseProxyGroupEntries(yaml)
+        val activeGroupNames = linkedSetOf<String>()
+        val seenActiveGroups = linkedSetOf<String>()
+        for (grp in groupEntries) {
+            if (grp.commented) continue
+            if (!seenActiveGroups.add(grp.name.lowercase(Locale.US))) {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Группы", "Дубликат активной прокси-группы «${grp.name}»"))
+            }
+            activeGroupNames.add(grp.name)
+            if (grp.type.lowercase(Locale.US) !in KNOWN_GROUP_TYPES) {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Группы", "Группа «${grp.name}»: неизвестный type «${grp.type}»"))
+            }
+            if (grp.proxies.isEmpty()) {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Группы", "Группа «${grp.name}»: пустой список участников proxies:"))
+            }
+        }
+
+        val validTargetsLower = (activeProxyNames + activeGroupNames + BUILTIN_TARGETS).map { it.lowercase(Locale.US) }.toSet()
+        for ((pName, dialer) in proxyDialerRefs) {
+            if (dialer.lowercase(Locale.US) !in validTargetsLower) {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Цепочка", "Прокси «$pName»: dialer-proxy ссылается на несуществующий/выключенный узел «$dialer»"))
+            }
+        }
+        for (grp in groupEntries) {
+            if (grp.commented) continue
+            for (member in grp.proxies) {
+                if (member.lowercase(Locale.US) !in validTargetsLower) {
+                    val isDisabled = member.lowercase(Locale.US) in allKnownProxyNames.map { it.lowercase(Locale.US) }
+                    val detail = if (isDisabled) "Узел «$member» закомментирован (выключен), но всё ещё указан в группе." else "Узел не найден среди активных proxies/proxy-groups."
+                    diagnostics.add(DesktopSimDiagnostic("ERROR", "Группы", "Группа «${grp.name}»: недоступный участник «$member»", detail))
+                }
+            }
+        }
+
+        // 4. Проверка секции rules: (незакавыченные ': ', несуществующие цели, неизвестные типы, отсутствие MATCH)
+        var inRules = false
+        var hasMatchRule = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '	' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules || t.isEmpty() || t.startsWith("#")) continue
+            if (!t.startsWith("-")) continue
+            val rawRule = t.removePrefix("-").trim()
+            val isQuoted = (rawRule.startsWith(""") && rawRule.endsWith(""")) || (rawRule.startsWith("'") && rawRule.endsWith("'"))
+            if (!isQuoted && (rawRule.contains(": ") || rawRule.endsWith(":"))) {
+                diagnostics.add(
+                    DesktopSimDiagnostic(
+                        "ERROR",
+                        "Правила (YAML)",
+                        "Строка ${i + 1}: незакавыченное «: » в правиле — вызовет yaml: cannot unmarshal !!map into string",
+                        rawRule.take(120)
+                    )
+                )
+            }
+            val cleanRule = rawRule.trim('"', ''').substringBefore(" #").trim()
+            val parts = cleanRule.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size < 2) {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Правила", "Строка ${i + 1}: некорректное правило «$cleanRule»"))
+                continue
+            }
+            val rType = parts[0].uppercase(Locale.US)
+            if (rType !in KNOWN_RULE_TYPES) {
+                diagnostics.add(DesktopSimDiagnostic("WARN", "Правила", "Строка ${i + 1}: нестандартный тип правила «$rType»"))
+            }
+            if (rType == "MATCH") {
+                hasMatchRule = true
+            }
+            val targetStart = if (rType == "MATCH") 1 else 2
+            val targets = parts.drop(targetStart).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+            if (targets.isEmpty()) {
+                diagnostics.add(DesktopSimDiagnostic("ERROR", "Правила", "Строка ${i + 1}: в правиле не указана целевая группа/прокси", cleanRule))
+            } else {
+                for (tgt in targets) {
+                    if (tgt.lowercase(Locale.US) !in validTargetsLower && !tgt.startsWith("Цепочка ·") && !tgt.startsWith("Приоритет ·")) {
+                        diagnostics.add(
+                            DesktopSimDiagnostic(
+                                "ERROR",
+                                "Правила",
+                                "Строка ${i + 1}: цель «$tgt» отсутствует или выключена",
+                                cleanRule.take(120)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        if (hasRulesSection && !hasMatchRule) {
+            diagnostics.add(DesktopSimDiagnostic("WARN", "Правила", "В секции rules: нет завершающего правила MATCH,DIRECT / MATCH,..."))
+        }
+
+        // 5. Проверка сборки рабочего runtime YAML и раскрытия цепочек (как при реальном старте ядра)
+        runCatching {
+            DesktopYamlHelper.buildRuntimeYaml(yaml, settings)
+        }.onFailure { err ->
+            diagnostics.add(
+                DesktopSimDiagnostic(
+                    "ERROR",
+                    "Цепочки / Runtime",
+                    err.message ?: "Ошибка сборки runtime YAML"
+                )
+            )
+        }
+
+        if (isAnonymizedDetected || acceptedAnonCount > 0) {
+            diagnostics.add(
+                0,
+                DesktopSimDiagnostic(
+                    "INFO",
+                    "Обезличивание",
+                    "Обезличенные данные распознаны и приняты как валидные заглушки ($acceptedAnonCount полей).",
+                    "Ключи (AAAA...=), серверы (a00.a00...), порты (0000) и имена (Proxy1/ProxyGroup1) не считаются ошибками."
+                )
+            )
+        }
+
+        val errCnt = diagnostics.count { it.level == "ERROR" }
+        val warnCnt = diagnostics.count { it.level == "WARN" }
+        val summary = when {
+            errCnt == 0 && warnCnt == 0 -> "Ошибок не найдено · принято $acceptedAnonCount обезличенных полей"
+            errCnt == 0 -> "Ошибок: 0 · предупреждений: $warnCnt · обезличенных полей: $acceptedAnonCount"
+            else -> "Найдено ошибок: $errCnt · предупреждений: $warnCnt · обезличенных полей: $acceptedAnonCount"
+        }
+        return DesktopSimValidationReport(
+            sourceName = sourceName,
+            isAnonymizedDetected = isAnonymizedDetected || acceptedAnonCount > 0,
+            anonymizedFieldsAccepted = acceptedAnonCount,
+            errorCount = errCnt,
+            warnCount = warnCnt,
+            diagnostics = diagnostics,
+            summaryLine = summary
+        )
+    }
+
+    fun buildSimulatedRuntime(
+        yaml: String,
+        settings: DesktopSettings
+    ): Triple<DesktopConnectionsSnapshot, List<DesktopProxyGroupLive>, Map<String, Int>> {
+        val groups = DesktopYamlHelper.parseProxyGroupEntries(yaml).filter { !it.commented }
+        val proxies = DesktopYamlHelper.parseProxyEntries(yaml).filter { !it.commented }
+        val liveGroups = groups.map { g ->
+            DesktopProxyGroupLive(
+                name = g.name,
+                type = g.type,
+                now = g.proxies.firstOrNull() ?: "DIRECT",
+                all = g.proxies
+            )
+        }
+        val delays = linkedMapOf<String, Int>()
+        proxies.forEachIndexed { idx, p -> delays[p.name] = 32 + (idx * 17) % 110 }
+        groups.forEachIndexed { idx, g -> delays[g.name] = 28 + (idx * 19) % 95 }
+        if (settings.byeDpiEnabled) delays["ByeDPI"] = 41
+        if (settings.tgWsEnabled) delays["TG-WS-Proxy"] = 68
+
+        val sampleHosts = listOf(
+            "youtube.com" to "chrome.exe",
+            "googlevideo.com" to "chrome.exe",
+            "discord.com" to "Discord.exe",
+            "web.telegram.org" to "Telegram.exe",
+            "github.com" to "git.exe",
+            "ya.ru" to "browser.exe"
+        )
+        val simConns = sampleHosts.mapIndexed { idx, (host, proc) ->
+            val route = DesktopYamlHelper.simulateRoute(
+                yaml = yaml,
+                rawAddress = host,
+                routingMode = settings.routingMode,
+                globalGroup = settings.globalSelectedGroup,
+                globalChain = settings.globalProxyChain,
+                liveGroups = liveGroups
+            )
+            val chainList = route.resolvedChain.ifEmpty { listOf(route.targetProxy.ifBlank { "DIRECT" }) }
+            DesktopConnectionItem(
+                id = "sim-conn-$idx",
+                host = host,
+                dstIp = "198.18.0.${10 + idx}",
+                dstPort = "443",
+                process = proc,
+                rule = route.ruleText,
+                chains = chainList.reversed(),
+                upload = 12_400L * (idx + 1),
+                download = 185_000L * (idx + 1),
+                upSpeed = 4_200L * (idx + 1),
+                downSpeed = 48_000L * (idx + 1),
+                isActive = true
+            )
+        }
+        val snap = DesktopConnectionsSnapshot(
+            upSpeed = simConns.sumOf { it.upSpeed },
+            downSpeed = simConns.sumOf { it.downSpeed },
+            downloadTotal = simConns.sumOf { it.download },
+            uploadTotal = simConns.sumOf { it.upload },
+            memoryBytes = 24L * 1024L * 1024L,
+            connections = simConns
+        )
+        return Triple(snap, liveGroups, delays)
+    }
+}

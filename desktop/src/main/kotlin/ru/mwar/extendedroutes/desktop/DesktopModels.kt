@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.8"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.0"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -486,6 +486,9 @@ data class DesktopSettings(
     val byeDpiRecentPresets: List<DesktopByeDpiPreset> = emptyList(),
     val byeDpiFavoritePresetKeys: List<String> = emptyList(),
     val dpiTestSites: List<String> = emptyList(),
+    val dpiSmartMode: Boolean = true,
+    val dpiSmartTargets: List<String> = listOf("youtube.com", "googlevideo.com"),
+    val dpiSmartAutoTested: Boolean = false,
     val dpiActiveEngine: String = "BYEDPI", // "BYEDPI" | "ZAPRET" — единый блок обхода DPI под именем прокси ByeDPI
     val zapretEnabled: Boolean = false,
     val zapretDirPath: String = "",
@@ -535,7 +538,22 @@ data class DesktopSettings(
     fun resolvedTestSites(): List<String> =
         if (dpiTestSites.isNotEmpty()) dpiTestSites else ZapretManager.DEFAULT_TEST_SITES
 
+    fun resolvedSmartTargets(): List<String> =
+        dpiSmartTargets.map { it.trim() }.filter { it.isNotEmpty() }.distinct().ifEmpty { DEFAULT_SMART_TARGETS }
+
     companion object {
+        val DEFAULT_SMART_TARGETS: List<String> = listOf("youtube.com", "googlevideo.com")
+        val SMART_TARGET_PRESETS: List<Pair<String, List<String>>> = listOf(
+            "YouTube" to listOf("youtube.com", "googlevideo.com"),
+            "Discord" to listOf("discord.com", "gateway.discord.gg"),
+            "Instagram" to listOf("instagram.com"),
+            "Telegram Web" to listOf("web.telegram.org"),
+            "X (Twitter)" to listOf("x.com"),
+            "SoundCloud" to listOf("soundcloud.com"),
+            "Twitch" to listOf("twitch.tv"),
+            "ChatGPT" to listOf("chatgpt.com")
+        )
+
         fun defaultDeviceName(): String =
             runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop")
     }
@@ -697,6 +715,10 @@ object DesktopSettingsStore {
             val favPresetKeys = (0 until favPresetArr.length()).mapNotNull { favPresetArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             val testSitesArr = j.optJSONArray("dpiTestSites") ?: JSONArray()
             val testSites = (0 until testSitesArr.length()).mapNotNull { testSitesArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            val smartTargetsArr = j.optJSONArray("dpiSmartTargets")
+            val smartTargets = if (smartTargetsArr != null) {
+                (0 until smartTargetsArr.length()).mapNotNull { smartTargetsArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+            } else DesktopSettings.DEFAULT_SMART_TARGETS
             val zapRecArr = j.optJSONArray("zapretRecentStrategies") ?: JSONArray()
             val zapRecents = (0 until zapRecArr.length()).mapNotNull { zapRecArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             val zapFavArr = j.optJSONArray("zapretFavoriteStrategies") ?: JSONArray()
@@ -740,6 +762,9 @@ object DesktopSettingsStore {
                 byeDpiRecentPresets = parsePresetsArray(j.optJSONArray("byeDpiRecentPresets")),
                 byeDpiFavoritePresetKeys = favPresetKeys,
                 dpiTestSites = testSites,
+                dpiSmartMode = j.optBoolean("dpiSmartMode", true),
+                dpiSmartTargets = smartTargets.ifEmpty { DesktopSettings.DEFAULT_SMART_TARGETS },
+                dpiSmartAutoTested = j.optBoolean("dpiSmartAutoTested", false),
                 dpiActiveEngine = resolvedDpiEngine,
                 zapretEnabled = resolvedDpiEnabled && resolvedDpiEngine == "ZAPRET",
                 zapretDirPath = j.optString("zapretDirPath", ""),
@@ -819,6 +844,9 @@ object DesktopSettingsStore {
             put("byeDpiRecentPresets", serializePresetsArray(s.byeDpiRecentPresets))
             put("byeDpiFavoritePresetKeys", JSONArray(s.byeDpiFavoritePresetKeys))
             put("dpiTestSites", JSONArray(s.dpiTestSites))
+            put("dpiSmartMode", s.dpiSmartMode)
+            put("dpiSmartTargets", JSONArray(s.resolvedSmartTargets()))
+            put("dpiSmartAutoTested", s.dpiSmartAutoTested)
             put("dpiActiveEngine", s.dpiActiveEngine)
             put("zapretEnabled", s.byeDpiEnabled && s.isZapretActiveStrategy)
             put("zapretDirPath", s.zapretDirPath)

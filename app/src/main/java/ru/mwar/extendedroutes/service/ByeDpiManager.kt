@@ -78,7 +78,28 @@ data class ByeDpiStrategyTestResult(
     val siteResults: List<ByeDpiSiteCheckResult>,
     val usesSni: Boolean = true,
     val speedTest: ByeDpiSpeedTestResult? = null
-)
+) {
+    fun targetHitsCount(targets: List<String>): Int {
+        if (targets.isEmpty()) return 0
+        return targets.count { t ->
+            val norm = ByeDpiSettings.normalizeTargetDomain(t)
+            siteResults.any { sc ->
+                sc.ok && ByeDpiSettings.domainMatchesTarget(sc.domain, norm)
+            }
+        }
+    }
+
+    fun targetAvgLatencyMs(targets: List<String>): Long {
+        if (targets.isEmpty()) return if (avgLatencyMs > 0L) avgLatencyMs else Long.MAX_VALUE
+        val matched = targets.mapNotNull { t ->
+            val norm = ByeDpiSettings.normalizeTargetDomain(t)
+            siteResults.firstOrNull { sc ->
+                sc.ok && ByeDpiSettings.domainMatchesTarget(sc.domain, norm)
+            }?.latencyMs?.takeIf { it > 0L }
+        }
+        return if (matched.isNotEmpty()) matched.sum() / matched.size else Long.MAX_VALUE
+    }
+}
 
 data class ByeDpiTestPlanItem(
     val strategyKey: String,
@@ -163,6 +184,41 @@ data class ByeDpiSettings(
             "cloudflare.com",
             "one.one.one.one"
         )
+
+        // Целевые сайты по умолчанию для Умного режима стратегий (YouTube без лишних вопросов при старте)
+        val DEFAULT_SMART_TARGETS: List<String> = listOf(
+            "youtube.com",
+            "googlevideo.com"
+        )
+
+        val SMART_TARGET_PRESETS: List<Pair<String, List<String>>> = listOf(
+            "YouTube" to listOf("youtube.com", "googlevideo.com"),
+            "Discord" to listOf("discord.com", "gateway.discord.gg"),
+            "Instagram" to listOf("instagram.com"),
+            "Telegram Web" to listOf("telegram.org"),
+            "X / Twitter" to listOf("x.com"),
+            "Twitch" to listOf("twitch.tv"),
+            "SoundCloud" to listOf("soundcloud.com"),
+            "ChatGPT" to listOf("chatgpt.com")
+        )
+
+        fun normalizeTargetDomain(raw: String): String =
+            raw.trim()
+                .lowercase()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore("/")
+                .substringBefore("?")
+                .substringBefore(":")
+                .removePrefix("www.")
+                .trim()
+
+        fun domainMatchesTarget(siteDomain: String, targetDomain: String): Boolean {
+            val s = normalizeTargetDomain(siteDomain)
+            val t = normalizeTargetDomain(targetDomain)
+            if (s.isEmpty() || t.isEmpty()) return false
+            return s == t || s.endsWith(".$t") || t.endsWith(".$s")
+        }
 
         // Расширенный набор реальных проверочных доменов (видео, мессенджеры, соцсети, CDN, ECH)
         val DEFAULT_TEST_SITES: List<String> = listOf(
@@ -356,6 +412,60 @@ object ByeDpiPrefs {
     private const val KEY_TEST_SITES = "test_sites_json"
     private const val KEY_SPEED_TEST_ENABLED = "tester_speed_test_enabled"
     private const val KEY_SPEED_TEST_TOP_N = "tester_speed_test_top_n"
+    private const val KEY_SMART_MODE_ENABLED = "smart_mode_enabled"
+    private const val KEY_SMART_TARGETS = "smart_targets_json"
+    private const val KEY_SMART_AUTO_TESTED = "smart_auto_tested"
+
+    fun loadSmartModeEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SMART_MODE_ENABLED, true)
+    }
+
+    fun saveSmartModeEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SMART_MODE_ENABLED, enabled)
+            .apply()
+    }
+
+    fun loadSmartTargets(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_SMART_TARGETS, null)
+        if (!raw.isNullOrBlank()) {
+            val parsed = runCatching {
+                val arr = JSONArray(raw)
+                val out = LinkedHashSet<String>()
+                for (i in 0 until arr.length()) {
+                    val norm = ByeDpiSettings.normalizeTargetDomain(arr.optString(i))
+                    if (norm.isNotEmpty()) out.add(norm)
+                }
+                out.toList()
+            }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return ByeDpiSettings.DEFAULT_SMART_TARGETS
+    }
+
+    fun saveSmartTargets(context: Context, targets: List<String>): List<String> {
+        val clean = targets.map { ByeDpiSettings.normalizeTargetDomain(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+        persistStringList(context, KEY_SMART_TARGETS, clean)
+        return clean
+    }
+
+    fun loadSmartAutoTested(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SMART_AUTO_TESTED, false)
+    }
+
+    fun saveSmartAutoTested(context: Context, done: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SMART_AUTO_TESTED, done)
+            .apply()
+    }
 
     fun loadSpeedTestEnabled(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -1354,7 +1464,12 @@ object ByeDpiTester {
         var conn: HttpURLConnection? = null
         return try {
             val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort))
-            val url = URL("https://$domain/")
+            val probeHost = if (ByeDpiSettings.normalizeTargetDomain(domain) == "googlevideo.com") {
+                "redirector.googlevideo.com"
+            } else {
+                domain.trim()
+            }
+            val url = URL("https://$probeHost/")
             conn = (url.openConnection(proxy) as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false

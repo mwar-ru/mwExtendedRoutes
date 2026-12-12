@@ -1345,10 +1345,9 @@ private fun LiveTopologyCanvasCard(
                 val fallbackChain = draggedRightOldChains.firstOrNull().orEmpty().ifBlank { "DIRECT" }
                 SimulatedRouteResult(
                     address = draggedRightRawVal,
-                    targetProxy = fallbackChain.substringBefore(" → ").trim().ifBlank { "DIRECT" },
-                    resolvedChain = fallbackChain.split("→").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("DIRECT") },
                     ruleText = "Удерживается при перетаскивании",
-                    matched = true
+                    targetProxy = fallbackChain.substringBefore(" → ").trim().ifBlank { "DIRECT" },
+                    resolvedChain = fallbackChain.split("→").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("DIRECT") }
                 )
             }
             existingKeys.add(dKey)
@@ -1382,10 +1381,9 @@ private fun LiveTopologyCanvasCard(
                     .ifEmpty { listOf(pr.newTargetProxy) }
                 val syntheticSim = SimulatedRouteResult(
                     address = pr.targetValue,
-                    targetProxy = pr.newTargetProxy,
-                    resolvedChain = chainParts,
                     ruleText = pr.summary.ifBlank { "Перенаправлено → ${pr.newTargetProxy}" },
-                    matched = true
+                    targetProxy = pr.newTargetProxy,
+                    resolvedChain = chainParts
                 )
                 TopologyRightItem(
                     key = pr.rightKey,

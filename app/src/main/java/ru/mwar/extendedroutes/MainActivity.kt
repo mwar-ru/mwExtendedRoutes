@@ -4384,7 +4384,7 @@ private fun MwAppRoot(
                                 rulesField = TextFieldValue(res.rulesYaml, TextRange(res.rulesYaml.length))
                                 savedParts = updatedParts
                                 if (CoreState.state.value.running && !rightKey.startsWith("sim:")) {
-                                    scope.launch(Dispatchers.IO) {
+                                    rootScope.launch(Dispatchers.IO) {
                                         delay(280L)
                                         MihomoMonitor.closeAndClearConnectionsForTarget(targetValue, isProcess)
                                         delay(220L)

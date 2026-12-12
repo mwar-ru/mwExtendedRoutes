@@ -950,7 +950,7 @@ class DesktopAppController {
                         targetsToClose.distinct().forEach { (tv, isProc) ->
                             coreClient.closeAndPurgeConnectionsMatching(tv, isProc)
                         }
-                        connectionsSnapshot = coreClient.getConnectionsSnapshot()
+                        snapshot = coreClient.getConnectionsSnapshot()
                     }
                     pendingTopologyReroutes = pendingTopologyReroutes
                         .filterKeys { !it.startsWith("sim:") }
@@ -3893,14 +3893,14 @@ private fun DesktopDashboardProxiesCard(
         }
         val logLabel = (if (enable) "Включена группа $groupName" else "Отключена группа $groupName") + extraNote
         controller.saveConfigYaml(updated, logLabel)
-        if (!enable && controller.settings.globalProxyGroup.equals(groupName, ignoreCase = true)) {
+        if (!enable && controller.settings.globalSelectedGroup.equals(groupName, ignoreCase = true)) {
             val remainingGroups = DesktopYamlHelper.parseProxyGroupEntries(updated).filter { !it.commented }
             val fallback = if (!redirectTarget.isNullOrBlank() && remainingGroups.any { it.name.equals(redirectTarget, ignoreCase = true) }) {
                 redirectTarget
             } else {
                 remainingGroups.firstOrNull()?.name.orEmpty()
             }
-            controller.updateSettings(controller.settings.copy(globalProxyGroup = fallback))
+            controller.updateSettings(controller.settings.copy(globalSelectedGroup = fallback))
         }
         if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
     }
@@ -3980,7 +3980,7 @@ private fun DesktopDashboardProxiesCard(
         val logLabel = (if (enable) "Включён прокси $proxyName" else "Отключён прокси $proxyName") + extraNote
         controller.saveConfigYaml(updated, logLabel)
         if (!enable) {
-            val curGlobal = controller.settings.globalProxyGroup
+            val curGlobal = controller.settings.globalSelectedGroup
             if (curGlobal.isNotBlank() && (curGlobal.equals(proxyName, ignoreCase = true) || linkedGroups.any { it.equals(curGlobal, ignoreCase = true) })) {
                 val remainingGroups = DesktopYamlHelper.parseProxyGroupEntries(updated).filter { !it.commented }
                 val fallback = if (!redirectTarget.isNullOrBlank() && remainingGroups.any { it.name.equals(redirectTarget, ignoreCase = true) }) {
@@ -3988,7 +3988,7 @@ private fun DesktopDashboardProxiesCard(
                 } else {
                     remainingGroups.firstOrNull()?.name.orEmpty()
                 }
-                controller.updateSettings(controller.settings.copy(globalProxyGroup = fallback))
+                controller.updateSettings(controller.settings.copy(globalSelectedGroup = fallback))
             }
         }
         if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }

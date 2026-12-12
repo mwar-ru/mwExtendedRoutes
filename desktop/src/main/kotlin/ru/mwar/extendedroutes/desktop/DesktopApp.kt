@@ -10581,6 +10581,7 @@ private fun DesktopYamlTab(
         var historyFilter by remember { mutableIntStateOf(0) } // 0: Все, 1: 📌 Именованные, 2: Авто
         var renamingSnapId by remember { mutableStateOf<String?>(null) }
         var renameSnapInput by remember { mutableStateOf("") }
+        var overwritingSnap by remember { mutableStateOf<DesktopYamlSnapshot?>(null) }
         var previewState by remember { mutableStateOf<Pair<String, Int>?>(null) } // snap.id to mode (1 = vs Current, 2 = vs Previous version)
         var fullDiffModal by remember { mutableStateOf<Triple<String, String, DesktopConfigDiffResult>?>(null) }
         val allHistoryList = remember(historyList, referenceSnap) { listOf(referenceSnap) + historyList }
@@ -10819,6 +10820,19 @@ private fun DesktopYamlTab(
                                             ) {
                                                 Text("✎ Имя", fontSize = 11.sp, color = palette.textPrimary)
                                             }
+
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(palette.surface)
+                                                    .border(1.dp, palette.warning.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                                    .clickable {
+                                                        overwritingSnap = snap
+                                                    }
+                                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                                            ) {
+                                                Text("↻ Перезаписать", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.warning)
+                                            }
                                         }
 
                                         Box(
@@ -11012,6 +11026,58 @@ private fun DesktopYamlTab(
                     }
                 }
             }
+        }
+
+        val targetOverwriteSnap = overwritingSnap
+        if (targetOverwriteSnap != null) {
+            val overwriteDiff = remember(targetOverwriteSnap.yaml, currentEditorYaml) {
+                computeDesktopConfigDiff(targetOverwriteSnap.yaml, currentEditorYaml)
+            }
+            AlertDialog(
+                onDismissRequest = { overwritingSnap = null },
+                title = {
+                    Text(
+                        "Перезаписать версию?",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "Содержимое версии «${targetOverwriteSnap.label}» будет заменено текущими настройками из редактора. Название и статус закрепления сохранятся.",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                        Text(
+                            text = if (overwriteDiff.hasChanges) {
+                                "Отличия от сохранённой версии: +${overwriteDiff.addedCount} / -${overwriteDiff.removedCount} строк"
+                            } else {
+                                "Содержимое уже совпадает с текущими настройками (обновится только дата)."
+                            },
+                            fontSize = 11.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = if (overwriteDiff.hasChanges) palette.warning else palette.success
+                        )
+                    }
+                },
+                confirmButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = { overwritingSnap = null }) { Text("Отмена") }
+                        Button(
+                            onClick = {
+                                historyList = DesktopStoreManager.overwriteYamlSnapshot(
+                                    targetOverwriteSnap.id,
+                                    currentEditorYaml
+                                )
+                                yamlFeedbackMsg = "Версия «${targetOverwriteSnap.label}» перезаписана текущими настройками"
+                                overwritingSnap = null
+                            }
+                        ) { Text("↻ Перезаписать") }
+                    }
+                }
+            )
         }
     }
 

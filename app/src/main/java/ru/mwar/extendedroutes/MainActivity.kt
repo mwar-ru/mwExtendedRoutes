@@ -1657,6 +1657,9 @@ class MainActivity : ComponentActivity() {
                     onRenameVersion = { version, newTitle ->
                         ConfigHistoryManager.renameVersion(filesDir, version, newTitle)
                     },
+                    onOverwriteVersion = { version, parts ->
+                        ConfigHistoryManager.overwriteVersion(filesDir, version, parts)
+                    },
                     onDeleteVersion = { version ->
                         ConfigHistoryManager.deleteVersion(filesDir, version)
                     },
@@ -2477,6 +2480,7 @@ private fun MwAppRoot(
     onSaveParts: (ConfigParts, Boolean, String, Boolean) -> List<ConfigVersion>,
     onBackupBeforeReset: (ConfigParts) -> List<ConfigVersion>,
     onRenameVersion: (ConfigVersion, String) -> List<ConfigVersion>,
+    onOverwriteVersion: (ConfigVersion, ConfigParts) -> List<ConfigVersion>,
     onDeleteVersion: (ConfigVersion) -> List<ConfigVersion>,
     onDismissMigration: () -> Unit,
     onCopyText: (String, String) -> Unit
@@ -4257,6 +4261,9 @@ private fun MwAppRoot(
                     },
                     onRenameVersion = { version, newTitle ->
                         configVersions = onRenameVersion(version, newTitle)
+                    },
+                    onOverwriteVersion = { version ->
+                        configVersions = onOverwriteVersion(version, currentDraftParts())
                     },
                     onDeleteVersion = { version ->
                         configVersions = onDeleteVersion(version)
@@ -12717,6 +12724,7 @@ private fun ConfigTab(
     onApplyVersionNow: (ConfigVersion) -> Unit,
     onSaveNamedVersion: (String) -> Unit,
     onRenameVersion: (ConfigVersion, String) -> Unit,
+    onOverwriteVersion: (ConfigVersion) -> Unit,
     onDeleteVersion: (ConfigVersion) -> Unit,
     onResetAllToDefault: () -> Unit,
     onResetSectionToDefault: (Int) -> Unit,
@@ -12778,6 +12786,7 @@ private fun ConfigTab(
     var showResetConfirm by remember { mutableStateOf(false) }
     var renamingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var renameDraft by remember { mutableStateOf("") }
+    var overwritingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var deletingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var showConfigChainDialog by remember { mutableStateOf(false) }
     var configChainRuleLineIdx by remember { mutableStateOf<Int?>(null) }
@@ -15470,6 +15479,19 @@ private fun ConfigTab(
                                         ) {
                                             Text("✎ Имя", fontSize = 10.5.sp, color = palette.textPrimary)
                                         }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(palette.surface)
+                                                .border(1.dp, palette.warning.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    overwritingVersion = version
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("↻ Перезаписать", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.warning)
+                                        }
                                     }
 
                                     Box(
@@ -15704,6 +15726,57 @@ private fun ConfigTab(
             },
             dismissButton = {
                 TextButton(onClick = { deletingVersion = null }) { Text("Отмена") }
+            }
+        )
+    }
+
+    // Подтверждение перезаписи существующей версии текущими настройками редактора
+    val targetOverwrite = overwritingVersion
+    if (targetOverwrite != null) {
+        val currentEditorYamlForOverwrite = remember(splitBlocks, baseField.text, proxiesField.text, rulesField.text, unifiedField.text) {
+            if (splitBlocks) {
+                ConfigParts(baseField.text, proxiesField.text, rulesField.text).combineToConfigYaml()
+            } else {
+                unifiedField.text
+            }
+        }
+        val overwriteDiff = remember(targetOverwrite.id, currentEditorYamlForOverwrite) {
+            val savedYaml = ConfigHistoryManager.readVersionParts(targetOverwrite).combineToConfigYaml()
+            computeConfigLineDiff(savedYaml, currentEditorYamlForOverwrite)
+        }
+        AlertDialog(
+            onDismissRequest = { overwritingVersion = null },
+            title = { Text("Перезаписать версию?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Содержимое версии «${targetOverwrite.note}» будет заменено текущими настройками из редактора. Название и статус закрепления сохранятся.",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
+                    Text(
+                        text = if (overwriteDiff.hasChanges) {
+                            "Отличия от сохранённой версии: +${overwriteDiff.addedCount} / -${overwriteDiff.removedCount} строк"
+                        } else {
+                            "Содержимое уже совпадает с текущими настройками (обновится только дата)."
+                        },
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (overwriteDiff.hasChanges) palette.warning else palette.success
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onOverwriteVersion(targetOverwrite)
+                        showStatusBanner("Версия «${targetOverwrite.note}» перезаписана текущими настройками")
+                        overwritingVersion = null
+                    }
+                ) { Text("↻ Перезаписать", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { overwritingVersion = null }) { Text("Отмена") }
             }
         )
     }

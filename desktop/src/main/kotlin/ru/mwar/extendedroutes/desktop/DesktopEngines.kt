@@ -2798,6 +2798,15 @@ object DesktopStoreManager {
         return updated
     }
 
+    fun overwriteYamlSnapshot(id: String, newYaml: String): List<DesktopYamlSnapshot> {
+        val ts = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date())
+        val updated = loadYamlHistory().map { s ->
+            if (s.id == id) s.copy(yaml = newYaml, timestamp = ts) else s
+        }
+        saveYamlHistoryList(updated)
+        return updated
+    }
+
     fun deleteYamlSnapshot(id: String): List<DesktopYamlSnapshot> {
         val updated = loadYamlHistory().filterNot { it.id == id }
         saveYamlHistoryList(updated)
@@ -3354,53 +3363,155 @@ object DesktopYamlHelper {
         }.getOrNull()
     }
 
-    fun parseProxyEntries(yaml: String): List<DesktopProxyEntry> {
-        val lines = yaml.replace("\r\n", "\n").lines()
-        val result = mutableListOf<DesktopProxyEntry>()
-        var inProxies = false
-        var currentLines = mutableListOf<String>()
-        var currentCommented = false
+    private data class YamlSectionItemSpan(
+        val name: String,
+        val startIdx: Int,
+        val endExclusive: Int,
+        val commented: Boolean
+    )
 
-        fun flush() {
-            if (currentLines.isEmpty()) return
-            val raw = currentLines.joinToString("\n")
-            var name = ""
-            var type = "socks5"
-            var server = ""
-            var port = 0
-            for (l in currentLines) {
-                val clean = l.trim().removePrefix("#").trim().removePrefix("-").trim()
-                if (clean.startsWith("name:")) name = clean.substringAfter("name:").trim().trim('"', '\'').substringBefore(" #").trim()
-                else if (clean.startsWith("type:")) type = clean.substringAfter("type:").trim().trim('"', '\'').substringBefore(" #").trim()
-                else if (clean.startsWith("server:")) server = clean.substringAfter("server:").trim().trim('"', '\'').substringBefore(" #").trim()
-                else if (clean.startsWith("port:")) port = clean.substringAfter("port:").trim().takeWhile(Char::isDigit).toIntOrNull() ?: 0
-            }
-            if (name.isNotBlank()) {
-                result.add(DesktopProxyEntry(name, type, server, port, currentCommented, raw))
-            }
-            currentLines = mutableListOf()
+    private fun extractYamlLineUncommentedInfo(line: String): Triple<Boolean, Int, String> {
+        val leadLen = line.takeWhile { it == ' ' || it == '\t' }.length
+        val trimmed = line.drop(leadLen)
+        if (!trimmed.startsWith("#")) {
+            return Triple(false, leadLen, trimmed)
         }
+        val afterHash = trimmed.removePrefix("#")
+        val strippedOneSpace = if (afterHash.startsWith(" ")) afterHash.substring(1) else afterHash
+        val innerLead = strippedOneSpace.takeWhile { it == ' ' || it == '\t' }.length
+        val effectiveIndent = if (leadLen > 0) leadLen + innerLead else innerLead
+        return Triple(true, effectiveIndent, strippedOneSpace.drop(innerLead))
+    }
 
-        for (line in lines) {
+    private fun extractItemNameFromLines(lines: List<String>, startIdx: Int, endExclusive: Int): String {
+        val flowNameRx = Regex("\\bname\\s*:\\s*(?:\"([^\"]+)\"|'([^']+)'|([^,}\\s#][^,}]*))", RegexOption.IGNORE_CASE)
+        val firstInfo = extractYamlLineUncommentedInfo(lines[startIdx])
+        val firstBody = firstInfo.third.removePrefix("-").trim()
+        if (firstBody.startsWith("{")) {
+            val m = flowNameRx.find(firstBody)
+            if (m != null) {
+                return (m.groupValues[1].ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] } }).trim().trim('"', '\'')
+            }
+        }
+        for (idx in startIdx until endExclusive) {
+            val (_, _, body) = extractYamlLineUncommentedInfo(lines[idx])
+            if (body.isEmpty() || body.startsWith("#")) continue
+            val clean = if (idx == startIdx) body.removePrefix("-").trim() else body
+            if (clean.startsWith("name:", ignoreCase = true)) {
+                val raw = clean.substringAfter(":").trim()
+                return when {
+                    raw.startsWith("\"") -> raw.substring(1).substringBefore("\"").trim()
+                    raw.startsWith("'") -> raw.substring(1).substringBefore("'").trim()
+                    else -> raw.substringBefore(" #").trim()
+                }
+            }
+        }
+        return ""
+    }
+
+    private fun findSectionItemSpans(lines: List<String>, sectionKey: String): List<YamlSectionItemSpan> {
+        val result = mutableListOf<YamlSectionItemSpan>()
+        val headerWithColon = "$sectionKey:"
+        var sectionStart = -1
+        var sectionEnd = lines.size
+        for (i in lines.indices) {
+            val line = lines[i]
             val t = line.trim()
             val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
             if (isTop) {
+                if (sectionStart < 0) {
+                    if (t.startsWith(headerWithColon)) {
+                        sectionStart = i
+                    }
+                } else {
+                    sectionEnd = i
+                    break
+                }
+            }
+        }
+        if (sectionStart < 0) return emptyList()
+
+        val itemMappingRx = Regex("^-\\s*(?:\\{|[A-Za-z0-9_.-]+\\s*:)")
+        var curStart = -1
+        var curLastBody = -1
+        var curCommented = false
+        var curIndent = -1
+        var curInlineFlow = false
+
+        fun flush() {
+            if (curStart < 0) return
+            val endExcl = (curLastBody + 1).coerceAtLeast(curStart + 1)
+            val name = extractItemNameFromLines(lines, curStart, endExcl)
+            if (name.isNotBlank()) {
+                result.add(YamlSectionItemSpan(name, curStart, endExcl, curCommented))
+            }
+            curStart = -1
+            curLastBody = -1
+            curCommented = false
+            curIndent = -1
+            curInlineFlow = false
+        }
+
+        for (i in (sectionStart + 1) until sectionEnd) {
+            val line = lines[i]
+            val t = line.trim()
+            if (t.isEmpty()) continue
+            val (isCommented, effIndent, body) = extractYamlLineUncommentedInfo(line)
+
+            if (curStart >= 0 && curInlineFlow) {
                 flush()
-                inProxies = t.startsWith("proxies:")
+            }
+
+            val isDashMapping = body.startsWith("-") && !body.startsWith("---") && itemMappingRx.containsMatchIn(body)
+            val isNewItemStart = when {
+                curStart < 0 -> isDashMapping
+                !isCommented && body.startsWith("-") && !body.startsWith("---") && effIndent <= curIndent -> true
+                isDashMapping && effIndent <= curIndent -> true
+                else -> false
+            }
+
+            if (isNewItemStart) {
+                flush()
+                curStart = i
+                curLastBody = i
+                curCommented = isCommented
+                curIndent = effIndent
+                val afterDash = body.removePrefix("-").trim()
+                curInlineFlow = afterDash.startsWith("{") && afterDash.contains("}")
+                if (curInlineFlow) flush()
                 continue
             }
-            if (!inProxies) continue
-            val isActiveStart = Regex("^\\s*-\\s+name\\s*:").containsMatchIn(line)
-            val isCommentStart = Regex("^\\s*#\\s*-\\s+name\\s*:").containsMatchIn(line)
-            if (isActiveStart || isCommentStart) {
-                flush()
-                currentCommented = isCommentStart
-                currentLines.add(line)
-            } else if (currentLines.isNotEmpty()) {
-                if (t.isEmpty() || (t.startsWith("#") && !currentCommented)) {
-                    flush()
+
+            if (curStart < 0) continue
+
+            if (!curCommented) {
+                if (!isCommented) {
+                    if (effIndent <= curIndent) {
+                        flush()
+                    } else {
+                        // В YAML отступ > curIndent принадлежит текущему блоку даже после пустых строк и комментариев
+                        curLastBody = i
+                    }
+                }
+                // Комментарии внутри активного блока не сбрасывают блок; если после них пойдут поля блока,
+                // curLastBody сдвинется за них, иначе они останутся нетронутыми перед следующим блоком.
+            } else {
+                if (!isCommented) {
+                    if (effIndent <= curIndent) {
+                        flush()
+                    } else {
+                        // Если часть полей (например, reality-opts:) уже была случайно оставлена незакомментированной
+                        curLastBody = i
+                    }
                 } else {
-                    currentLines.add(line)
+                    val isNestedComment = body.startsWith("#")
+                    val isYamlFieldOrList = body.startsWith("- ") ||
+                        Regex("^[A-Za-z0-9_.-]+\\s*:").containsMatchIn(body)
+                    if (effIndent > curIndent && (isYamlFieldOrList || isNestedComment)) {
+                        curLastBody = i
+                    } else if (effIndent <= curIndent && !isYamlFieldOrList && !isNestedComment) {
+                        flush()
+                    }
                 }
             }
         }
@@ -3408,32 +3519,96 @@ object DesktopYamlHelper {
         return result
     }
 
+    private fun toggleSectionItemRange(
+        lines: MutableList<String>,
+        startIdx: Int,
+        endExclusive: Int,
+        enable: Boolean,
+        wasCommented: Boolean
+    ) {
+        if (enable && !wasCommented) return
+        if (!enable && wasCommented) {
+            // Если блок уже частично закомментирован (например, осталась активная строка reality-opts:), докомментируем незакомментированные строки
+            for (i in startIdx until endExclusive) {
+                val line = lines[i]
+                val t = line.trim()
+                if (t.isNotEmpty() && !t.startsWith("#")) {
+                    val indent = line.takeWhile { it == ' ' || it == '\t' }
+                    lines[i] = "$indent# ${line.drop(indent.length)}"
+                }
+            }
+            return
+        }
+        for (i in startIdx until endExclusive) {
+            val line = lines[i]
+            if (line.isBlank()) continue
+            if (enable) {
+                lines[i] = line.replaceFirst(Regex("^(\\s*)#\\s?"), "$1")
+            } else {
+                // Комментируем КАЖДУЮ непустую строку (включая внутренние # комментарии -> # # ...),
+                // чтобы при обратном включении внутренние комментарии не раскомментировались случайно
+                val indent = line.takeWhile { it == ' ' || it == '\t' }
+                lines[i] = "$indent# ${line.drop(indent.length)}"
+            }
+        }
+    }
+
+    fun parseProxyEntries(yaml: String): List<DesktopProxyEntry> {
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val spans = findSectionItemSpans(lines, "proxies")
+        return spans.mapNotNull { span ->
+            val blockLines = lines.subList(span.startIdx, span.endExclusive)
+            val raw = blockLines.joinToString("\n")
+            var type = "proxy"
+            var server = ""
+            var port = 0
+            val firstBody = extractYamlLineUncommentedInfo(blockLines.first()).third.removePrefix("-").trim()
+            if (firstBody.startsWith("{")) {
+                Regex("\\btype\\s*:\\s*([^,}]+)", RegexOption.IGNORE_CASE).find(firstBody)?.let {
+                    type = it.groupValues[1].trim().trim('"', '\'')
+                }
+                Regex("\\bserver\\s*:\\s*([^,}]+)", RegexOption.IGNORE_CASE).find(firstBody)?.let {
+                    server = it.groupValues[1].trim().trim('"', '\'')
+                }
+                Regex("\\bport\\s*:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(firstBody)?.let {
+                    port = it.groupValues[1].toIntOrNull() ?: 0
+                }
+            } else {
+                for (l in blockLines) {
+                    val (_, _, body) = extractYamlLineUncommentedInfo(l)
+                    val clean = body.removePrefix("-").trim()
+                    if (clean.startsWith("type:", ignoreCase = true)) type = clean.substringAfter(":").trim().trim('"', '\'').substringBefore(" #").trim()
+                    else if (clean.startsWith("server:", ignoreCase = true)) server = clean.substringAfter(":").trim().trim('"', '\'').substringBefore(" #").trim()
+                    else if (clean.startsWith("port:", ignoreCase = true)) port = clean.substringAfter(":").trim().takeWhile(Char::isDigit).toIntOrNull() ?: 0
+                }
+            }
+            if (span.name.isNotBlank()) {
+                DesktopProxyEntry(span.name, type, server, port, span.commented, raw)
+            } else null
+        }
+    }
+
     fun parseProxyGroupEntries(yaml: String): List<DesktopProxyGroupEntry> {
         val lines = yaml.replace("\r\n", "\n").lines()
-        val result = mutableListOf<DesktopProxyGroupEntry>()
-        var inGroups = false
-        var currentLines = mutableListOf<String>()
-        var currentCommented = false
-
-        fun flush() {
-            if (currentLines.isEmpty()) return
-            val raw = currentLines.joinToString("\n")
-            var name = ""
+        val spans = findSectionItemSpans(lines, "proxy-groups")
+        return spans.mapNotNull { span ->
+            val blockLines = lines.subList(span.startIdx, span.endExclusive)
+            val raw = blockLines.joinToString("\n")
             var type = "select"
             val members = mutableListOf<String>()
             var inProxiesList = false
-            for (l in currentLines) {
-                val clean = l.trim().removePrefix("#").trim()
+            for (l in blockLines) {
+                val (_, _, clean) = extractYamlLineUncommentedInfo(l)
+                if (clean.isEmpty() || clean.startsWith("#")) continue
                 val noDash = clean.removePrefix("-").trim()
-                if (clean.startsWith("- name:") || clean.startsWith("name:")) {
-                    name = noDash.substringAfter("name:").trim().trim('"', '\'').substringBefore(" #").trim()
+                if (clean.startsWith("- name:", ignoreCase = true) || clean.startsWith("name:", ignoreCase = true)) {
                     inProxiesList = false
-                } else if (noDash.startsWith("type:")) {
-                    type = noDash.substringAfter("type:").trim().trim('"', '\'').substringBefore(" #").trim()
+                } else if (noDash.startsWith("type:", ignoreCase = true)) {
+                    type = noDash.substringAfter(":").trim().trim('"', '\'').substringBefore(" #").trim()
                     inProxiesList = false
-                } else if (noDash.startsWith("proxies:")) {
+                } else if (noDash.startsWith("proxies:", ignoreCase = true)) {
                     inProxiesList = true
-                    val inline = noDash.substringAfter("proxies:").trim()
+                    val inline = noDash.substringAfter(":").trim()
                     if (inline.startsWith("[") && inline.endsWith("]")) {
                         inline.removeSurrounding("[", "]").split(",").map { it.trim().trim('"', '\'') }.filter { it.isNotEmpty() }.forEach { members.add(it) }
                         inProxiesList = false
@@ -3441,39 +3616,14 @@ object DesktopYamlHelper {
                 } else if (inProxiesList && clean.startsWith("-")) {
                     val m = clean.removePrefix("-").trim().trim('"', '\'').substringBefore(" #").trim()
                     if (m.isNotEmpty()) members.add(m)
+                } else if (!clean.startsWith("-") && clean.contains(":")) {
+                    inProxiesList = false
                 }
             }
-            if (name.isNotBlank()) {
-                result.add(DesktopProxyGroupEntry(name, type, members, currentCommented, raw))
-            }
-            currentLines = mutableListOf()
+            if (span.name.isNotBlank()) {
+                DesktopProxyGroupEntry(span.name, type, members, span.commented, raw)
+            } else null
         }
-
-        for (line in lines) {
-            val t = line.trim()
-            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
-            if (isTop) {
-                flush()
-                inGroups = t.startsWith("proxy-groups:")
-                continue
-            }
-            if (!inGroups) continue
-            val isActiveStart = Regex("^\\s*-\\s+name\\s*:").containsMatchIn(line)
-            val isCommentStart = Regex("^\\s*#\\s*-\\s+name\\s*:").containsMatchIn(line)
-            if (isActiveStart || isCommentStart) {
-                flush()
-                currentCommented = isCommentStart
-                currentLines.add(line)
-            } else if (currentLines.isNotEmpty()) {
-                if (t.isEmpty() || (t.startsWith("#") && !currentCommented)) {
-                    flush()
-                } else {
-                    currentLines.add(line)
-                }
-            }
-        }
-        flush()
-        return result
     }
 
     fun upsertProxyGroupBlock(yaml: String, oldName: String?, rawBlock: String): String {
@@ -3481,34 +3631,17 @@ object DesktopYamlHelper {
         if (cleanBlock.isBlank()) return yaml
         val targetName = oldName?.takeIf { it.isNotBlank() } ?: extractProxyBlockName(cleanBlock)
         val lines = yaml.replace("\r\n", "\n").lines()
-        val out = mutableListOf<String>()
-        var inGroups = false
-        var replacing = false
-        var replaced = false
-        val targetStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(targetName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
-        val anyStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:")
-        for (line in lines) {
-            val t = line.trim()
-            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
-            if (isTop) {
-                inGroups = t.startsWith("proxy-groups:")
-                replacing = false
-            } else if (inGroups && targetName.isNotBlank()) {
-                if (targetStartRx.containsMatchIn(line)) {
-                    if (!replaced) {
-                        out.addAll(cleanBlock.lines())
-                        replaced = true
-                    }
-                    replacing = true
-                    continue
-                } else if (replacing && (anyStartRx.containsMatchIn(line) || t.isEmpty())) {
-                    replacing = false
-                }
-            }
-            if (!replacing) out.add(line)
+        val span = if (targetName.isNotBlank()) {
+            findSectionItemSpans(lines, "proxy-groups").firstOrNull { it.name.equals(targetName, ignoreCase = true) }
+        } else null
+        if (span != null) {
+            val out = ArrayList<String>(lines.size + 16)
+            out.addAll(lines.subList(0, span.startIdx))
+            out.addAll(cleanBlock.lines())
+            out.addAll(lines.subList(span.endExclusive, lines.size))
+            return out.joinToString("\n")
         }
-        if (replaced) return out.joinToString("\n")
-        val mLines = out.toMutableList()
+        val mLines = lines.toMutableList()
         val gIdx = mLines.indexOfFirst { it.isNotEmpty() && it[0] != ' ' && it[0] != '\t' && it.trim().startsWith("proxy-groups:") }
         return if (gIdx >= 0) {
             mLines.addAll(gIdx + 1, cleanBlock.lines())
@@ -3520,141 +3653,44 @@ object DesktopYamlHelper {
 
     fun toggleProxyGroupCommented(yaml: String, groupName: String, enabled: Boolean): String {
         val lines = yaml.replace("\r\n", "\n").lines().toMutableList()
-        var inGroups = false
-        var insideTarget = false
-        val startActiveRx = Regex("^(\\s*)-\\s+name\\s*:\\s*[\"']?${Regex.escape(groupName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
-        val startCommentRx = Regex("^(\\s*)#\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(groupName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
-        for (i in lines.indices) {
-            val line = lines[i]
-            val t = line.trim()
-            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
-            if (isTop) {
-                inGroups = t.startsWith("proxy-groups:")
-                insideTarget = false
-                continue
-            }
-            if (!inGroups) continue
-            val isOtherStart = Regex("^\\s*#?\\s*-\\s+name\\s*:").containsMatchIn(line)
-            if (startActiveRx.containsMatchIn(line) || startCommentRx.containsMatchIn(line)) {
-                insideTarget = true
-            } else if (isOtherStart || t.isEmpty()) {
-                insideTarget = false
-            }
-            if (insideTarget) {
-                if (enabled) {
-                    lines[i] = line.replaceFirst(Regex("^(\\s*)#\\s?"), "$1")
-                } else if (!t.startsWith("#")) {
-                    val indent = line.takeWhile { it == ' ' || it == '\t' }
-                    val rest = line.drop(indent.length)
-                    lines[i] = "$indent# $rest"
-                }
-            }
+        val matches = findSectionItemSpans(lines, "proxy-groups").filter { it.name.equals(groupName, ignoreCase = true) }
+        if (matches.isEmpty()) return yaml
+        matches.forEach { span ->
+            toggleSectionItemRange(lines, span.startIdx, span.endExclusive, enabled, span.commented)
         }
         return lines.joinToString("\n")
     }
 
     fun deleteProxyGroupByName(yaml: String, groupName: String, redirectTarget: String? = null): String {
         val lines = yaml.replace("\r\n", "\n").lines()
-        val out = mutableListOf<String>()
-        var section = ""
-        var skipping = false
-        val targetStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(groupName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
-        val anyStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:")
-        for (line in lines) {
-            val t = line.trim()
-            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
-            if (isTop) {
-                section = t.substringBefore(":").trim()
-                skipping = false
-            } else if (section == "proxy-groups") {
-                if (targetStartRx.containsMatchIn(line)) {
-                    skipping = true
-                    continue
-                } else if (skipping && (anyStartRx.containsMatchIn(line) || t.isEmpty())) {
-                    skipping = false
-                }
-            } else if (section == "rules" && !redirectTarget.isNullOrBlank()) {
-                val cleanRule = t.removePrefix("#").trim()
-                if (cleanRule.startsWith("-")) {
-                    val parts = cleanRule.removePrefix("-").trim().split(",").map { it.trim() }.toMutableList()
-                    var changed = false
-                    for (idx in 1 until parts.size) {
-                        if (parts[idx].equals(groupName, ignoreCase = true)) {
-                            parts[idx] = redirectTarget
-                            changed = true
-                        }
-                    }
-                    if (changed) {
-                        val prefix = line.substringBefore("-") + "- "
-                        out.add(prefix + parts.joinToString(","))
-                        continue
-                    }
-                }
-            }
-            if (!skipping) out.add(line)
-        }
-        return out.joinToString("\n")
+        val span = findSectionItemSpans(lines, "proxy-groups").firstOrNull { it.name.equals(groupName, ignoreCase = true) }
+        val withoutGroup = if (span != null) {
+            val tmp = ArrayList<String>(lines.size)
+            tmp.addAll(lines.subList(0, span.startIdx))
+            tmp.addAll(lines.subList(span.endExclusive, lines.size))
+            tmp.joinToString("\n")
+        } else yaml
+        if (redirectTarget.isNullOrBlank()) return withoutGroup
+        return redirectActiveRulesForTarget(withoutGroup, groupName, redirectTarget).first
     }
 
     fun toggleProxyCommented(yaml: String, proxyName: String, enabled: Boolean): String {
         val lines = yaml.replace("\r\n", "\n").lines().toMutableList()
-        var inProxies = false
-        var insideTarget = false
-        val startActiveRx = Regex("^(\\s*)-\\s+name\\s*:\\s*[\"']?${Regex.escape(proxyName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
-        val startCommentRx = Regex("^(\\s*)#\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(proxyName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
-
-        for (i in lines.indices) {
-            val line = lines[i]
-            val t = line.trim()
-            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
-            if (isTop) {
-                inProxies = t.startsWith("proxies:")
-                insideTarget = false
-                continue
-            }
-            if (!inProxies) continue
-            val isOtherStart = Regex("^\\s*#?\\s*-\\s+name\\s*:").containsMatchIn(line)
-            if (startActiveRx.containsMatchIn(line) || startCommentRx.containsMatchIn(line)) {
-                insideTarget = true
-            } else if (isOtherStart || t.isEmpty()) {
-                insideTarget = false
-            }
-            if (insideTarget) {
-                if (enabled) {
-                    lines[i] = line.replaceFirst(Regex("^(\\s*)#\\s?"), "$1")
-                } else if (!t.startsWith("#")) {
-                    val indent = line.takeWhile { it == ' ' || it == '\t' }
-                    val rest = line.drop(indent.length)
-                    lines[i] = "$indent# $rest"
-                }
-            }
+        val matches = findSectionItemSpans(lines, "proxies").filter { it.name.equals(proxyName, ignoreCase = true) }
+        if (matches.isEmpty()) return yaml
+        matches.forEach { span ->
+            toggleSectionItemRange(lines, span.startIdx, span.endExclusive, enabled, span.commented)
         }
         return lines.joinToString("\n")
     }
 
     fun deleteProxyByName(yaml: String, proxyName: String): String {
         val lines = yaml.replace("\r\n", "\n").lines()
-        val out = mutableListOf<String>()
-        var inProxies = false
-        var skipping = false
-        val targetStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:\\s*[\"']?${Regex.escape(proxyName)}[\"']?(\\s|#|$)", RegexOption.IGNORE_CASE)
-        val anyStartRx = Regex("^\\s*#?\\s*-\\s+name\\s*:")
-        for (line in lines) {
-            val t = line.trim()
-            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
-            if (isTop) {
-                inProxies = t.startsWith("proxies:")
-                skipping = false
-            } else if (inProxies) {
-                if (targetStartRx.containsMatchIn(line)) {
-                    skipping = true
-                    continue
-                } else if (skipping && (anyStartRx.containsMatchIn(line) || t.isEmpty())) {
-                    skipping = false
-                }
-            }
-            if (!skipping) out.add(line)
-        }
+        val span = findSectionItemSpans(lines, "proxies").firstOrNull { it.name.equals(proxyName, ignoreCase = true) }
+            ?: return yaml
+        val out = ArrayList<String>(lines.size)
+        out.addAll(lines.subList(0, span.startIdx))
+        out.addAll(lines.subList(span.endExclusive, lines.size))
         return out.joinToString("\n")
     }
 

@@ -225,6 +225,22 @@ object ConfigHistoryManager {
         return listVersions(filesDir)
     }
 
+    fun overwriteVersion(filesDir: File, version: ConfigVersion, parts: ConfigParts): List<ConfigVersion> {
+        val dir = getHistoryDir(filesDir)
+        val cleanTitle = sanitizeTitle(version.note)
+        val serialized = serializeSnapshot(parts, cleanTitle, version.isNamed)
+        val now = System.currentTimeMillis()
+        val safeNote = cleanTitle.replace(Regex("[^a-zA-Zа-яА-Я0-9_-]"), "_").take(24).ifBlank { "saved" }
+        val fileName = "v_${now}_${safeNote}.yaml"
+        val outFile = File(dir, fileName)
+        outFile.writeText(serialized)
+        if (version.file.exists() && version.file.absolutePath != outFile.absolutePath) {
+            runCatching { version.file.delete() }
+        }
+        pruneOldUnnamedVersions(dir)
+        return listVersions(filesDir)
+    }
+
     fun writeActivePartsWithoutSnapshot(filesDir: File, parts: ConfigParts) {
         File(filesDir, FILE_BASE).writeText(parts.base)
         File(filesDir, FILE_PROXIES).writeText(parts.proxies)

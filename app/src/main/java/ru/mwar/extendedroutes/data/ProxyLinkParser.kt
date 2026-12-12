@@ -807,7 +807,8 @@ object ProxyLinkParser {
         val trimmed = line.trim()
         if (!trimmed.startsWith("#")) return false
         val body = trimmed.removePrefix("#").trimStart()
-        if (body.isEmpty() || body.startsWith("-") && body.startsWith("---")) return false
+        if (body.isEmpty() || body.startsWith("---")) return false
+        if (body.startsWith("#")) return true
         if (body.startsWith("- ")) return true
         val kv = YAML_KV_REGEX.matchEntire(body) ?: return false
         val key = kv.groupValues[1]
@@ -830,9 +831,13 @@ object ProxyLinkParser {
             }.trimEnd()
     }
 
-    fun commentYamlBlock(block: String): String {
-        val clean = uncommentYamlBlock(block)
-        return clean.split("\n").joinToString("\n") { line ->
+    fun commentYamlBlock(block: String, preserveInnerComments: Boolean = false): String {
+        val source = if (preserveInnerComments) {
+            block.replace("\r\n", "\n").trimEnd()
+        } else {
+            uncommentYamlBlock(block)
+        }
+        return source.split("\n").joinToString("\n") { line ->
             if (line.isBlank()) {
                 line
             } else if (line.startsWith("  ")) {
@@ -1167,8 +1172,21 @@ object ProxyLinkParser {
         val lines = proxiesYaml.replace("\r\n", "\n").split("\n").toMutableList()
         val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxies:", proxyName)
         if (startIdx < 0) return proxiesYaml
-        val block = lines.subList(startIdx, endIdx).joinToString("\n")
-        val nextLines = (if (enable) uncommentYamlBlock(block) else commentYamlBlock(block)).split("\n")
+        val blockLines = lines.subList(startIdx, endIdx)
+        val firstCommented = blockLines.firstOrNull()?.trimStart()?.startsWith("#") == true
+        if (enable && !firstCommented) return proxiesYaml
+        val block = blockLines.joinToString("\n")
+        val nextLines = when {
+            enable -> uncommentYamlBlock(block).split("\n")
+            !firstCommented -> commentYamlBlock(block, preserveInnerComments = true).split("\n")
+            else -> blockLines.map { l ->
+                val t = l.trim()
+                if (t.isNotEmpty() && !t.startsWith("#")) {
+                    val lead = l.takeWhile { it == ' ' || it == '\t' }
+                    "$lead# ${l.substring(lead.length)}"
+                } else l
+            }
+        }
         val updated = ArrayList<String>(lines.size)
         updated.addAll(lines.subList(0, startIdx))
         updated.addAll(nextLines)
@@ -1200,8 +1218,21 @@ object ProxyLinkParser {
         val lines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
         val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxy-groups:", groupName)
         if (startIdx < 0) return rulesYaml
-        val block = lines.subList(startIdx, endIdx).joinToString("\n")
-        val nextLines = (if (enable) uncommentYamlBlock(block) else commentYamlBlock(block)).split("\n")
+        val blockLines = lines.subList(startIdx, endIdx)
+        val firstCommented = blockLines.firstOrNull()?.trimStart()?.startsWith("#") == true
+        if (enable && !firstCommented) return rulesYaml
+        val block = blockLines.joinToString("\n")
+        val nextLines = when {
+            enable -> uncommentYamlBlock(block).split("\n")
+            !firstCommented -> commentYamlBlock(block, preserveInnerComments = true).split("\n")
+            else -> blockLines.map { l ->
+                val t = l.trim()
+                if (t.isNotEmpty() && !t.startsWith("#")) {
+                    val lead = l.takeWhile { it == ' ' || it == '\t' }
+                    "$lead# ${l.substring(lead.length)}"
+                } else l
+            }
+        }
         val updated = ArrayList<String>(lines.size)
         updated.addAll(lines.subList(0, startIdx))
         updated.addAll(nextLines)
@@ -1402,8 +1433,21 @@ object ProxyLinkParser {
         var inSection = false
         var sectionEnd = lines.size
         var matchStart = -1
+        var matchLastBody = -1
         var matchCommented = false
-        var matchInline = false
+        var matchIndent = -1
+        val itemMappingRx = Regex("""^-\s*(?:\{|[A-Za-z0-9_.-]+\s*:)""")
+
+        fun lineUncommentInfo(line: String): Triple<Boolean, Int, String> {
+            val leadLen = line.takeWhile { it == ' ' || it == '\t' }.length
+            val trimmed = line.drop(leadLen)
+            if (!trimmed.startsWith("#")) return Triple(false, leadLen, trimmed)
+            val afterHash = trimmed.removePrefix("#")
+            val stripped = if (afterHash.startsWith(" ")) afterHash.substring(1) else afterHash
+            val innerLead = stripped.takeWhile { it == ' ' || it == '\t' }.length
+            val effIndent = if (leadLen > 0) leadLen + innerLead else innerLead
+            return Triple(true, effIndent, stripped.drop(innerLead))
+        }
 
         for (i in lines.indices) {
             val line = lines[i]
@@ -1415,23 +1459,26 @@ object ProxyLinkParser {
                     continue
                 } else if (inSection) {
                     sectionEnd = i
-                    inSection = false
+                    break
                 }
             }
             if (!inSection) continue
+            if (trimmed.isEmpty()) continue
 
+            val (isCommented, effIndent, body) = lineUncommentInfo(line)
             val m = YAML_ITEM_NAME_REGEX.matchEntire(line)
             if (m != null) {
                 val found = extractYamlScalarName(m.groupValues[2])
                 if (matchStart >= 0) {
-                    return matchStart to trimTrailingBlankLines(lines, matchStart, i)
+                    return matchStart to (matchLastBody + 1).coerceAtLeast(matchStart + 1)
                 }
-                if (found == itemName) {
+                if (found.equals(itemName, ignoreCase = true)) {
                     matchStart = i
-                    matchCommented = m.groupValues[1].isNotBlank()
-                    val body = trimmed.removePrefix("#").trimStart()
-                    matchInline = body.startsWith("- {") || body.startsWith("-{")
-                    if (matchInline) {
+                    matchLastBody = i
+                    matchCommented = isCommented
+                    matchIndent = effIndent
+                    val afterDash = body.removePrefix("-").trim()
+                    if (afterDash.startsWith("{") && afterDash.contains("}")) {
                         return matchStart to (matchStart + 1)
                     }
                 }
@@ -1439,22 +1486,35 @@ object ProxyLinkParser {
             }
 
             if (matchStart >= 0) {
-                if (trimmed.isEmpty()) {
-                    return matchStart to i
+                val isOtherItemStart = body.startsWith("-") && !body.startsWith("---") &&
+                    effIndent <= matchIndent && (!isCommented || itemMappingRx.containsMatchIn(body))
+                if (isOtherItemStart) {
+                    return matchStart to (matchLastBody + 1).coerceAtLeast(matchStart + 1)
                 }
-                if (matchCommented) {
-                    if (!isCommentedYamlItemBodyLine(line)) {
-                        return matchStart to i
+                if (!matchCommented) {
+                    if (!isCommented) {
+                        if (effIndent <= matchIndent) {
+                            return matchStart to (matchLastBody + 1).coerceAtLeast(matchStart + 1)
+                        }
+                        // В YAML строки с отступом > matchIndent принадлежат блоку даже после пустых строк и комментариев
+                        matchLastBody = i
                     }
                 } else {
-                    if (trimmed.startsWith("#") && !line.startsWith("    ")) {
-                        return matchStart to i
+                    if (!isCommented) {
+                        if (effIndent <= matchIndent) {
+                            return matchStart to (matchLastBody + 1).coerceAtLeast(matchStart + 1)
+                        }
+                        matchLastBody = i
+                    } else if (effIndent > matchIndent && isCommentedYamlItemBodyLine(line)) {
+                        matchLastBody = i
+                    } else if (effIndent <= matchIndent && !isCommentedYamlItemBodyLine(line)) {
+                        return matchStart to (matchLastBody + 1).coerceAtLeast(matchStart + 1)
                     }
                 }
             }
         }
         if (matchStart < 0) return -1 to -1
-        return matchStart to trimTrailingBlankLines(lines, matchStart, sectionEnd)
+        return matchStart to (matchLastBody + 1).coerceAtLeast(matchStart + 1).coerceAtMost(sectionEnd)
     }
 
     private fun trimTrailingBlankLines(lines: List<String>, startIdx: Int, endExclusive: Int): Int {

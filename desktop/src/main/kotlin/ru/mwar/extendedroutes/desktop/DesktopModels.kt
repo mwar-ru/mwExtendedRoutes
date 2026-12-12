@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.6"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.8.7"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -538,6 +538,108 @@ data class DesktopSettings(
     companion object {
         fun defaultDeviceName(): String =
             runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop")
+    }
+}
+
+data class DesktopRuleRedirectBackup(
+    val disabledTarget: String,
+    val redirectedTo: String,
+    val rulePrefixes: List<String>,
+    val isProxy: Boolean = false,
+    val autoDisabledProxies: List<String> = emptyList(),
+    val autoDisabledGroups: List<String> = emptyList(),
+    val extraGroupRules: Map<String, List<String>> = emptyMap()
+)
+
+object DesktopRuleBackupStore {
+    private val backupFile: File get() = File(DesktopDirs.dataDir, "rule_redirect_backups.json")
+
+    private fun readRoot(): JSONObject {
+        val f = backupFile
+        if (!f.exists()) return JSONObject()
+        return runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrDefault(JSONObject())
+    }
+
+    private fun writeRoot(root: JSONObject) {
+        runCatching {
+            val f = backupFile
+            f.parentFile?.mkdirs()
+            f.writeText(root.toString(2), Charsets.UTF_8)
+        }
+    }
+
+    private fun storageKey(targetName: String, isProxy: Boolean): String =
+        (if (isProxy) "proxy_" else "grp_") + targetName.trim()
+
+    fun saveBackup(backup: DesktopRuleRedirectBackup) {
+        if (backup.disabledTarget.isBlank()) return
+        if (backup.rulePrefixes.isEmpty() && backup.autoDisabledProxies.isEmpty() && backup.autoDisabledGroups.isEmpty() && backup.extraGroupRules.isEmpty()) return
+        val root = readRoot()
+        val obj = JSONObject().apply {
+            put("disabledTarget", backup.disabledTarget)
+            put("redirectedTo", backup.redirectedTo)
+            put("isProxy", backup.isProxy)
+            put("rulePrefixes", JSONArray().apply { backup.rulePrefixes.distinct().forEach { put(it) } })
+            put("autoDisabledProxies", JSONArray().apply { backup.autoDisabledProxies.distinct().forEach { put(it) } })
+            put("autoDisabledGroups", JSONArray().apply { backup.autoDisabledGroups.distinct().forEach { put(it) } })
+            val extraObj = JSONObject()
+            backup.extraGroupRules.forEach { (grp, list) ->
+                if (grp.isNotBlank() && list.isNotEmpty()) {
+                    extraObj.put(grp, JSONArray().apply { list.distinct().forEach { put(it) } })
+                }
+            }
+            put("extraGroupRules", extraObj)
+        }
+        root.put(storageKey(backup.disabledTarget, backup.isProxy), obj)
+        writeRoot(root)
+    }
+
+    fun loadBackup(targetName: String, isProxy: Boolean): DesktopRuleRedirectBackup? {
+        if (targetName.isBlank()) return null
+        val root = readRoot()
+        val obj = root.optJSONObject(storageKey(targetName, isProxy)) ?: return null
+        return runCatching {
+            fun readStrList(arr: JSONArray?): List<String> {
+                if (arr == null) return emptyList()
+                val out = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) out.add(s)
+                }
+                return out
+            }
+            val extraMap = LinkedHashMap<String, List<String>>()
+            val extraObj = obj.optJSONObject("extraGroupRules")
+            if (extraObj != null) {
+                for (k in extraObj.keys()) {
+                    val list = readStrList(extraObj.optJSONArray(k))
+                    if (list.isNotEmpty()) extraMap[k] = list
+                }
+            }
+            val prefixes = readStrList(obj.optJSONArray("rulePrefixes"))
+            val autoProxies = readStrList(obj.optJSONArray("autoDisabledProxies"))
+            val autoGroups = readStrList(obj.optJSONArray("autoDisabledGroups"))
+            val redirectedTo = obj.optString("redirectedTo", "").trim()
+            if (prefixes.isEmpty() && autoProxies.isEmpty() && autoGroups.isEmpty() && extraMap.isEmpty()) null
+            else DesktopRuleRedirectBackup(
+                disabledTarget = obj.optString("disabledTarget", targetName),
+                redirectedTo = redirectedTo,
+                rulePrefixes = prefixes,
+                isProxy = obj.optBoolean("isProxy", isProxy),
+                autoDisabledProxies = autoProxies,
+                autoDisabledGroups = autoGroups,
+                extraGroupRules = extraMap
+            )
+        }.getOrNull()
+    }
+
+    fun clearBackup(targetName: String, isProxy: Boolean) {
+        if (targetName.isBlank()) return
+        val root = readRoot()
+        if (root.has(storageKey(targetName, isProxy))) {
+            root.remove(storageKey(targetName, isProxy))
+            writeRoot(root)
+        }
     }
 }
 

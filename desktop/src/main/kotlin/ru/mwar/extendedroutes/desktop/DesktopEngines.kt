@@ -3750,9 +3750,10 @@ object DesktopYamlHelper {
 
     /**
      * Обновляет или добавляет правило маршрутизации для перетащенной в Топологии связи:
-     * 1) Если уже есть активное конкретное правило, затрагивающее ТОЛЬКО этот адрес/процесс — меняет в нём прокси.
+     * 1) Если уже есть активное конкретное правило, затрагивающее ТОЛЬКО этот адрес/процесс — меняет в нём прокси
+     *    (и при наличии вышестоящего перехватывающего правила поднимает его выше, чтобы оно гарантированно срабатывало).
      * 2) Иначе добавляет новое правило (PROCESS-NAME / IP-CIDR / IP-CIDR6 / DOMAIN-SUFFIX / DOMAIN-KEYWORD)
-     *    в следующую строку сразу после последнего активного правила (кроме MATCH) для выбранного прокси/группы.
+     *    выше первого перехватывающего правила (или сразу после последнего правила выбранного прокси, если конфликтов выше нет).
      */
     fun applyTopologyRerouteRule(
         yaml: String,
@@ -3788,6 +3789,8 @@ object DesktopYamlHelper {
         var firstMatchIdx = -1
         var lastForProxyIdx = -1
         var lastForProxyIndent = "  "
+        var firstBlockingIdx = -1
+        var firstBlockingIndent = "  "
 
         var specificRuleIdx = -1
         var specificIndent = "  "
@@ -3798,6 +3801,10 @@ object DesktopYamlHelper {
         var specificCurrentTarget = ""
 
         val trailingModSet = setOf("no-resolve", "src")
+        val opaqueRuleTypes = setOf(
+            "GEOSITE", "RULE-SET", "GEOIP", "DOMAIN-REGEX",
+            "AND", "OR", "NOT", "SUB-RULE", "DST-PORT", "SRC-IP-CIDR", "NETWORK", "IN-TYPE"
+        )
 
         for (i in lines.indices) {
             val line = lines[i]
@@ -3822,7 +3829,7 @@ object DesktopYamlHelper {
             val codePart = if (hashPos >= 0) line.substring(0, hashPos) else line
             val inlineComment = if (hashPos >= 0) line.substring(hashPos).trimEnd() else ""
             val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
-            val rawRule = codePart.trim().removePrefix("-").trim()
+            val rawRule = codePart.trim().removePrefix("-").trim().trim('"', '\'')
             if (rawRule.isEmpty()) continue
 
             val parts = rawRule.split(",").map { it.trim() }
@@ -3852,29 +3859,53 @@ object DesktopYamlHelper {
                 lastForProxyIndent = indent
             }
 
-            if (specificRuleIdx < 0 && parts.size >= 3) {
-                val rVal = parts[1].trim()
-                val isExactSingleTarget = when {
-                    isProcess -> rType == "PROCESS-NAME" && rVal.equals(cleanVal, ignoreCase = true)
-                    isIpv4 -> rType == "IP-CIDR" && (rVal.equals(hostNorm, ignoreCase = true) || rVal.equals("$hostNorm/32", ignoreCase = true))
-                    isIpv6 -> rType == "IP-CIDR6" && (rVal.equals(hostNorm, ignoreCase = true) || rVal.equals("$hostNorm/128", ignoreCase = true))
+            val rValRaw = if (parts.size >= 2) parts[1].trim().trim('"', '\'') else ""
+            val rValNorm = rValRaw.lowercase(Locale.US).removeSuffix(".")
+            val targetJoined = targets.joinToString(",")
+            val isSameTarget = targetJoined.equals(cleanProxy, ignoreCase = true)
+
+            val isExactSingleTarget = if (parts.size >= 3) {
+                when {
+                    isProcess -> rType == "PROCESS-NAME" && rValRaw.equals(cleanVal, ignoreCase = true)
+                    isIpv4 -> rType == "IP-CIDR" && (rValNorm.equals(hostNorm, ignoreCase = true) || rValNorm.equals("$hostNorm/32", ignoreCase = true))
+                    isIpv6 -> rType == "IP-CIDR6" && (rValNorm.equals(hostNorm, ignoreCase = true) || rValNorm.equals("$hostNorm/128", ignoreCase = true))
                     else -> (rType == "DOMAIN" || rType == "DOMAIN-SUFFIX" || rType == "DOMAIN-KEYWORD") &&
-                        rVal.equals(hostNorm, ignoreCase = true)
+                        rValNorm.equals(hostNorm, ignoreCase = true)
                 }
-                if (isExactSingleTarget) {
-                    specificRuleIdx = i
-                    specificIndent = indent
-                    specificType = rType
-                    specificVal = rVal
-                    specificTrailingMods = parts.drop(2).filter { it.lowercase(Locale.US) in trailingModSet }
-                    specificInlineComment = inlineComment
-                    specificCurrentTarget = targets.joinToString(",")
+            } else false
+
+            if (specificRuleIdx < 0 && isExactSingleTarget) {
+                specificRuleIdx = i
+                specificIndent = indent
+                specificType = rType
+                specificVal = rValRaw
+                specificTrailingMods = parts.drop(2).filter { it.lowercase(Locale.US) in trailingModSet }
+                specificInlineComment = inlineComment
+                specificCurrentTarget = targetJoined
+            }
+
+            if (firstBlockingIdx < 0 && !isExactSingleTarget && !isSameTarget) {
+                val couldIntercept = when {
+                    rType in opaqueRuleTypes -> true
+                    isProcess -> rType == "PROCESS-PATH" && rValRaw.contains(cleanVal, ignoreCase = true)
+                    isIpv4 || isIpv6 -> rType == "IP-CIDR" || rType == "IP-CIDR6"
+                    else -> when (rType) {
+                        "DOMAIN-SUFFIX" -> rValNorm.isNotEmpty() && (hostNorm == rValNorm || hostNorm.endsWith(".$rValNorm"))
+                        "DOMAIN-KEYWORD" -> rValNorm.isNotEmpty() && hostNorm.contains(rValNorm)
+                        "DOMAIN" -> hostNorm == rValNorm
+                        else -> false
+                    }
+                }
+                if (couldIntercept) {
+                    firstBlockingIdx = i
+                    firstBlockingIndent = indent
                 }
             }
         }
 
         if (specificRuleIdx >= 0) {
-            if (specificCurrentTarget.equals(cleanProxy, ignoreCase = true)) {
+            val needsMoveUp = firstBlockingIdx in 0 until specificRuleIdx
+            if (specificCurrentTarget.equals(cleanProxy, ignoreCase = true) && !needsMoveUp) {
                 return DesktopTopologyRerouteResult(
                     yaml = yaml,
                     changed = false,
@@ -3887,7 +3918,13 @@ object DesktopYamlHelper {
             }
             val modsStr = if (specificTrailingMods.isNotEmpty()) "," + specificTrailingMods.joinToString(",") else ""
             val commentStr = if (specificInlineComment.isNotEmpty()) " $specificInlineComment" else ""
-            lines[specificRuleIdx] = "$specificIndent- $specificType,$specificVal,$cleanProxy$modsStr$commentStr"
+            val updatedLine = "$specificIndent- $specificType,$specificVal,$cleanProxy$modsStr$commentStr"
+            if (needsMoveUp) {
+                lines.removeAt(specificRuleIdx)
+                lines.add(firstBlockingIdx, updatedLine)
+            } else {
+                lines[specificRuleIdx] = updatedLine
+            }
             return DesktopTopologyRerouteResult(
                 yaml = lines.joinToString("\n"),
                 changed = true,
@@ -3899,20 +3936,27 @@ object DesktopYamlHelper {
             )
         }
 
-        val newLine = "$lastForProxyIndent- $autoType,$autoVal,$cleanProxy$autoMods"
-        when {
-            lastForProxyIdx >= 0 -> {
-                lines.add(lastForProxyIdx + 1, newLine)
-            }
-            firstMatchIdx >= 0 -> {
-                lines.add(firstMatchIdx, newLine)
-            }
+        val preferredIdx = when {
+            lastForProxyIdx >= 0 -> lastForProxyIdx + 1
+            firstMatchIdx >= 0 -> firstMatchIdx
             rulesHeaderIdx >= 0 -> {
                 var insertAt = rulesEndIdx.coerceAtMost(lines.size)
                 while (insertAt > rulesHeaderIdx + 1 && lines[insertAt - 1].isBlank()) {
                     insertAt--
                 }
-                lines.add(insertAt, newLine)
+                insertAt
+            }
+            else -> -1
+        }
+        val insertIndent = if (firstBlockingIdx in 0 until preferredIdx) firstBlockingIndent else lastForProxyIndent
+        val newLine = "$insertIndent- $autoType,$autoVal,$cleanProxy$autoMods"
+
+        when {
+            preferredIdx >= 0 && firstBlockingIdx in 0 until preferredIdx -> {
+                lines.add(firstBlockingIdx, newLine)
+            }
+            preferredIdx >= 0 -> {
+                lines.add(preferredIdx, newLine)
             }
             else -> {
                 if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
@@ -3930,6 +3974,248 @@ object DesktopYamlHelper {
             targetProxy = cleanProxy,
             summary = "Добавлено правило: $autoType,$autoVal,$cleanProxy"
         )
+    }
+
+    private data class DesktopParsedRuleLine(
+        val prefixKey: String,
+        val targets: List<String>,
+        val leading: String,
+        val quoteChar: String,
+        val beforeTargets: String,
+        val afterTargets: String,
+        val inlineComment: String
+    )
+
+    private fun parseActiveRuleLineForRedirect(line: String): DesktopParsedRuleLine? {
+        val trimmedStart = line.trimStart()
+        if (trimmedStart.isEmpty() || trimmedStart.startsWith("#") || !trimmedStart.startsWith("-")) return null
+        val dashIdx = line.indexOf('-')
+        if (dashIdx < 0) return null
+        val afterDash = line.substring(dashIdx + 1)
+        val wsLen = afterDash.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) afterDash.length else it }
+        val leading = line.substring(0, dashIdx + 1 + wsLen)
+        val rest = afterDash.substring(wsLen)
+        if (rest.isEmpty()) return null
+
+        var inSingle = false
+        var inDouble = false
+        var commentIdx = -1
+        for (i in rest.indices) {
+            val ch = rest[i]
+            if (ch == '\'' && !inDouble) inSingle = !inSingle
+            else if (ch == '"' && !inSingle) inDouble = !inDouble
+            else if (ch == '#' && !inSingle && !inDouble && (i == 0 || rest[i - 1].isWhitespace())) {
+                commentIdx = i
+                break
+            }
+        }
+        val bodyRaw = (if (commentIdx >= 0) rest.substring(0, commentIdx) else rest).trimEnd()
+        val inlineComment = if (commentIdx >= 0) rest.substring(commentIdx - (rest.substring(0, commentIdx).length - bodyRaw.length)) else ""
+        if (bodyRaw.isEmpty()) return null
+
+        val quoteChar = when {
+            bodyRaw.length >= 2 && bodyRaw.startsWith("\"") && bodyRaw.endsWith("\"") -> "\""
+            bodyRaw.length >= 2 && bodyRaw.startsWith("'") && bodyRaw.endsWith("'") -> "'"
+            else -> ""
+        }
+        val inner = if (quoteChar.isNotEmpty()) bodyRaw.substring(1, bodyRaw.length - 1) else bodyRaw
+        val parts = inner.split(',')
+        if (parts.size < 2) return null
+
+        val ruleType = parts[0].trim().uppercase(Locale.US)
+        val firstTargetIdx = when {
+            ruleType == "MATCH" -> 1
+            ruleType in setOf("AND", "OR", "NOT", "SUB-RULE") -> {
+                val closeParenIdx = inner.lastIndexOf(')')
+                if (closeParenIdx < 0) return null
+                val beforeParen = inner.substring(0, closeParenIdx + 1)
+                val afterParen = inner.substring(closeParenIdx + 1).removePrefix(",")
+                val tailParts = afterParen.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                if (tailParts.isEmpty()) return null
+                var lastT = tailParts.lastIndex
+                while (lastT > 0 && (tailParts[lastT].equals("no-resolve", true) || tailParts[lastT].equals("src", true))) {
+                    lastT--
+                }
+                val tList = tailParts.subList(0, lastT + 1)
+                val mods = if (lastT + 1 <= tailParts.lastIndex) "," + tailParts.subList(lastT + 1, tailParts.size).joinToString(",") else ""
+                return DesktopParsedRuleLine(
+                    prefixKey = beforeParen.trim(),
+                    targets = tList,
+                    leading = leading,
+                    quoteChar = quoteChar,
+                    beforeTargets = beforeParen,
+                    afterTargets = mods,
+                    inlineComment = inlineComment
+                )
+            }
+            else -> 2
+        }
+        if (firstTargetIdx > parts.lastIndex) return null
+        var lastTargetIdx = parts.lastIndex
+        while (lastTargetIdx > firstTargetIdx && (parts[lastTargetIdx].trim().equals("no-resolve", true) || parts[lastTargetIdx].trim().equals("src", true))) {
+            lastTargetIdx--
+        }
+        val targets = parts.subList(firstTargetIdx, lastTargetIdx + 1).map { it.trim() }.filter { it.isNotEmpty() }
+        if (targets.isEmpty()) return null
+        val beforeParts = parts.subList(0, firstTargetIdx)
+        val afterParts = if (lastTargetIdx + 1 <= parts.lastIndex) parts.subList(lastTargetIdx + 1, parts.size) else emptyList()
+        return DesktopParsedRuleLine(
+            prefixKey = beforeParts.joinToString(",") { it.trim() },
+            targets = targets,
+            leading = leading,
+            quoteChar = quoteChar,
+            beforeTargets = beforeParts.joinToString(","),
+            afterTargets = if (afterParts.isNotEmpty()) "," + afterParts.joinToString(",") else "",
+            inlineComment = inlineComment
+        )
+    }
+
+    private fun findRulesSectionRange(lines: List<String>): IntRange? {
+        val startHeader = lines.indexOfFirst {
+            val t = it.trim()
+            !t.startsWith("#") && it.firstOrNull()?.isWhitespace() != true && t.startsWith("rules:")
+        }
+        if (startHeader < 0) return null
+        var end = lines.size
+        for (i in (startHeader + 1) until lines.size) {
+            val raw = lines[i]
+            val t = raw.trim()
+            if (t.isNotEmpty() && !t.startsWith("#") && !raw.first().isWhitespace() && t.endsWith(":")) {
+                end = i
+                break
+            }
+        }
+        return (startHeader + 1) until end
+    }
+
+    fun countActiveRulesTargeting(yaml: String, targetName: String): Int {
+        if (targetName.isBlank()) return 0
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val range = findRulesSectionRange(lines) ?: return 0
+        var count = 0
+        for (i in range) {
+            val parsed = parseActiveRuleLineForRedirect(lines[i]) ?: continue
+            if (parsed.targets.any { it.equals(targetName, ignoreCase = true) }) count++
+        }
+        return count
+    }
+
+    fun redirectActiveRulesForTarget(
+        yaml: String,
+        fromTarget: String,
+        toTarget: String
+    ): Pair<String, List<String>> {
+        if (fromTarget.isBlank() || toTarget.isBlank() || fromTarget.equals(toTarget, ignoreCase = true)) {
+            return yaml to emptyList()
+        }
+        val lines = yaml.replace("\r\n", "\n").lines().toMutableList()
+        val range = findRulesSectionRange(lines) ?: return yaml to emptyList()
+        val redirectedPrefixes = ArrayList<String>()
+        for (i in range) {
+            val parsed = parseActiveRuleLineForRedirect(lines[i]) ?: continue
+            if (parsed.targets.any { it.equals(fromTarget, ignoreCase = true) }) {
+                redirectedPrefixes.add(parsed.prefixKey)
+                val newTargets = parsed.targets.map { if (it.equals(fromTarget, ignoreCase = true)) toTarget else it }.distinct()
+                val newInner = "${parsed.beforeTargets},${newTargets.joinToString(",")}${parsed.afterTargets}"
+                lines[i] = "${parsed.leading}${parsed.quoteChar}$newInner${parsed.quoteChar}${parsed.inlineComment}"
+            }
+        }
+        return lines.joinToString("\n") to redirectedPrefixes
+    }
+
+    fun countRestorableRulesForTarget(yaml: String, backup: DesktopRuleRedirectBackup): Int {
+        if (backup.redirectedTo.isBlank()) return 0
+        val allPairs = mutableListOf<Pair<String, Set<String>>>()
+        if (backup.rulePrefixes.isNotEmpty()) {
+            allPairs.add(backup.disabledTarget to backup.rulePrefixes.toHashSet())
+        }
+        backup.extraGroupRules.forEach { (grp, list) ->
+            if (list.isNotEmpty()) allPairs.add(grp to list.toHashSet())
+        }
+        if (allPairs.isEmpty()) return 0
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val range = findRulesSectionRange(lines) ?: return 0
+        var count = 0
+        for (i in range) {
+            val parsed = parseActiveRuleLineForRedirect(lines[i]) ?: continue
+            if (parsed.targets.any { it.equals(backup.redirectedTo, ignoreCase = true) } &&
+                allPairs.any { (_, set) -> parsed.prefixKey in set }
+            ) {
+                count++
+            }
+        }
+        return count
+    }
+
+    fun restoreRedirectedRulesForTarget(
+        yaml: String,
+        backup: DesktopRuleRedirectBackup
+    ): Pair<String, Int> {
+        if (backup.redirectedTo.isBlank()) return yaml to 0
+        val prefixToOriginal = LinkedHashMap<String, String>()
+        backup.rulePrefixes.forEach { prefixToOriginal[it] = backup.disabledTarget }
+        backup.extraGroupRules.forEach { (grp, list) ->
+            list.forEach { prefixToOriginal[it] = grp }
+        }
+        if (prefixToOriginal.isEmpty()) return yaml to 0
+        val lines = yaml.replace("\r\n", "\n").lines().toMutableList()
+        val range = findRulesSectionRange(lines) ?: return yaml to 0
+        var restored = 0
+        for (i in range) {
+            val parsed = parseActiveRuleLineForRedirect(lines[i]) ?: continue
+            val origTarget = prefixToOriginal[parsed.prefixKey] ?: continue
+            if (parsed.targets.any { it.equals(backup.redirectedTo, ignoreCase = true) }) {
+                val newTargets = parsed.targets.map { if (it.equals(backup.redirectedTo, ignoreCase = true)) origTarget else it }.distinct()
+                val newInner = "${parsed.beforeTargets},${newTargets.joinToString(",")}${parsed.afterTargets}"
+                lines[i] = "${parsed.leading}${parsed.quoteChar}$newInner${parsed.quoteChar}${parsed.inlineComment}"
+                restored++
+            }
+        }
+        return lines.joinToString("\n") to restored
+    }
+
+    /**
+     * Находит активные прокси из секции proxies:, которые используются ИСКЛЮЧИТЕЛЬНО указанной группой
+     * (не участвуют ни в одной другой активной proxy-group и не используются напрямую в активных rules:).
+     */
+    fun findExclusiveActiveMemberProxies(yaml: String, groupName: String): List<String> {
+        val groups = parseProxyGroupEntries(yaml)
+        val proxies = parseProxyEntries(yaml)
+        val targetGroup = groups.firstOrNull { it.name.equals(groupName, ignoreCase = true) } ?: return emptyList()
+        val activeProxyNames = proxies.filterNot { it.commented }.map { it.name }
+        if (activeProxyNames.isEmpty()) return emptyList()
+        val builtins = setOf("DIRECT", "REJECT")
+        val otherActiveGroups = groups.filter { !it.commented && !it.name.equals(groupName, ignoreCase = true) }
+        val activeRuleTargets = extractActiveRuleTargets(yaml)
+
+        return targetGroup.proxies
+            .map { it.trim() }
+            .filter { m -> m.isNotEmpty() && m.uppercase(Locale.US) !in builtins }
+            .distinctBy { it.lowercase(Locale.US) }
+            .mapNotNull { member -> activeProxyNames.firstOrNull { it.equals(member, ignoreCase = true) } }
+            .filter { proxyName ->
+                val usedInOtherGroup = otherActiveGroups.any { g ->
+                    g.proxies.any { it.equals(proxyName, ignoreCase = true) }
+                }
+                val usedDirectlyInRules = activeRuleTargets.any { it.equals(proxyName, ignoreCase = true) }
+                !usedInOtherGroup && !usedDirectlyInRules
+            }
+    }
+
+    /**
+     * Находит активные proxy-groups, жёстко привязанные к конкретному прокси
+     * (группа с именем Proxy-<proxyName> либо группа, где этот прокси — единственный несистемный участник).
+     */
+    fun findLinkedGroupsForProxy(yaml: String, proxyName: String, onlyActive: Boolean = true): List<String> {
+        val groups = parseProxyGroupEntries(yaml)
+        val builtins = setOf("DIRECT", "REJECT")
+        return groups.filter { g ->
+            (!onlyActive || !g.commented) && run {
+                val nonBuiltin = g.proxies.filterNot { it.uppercase(Locale.US) in builtins }
+                g.name.equals("Proxy-$proxyName", ignoreCase = true) ||
+                    (nonBuiltin.size == 1 && nonBuiltin.first().equals(proxyName, ignoreCase = true))
+            }
+        }.map { it.name }
     }
 
     fun extractRulesForTarget(yaml: String, targetName: String): List<DesktopTargetRuleItem> {

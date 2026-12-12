@@ -10,54 +10,92 @@ import java.util.Locale
 data class RuleRedirectBackup(
     val disabledGroup: String,
     val redirectedTo: String,
-    val rulePrefixes: List<String>
+    val rulePrefixes: List<String>,
+    val isProxy: Boolean = false,
+    val autoDisabledProxies: List<String> = emptyList(),
+    val autoDisabledGroups: List<String> = emptyList(),
+    val extraGroupRules: Map<String, List<String>> = emptyMap()
 )
 
 object ProxyGroupRuleBackupPrefs {
     private const val PREFS_NAME = "mw_group_rule_backups"
 
+    private fun prefKey(name: String, isProxy: Boolean): String =
+        (if (isProxy) "proxy_" else "grp_") + name
+
     fun saveBackup(context: Context, backup: RuleRedirectBackup) {
-        if (backup.disabledGroup.isBlank() || backup.rulePrefixes.isEmpty()) return
+        if (backup.disabledGroup.isBlank()) return
+        if (backup.rulePrefixes.isEmpty() && backup.autoDisabledProxies.isEmpty() && backup.autoDisabledGroups.isEmpty() && backup.extraGroupRules.isEmpty()) return
         val obj = JSONObject().apply {
             put("disabledGroup", backup.disabledGroup)
             put("redirectedTo", backup.redirectedTo)
+            put("isProxy", backup.isProxy)
             val arr = JSONArray()
             backup.rulePrefixes.distinct().forEach { arr.put(it) }
             put("rulePrefixes", arr)
+            put("autoDisabledProxies", JSONArray().apply { backup.autoDisabledProxies.distinct().forEach { put(it) } })
+            put("autoDisabledGroups", JSONArray().apply { backup.autoDisabledGroups.distinct().forEach { put(it) } })
+            val extraObj = JSONObject()
+            backup.extraGroupRules.forEach { (grp, list) ->
+                if (grp.isNotBlank() && list.isNotEmpty()) {
+                    extraObj.put(grp, JSONArray().apply { list.distinct().forEach { put(it) } })
+                }
+            }
+            put("extraGroupRules", extraObj)
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString("grp_" + backup.disabledGroup, obj.toString())
+            .putString(prefKey(backup.disabledGroup, backup.isProxy), obj.toString())
             .apply()
     }
 
-    fun loadBackup(context: Context, groupName: String): RuleRedirectBackup? {
+    fun loadBackup(context: Context, groupName: String, isProxy: Boolean = false): RuleRedirectBackup? {
         if (groupName.isBlank()) return null
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString("grp_" + groupName, null) ?: return null
+            .getString(prefKey(groupName, isProxy), null) ?: return null
         return runCatching {
             val obj = JSONObject(raw)
-            val arr = obj.optJSONArray("rulePrefixes") ?: JSONArray()
-            val prefixes = ArrayList<String>(arr.length())
-            for (i in 0 until arr.length()) {
-                val p = arr.optString(i, "").trim()
-                if (p.isNotEmpty()) prefixes.add(p)
+            fun readStrList(arr: JSONArray?): List<String> {
+                if (arr == null) return emptyList()
+                val out = ArrayList<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val p = arr.optString(i, "").trim()
+                    if (p.isNotEmpty()) out.add(p)
+                }
+                return out
+            }
+            val prefixes = readStrList(obj.optJSONArray("rulePrefixes"))
+            val autoProxies = readStrList(obj.optJSONArray("autoDisabledProxies"))
+            val autoGroups = readStrList(obj.optJSONArray("autoDisabledGroups"))
+            val extraMap = LinkedHashMap<String, List<String>>()
+            val extraObj = obj.optJSONObject("extraGroupRules")
+            if (extraObj != null) {
+                val keys = extraObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val list = readStrList(extraObj.optJSONArray(k))
+                    if (list.isNotEmpty()) extraMap[k] = list
+                }
             }
             val redirectedTo = obj.optString("redirectedTo", "").trim()
-            if (redirectedTo.isEmpty() || prefixes.isEmpty()) null
+            if (prefixes.isEmpty() && autoProxies.isEmpty() && autoGroups.isEmpty() && extraMap.isEmpty()) null
             else RuleRedirectBackup(
                 disabledGroup = obj.optString("disabledGroup", groupName),
                 redirectedTo = redirectedTo,
-                rulePrefixes = prefixes
+                rulePrefixes = prefixes,
+                isProxy = obj.optBoolean("isProxy", isProxy),
+                autoDisabledProxies = autoProxies,
+                autoDisabledGroups = autoGroups,
+                extraGroupRules = extraMap
             )
         }.getOrNull()
     }
 
-    fun clearBackup(context: Context, groupName: String) {
+    fun clearBackup(context: Context, groupName: String, isProxy: Boolean = false) {
         if (groupName.isBlank()) return
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .remove("grp_" + groupName)
+            .remove(prefKey(groupName, isProxy))
             .apply()
     }
 }
@@ -1666,7 +1704,7 @@ object ProxyLinkParser {
         var count = 0
         for (i in range) {
             val parsed = parseActiveRuleLine(lines[i]) ?: continue
-            if (parsed.target == groupName) count++
+            if (parsed.target.equals(groupName, ignoreCase = true)) count++
         }
         return count
     }
@@ -1676,7 +1714,7 @@ object ProxyLinkParser {
         fromGroup: String,
         toTarget: String
     ): Pair<String, List<String>> {
-        if (fromGroup.isBlank() || toTarget.isBlank() || fromGroup == toTarget) {
+        if (fromGroup.isBlank() || toTarget.isBlank() || fromGroup.equals(toTarget, ignoreCase = true)) {
             return rulesYaml to emptyList()
         }
         val lines = rulesYaml.replace("\r\n", "\n").split('\n').toMutableList()
@@ -1684,7 +1722,7 @@ object ProxyLinkParser {
         val redirectedPrefixes = ArrayList<String>()
         for (i in range) {
             val parsed = parseActiveRuleLine(lines[i]) ?: continue
-            if (parsed.target == fromGroup) {
+            if (parsed.target.equals(fromGroup, ignoreCase = true)) {
                 redirectedPrefixes.add(parsed.prefixKey)
                 val newInner = "${parsed.beforeTarget},$toTarget${parsed.afterTarget}"
                 lines[i] = "${parsed.leading}${parsed.quoteChar}$newInner${parsed.quoteChar}${parsed.inlineComment}"
@@ -1694,14 +1732,16 @@ object ProxyLinkParser {
     }
 
     fun countRestorableRules(rulesYaml: String, backup: RuleRedirectBackup): Int {
-        if (backup.rulePrefixes.isEmpty()) return 0
-        val prefixSet = backup.rulePrefixes.toHashSet()
+        if (backup.redirectedTo.isBlank()) return 0
+        val prefixSet = HashSet<String>(backup.rulePrefixes)
+        backup.extraGroupRules.values.forEach { prefixSet.addAll(it) }
+        if (prefixSet.isEmpty()) return 0
         val lines = rulesYaml.replace("\r\n", "\n").split('\n')
         val range = findRulesSectionRange(lines) ?: return 0
         var count = 0
         for (i in range) {
             val parsed = parseActiveRuleLine(lines[i]) ?: continue
-            if (parsed.target == backup.redirectedTo && prefixSet.contains(parsed.prefixKey)) {
+            if (parsed.target.equals(backup.redirectedTo, ignoreCase = true) && prefixSet.contains(parsed.prefixKey)) {
                 count++
             }
         }
@@ -1712,20 +1752,71 @@ object ProxyLinkParser {
         rulesYaml: String,
         backup: RuleRedirectBackup
     ): Pair<String, Int> {
-        if (backup.rulePrefixes.isEmpty()) return rulesYaml to 0
-        val prefixSet = backup.rulePrefixes.toHashSet()
+        if (backup.redirectedTo.isBlank()) return rulesYaml to 0
+        val prefixToOriginal = LinkedHashMap<String, String>()
+        backup.rulePrefixes.forEach { prefixToOriginal[it] = backup.disabledGroup }
+        backup.extraGroupRules.forEach { (grp, list) ->
+            list.forEach { prefixToOriginal[it] = grp }
+        }
+        if (prefixToOriginal.isEmpty()) return rulesYaml to 0
         val lines = rulesYaml.replace("\r\n", "\n").split('\n').toMutableList()
         val range = findRulesSectionRange(lines) ?: return rulesYaml to 0
         var restored = 0
         for (i in range) {
             val parsed = parseActiveRuleLine(lines[i]) ?: continue
-            if (parsed.target == backup.redirectedTo && prefixSet.contains(parsed.prefixKey)) {
-                val newInner = "${parsed.beforeTarget},${backup.disabledGroup}${parsed.afterTarget}"
+            val origTarget = prefixToOriginal[parsed.prefixKey] ?: continue
+            if (parsed.target.equals(backup.redirectedTo, ignoreCase = true)) {
+                val newInner = "${parsed.beforeTarget},$origTarget${parsed.afterTarget}"
                 lines[i] = "${parsed.leading}${parsed.quoteChar}$newInner${parsed.quoteChar}${parsed.inlineComment}"
                 restored++
             }
         }
         return lines.joinToString("\n") to restored
+    }
+
+    /**
+     * Находит активные прокси из proxiesYaml, которые используются ИСКЛЮЧИТЕЛЬНО указанной группой
+     * (не участвуют ни в одной другой активной группе и не указаны напрямую в активных правилах).
+     */
+    fun findExclusiveActiveMemberProxies(
+        proxiesYaml: String,
+        rulesYaml: String,
+        groupName: String
+    ): List<String> {
+        val groups = extractProxyGroupsDetailed(rulesYaml)
+        val proxies = extractProxiesFromYaml(proxiesYaml)
+        val targetGroup = groups.firstOrNull { it.name.equals(groupName, ignoreCase = true) } ?: return emptyList()
+        val activeProxyNames = proxies.filter { it.enabled }.map { it.name }
+        if (activeProxyNames.isEmpty()) return emptyList()
+        val builtins = setOf("DIRECT", "REJECT")
+        val otherActiveGroups = groups.filter { it.enabled && !it.name.equals(groupName, ignoreCase = true) }
+        return targetGroup.members
+            .map { it.trim() }
+            .filter { m -> m.isNotEmpty() && m.uppercase(Locale.US) !in builtins }
+            .distinctBy { it.lowercase(Locale.US) }
+            .mapNotNull { member -> activeProxyNames.firstOrNull { it.equals(member, ignoreCase = true) } }
+            .filter { proxyName ->
+                val usedInOtherGroup = otherActiveGroups.any { g ->
+                    g.members.any { it.equals(proxyName, ignoreCase = true) }
+                }
+                val usedDirectlyInRules = countActiveRulesTargetingGroup(rulesYaml, proxyName) > 0
+                !usedInOtherGroup && !usedDirectlyInRules
+            }
+    }
+
+    /**
+     * Находит группы, привязанные к конкретному прокси (Proxy-<name> или единственный несистемный участник).
+     */
+    fun findLinkedGroupsForProxy(rulesYaml: String, proxyName: String, onlyActive: Boolean = true): List<String> {
+        val groups = extractProxyGroupsDetailed(rulesYaml)
+        val builtins = setOf("DIRECT", "REJECT")
+        return groups.filter { g ->
+            (!onlyActive || g.enabled) && run {
+                val nonBuiltin = g.members.filterNot { it.uppercase(Locale.US) in builtins }
+                g.name.equals("Proxy-$proxyName", ignoreCase = true) ||
+                    (nonBuiltin.size == 1 && nonBuiltin.first().equals(proxyName, ignoreCase = true))
+            }
+        }.map { it.name }
     }
 
     val SUPPORTED_RULE_TYPES: List<String> = listOf(
@@ -2356,6 +2447,8 @@ object ProxyLinkParser {
         var firstMatchIdx = -1
         var lastForProxyIdx = -1
         var lastForProxyIndent = "  "
+        var firstBlockingIdx = -1
+        var firstBlockingIndent = "  "
 
         var specificRuleIdx = -1
         var specificIndent = "  "
@@ -2366,6 +2459,10 @@ object ProxyLinkParser {
         var specificCurrentTarget = ""
 
         val trailingModSet = setOf("no-resolve", "src")
+        val opaqueRuleTypes = setOf(
+            "GEOSITE", "RULE-SET", "GEOIP", "DOMAIN-REGEX",
+            "AND", "OR", "NOT", "SUB-RULE", "DST-PORT", "SRC-IP-CIDR", "NETWORK", "IN-TYPE"
+        )
 
         for (i in lines.indices) {
             val line = lines[i]
@@ -2390,7 +2487,7 @@ object ProxyLinkParser {
             val codePart = if (hashPos >= 0) line.substring(0, hashPos) else line
             val inlineComment = if (hashPos >= 0) line.substring(hashPos).trimEnd() else ""
             val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
-            val rawRule = codePart.trim().removePrefix("-").trim()
+            val rawRule = codePart.trim().removePrefix("-").trim().trim('"', '\'')
             if (rawRule.isEmpty()) continue
 
             val parts = rawRule.split(",").map { it.trim() }
@@ -2420,29 +2517,53 @@ object ProxyLinkParser {
                 lastForProxyIndent = indent
             }
 
-            if (specificRuleIdx < 0 && parts.size >= 3) {
-                val rVal = parts[1].trim()
-                val isExactSingleTarget = when {
-                    isProcess -> rType == "PROCESS-NAME" && rVal.equals(cleanVal, ignoreCase = true)
-                    isIpv4 -> rType == "IP-CIDR" && (rVal.equals(hostNorm, ignoreCase = true) || rVal.equals("$hostNorm/32", ignoreCase = true))
-                    isIpv6 -> rType == "IP-CIDR6" && (rVal.equals(hostNorm, ignoreCase = true) || rVal.equals("$hostNorm/128", ignoreCase = true))
+            val rValRaw = if (parts.size >= 2) parts[1].trim().trim('"', '\'') else ""
+            val rValNorm = rValRaw.lowercase(Locale.US).removeSuffix(".")
+            val targetJoined = targets.joinToString(",")
+            val isSameTarget = targetJoined.equals(cleanProxy, ignoreCase = true)
+
+            val isExactSingleTarget = if (parts.size >= 3) {
+                when {
+                    isProcess -> rType == "PROCESS-NAME" && rValRaw.equals(cleanVal, ignoreCase = true)
+                    isIpv4 -> rType == "IP-CIDR" && (rValNorm.equals(hostNorm, ignoreCase = true) || rValNorm.equals("$hostNorm/32", ignoreCase = true))
+                    isIpv6 -> rType == "IP-CIDR6" && (rValNorm.equals(hostNorm, ignoreCase = true) || rValNorm.equals("$hostNorm/128", ignoreCase = true))
                     else -> (rType == "DOMAIN" || rType == "DOMAIN-SUFFIX" || rType == "DOMAIN-KEYWORD") &&
-                        rVal.equals(hostNorm, ignoreCase = true)
+                        rValNorm.equals(hostNorm, ignoreCase = true)
                 }
-                if (isExactSingleTarget) {
-                    specificRuleIdx = i
-                    specificIndent = indent
-                    specificType = rType
-                    specificVal = rVal
-                    specificTrailingMods = parts.drop(2).filter { it.lowercase(Locale.US) in trailingModSet }
-                    specificInlineComment = inlineComment
-                    specificCurrentTarget = targets.joinToString(",")
+            } else false
+
+            if (specificRuleIdx < 0 && isExactSingleTarget) {
+                specificRuleIdx = i
+                specificIndent = indent
+                specificType = rType
+                specificVal = rValRaw
+                specificTrailingMods = parts.drop(2).filter { it.lowercase(Locale.US) in trailingModSet }
+                specificInlineComment = inlineComment
+                specificCurrentTarget = targetJoined
+            }
+
+            if (firstBlockingIdx < 0 && !isExactSingleTarget && !isSameTarget) {
+                val couldIntercept = when {
+                    rType in opaqueRuleTypes -> true
+                    isProcess -> rType == "PROCESS-PATH" && rValRaw.contains(cleanVal, ignoreCase = true)
+                    isIpv4 || isIpv6 -> rType == "IP-CIDR" || rType == "IP-CIDR6"
+                    else -> when (rType) {
+                        "DOMAIN-SUFFIX" -> rValNorm.isNotEmpty() && (hostNorm == rValNorm || hostNorm.endsWith(".$rValNorm"))
+                        "DOMAIN-KEYWORD" -> rValNorm.isNotEmpty() && hostNorm.contains(rValNorm)
+                        "DOMAIN" -> hostNorm == rValNorm
+                        else -> false
+                    }
+                }
+                if (couldIntercept) {
+                    firstBlockingIdx = i
+                    firstBlockingIndent = indent
                 }
             }
         }
 
         if (specificRuleIdx >= 0) {
-            if (specificCurrentTarget.equals(cleanProxy, ignoreCase = true)) {
+            val needsMoveUp = firstBlockingIdx in 0 until specificRuleIdx
+            if (specificCurrentTarget.equals(cleanProxy, ignoreCase = true) && !needsMoveUp) {
                 return TopologyRerouteResult(
                     rulesYaml = rulesYaml,
                     changed = false,
@@ -2455,7 +2576,13 @@ object ProxyLinkParser {
             }
             val modsStr = if (specificTrailingMods.isNotEmpty()) "," + specificTrailingMods.joinToString(",") else ""
             val commentStr = if (specificInlineComment.isNotEmpty()) " $specificInlineComment" else ""
-            lines[specificRuleIdx] = "$specificIndent- $specificType,$specificVal,$cleanProxy$modsStr$commentStr"
+            val updatedLine = "$specificIndent- $specificType,$specificVal,$cleanProxy$modsStr$commentStr"
+            if (needsMoveUp) {
+                lines.removeAt(specificRuleIdx)
+                lines.add(firstBlockingIdx, updatedLine)
+            } else {
+                lines[specificRuleIdx] = updatedLine
+            }
             return TopologyRerouteResult(
                 rulesYaml = lines.joinToString("\n"),
                 changed = true,
@@ -2467,20 +2594,27 @@ object ProxyLinkParser {
             )
         }
 
-        val newLine = "$lastForProxyIndent- $autoType,$autoVal,$cleanProxy$autoMods"
-        when {
-            lastForProxyIdx >= 0 -> {
-                lines.add(lastForProxyIdx + 1, newLine)
-            }
-            firstMatchIdx >= 0 -> {
-                lines.add(firstMatchIdx, newLine)
-            }
+        val preferredIdx = when {
+            lastForProxyIdx >= 0 -> lastForProxyIdx + 1
+            firstMatchIdx >= 0 -> firstMatchIdx
             rulesHeaderIdx >= 0 -> {
                 var insertAt = rulesEndIdx.coerceAtMost(lines.size)
                 while (insertAt > rulesHeaderIdx + 1 && lines[insertAt - 1].isBlank()) {
                     insertAt--
                 }
-                lines.add(insertAt, newLine)
+                insertAt
+            }
+            else -> -1
+        }
+        val insertIndent = if (firstBlockingIdx in 0 until preferredIdx) firstBlockingIndent else lastForProxyIndent
+        val newLine = "$insertIndent- $autoType,$autoVal,$cleanProxy$autoMods"
+
+        when {
+            preferredIdx >= 0 && firstBlockingIdx in 0 until preferredIdx -> {
+                lines.add(firstBlockingIdx, newLine)
+            }
+            preferredIdx >= 0 -> {
+                lines.add(preferredIdx, newLine)
             }
             else -> {
                 if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")

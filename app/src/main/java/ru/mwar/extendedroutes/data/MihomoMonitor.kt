@@ -368,6 +368,39 @@ object MihomoMonitor {
         pollOnce()
     }
 
+    fun closeAndClearConnectionsForTarget(targetValue: String, isProcess: Boolean): Int {
+        val clean = targetValue.trim()
+        if (clean.isEmpty()) return 0
+        fun matchesConn(c: MihomoConnection): Boolean = if (isProcess) {
+            c.process.equals(clean, ignoreCase = true)
+        } else {
+            c.displayHost.equals(clean, ignoreCase = true) ||
+                c.host.equals(clean, ignoreCase = true) ||
+                c.destinationIP.equals(clean, ignoreCase = true)
+        }
+        val toCloseIds = mutableListOf<String>()
+        synchronized(lock) {
+            val iter = trackedById.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (matchesConn(entry.value)) {
+                    if (entry.value.active && entry.key.isNotBlank()) {
+                        toCloseIds.add(entry.key)
+                    }
+                    iter.remove()
+                    prevConnBytes.remove(entry.key)
+                }
+            }
+        }
+        for (id in toCloseIds) {
+            CoreBridge.closeConnection(id)
+        }
+        if (CoreState.state.value.running) {
+            pollOnce()
+        }
+        return toCloseIds.size
+    }
+
     fun closeAllConnections() {
         CoreBridge.closeAllConnections()
         pollOnce()

@@ -515,6 +515,33 @@ class DesktopCoreClient {
         runCatching { request("POST", "/api/connections/close?id=$enc", "{}") }
     }
 
+    fun closeAndPurgeConnectionsMatching(targetValue: String, isProcess: Boolean): Int {
+        val clean = targetValue.trim()
+        if (clean.isEmpty()) return 0
+        fun matchesConn(item: DesktopConnectionItem): Boolean = if (isProcess) {
+            item.process.equals(clean, ignoreCase = true)
+        } else {
+            item.displayHost.equals(clean, ignoreCase = true) ||
+                item.host.equals(clean, ignoreCase = true) ||
+                item.dstIp.equals(clean, ignoreCase = true)
+        }
+        val activeIds = mutableListOf<String>()
+        val curSnap = getConnectionsSnapshot()
+        for (c in curSnap.connections) {
+            if (c.id.isNotBlank() && matchesConn(c)) {
+                activeIds.add(c.id)
+            }
+        }
+        for (id in activeIds) {
+            closeConnection(id)
+        }
+        synchronized(recentClosedBuffer) {
+            recentClosedBuffer.removeAll { matchesConn(it) }
+        }
+        prevConnMap = prevConnMap.filterValues { !matchesConn(it) }
+        return activeIds.size
+    }
+
     fun flushDnsAndFakeIp(): String = runCatching {
         val j = JSONObject(request("POST", "/api/cache/flush", "{}"))
         j.optString("message", "DNS-кэш и FakeIP очищены")

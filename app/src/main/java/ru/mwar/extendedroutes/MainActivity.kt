@@ -3084,12 +3084,20 @@ private fun MwAppRoot(
     // а также автоматически снимаем флаг перезапуска, если фактических изменений относительно запущенного конфига нет
     LaunchedEffect(coreState.running, coreState.configNeedsRestart, savedParts, coreState.multiProxyMode, hasPendingRuntimeChanges) {
         val liveCore = CoreState.state.value
-        if (!liveCore.running || !liveCore.configNeedsRestart) {
+        if (!liveCore.running) {
             appliedParts = savedParts
             appliedMultiProxyMode = liveCore.multiProxyMode
             pendingTopologyReroutes = emptyMap()
             topologyRerouteNotice = ""
-            if (!liveCore.configNeedsRestart && externalSyncBanner.contains("перезапустите VPN")) {
+        } else if (!liveCore.configNeedsRestart) {
+            appliedParts = savedParts
+            appliedMultiProxyMode = liveCore.multiProxyMode
+            if (pendingTopologyReroutes.isNotEmpty()) {
+                pendingTopologyReroutes = pendingTopologyReroutes
+                    .filterKeys { !it.startsWith("sim:") }
+                    .mapValues { (_, v) -> if (v.appliedHot) v else v.copy(appliedHot = true) }
+            }
+            if (externalSyncBanner.contains("перезапустите VPN")) {
                 externalSyncBanner = ""
             }
         } else if (!hasPendingRuntimeChanges) {
@@ -3711,17 +3719,78 @@ private fun MwAppRoot(
                         savedParts = updatedParts
                         configVersions = onSaveParts(updatedParts, true, logNote, false)
                     },
-                    onToggleProxyEnabled = { proxyName, enable ->
+                    onToggleProxyEnabled = { proxyName, enable, redirectTarget, rememberBackup, restoreBackup, linkedGroups ->
                         val updatedProxies = ProxyLinkParser.toggleProxyEnabledInYaml(
                             proxiesField.text,
                             proxyName,
                             enable
                         )
-                        val updatedRules = ProxyLinkParser.syncProxyGroupsForProxyToggle(
+                        var updatedRules = ProxyLinkParser.syncProxyGroupsForProxyToggle(
                             rulesField.text,
                             proxyName,
                             enable
                         )
+                        var extraLog = ""
+                        if (!enable) {
+                            linkedGroups.forEach { grp ->
+                                updatedRules = ProxyLinkParser.toggleProxyGroupBlockInRulesYaml(updatedRules, grp, false)
+                            }
+                            var directPrefixes = emptyList<String>()
+                            val extraGroupRules = LinkedHashMap<String, List<String>>()
+                            if (!redirectTarget.isNullOrBlank()) {
+                                val (r1, p1) = ProxyLinkParser.redirectActiveRulesForGroup(updatedRules, proxyName, redirectTarget)
+                                updatedRules = r1
+                                directPrefixes = p1
+                                linkedGroups.forEach { grp ->
+                                    val (r2, p2) = ProxyLinkParser.redirectActiveRulesForGroup(updatedRules, grp, redirectTarget)
+                                    updatedRules = r2
+                                    if (p2.isNotEmpty()) extraGroupRules[grp] = p2
+                                }
+                                val totalRedirected = directPrefixes.size + extraGroupRules.values.sumOf { it.size }
+                                if (totalRedirected > 0) {
+                                    extraLog = " · переведено правил: $totalRedirected → $redirectTarget"
+                                }
+                            }
+                            if ((rememberBackup && (directPrefixes.isNotEmpty() || extraGroupRules.isNotEmpty())) || linkedGroups.isNotEmpty()) {
+                                ProxyGroupRuleBackupPrefs.saveBackup(
+                                    context,
+                                    RuleRedirectBackup(
+                                        disabledGroup = proxyName,
+                                        redirectedTo = if (rememberBackup) redirectTarget.orEmpty() else "",
+                                        rulePrefixes = if (rememberBackup) directPrefixes else emptyList(),
+                                        isProxy = true,
+                                        autoDisabledGroups = linkedGroups,
+                                        extraGroupRules = if (rememberBackup) extraGroupRules else emptyMap()
+                                    )
+                                )
+                            }
+                        } else {
+                            val existingBackup = restoreBackup ?: ProxyGroupRuleBackupPrefs.loadBackup(context, proxyName, isProxy = true)
+                            val restoredGroups = mutableListOf<String>()
+                            existingBackup?.autoDisabledGroups?.forEach { grp ->
+                                val nextR = ProxyLinkParser.toggleProxyGroupBlockInRulesYaml(updatedRules, grp, true)
+                                if (nextR != updatedRules) {
+                                    updatedRules = nextR
+                                    restoredGroups.add(grp)
+                                }
+                            }
+                            if (restoredGroups.isNotEmpty()) {
+                                extraLog += " · включены группы: ${restoredGroups.joinToString(", ")}"
+                            }
+                            if (restoreBackup != null) {
+                                val (restoredYaml, restoredCount) = ProxyLinkParser.restoreRedirectedRulesForGroup(
+                                    updatedRules,
+                                    restoreBackup
+                                )
+                                updatedRules = restoredYaml
+                                ProxyGroupRuleBackupPrefs.clearBackup(context, proxyName, isProxy = true)
+                                if (restoredCount > 0) {
+                                    extraLog += " · возвращено правил: $restoredCount"
+                                }
+                            } else if (existingBackup != null && existingBackup.rulePrefixes.isEmpty() && existingBackup.extraGroupRules.isEmpty()) {
+                                ProxyGroupRuleBackupPrefs.clearBackup(context, proxyName, isProxy = true)
+                            }
+                        }
                         if (updatedProxies != proxiesField.text || updatedRules != rulesField.text) {
                             val updatedParts = ConfigParts(
                                 base = baseField.text,
@@ -3739,12 +3808,14 @@ private fun MwAppRoot(
                             )
                             val curGlobal = CoreState.state.value.globalProxyGroup
                             if (curGlobal.isNotEmpty() && remaining.none { it.enabled && it.name == curGlobal }) {
-                                CoreState.setGlobalProxyGroup(
-                                    context,
+                                val fallbackGlobal = if (!redirectTarget.isNullOrBlank() && remaining.any { it.enabled && it.name == redirectTarget }) {
+                                    redirectTarget
+                                } else {
                                     remaining.firstOrNull { it.enabled }?.name.orEmpty()
-                                )
+                                }
+                                CoreState.setGlobalProxyGroup(context, fallbackGlobal)
                             }
-                            val note = if (enable) "Прокси вкл: $proxyName" else "Прокси выкл: $proxyName"
+                            val note = (if (enable) "Прокси вкл: $proxyName" else "Прокси выкл: $proxyName") + extraLog
                             configVersions = onSaveParts(updatedParts, true, note, false)
                         }
                     },
@@ -3810,51 +3881,86 @@ private fun MwAppRoot(
                             configVersions = onSaveParts(updatedParts, true, logNote, false)
                         }
                     },
-                    onToggleProxyGroupByName = { groupName, enable, redirectTarget, rememberBackup, restoreBackup ->
+                    onToggleProxyGroupByName = { groupName, enable, redirectTarget, rememberBackup, restoreBackup, disableExclusiveProxies ->
+                        var updatedProxies = proxiesField.text
                         var updatedRules = ProxyLinkParser.toggleProxyGroupBlockInRulesYaml(
                             rulesField.text,
                             groupName,
                             enable
                         )
                         var extraLog = ""
-                        if (!enable && !redirectTarget.isNullOrBlank()) {
-                            val (redirectedYaml, prefixes) = ProxyLinkParser.redirectActiveRulesForGroup(
-                                updatedRules,
-                                groupName,
-                                redirectTarget
-                            )
-                            updatedRules = redirectedYaml
-                            if (prefixes.isNotEmpty()) {
-                                if (rememberBackup) {
-                                    ProxyGroupRuleBackupPrefs.saveBackup(
-                                        context,
-                                        RuleRedirectBackup(
-                                            disabledGroup = groupName,
-                                            redirectedTo = redirectTarget,
-                                            rulePrefixes = prefixes
-                                        )
-                                    )
+                        if (!enable) {
+                            val disabledProxies = mutableListOf<String>()
+                            disableExclusiveProxies.forEach { pName ->
+                                val nextP = ProxyLinkParser.toggleProxyEnabledInYaml(updatedProxies, pName, false)
+                                if (nextP != updatedProxies) {
+                                    updatedProxies = nextP
+                                    disabledProxies.add(pName)
                                 }
-                                extraLog = " · переведено правил: ${prefixes.size} → $redirectTarget"
                             }
-                        } else if (enable && restoreBackup != null) {
-                            val (restoredYaml, restoredCount) = ProxyLinkParser.restoreRedirectedRulesForGroup(
-                                updatedRules,
-                                restoreBackup
-                            )
-                            updatedRules = restoredYaml
-                            ProxyGroupRuleBackupPrefs.clearBackup(context, groupName)
-                            if (restoredCount > 0) {
-                                extraLog = " · возвращено правил: $restoredCount"
+                            if (disabledProxies.isNotEmpty()) {
+                                extraLog += " · выкл. прокси: ${disabledProxies.joinToString(", ")}"
+                            }
+                            var redirectedPrefixes = emptyList<String>()
+                            if (!redirectTarget.isNullOrBlank()) {
+                                val (redirectedYaml, prefixes) = ProxyLinkParser.redirectActiveRulesForGroup(
+                                    updatedRules,
+                                    groupName,
+                                    redirectTarget
+                                )
+                                updatedRules = redirectedYaml
+                                redirectedPrefixes = prefixes
+                                if (prefixes.isNotEmpty()) {
+                                    extraLog += " · переведено правил: ${prefixes.size} → $redirectTarget"
+                                }
+                            }
+                            if ((rememberBackup && redirectedPrefixes.isNotEmpty()) || disabledProxies.isNotEmpty()) {
+                                ProxyGroupRuleBackupPrefs.saveBackup(
+                                    context,
+                                    RuleRedirectBackup(
+                                        disabledGroup = groupName,
+                                        redirectedTo = if (rememberBackup) redirectTarget.orEmpty() else "",
+                                        rulePrefixes = if (rememberBackup) redirectedPrefixes else emptyList(),
+                                        isProxy = false,
+                                        autoDisabledProxies = disabledProxies
+                                    )
+                                )
+                            }
+                        } else {
+                            val existingBackup = restoreBackup ?: ProxyGroupRuleBackupPrefs.loadBackup(context, groupName, isProxy = false)
+                            val restoredProxies = mutableListOf<String>()
+                            existingBackup?.autoDisabledProxies?.forEach { pName ->
+                                val nextP = ProxyLinkParser.toggleProxyEnabledInYaml(updatedProxies, pName, true)
+                                if (nextP != updatedProxies) {
+                                    updatedProxies = nextP
+                                    restoredProxies.add(pName)
+                                }
+                            }
+                            if (restoredProxies.isNotEmpty()) {
+                                extraLog += " · вкл. прокси: ${restoredProxies.joinToString(", ")}"
+                            }
+                            if (restoreBackup != null) {
+                                val (restoredYaml, restoredCount) = ProxyLinkParser.restoreRedirectedRulesForGroup(
+                                    updatedRules,
+                                    restoreBackup
+                                )
+                                updatedRules = restoredYaml
+                                ProxyGroupRuleBackupPrefs.clearBackup(context, groupName, isProxy = false)
+                                if (restoredCount > 0) {
+                                    extraLog += " · возвращено правил: $restoredCount"
+                                }
+                            } else if (existingBackup != null && existingBackup.rulePrefixes.isEmpty() && existingBackup.extraGroupRules.isEmpty()) {
+                                ProxyGroupRuleBackupPrefs.clearBackup(context, groupName, isProxy = false)
                             }
                         }
-                        if (updatedRules != rulesField.text) {
+                        if (updatedRules != rulesField.text || updatedProxies != proxiesField.text) {
                             val updatedParts = ConfigParts(
                                 base = baseField.text,
-                                proxies = proxiesField.text,
+                                proxies = updatedProxies,
                                 rules = updatedRules
                             )
                             pushUndoSnapshot(currentSnapshot())
+                            proxiesField = TextFieldValue(updatedProxies, TextRange(updatedProxies.length))
                             rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
                             savedParts = updatedParts
                             if (!enable && CoreState.state.value.globalProxyGroup == groupName) {
@@ -4222,6 +4328,7 @@ private fun MwAppRoot(
                         pendingTopologyReroutes = pendingTopologyReroutes,
                         topologyRerouteNotice = topologyRerouteNotice,
                         onClearTopologyRerouteNotice = { topologyRerouteNotice = "" },
+                        onDismissAppliedReroute = { k -> pendingTopologyReroutes = pendingTopologyReroutes - k },
                         onTopologyReroute = { rightKey, targetValue, isProcess, oldChainPaths, newLeftChain ->
                             fun extractRuleTarget(leftChain: String): String {
                                 val head = leftChain.substringBefore(" → ").trim()
@@ -4247,6 +4354,27 @@ private fun MwAppRoot(
                             if (res.changed) {
                                 pushUndoSnapshot(currentSnapshot())
                                 val updatedParts = ConfigParts(baseField.text, proxiesField.text, res.rulesYaml)
+                                val baseOldChains = pendingTopologyReroutes[rightKey]?.oldChainPaths ?: oldChainPaths
+                                val revertedToOriginal = baseOldChains.isNotEmpty() &&
+                                    baseOldChains.all { extractRuleTarget(it).equals(newTargetProxy, ignoreCase = true) }
+                                if (!rightKey.startsWith("sim:")) {
+                                    val liveCore = CoreState.state.value
+                                    val willHotApply = liveCore.running && !liveCore.configNeedsRestart
+                                    pendingTopologyReroutes = if (revertedToOriginal) {
+                                        pendingTopologyReroutes - rightKey
+                                    } else {
+                                        pendingTopologyReroutes + (rightKey to AndroidTopologyPendingReroute(
+                                            rightKey = rightKey,
+                                            targetValue = targetValue,
+                                            isProcess = isProcess,
+                                            oldChainPaths = baseOldChains,
+                                            newTargetProxy = newTargetProxy,
+                                            newLeftChainHint = newLeftChain,
+                                            summary = res.summary,
+                                            appliedHot = willHotApply
+                                        ))
+                                    }
+                                }
                                 configVersions = onSaveParts(
                                     updatedParts,
                                     true,
@@ -4255,21 +4383,13 @@ private fun MwAppRoot(
                                 )
                                 rulesField = TextFieldValue(res.rulesYaml, TextRange(res.rulesYaml.length))
                                 savedParts = updatedParts
-                                val baseOldChains = pendingTopologyReroutes[rightKey]?.oldChainPaths ?: oldChainPaths
-                                val revertedToOriginal = baseOldChains.isNotEmpty() &&
-                                    baseOldChains.all { extractRuleTarget(it).equals(newTargetProxy, ignoreCase = true) }
-                                pendingTopologyReroutes = if (revertedToOriginal) {
-                                    pendingTopologyReroutes - rightKey
-                                } else {
-                                    pendingTopologyReroutes + (rightKey to AndroidTopologyPendingReroute(
-                                        rightKey = rightKey,
-                                        targetValue = targetValue,
-                                        isProcess = isProcess,
-                                        oldChainPaths = baseOldChains,
-                                        newTargetProxy = newTargetProxy,
-                                        newLeftChainHint = newLeftChain,
-                                        summary = res.summary
-                                    ))
+                                if (CoreState.state.value.running && !rightKey.startsWith("sim:")) {
+                                    scope.launch(Dispatchers.IO) {
+                                        delay(280L)
+                                        MihomoMonitor.closeAndClearConnectionsForTarget(targetValue, isProcess)
+                                        delay(220L)
+                                        MihomoMonitor.pollOnce()
+                                    }
                                 }
                                 topologyRerouteNotice = res.summary
                                 CoreState.appendLog("INFO", "Topology", res.summary)
@@ -5288,10 +5408,10 @@ private fun DashboardTab(
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onToggleGlobalSelectedAppsOnly: (Boolean) -> Unit,
     onAddProxyAndGroup: (proxyName: String, groupName: String, proxyYamlBlock: String, logNote: String) -> Unit,
-    onToggleProxyEnabled: (proxyName: String, enable: Boolean) -> Unit,
+    onToggleProxyEnabled: (proxyName: String, enable: Boolean, redirectTarget: String?, rememberBackup: Boolean, restoreBackup: RuleRedirectBackup?, linkedGroups: List<String>) -> Unit,
     onSaveEditedProxy: (oldProxyName: String?, newBlockYaml: String, enabled: Boolean, autoCreateGroup: Boolean, logNote: String) -> Unit,
     onDeleteProxyAndGroup: (proxyName: String, groupName: String, logNote: String) -> Unit,
-    onToggleProxyGroupByName: (groupName: String, enable: Boolean, redirectTarget: String?, rememberBackup: Boolean, restoreBackup: RuleRedirectBackup?) -> Unit,
+    onToggleProxyGroupByName: (groupName: String, enable: Boolean, redirectTarget: String?, rememberBackup: Boolean, restoreBackup: RuleRedirectBackup?, disableExclusiveProxies: List<String>) -> Unit,
     onSaveEditedProxyGroup: (oldGroupName: String?, newBlockYaml: String, enabled: Boolean, logNote: String) -> Unit,
     onDeleteProxyGroupByName: (groupName: String) -> Unit,
     onSetGlobalProxyChain: (List<String>) -> Unit,
@@ -5400,11 +5520,16 @@ private fun DashboardTab(
     var groupEditorEnabled by remember { mutableStateOf(true) }
     var groupEditorRawMode by remember { mutableStateOf(false) }
 
-    // Диалоги переназначения правил при отключении прокси-группы и возврата при повторном включении
+    // Диалоги переназначения правил при отключении прокси или прокси-группы и возврата при повторном включении
     var pendingDisableGroupName by remember { mutableStateOf<String?>(null) }
+    var pendingDisableIsProxy by remember { mutableStateOf(false) }
     var disableGroupRuleCount by remember { mutableIntStateOf(0) }
     var disableGroupSelectedTarget by remember { mutableStateOf("DIRECT") }
     var disableGroupRememberBackup by remember { mutableStateOf(true) }
+    var disableExclusiveProxies by remember { mutableStateOf<List<String>>(emptyList()) }
+    var disableExclusiveProxiesChecked by remember { mutableStateOf(true) }
+    var disableLinkedGroups by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingDisableAfterConfirm by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingRestoreBackup by remember { mutableStateOf<RuleRedirectBackup?>(null) }
     var restoreBackupRuleCount by remember { mutableIntStateOf(0) }
 
@@ -5435,23 +5560,81 @@ private fun DashboardTab(
     fun requestToggleProxyGroup(groupName: String, enable: Boolean) {
         if (!enable) {
             val activeRulesCount = ProxyLinkParser.countActiveRulesTargetingGroup(rulesYaml, groupName)
-            if (activeRulesCount > 0) {
-                val defaultReplacement = detailedProxyGroups
-                    .firstOrNull { it.enabled && it.name != groupName }
-                    ?.name ?: "DIRECT"
+            val exclusiveMembers = ProxyLinkParser.findExclusiveActiveMemberProxies(proxiesYaml, rulesYaml, groupName)
+            if (activeRulesCount > 0 || exclusiveMembers.isNotEmpty()) {
+                val defaultReplacement = if (activeRulesCount > 0) {
+                    detailedProxyGroups
+                        .firstOrNull { it.enabled && !it.name.equals(groupName, ignoreCase = true) }
+                        ?.name ?: "DIRECT"
+                } else ""
                 pendingDisableGroupName = groupName
+                pendingDisableIsProxy = false
                 disableGroupRuleCount = activeRulesCount
                 disableGroupSelectedTarget = defaultReplacement
                 disableGroupRememberBackup = true
+                disableExclusiveProxies = exclusiveMembers
+                disableExclusiveProxiesChecked = true
+                disableLinkedGroups = emptyList()
+                pendingDisableAfterConfirm = null
             } else {
-                onToggleProxyGroupByName(groupName, false, null, false, null)
+                onToggleProxyGroupByName(groupName, false, null, false, null, emptyList())
                 unifiedProxyHint = "Группа $groupName закомментирована"
             }
         } else {
-            val backup = ProxyGroupRuleBackupPrefs.loadBackup(context, groupName)
+            val backup = ProxyGroupRuleBackupPrefs.loadBackup(context, groupName, isProxy = false)
             val restorable = if (backup != null) ProxyLinkParser.countRestorableRules(rulesYaml, backup) else 0
-            onToggleProxyGroupByName(groupName, true, null, false, null)
-            unifiedProxyHint = "Группа $groupName включена"
+            onToggleProxyGroupByName(groupName, true, null, false, null, emptyList())
+            val restoredMembersSuffix = if (!backup?.autoDisabledProxies.isNullOrEmpty()) {
+                " · включены прокси: ${backup!!.autoDisabledProxies.joinToString(", ")}"
+            } else ""
+            unifiedProxyHint = "Группа $groupName включена$restoredMembersSuffix"
+            if (backup != null && restorable > 0) {
+                pendingRestoreBackup = backup
+                restoreBackupRuleCount = restorable
+            }
+        }
+    }
+
+    fun requestToggleProxy(proxyName: String, enable: Boolean, onCommitted: (() -> Unit)? = null) {
+        if (!enable) {
+            val linkedGroups = ProxyLinkParser.findLinkedGroupsForProxy(rulesYaml, proxyName, onlyActive = true)
+            val directRules = ProxyLinkParser.countActiveRulesTargetingGroup(rulesYaml, proxyName)
+            val linkedRules = linkedGroups.sumOf { ProxyLinkParser.countActiveRulesTargetingGroup(rulesYaml, it) }
+            val totalRules = directRules + linkedRules
+            if (totalRules > 0) {
+                val excludedNames = (linkedGroups + proxyName).map { it.lowercase() }.toSet()
+                val defaultReplacement = detailedProxyGroups
+                    .firstOrNull { it.enabled && it.name.lowercase() !in excludedNames }
+                    ?.name
+                    ?: yamlProxies.firstOrNull { it.enabled && it.name.lowercase() !in excludedNames }?.name
+                    ?: "DIRECT"
+                pendingDisableGroupName = proxyName
+                pendingDisableIsProxy = true
+                disableGroupRuleCount = totalRules
+                disableGroupSelectedTarget = defaultReplacement
+                disableGroupRememberBackup = true
+                disableExclusiveProxies = emptyList()
+                disableExclusiveProxiesChecked = false
+                disableLinkedGroups = linkedGroups
+                pendingDisableAfterConfirm = onCommitted
+            } else {
+                onToggleProxyEnabled(proxyName, false, null, false, null, linkedGroups)
+                onCommitted?.invoke()
+                unifiedProxyHint = if (linkedGroups.isNotEmpty()) {
+                    "Прокси $proxyName и связанные группы (${linkedGroups.joinToString(", ")}) закомментированы"
+                } else {
+                    "Прокси $proxyName закомментирован в конфиге"
+                }
+            }
+        } else {
+            val backup = ProxyGroupRuleBackupPrefs.loadBackup(context, proxyName, isProxy = true)
+            val restorable = if (backup != null) ProxyLinkParser.countRestorableRules(rulesYaml, backup) else 0
+            onToggleProxyEnabled(proxyName, true, null, false, null, emptyList())
+            onCommitted?.invoke()
+            val restoredGroupsSuffix = if (!backup?.autoDisabledGroups.isNullOrEmpty()) {
+                " · включены группы: ${backup!!.autoDisabledGroups.joinToString(", ")}"
+            } else ""
+            unifiedProxyHint = "Прокси $proxyName включён$restoredGroupsSuffix"
             if (backup != null && restorable > 0) {
                 pendingRestoreBackup = backup
                 restoreBackupRuleCount = restorable
@@ -5613,7 +5796,7 @@ private fun DashboardTab(
         tgWsSettings = next
         TgWsPrefs.save(context, next)
         if (syncYamlToggle && yamlProxies.any { it.name.equals(TgWsSettings.PROXY_NAME, ignoreCase = true) }) {
-            onToggleProxyEnabled(TgWsSettings.PROXY_NAME, next.enabled)
+            onToggleProxyEnabled(TgWsSettings.PROXY_NAME, next.enabled, null, false, null, emptyList())
         }
         scope.launch(Dispatchers.IO) {
             TgWsManager(context).startIfActive(next)
@@ -6116,17 +6299,13 @@ private fun DashboardTab(
                             unifiedProxyHint = "Профиль ${profile.proxyName} удалён"
                         },
                         onToggleEnabled = { checked ->
-                            val updated = pwdttProfiles.map {
-                                if (it.id == profile.id) it.copy(enabled = checked) else it
-                            }
-                            pwdttProfiles = updated
-                            PwdttPrefs.saveProfiles(context, updated)
-                            notifyServiceRestartPwdtt()
-                            onToggleProxyEnabled(profile.proxyName, checked)
-                            unifiedProxyHint = if (checked) {
-                                "PWDTT ${profile.proxyName} включён (прокси и группа раскомментированы)"
-                            } else {
-                                "PWDTT ${profile.proxyName} отключён (прокси и группа закомментированы)"
+                            requestToggleProxy(profile.proxyName, checked) {
+                                val updated = pwdttProfiles.map {
+                                    if (it.id == profile.id) it.copy(enabled = checked) else it
+                                }
+                                pwdttProfiles = updated
+                                PwdttPrefs.saveProfiles(context, updated)
+                                notifyServiceRestartPwdtt()
                             }
                         }
                     )
@@ -6166,12 +6345,7 @@ private fun DashboardTab(
                             unifiedProxyHint = "Прокси ${entry.name} удалён из конфига"
                         },
                         onToggleProxy = { entry, checked ->
-                            onToggleProxyEnabled(entry.name, checked)
-                            unifiedProxyHint = if (checked) {
-                                "Прокси ${entry.name} и его группа раскомментированы в конфиге"
-                            } else {
-                                "Прокси ${entry.name} и его группа закомментированы в конфиге"
-                            }
+                            requestToggleProxy(entry.name, checked)
                         }
                     )
                 }
@@ -6455,44 +6629,80 @@ private fun DashboardTab(
         DashboardDisableGroupRedirectModal(
             palette = palette,
             disablingGroup = disablingGroup,
+            isProxy = pendingDisableIsProxy,
             disableGroupRuleCount = disableGroupRuleCount,
             disableGroupSelectedTarget = disableGroupSelectedTarget,
             disableGroupRememberBackup = disableGroupRememberBackup,
+            exclusiveMemberProxies = disableExclusiveProxies,
+            disableExclusiveProxies = disableExclusiveProxiesChecked,
+            linkedGroups = disableLinkedGroups,
             detailedProxyGroups = detailedProxyGroups,
+            yamlProxies = yamlProxies,
             onSelectTarget = { disableGroupSelectedTarget = it },
             onRememberBackupChange = { disableGroupRememberBackup = it },
-            onDismiss = { pendingDisableGroupName = null },
+            onDisableExclusiveProxiesChange = { disableExclusiveProxiesChecked = it },
+            onDismiss = {
+                pendingDisableGroupName = null
+                pendingDisableAfterConfirm = null
+            },
             onConfirm = { chosen ->
-                onToggleProxyGroupByName(
-                    disablingGroup,
-                    false,
-                    chosen,
-                    disableGroupRememberBackup,
-                    null
-                )
-                unifiedProxyHint = if (chosen != null) {
-                    "Группа $disablingGroup выкл · $disableGroupRuleCount правил переведено на $chosen"
+                if (pendingDisableIsProxy) {
+                    onToggleProxyEnabled(
+                        disablingGroup,
+                        false,
+                        chosen,
+                        disableGroupRememberBackup,
+                        null,
+                        disableLinkedGroups
+                    )
+                    pendingDisableAfterConfirm?.invoke()
+                    unifiedProxyHint = if (chosen != null) {
+                        "Прокси $disablingGroup выкл · $disableGroupRuleCount правил переведено на $chosen"
+                    } else {
+                        "Прокси $disablingGroup закомментирован (правила не изменены)"
+                    }
                 } else {
-                    "Группа $disablingGroup закомментирована (правила не изменены)"
+                    val toDisableProxies = if (disableExclusiveProxiesChecked) disableExclusiveProxies else emptyList()
+                    onToggleProxyGroupByName(
+                        disablingGroup,
+                        false,
+                        chosen,
+                        disableGroupRememberBackup,
+                        null,
+                        toDisableProxies
+                    )
+                    val exclSuffix = if (toDisableProxies.isNotEmpty()) " · выкл. прокси: ${toDisableProxies.joinToString(", ")}" else ""
+                    unifiedProxyHint = if (chosen != null) {
+                        "Группа $disablingGroup выкл · $disableGroupRuleCount правил → $chosen$exclSuffix"
+                    } else {
+                        "Группа $disablingGroup закомментирована$exclSuffix"
+                    }
                 }
                 pendingDisableGroupName = null
+                pendingDisableAfterConfirm = null
             }
         )
     }
 
     val restoreBackup = pendingRestoreBackup
     if (restoreBackup != null) {
+        val kindLabel = if (restoreBackup.isProxy) "прокси" else "группы"
+        val kindTarget = if (restoreBackup.isProxy && restoreBackup.autoDisabledGroups.isNotEmpty()) {
+            "${restoreBackup.disabledGroup} (и ${restoreBackup.autoDisabledGroups.joinToString(", ")})"
+        } else {
+            restoreBackup.disabledGroup
+        }
         CompactModalDialog(
             title = "Вернуть правила на ${restoreBackup.disabledGroup}?",
             palette = palette,
             onDismiss = {
-                ProxyGroupRuleBackupPrefs.clearBackup(context, restoreBackup.disabledGroup)
+                ProxyGroupRuleBackupPrefs.clearBackup(context, restoreBackup.disabledGroup, isProxy = restoreBackup.isProxy)
                 pendingRestoreBackup = null
             },
             footer = {
                 TextButton(
                     onClick = {
-                        ProxyGroupRuleBackupPrefs.clearBackup(context, restoreBackup.disabledGroup)
+                        ProxyGroupRuleBackupPrefs.clearBackup(context, restoreBackup.disabledGroup, isProxy = restoreBackup.isProxy)
                         pendingRestoreBackup = null
                     }
                 ) {
@@ -6501,14 +6711,26 @@ private fun DashboardTab(
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
                     onClick = {
-                        onToggleProxyGroupByName(
-                            restoreBackup.disabledGroup,
-                            true,
-                            null,
-                            false,
-                            restoreBackup
-                        )
-                        unifiedProxyHint = "Возвращено правил на ${restoreBackup.disabledGroup}: $restoreBackupRuleCount"
+                        if (restoreBackup.isProxy) {
+                            onToggleProxyEnabled(
+                                restoreBackup.disabledGroup,
+                                true,
+                                null,
+                                false,
+                                restoreBackup,
+                                emptyList()
+                            )
+                        } else {
+                            onToggleProxyGroupByName(
+                                restoreBackup.disabledGroup,
+                                true,
+                                null,
+                                false,
+                                restoreBackup,
+                                emptyList()
+                            )
+                        }
+                        unifiedProxyHint = "Возвращено правил на $kindTarget: $restoreBackupRuleCount"
                         pendingRestoreBackup = null
                     }
                 ) {
@@ -6518,12 +6740,12 @@ private fun DashboardTab(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "При отключении группы ${restoreBackup.disabledGroup} правила были временно переведены на ${restoreBackup.redirectedTo}.",
+                    text = "При отключении $kindLabel $kindTarget правила были временно переведены на ${restoreBackup.redirectedTo}.",
                     fontSize = 12.sp,
                     color = palette.textPrimary
                 )
                 Text(
-                    text = "Найдено правил для возврата: $restoreBackupRuleCount. Вернуть их обратно на ${restoreBackup.disabledGroup}?",
+                    text = "Найдено правил для возврата: $restoreBackupRuleCount. Вернуть их обратно?",
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )
@@ -10614,34 +10836,50 @@ private fun DashboardGroupEditorModal(
 private fun DashboardDisableGroupRedirectModal(
     palette: MwPalette,
     disablingGroup: String,
+    isProxy: Boolean = false,
     disableGroupRuleCount: Int,
     disableGroupSelectedTarget: String,
     disableGroupRememberBackup: Boolean,
+    exclusiveMemberProxies: List<String> = emptyList(),
+    disableExclusiveProxies: Boolean = true,
+    linkedGroups: List<String> = emptyList(),
     detailedProxyGroups: List<ProxyGroupYamlEntry>,
+    yamlProxies: List<ProxyYamlEntry> = emptyList(),
     onSelectTarget: (String) -> Unit,
     onRememberBackupChange: (Boolean) -> Unit,
+    onDisableExclusiveProxiesChange: (Boolean) -> Unit = {},
     onDismiss: () -> Unit,
     onConfirm: (chosenTarget: String?) -> Unit
 ) {
-    val candidateTargets = remember(detailedProxyGroups, disablingGroup) {
+    val candidateTargets = remember(detailedProxyGroups, yamlProxies, disablingGroup, linkedGroups, exclusiveMemberProxies) {
+        val excluded = buildSet {
+            add(disablingGroup.lowercase())
+            linkedGroups.forEach { add(it.lowercase()) }
+            exclusiveMemberProxies.forEach { add(it.lowercase()) }
+        }
         buildList {
             detailedProxyGroups
-                .filter { it.enabled && it.name != disablingGroup }
+                .filter { it.enabled && it.name.lowercase() !in excluded }
+                .forEach { add(it.name) }
+            yamlProxies
+                .filter { it.enabled && it.name.lowercase() !in excluded && none { ex -> ex.equals(it.name, ignoreCase = true) } }
                 .forEach { add(it.name) }
             add("DIRECT")
             add("REJECT")
             add("")
         }
     }
+    val entityLabel = if (isProxy) "прокси" else "группы"
+    val entityLabelAcc = if (isProxy) "прокси" else "группу"
     CompactModalDialog(
-        title = "Отключение группы: $disablingGroup",
+        title = if (isProxy) "Отключение прокси: $disablingGroup" else "Отключение группы: $disablingGroup",
         palette = palette,
         onDismiss = onDismiss,
         footer = {
             TextButton(onClick = onDismiss) { Text("Отмена") }
             Button(
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
-                onClick = { onConfirm(disableGroupSelectedTarget.ifBlank { null }) }
+                onClick = { onConfirm(if (disableGroupRuleCount > 0) disableGroupSelectedTarget.ifBlank { null } else null) }
             ) {
                 Text("Применить", color = Color.White)
             }
@@ -10650,68 +10888,110 @@ private fun DashboardDisableGroupRedirectModal(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 380.dp)
+                .heightIn(max = 420.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            Text(
-                text = "Найдено активных правил с группой $disablingGroup: $disableGroupRuleCount. Выберите, куда перевести эти правила:",
-                fontSize = 12.sp,
-                color = palette.textPrimary
-            )
-            candidateTargets.forEach { target ->
-                val isSelected = disableGroupSelectedTarget == target
-                val label = if (target.isEmpty()) "Не менять правила (только закомментировать группу)" else target
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (isSelected) palette.primarySoftBg else palette.editorBg)
-                        .border(
-                            width = if (isSelected) 1.5.dp else 1.dp,
-                            color = if (isSelected) palette.primary else palette.border,
-                            shape = RoundedCornerShape(6.dp)
+            if (isProxy && linkedGroups.isNotEmpty()) {
+                Text(
+                    text = "Связанные группы, которые также будут отключены: ${linkedGroups.joinToString(", ")}",
+                    fontSize = 11.sp,
+                    color = palette.warning
+                )
+            }
+            if (disableGroupRuleCount > 0) {
+                Text(
+                    text = "Найдено активных правил для $entityLabel $disablingGroup: $disableGroupRuleCount. Выберите, куда перевести эти правила:",
+                    fontSize = 12.sp,
+                    color = palette.textPrimary
+                )
+                candidateTargets.forEach { target ->
+                    val isSelected = disableGroupSelectedTarget == target
+                    val label = if (target.isEmpty()) "Не менять правила (только закомментировать $entityLabelAcc)" else target
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isSelected) palette.primarySoftBg else palette.editorBg)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) palette.primary else palette.border,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .clickable { onSelectTarget(target) }
+                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isSelected) "◉" else "○",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSelected) palette.primary else palette.textMuted
                         )
-                        .clickable { onSelectTarget(target) }
-                        .padding(horizontal = 9.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = if (isSelected) "◉" else "○",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isSelected) palette.primary else palette.textMuted
-                    )
-                    Text(
-                        text = label,
-                        fontSize = 12.sp,
-                        fontFamily = if (target.isNotEmpty()) FontFamily.Monospace else FontFamily.Default,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isSelected) palette.primary else palette.textPrimary
-                    )
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontFamily = if (target.isNotEmpty()) FontFamily.Monospace else FontFamily.Default,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) palette.primary else palette.textPrimary
+                        )
+                    }
+                }
+                if (disableGroupSelectedTarget.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onRememberBackupChange(!disableGroupRememberBackup) }
+                            .padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Checkbox(
+                            checked = disableGroupRememberBackup,
+                            onCheckedChange = onRememberBackupChange,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Запомнить исходные правила и предложить вернуть их при повторном включении",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary
+                        )
+                    }
                 }
             }
-            if (disableGroupSelectedTarget.isNotEmpty()) {
+            if (!isProxy && exclusiveMemberProxies.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable { onRememberBackupChange(!disableGroupRememberBackup) }
-                        .padding(vertical = 3.dp),
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        .clickable { onDisableExclusiveProxiesChange(!disableExclusiveProxies) }
+                        .padding(horizontal = 9.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     Checkbox(
-                        checked = disableGroupRememberBackup,
-                        onCheckedChange = onRememberBackupChange,
+                        checked = disableExclusiveProxies,
+                        onCheckedChange = onDisableExclusiveProxiesChange,
                         modifier = Modifier.size(20.dp)
                     )
-                    Text(
-                        text = "Запомнить исходные правила и предложить вернуть их при включении группы",
-                        fontSize = 11.sp,
-                        color = palette.textSecondary
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Также отключить прокси, используемые только этой группой:",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = exclusiveMemberProxies.joinToString(", ") + " (вернутся автоматически при включении группы)",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textSecondary
+                        )
+                    }
                 }
             }
         }
@@ -15867,6 +16147,7 @@ private fun LogsTab(
     pendingTopologyReroutes: Map<String, AndroidTopologyPendingReroute> = emptyMap(),
     topologyRerouteNotice: String = "",
     onClearTopologyRerouteNotice: () -> Unit = {},
+    onDismissAppliedReroute: (String) -> Unit = {},
     onTopologyReroute: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String) -> Unit = { _, _, _, _, _ -> },
     onToggleTopologyGraphExpanded: () -> Unit,
     monitorPaused: Boolean,
@@ -16153,6 +16434,7 @@ private fun LogsTab(
                     pendingReroutes = pendingTopologyReroutes,
                     rerouteNotice = topologyRerouteNotice,
                     onClearRerouteNotice = onClearTopologyRerouteNotice,
+                    onDismissAppliedReroute = onDismissAppliedReroute,
                     onRerouteConnection = onTopologyReroute,
                     onTogglePaused = onToggleMonitorPaused,
                     onToggleGraphExpanded = onToggleTopologyGraphExpanded,

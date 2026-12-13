@@ -97,6 +97,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.JFileChooser
 import javax.swing.filechooser.FileNameExtensionFilter
 
@@ -437,7 +438,81 @@ class DesktopAppController {
     private var lastSyncedFileHash: String? = null
     private var lastSyncedLocalFingerprint: String? = null
     private val restartGuard = AtomicBoolean(false)
+    private val directDpiTestBypassCount = AtomicInteger(0)
+    private val directDpiTestBypassLock = Any()
     private var appliedRuntimeFingerprint: String? = null
+
+    private fun currentDesktopProcessNames(): Set<String> {
+        val out = LinkedHashSet<String>()
+        runCatching {
+            val cmd = ProcessHandle.current().info().command().orElse("")
+            val name = File(cmd).name.trim()
+            if (name.isNotEmpty()) out.add(name)
+        }
+        if (DesktopPlatform.isWindows) {
+            out.add("mwExtendedRoutes.exe")
+        } else {
+            out.add("mwExtendedRoutes")
+        }
+        return out
+    }
+
+    private fun activeDirectTestProcesses(): Set<String> =
+        if (directDpiTestBypassCount.get() > 0) currentDesktopProcessNames() else emptySet()
+
+    private fun reloadCoreForDirectDpiBypass(enableBypass: Boolean) {
+        if (!running || simModeActive) return
+        val targetSettings = appliedSettings ?: settings
+        if (targetSettings.trafficMode != DesktopTrafficMode.TUN) return
+        val targetYaml = appliedConfigYaml ?: configYaml
+        val extraProcs = if (enableBypass) currentDesktopProcessNames() else emptySet()
+        val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
+            rawYaml = targetYaml,
+            settings = targetSettings,
+            effectiveMixedPort = activeMixedPort,
+            effectiveDnsPort = activeDnsPort,
+            extraDirectProcesses = extraProcs
+        )
+        coreClient.reloadCore(runtimeYaml).onSuccess {
+            if (enableBypass && extraProcs.isNotEmpty()) {
+                extraProcs.forEach { proc ->
+                    runCatching { coreClient.closeAndPurgeConnectionsMatching(proc, isProcess = true) }
+                }
+            }
+        }
+    }
+
+    /**
+     * На время тестирования DPI-стратегий в режиме TUN временно переводит исходящие тестовые соединения
+     * процесса приложения в DIRECT (не затрагивая маршруты остальных приложений и без баннера «Требуется перезапуск»).
+     * В режиме «Системный прокси» тесты уже идут строго напрямую (Proxy.NO_PROXY / локальный SOCKS ciadpi).
+     */
+    private suspend fun <T> withDirectDpiTestBypass(block: suspend () -> T): T {
+        val needBypass = running && !simModeActive && (appliedSettings ?: settings).trafficMode == DesktopTrafficMode.TUN
+        var acquired = false
+        if (needBypass) {
+            synchronized(directDpiTestBypassLock) {
+                val prev = directDpiTestBypassCount.getAndIncrement()
+                acquired = true
+                if (prev == 0) {
+                    reloadCoreForDirectDpiBypass(enableBypass = true)
+                    addLog("INFO", "DpiTest", "Временный DIRECT-обход активен для тестовых запросов (TUN) — настроенные прокси не влияют на замеры")
+                }
+            }
+        }
+        return try {
+            block()
+        } finally {
+            if (acquired) {
+                synchronized(directDpiTestBypassLock) {
+                    val left = directDpiTestBypassCount.decrementAndGet().coerceAtLeast(0)
+                    if (left == 0) {
+                        reloadCoreForDirectDpiBypass(enableBypass = false)
+                    }
+                }
+            }
+        }
+    }
     var statusText by mutableStateOf("Остановлен")
     var coreInfo by mutableStateOf("mwcore-desktop (mihomo + tg-ws v1.12.0)")
     var bannerText by mutableStateOf("")
@@ -768,64 +843,66 @@ class DesktopAppController {
         dpiResultsTab = initialResultsTab
         homeTestResultsExpanded = true
         dpiTestJob = controllerScope.launch(Dispatchers.IO) {
-            if (!smartMode) {
-                byeDpiManager.stop()
-            }
-            zapretManager.stop(silent = true)
             var accSniScores = lastDpiSniScores
             val prevNonSniResults = if (injectSniIfMissing) lastDpiTestResults else emptyList()
-            val finalRes = byeDpiManager.runUnifiedDpiTester(
-                byeDpiPresets = byeDpiPresets,
-                zapretStrategies = zapretStrategies,
-                zapretDir = s.resolvedZapretDir(),
-                zapretManager = zapretManager,
-                snis = snis,
-                fallbackSni = s.byeDpiSni,
-                sites = sites,
-                speedTopCount = speedTopCount,
-                cancelFlag = flag,
-                injectSniIfMissing = injectSniIfMissing,
-                smartTargets = effectiveSmartTargets,
-                priorityGroups = effectivePriorityGroups,
-                onLog = { lvl, m -> addLog(lvl, "DpiTest", m) },
-                onLiveLeader = if (effectiveSmartTargets.isNotEmpty()) { leader ->
-                    val hits = leader.targetHitsCount(effectiveSmartTargets)
-                    val tMs = leader.priorityAvgLatencyMs(effectivePriorityGroups)
-                    val msText = if (tMs in 1..9998) "${tMs}мс" else "—"
-                    dpiLiveLeaderLabel = "[${leader.engine.badge}] ${leader.title} (🎯 $hits/${effectiveSmartTargets.size} · $msText)"
-                    if (leader.engine == DesktopDpiEngineType.BYEDPI && !flag.get()) {
-                        val cur = settings
-                        val nextSni = leader.sni.ifBlank { cur.byeDpiSni }
-                        val nextArgs = leader.byeDpiPreset?.args ?: leader.resolvedArgs
-                        val liveNext = cur.copy(
-                            byeDpiEnabled = true,
-                            dpiActiveEngine = "BYEDPI",
-                            byeDpiArgs = nextArgs,
-                            byeDpiSni = nextSni,
-                            zapretEnabled = false
-                        )
-                        updateSettings(liveNext, save = true, writeSync = false)
-                        byeDpiManager.start(liveNext) { lvl, m -> addLog(lvl, "ByeDPI-Smart", m) }
-                        byeDpiRunning = byeDpiManager.isRunning
-                        byeDpiStatus = byeDpiManager.statusText
-                        addLog("INFO", "DpiSmart", "Живое переключение на лидера: ${leader.title} (🎯 $hits/${effectiveSmartTargets.size}, $msText)")
-                    }
-                } else null
-            ) { done, total, status, liveResults, liveSniScores ->
-                dpiProgressDone = done
-                dpiProgressTotal = total
-                dpiSpeedPhase = status.startsWith("Этап 2/2")
-                dpiBusyMsg = status
-                val mergedLive = if (injectSniIfMissing && prevNonSniResults.isNotEmpty()) {
-                    val liveKeys = liveResults.map { it.key }.toSet()
-                    liveResults + prevNonSniResults.filterNot { it.key in liveKeys }
-                } else {
-                    liveResults
+            val finalRes = withDirectDpiTestBypass {
+                if (!smartMode) {
+                    byeDpiManager.stop()
                 }
-                lastDpiTestResults = mergedLive
-                if (liveSniScores.isNotEmpty()) {
-                    accSniScores = accSniScores + liveSniScores
-                    lastDpiSniScores = accSniScores
+                zapretManager.stop(silent = true)
+                byeDpiManager.runUnifiedDpiTester(
+                    byeDpiPresets = byeDpiPresets,
+                    zapretStrategies = zapretStrategies,
+                    zapretDir = s.resolvedZapretDir(),
+                    zapretManager = zapretManager,
+                    snis = snis,
+                    fallbackSni = s.byeDpiSni,
+                    sites = sites,
+                    speedTopCount = speedTopCount,
+                    cancelFlag = flag,
+                    injectSniIfMissing = injectSniIfMissing,
+                    smartTargets = effectiveSmartTargets,
+                    priorityGroups = effectivePriorityGroups,
+                    onLog = { lvl, m -> addLog(lvl, "DpiTest", m) },
+                    onLiveLeader = if (effectiveSmartTargets.isNotEmpty()) { leader ->
+                        val hits = leader.targetHitsCount(effectiveSmartTargets)
+                        val tMs = leader.priorityAvgLatencyMs(effectivePriorityGroups)
+                        val msText = if (tMs in 1..9998) "${tMs}мс" else "—"
+                        dpiLiveLeaderLabel = "[${leader.engine.badge}] ${leader.title} (🎯 $hits/${effectiveSmartTargets.size} · $msText)"
+                        if (leader.engine == DesktopDpiEngineType.BYEDPI && !flag.get()) {
+                            val cur = settings
+                            val nextSni = leader.sni.ifBlank { cur.byeDpiSni }
+                            val nextArgs = leader.byeDpiPreset?.args ?: leader.resolvedArgs
+                            val liveNext = cur.copy(
+                                byeDpiEnabled = true,
+                                dpiActiveEngine = "BYEDPI",
+                                byeDpiArgs = nextArgs,
+                                byeDpiSni = nextSni,
+                                zapretEnabled = false
+                            )
+                            updateSettings(liveNext, save = true, writeSync = false, recordChange = false)
+                            byeDpiManager.start(liveNext) { lvl, m -> addLog(lvl, "ByeDPI-Smart", m) }
+                            byeDpiRunning = byeDpiManager.isRunning
+                            byeDpiStatus = byeDpiManager.statusText
+                            addLog("INFO", "DpiSmart", "Живое переключение на лидера: ${leader.title} (🎯 $hits/${effectiveSmartTargets.size}, $msText)")
+                        }
+                    } else null
+                ) { done, total, status, liveResults, liveSniScores ->
+                    dpiProgressDone = done
+                    dpiProgressTotal = total
+                    dpiSpeedPhase = status.startsWith("Этап 2/2")
+                    dpiBusyMsg = status
+                    val mergedLive = if (injectSniIfMissing && prevNonSniResults.isNotEmpty()) {
+                        val liveKeys = liveResults.map { it.key }.toSet()
+                        liveResults + prevNonSniResults.filterNot { it.key in liveKeys }
+                    } else {
+                        liveResults
+                    }
+                    lastDpiTestResults = mergedLive
+                    if (liveSniScores.isNotEmpty()) {
+                        accSniScores = accSniScores + liveSniScores
+                        lastDpiSniScores = accSniScores
+                    }
                 }
             }
             val mergedFinal = if (injectSniIfMissing && prevNonSniResults.isNotEmpty()) {
@@ -876,14 +953,14 @@ class DesktopAppController {
                             dpiSmartAutoTested = true
                         )
                     }
-                    updateSettings(nextSettings, save = true, writeSync = false)
+                    updateSettings(nextSettings, save = true, writeSync = false, recordChange = false)
                     val msTxt = if (winMs in 1..9998) "${winMs}мс" else "—"
                     val spTxt = winner.speedMbps?.takeIf { it > 0.0 }?.let { String.format(Locale.US, " · %.1f Mbps", it) } ?: ""
                     autoSelectedNote = " · Выбрана лучшая: [${winner.engine.badge}] ${winner.title} (🎯 $winHits/${effectiveSmartTargets.size} · $msTxt$spTxt)"
                     dpiLiveLeaderLabel = "[${winner.engine.badge}] ${winner.title} (🎯 $winHits/${effectiveSmartTargets.size} · $msTxt$spTxt)"
                     addLog("INFO", "DpiSmart", "Умный подбор завершён$autoSelectedNote")
                 } else if (!cur.dpiSmartAutoTested) {
-                    updateSettings(cur.copy(dpiSmartAutoTested = true), save = true, writeSync = false)
+                    updateSettings(cur.copy(dpiSmartAutoTested = true), save = true, writeSync = false, recordChange = false)
                 }
             }
 
@@ -1012,7 +1089,9 @@ class DesktopAppController {
             val checks = byeDpiManager.probeSitesDetailed(urls, proxy, 2500, AtomicBoolean(false))
             checks.any { it.ok }
         } else {
-            urls.any { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 2200).ok }
+            withDirectDpiTestBypass {
+                urls.any { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 2200).ok }
+            }
         }
     }
 
@@ -1036,136 +1115,141 @@ class DesktopAppController {
             }
         }
 
-        // Сначала замеряем текущую активную стратегию (только ByeDPI можно проверять параллельно без остановки основного стека;
-        // для Zapret проверяем текущую напрямую без перезапуска).
-        val curChecks = if (!s.isZapretActiveStrategy) {
-            val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", s.byeDpiPort))
-            byeDpiManager.probeSitesDetailed(probeUrls, proxy, 2400, AtomicBoolean(false))
-        } else {
-            probeUrls.map { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 1900) }
-        }
-        val curPassed = curChecks.count { it.ok }
-        val curAvgMs = curChecks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
-        val currentResult = DesktopUnifiedDpiResult(
-            engine = if (s.isZapretActiveStrategy) DesktopDpiEngineType.ZAPRET else DesktopDpiEngineType.BYEDPI,
-            key = if (s.isZapretActiveStrategy) "ZAPRET|${s.zapretStrategy}" else "BYEDPI|CURRENT|${s.byeDpiSni}|${s.byeDpiArgs}",
-            title = if (s.isZapretActiveStrategy) s.zapretStrategy else "Текущая",
-            subtitle = if (s.isZapretActiveStrategy) s.zapretStrategy else s.byeDpiArgs,
-            sni = s.byeDpiSni,
-            resolvedArgs = s.byeDpiArgs,
-            passed = curPassed,
-            total = probeUrls.size,
-            avgLatencyMs = curAvgMs,
-            siteChecks = curChecks
-        )
+        val (collected, bestResult, switched) = withDirectDpiTestBypass {
+            // Сначала замеряем текущую активную стратегию (только ByeDPI можно проверять параллельно без остановки основного стека;
+            // для Zapret проверяем текущую напрямую без перезапуска).
+            val curChecks = if (!s.isZapretActiveStrategy) {
+                val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", s.byeDpiPort))
+                byeDpiManager.probeSitesDetailed(probeUrls, proxy, 2400, AtomicBoolean(false))
+            } else {
+                probeUrls.map { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 1900) }
+            }
+            val curPassed = curChecks.count { it.ok }
+            val curAvgMs = curChecks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+            val currentResult = DesktopUnifiedDpiResult(
+                engine = if (s.isZapretActiveStrategy) DesktopDpiEngineType.ZAPRET else DesktopDpiEngineType.BYEDPI,
+                key = if (s.isZapretActiveStrategy) "ZAPRET|${s.zapretStrategy}" else "BYEDPI|CURRENT|${s.byeDpiSni}|${s.byeDpiArgs}",
+                title = if (s.isZapretActiveStrategy) s.zapretStrategy else "Текущая",
+                subtitle = if (s.isZapretActiveStrategy) s.zapretStrategy else s.byeDpiArgs,
+                sni = s.byeDpiSni,
+                resolvedArgs = s.byeDpiArgs,
+                passed = curPassed,
+                total = probeUrls.size,
+                avgLatencyMs = curAvgMs,
+                siteChecks = curChecks
+            )
 
-        val engineFilter = if (s.isZapretActiveStrategy && (!DesktopPlatform.isWindows || isAdmin)) {
-            null
-        } else if (DesktopPlatform.isWindows && !isAdmin) {
-            DesktopDpiEngineType.BYEDPI
-        } else {
-            null
-        }
-        val topRecords = DesktopDpiHistoryStore.computeTop20(priorityGroups, engineFilter)
-        if (topRecords.isEmpty()) {
-            dpiHistoryData = DesktopDpiHistoryStore.updateWatchdogTimestamps(lastTop20CheckMs = System.currentTimeMillis())
-            return currentResult.reachedAllTiers(priorityGroups)
-        }
+            val engineFilter = if (s.isZapretActiveStrategy && (!DesktopPlatform.isWindows || isAdmin)) {
+                null
+            } else if (DesktopPlatform.isWindows && !isAdmin) {
+                DesktopDpiEngineType.BYEDPI
+            } else {
+                null
+            }
+            val topRecords = DesktopDpiHistoryStore.computeTop20(priorityGroups, engineFilter)
+            if (topRecords.isEmpty()) {
+                return@withDirectDpiTestBypass Triple(emptyList<DesktopUnifiedDpiResult>(), currentResult, false)
+            }
 
-        val bin = DesktopDirs.resolveBin("ciadpi")
-        val zapDir = s.resolvedZapretDir()
-        val zapList = if (DesktopPlatform.isWindows && isAdmin) zapretManager.listStrategies(zapDir) else emptyList()
-        val collected = mutableListOf<DesktopUnifiedDpiResult>()
-        var bestResult = currentResult
-        var switched = false
+            val bin = DesktopDirs.resolveBin("ciadpi")
+            val zapDir = s.resolvedZapretDir()
+            val zapList = if (DesktopPlatform.isWindows && isAdmin) zapretManager.listStrategies(zapDir) else emptyList()
+            val innerCollected = mutableListOf<DesktopUnifiedDpiResult>()
+            var innerBest = currentResult
 
-        for (rec in topRecords) {
-            if (!running || dpiTesting || simModeActive) break
-            val candidate: DesktopUnifiedDpiResult? = when (rec.engine) {
-                DesktopDpiEngineType.BYEDPI -> {
-                    if (!bin.exists()) null
-                    else {
-                        val testPort = 11889
-                        val resolved = DesktopByeDpiManager.ensureTtlGuard(
-                            DesktopByeDpiManager.applySniToArgs(
-                                rec.resolvedArgs.ifBlank { rec.subtitle },
-                                rec.sni.ifBlank { s.byeDpiSni },
-                                injectIfMissing = false
+            for (rec in topRecords) {
+                if (!running || dpiTesting || simModeActive) break
+                val candidate: DesktopUnifiedDpiResult? = when (rec.engine) {
+                    DesktopDpiEngineType.BYEDPI -> {
+                        if (!bin.exists()) null
+                        else {
+                            val testPort = 11889
+                            val resolved = DesktopByeDpiManager.ensureTtlGuard(
+                                DesktopByeDpiManager.applySniToArgs(
+                                    rec.resolvedArgs.ifBlank { rec.subtitle },
+                                    rec.sni.ifBlank { s.byeDpiSni },
+                                    injectIfMissing = false
+                                )
                             )
-                        )
-                        val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-                        val proc = runCatching {
-                            ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
-                                .redirectErrorStream(true).start()
-                        }.getOrNull()
-                        val checks = if (proc != null) {
-                            Thread { runCatching { proc.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
-                            Thread.sleep(150)
-                            val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", testPort))
-                            val c = if (proc.isAlive) byeDpiManager.probeSitesDetailed(probeUrls, proxy, 2300, AtomicBoolean(false)) else emptyList()
-                            runCatching { proc.destroyForcibly() }
-                            c
-                        } else emptyList()
-                        val p = checks.count { it.ok }
-                        val aMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
-                        DesktopUnifiedDpiResult(
-                            engine = DesktopDpiEngineType.BYEDPI,
-                            key = rec.key,
-                            title = rec.title,
-                            subtitle = resolved,
-                            sni = rec.sni,
-                            resolvedArgs = resolved,
-                            usesSni = rec.usesSni,
-                            byeDpiPreset = DesktopByeDpiPreset(rec.title, resolved),
-                            passed = p,
-                            total = probeUrls.size,
-                            avgLatencyMs = aMs,
-                            siteChecks = checks,
-                            speedMbps = rec.avgSpeedMbps().takeIf { it > 0.0 }
-                        )
+                            val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                            val proc = runCatching {
+                                ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
+                                    .redirectErrorStream(true).start()
+                            }.getOrNull()
+                            val checks = if (proc != null) {
+                                Thread { runCatching { proc.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
+                                Thread.sleep(150)
+                                val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", testPort))
+                                val c = if (proc.isAlive) byeDpiManager.probeSitesDetailed(probeUrls, proxy, 2300, AtomicBoolean(false)) else emptyList()
+                                runCatching { proc.destroyForcibly() }
+                                c
+                            } else emptyList()
+                            val p = checks.count { it.ok }
+                            val aMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+                            DesktopUnifiedDpiResult(
+                                engine = DesktopDpiEngineType.BYEDPI,
+                                key = rec.key,
+                                title = rec.title,
+                                subtitle = resolved,
+                                sni = rec.sni,
+                                resolvedArgs = resolved,
+                                usesSni = rec.usesSni,
+                                byeDpiPreset = DesktopByeDpiPreset(rec.title, resolved),
+                                passed = p,
+                                total = probeUrls.size,
+                                avgLatencyMs = aMs,
+                                siteChecks = checks,
+                                speedMbps = rec.avgSpeedMbps().takeIf { it > 0.0 }
+                            )
+                        }
+                    }
+                    DesktopDpiEngineType.ZAPRET -> {
+                        val zs = zapList.firstOrNull { it.fileName.equals(rec.zapretFileName, ignoreCase = true) }
+                        if (zs == null || !s.isZapretActiveStrategy) null
+                        else {
+                            zapretManager.stop(silent = true)
+                            val started = zapretManager.startStrategy(zapDir, zs, { lvl, m -> addLog(lvl, "DpiSmart", m) }, skipConflictScan = true)
+                            val checks = if (started) {
+                                Thread.sleep(160)
+                                probeUrls.map { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 1700) }
+                            } else emptyList()
+                            zapretManager.stop(silent = true)
+                            val p = checks.count { it.ok }
+                            val aMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+                            DesktopUnifiedDpiResult(
+                                engine = DesktopDpiEngineType.ZAPRET,
+                                key = rec.key,
+                                title = zs.displayName,
+                                subtitle = zs.fileName,
+                                zapretStrategy = zs,
+                                passed = p,
+                                total = probeUrls.size,
+                                avgLatencyMs = aMs,
+                                siteChecks = checks,
+                                speedMbps = rec.avgSpeedMbps().takeIf { it > 0.0 }
+                            )
+                        }
                     }
                 }
-                DesktopDpiEngineType.ZAPRET -> {
-                    val zs = zapList.firstOrNull { it.fileName.equals(rec.zapretFileName, ignoreCase = true) }
-                    if (zs == null || !s.isZapretActiveStrategy) null
-                    else {
-                        zapretManager.stop(silent = true)
-                        val started = zapretManager.startStrategy(zapDir, zs, { lvl, m -> addLog(lvl, "DpiSmart", m) }, skipConflictScan = true)
-                        val checks = if (started) {
-                            Thread.sleep(160)
-                            probeUrls.map { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 1700) }
-                        } else emptyList()
-                        zapretManager.stop(silent = true)
-                        val p = checks.count { it.ok }
-                        val aMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
-                        DesktopUnifiedDpiResult(
-                            engine = DesktopDpiEngineType.ZAPRET,
-                            key = rec.key,
-                            title = zs.displayName,
-                            subtitle = zs.fileName,
-                            zapretStrategy = zs,
-                            passed = p,
-                            total = probeUrls.size,
-                            avgLatencyMs = aMs,
-                            siteChecks = checks,
-                            speedMbps = rec.avgSpeedMbps().takeIf { it > 0.0 }
-                        )
+                if (candidate != null) {
+                    innerCollected.add(candidate)
+                    if (candidate.passed > 0 && byeDpiManager.compareSmartUnifiedResults(candidate, innerBest, priorityGroups) < 0) {
+                        innerBest = candidate
+                        if (stopOnBetter) {
+                            break
+                        }
                     }
                 }
             }
-            if (candidate != null) {
-                collected.add(candidate)
-                if (candidate.passed > 0 && byeDpiManager.compareSmartUnifiedResults(candidate, bestResult, priorityGroups) < 0) {
-                    bestResult = candidate
-                    if (stopOnBetter) {
-                        switched = applySmartWatchdogWinner(bestResult, priorityGroups, reason)
-                        break
-                    }
-                }
-            }
+            Triple(innerCollected.toList(), innerBest, innerBest !== currentResult)
         }
 
-        if (!switched && bestResult !== currentResult && bestResult.passed > 0) {
+        if (collected.isEmpty()) {
+            dpiHistoryData = DesktopDpiHistoryStore.updateWatchdogTimestamps(lastTop20CheckMs = System.currentTimeMillis())
+            return bestResult.reachedAllTiers(priorityGroups)
+        }
+
+        if (switched && bestResult.passed > 0) {
             applySmartWatchdogWinner(bestResult, priorityGroups, reason)
         } else if (s.isZapretActiveStrategy) {
             syncDpiEngine(settings)
@@ -1204,7 +1288,7 @@ class DesktopAppController {
                 zapretStrategy = winner.zapretStrategy?.fileName ?: cur.zapretStrategy
             )
         }
-        updateSettings(next, save = true, writeSync = false)
+        updateSettings(next, save = true, writeSync = false, recordChange = false)
         syncDpiEngine(next, forceStartByeDpi = true)
         val targets = priorityGroups.flatten().distinct()
         val hits = winner.targetHitsCount(targets)
@@ -1258,14 +1342,16 @@ class DesktopAppController {
                 val sites = s.resolvedTestSites()
                 byeDpiManager.stop()
                 zapretManager.stop(silent = true)
-                checkRes = when (res.engine) {
-                    DesktopDpiEngineType.BYEDPI -> byeDpiManager.testSingleStrategySpeedAndPing(
-                        res.resolvedArgs.ifBlank { res.byeDpiPreset?.args.orEmpty() },
-                        res.sni.ifBlank { s.byeDpiSni },
-                        sites
-                    )
-                    DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
-                        zapretManager.testSingleStrategySpeedAndPing(s.resolvedZapretDir(), it, sites) { lvl, m -> addLog(lvl, "DpiTest", m) }
+                checkRes = withDirectDpiTestBypass {
+                    when (res.engine) {
+                        DesktopDpiEngineType.BYEDPI -> byeDpiManager.testSingleStrategySpeedAndPing(
+                            res.resolvedArgs.ifBlank { res.byeDpiPreset?.args.orEmpty() },
+                            res.sni.ifBlank { s.byeDpiSni },
+                            sites
+                        )
+                        DesktopDpiEngineType.ZAPRET -> res.zapretStrategy?.let {
+                            zapretManager.testSingleStrategySpeedAndPing(s.resolvedZapretDir(), it, sites) { lvl, m -> addLog(lvl, "DpiTest", m) }
+                        }
                     }
                 }
                 val finalRes = checkRes
@@ -1316,8 +1402,7 @@ class DesktopAppController {
             append("|aob=").append(s.appsOnlyBlacklist).append(":").append(s.appsOnlyProxyTarget).append(":").append(s.appsOnlyBlacklistProcesses.joinToString(","))
             append("|dns=").append(s.dnsEnhancedMode.name).append(":lan=").append(s.lanBypassEnabled)
             append("|mp=").append(s.mixedPort)
-            append("|bd=").append(s.byeDpiEnabled).append(":").append(s.dpiActiveEngine).append(":").append(s.byeDpiPort).append(":").append(s.byeDpiArgs).append(":").append(s.byeDpiSni)
-            append("|zp=").append(s.zapretEnabled).append(":").append(s.zapretStrategy)
+            append("|bd=").append(s.byeDpiEnabled).append(":").append(s.dpiActiveEngine).append(":").append(s.byeDpiPort)
             append("|tg=").append(s.tgWsEnabled).append(":").append(s.tgWsPort).append(":").append(s.tgWsDcIps)
             append("|pw=").append(s.pwdttEnabled).append(":").append(s.pwdttPort).append(":").append(s.pwdttLink).append(":").append(s.pwdttWorkers).append(":").append(s.pwdttObfsMode).append(":").append(s.pwdttTurnTcp)
         }
@@ -1541,15 +1626,7 @@ class DesktopAppController {
         if (prevS.dnsEnhancedMode != nextS.dnsEnhancedMode) return true
         if (prevS.mixedPort != nextS.mixedPort) return true
         if (prevS.lanBypassEnabled != nextS.lanBypassEnabled) return true
-        if (prevS.byeDpiEnabled != nextS.byeDpiEnabled ||
-            prevS.dpiActiveEngine != nextS.dpiActiveEngine ||
-            prevS.byeDpiPort != nextS.byeDpiPort ||
-            prevS.byeDpiArgs != nextS.byeDpiArgs ||
-            prevS.byeDpiSni != nextS.byeDpiSni ||
-            prevS.zapretEnabled != nextS.zapretEnabled ||
-            prevS.zapretStrategy != nextS.zapretStrategy ||
-            prevS.zapretDirPath != nextS.zapretDirPath
-        ) return true
+        if (prevS.byeDpiPort != nextS.byeDpiPort) return true
         if (prevS.tgWsEnabled != nextS.tgWsEnabled ||
             prevS.tgWsPort != nextS.tgWsPort ||
             prevS.tgWsDcIps != nextS.tgWsDcIps
@@ -1624,7 +1701,8 @@ class DesktopAppController {
                 rawYaml = targetYaml,
                 settings = targetSettings,
                 effectiveMixedPort = activeMixedPort,
-                effectiveDnsPort = activeDnsPort
+                effectiveDnsPort = activeDnsPort,
+                extraDirectProcesses = activeDirectTestProcesses()
             )
             coreClient.reloadCore(runtimeYaml).fold(
                 onSuccess = {
@@ -1989,7 +2067,12 @@ class DesktopAppController {
         )
     }
 
-    fun updateSettings(next: DesktopSettings, save: Boolean = true, writeSync: Boolean = true) {
+    fun updateSettings(
+        next: DesktopSettings,
+        save: Boolean = true,
+        writeSync: Boolean = true,
+        recordChange: Boolean = true
+    ) {
         if (simModeActive) {
             settings = next
             revalidateSimulation()
@@ -2017,7 +2100,7 @@ class DesktopAppController {
             }
         }
         if (running && computeRuntimeFingerprint(next, configYaml) != prevFp) {
-            applyHotReloadIfPossible("настройки маршрутизации")
+            applyHotReloadIfPossible("настройки маршрутизации", recordChange = recordChange)
         } else {
             refreshConfigNeedsRestart()
         }
@@ -2315,7 +2398,8 @@ class DesktopAppController {
             rawYaml = configYaml,
             settings = s,
             effectiveMixedPort = effMixedPort,
-            effectiveDnsPort = if (effDnsPort != desiredDnsPort) effDnsPort else null
+            effectiveDnsPort = if (effDnsPort != desiredDnsPort) effDnsPort else null,
+            extraDirectProcesses = activeDirectTestProcesses()
         )
 
         // Запускаем вспомогательные движки ТОЛЬКО если явно включены (взаимоисключающий запуск ByeDPI vs Zapret)
@@ -2396,8 +2480,8 @@ class DesktopAppController {
      * Фиксирует, что конфиг/настройки изменились после последнего запуска (показывает баннер «Перезапустить»,
      * как в Android-версии), без ненадёжной «горячей» подмены поверх старого TUN/DNS.
      */
-    fun reloadIfRunning() {
-        applyHotReloadIfPossible()
+    fun reloadIfRunning(recordChange: Boolean = true) {
+        applyHotReloadIfPossible(recordChange = recordChange)
     }
 
     /**
@@ -6428,10 +6512,10 @@ private fun DesktopDashboardByeDpiCard(
             zapretEnabled = false,
             byeDpiRecentPresets = recents
         )
-        controller.updateSettings(next)
+        controller.updateSettings(next, recordChange = false)
         scope.launch(Dispatchers.IO) {
             controller.syncDpiEngine(next)
-            if (controller.running) controller.reloadIfRunning()
+            if (controller.running) controller.reloadIfRunning(recordChange = false)
         }
     }
 
@@ -6446,10 +6530,10 @@ private fun DesktopDashboardByeDpiCard(
             zapretEnabled = enableNow,
             zapretRecentStrategies = recents
         )
-        controller.updateSettings(next)
+        controller.updateSettings(next, recordChange = false)
         scope.launch(Dispatchers.IO) {
             controller.syncDpiEngine(next)
-            if (controller.running) controller.reloadIfRunning()
+            if (controller.running) controller.reloadIfRunning(recordChange = false)
         }
     }
 

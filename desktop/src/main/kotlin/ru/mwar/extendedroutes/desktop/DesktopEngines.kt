@@ -5037,16 +5037,22 @@ object DesktopYamlHelper {
         return yaml
     }
 
-    private fun prependLoopGuardRules(yaml: String): String {
+    private fun prependLoopGuardRules(yaml: String, extraDirectProcesses: Set<String> = emptySet()): String {
+        val guardRules = (
+            LOOP_GUARD_RULES +
+                extraDirectProcesses.map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .map { "PROCESS-NAME,$it,DIRECT" }
+            ).distinctBy { it.lowercase(Locale.US) }
         val lines = yaml.split("\n").toMutableList()
         val rulesIdx = lines.indexOfFirst {
             it.isNotEmpty() && it[0] != ' ' && it[0] != '\t' && !it.trim().startsWith("#") && it.trim().startsWith("rules:")
         }
         if (rulesIdx < 0) {
-            return yaml + "\nrules:\n" + LOOP_GUARD_RULES.joinToString("\n") { "  - $it" } + "\n  - MATCH,DIRECT\n"
+            return yaml + "\nrules:\n" + guardRules.joinToString("\n") { "  - $it" } + "\n  - MATCH,DIRECT\n"
         }
-        val existing = lines.drop(rulesIdx + 1).take(20).map { it.trim().removePrefix("-").trim().lowercase(Locale.US) }.toSet()
-        val toInsert = LOOP_GUARD_RULES.filterNot { it.lowercase(Locale.US) in existing }
+        val existing = lines.drop(rulesIdx + 1).take(40).map { it.trim().removePrefix("-").trim().lowercase(Locale.US) }.toSet()
+        val toInsert = guardRules.filterNot { it.lowercase(Locale.US) in existing }
         if (toInsert.isNotEmpty()) {
             lines.addAll(rulesIdx + 1, toInsert.map { "  - $it" })
         }
@@ -5057,7 +5063,8 @@ object DesktopYamlHelper {
         rawYaml: String,
         settings: DesktopSettings,
         effectiveMixedPort: Int = settings.mixedPort,
-        effectiveDnsPort: Int? = null
+        effectiveDnsPort: Int? = null,
+        extraDirectProcesses: Set<String> = emptySet()
     ): String {
         var yaml = rawYaml.replace("\r\n", "\n")
         // 1. Обновляем mode, mixed-port, dns.listen (если порт занят) и DNS enhanced-mode (fake-ip / redir-host)
@@ -5124,7 +5131,12 @@ object DesktopYamlHelper {
             } else {
                 settings.globalSelectedGroup.ifBlank { "PROXY" }
             }
-            if (settings.globalProxyChain.isNotEmpty() || settings.globalTunnelAppsOnly || !target.equals("GLOBAL", true)) {
+            if (settings.globalProxyChain.isNotEmpty() ||
+                settings.globalTunnelAppsOnly ||
+                !target.equals("GLOBAL", true) ||
+                settings.trafficMode == DesktopTrafficMode.TUN ||
+                extraDirectProcesses.isNotEmpty()
+            ) {
                 yaml = replaceTopLevelScalar(yaml, "mode", "rule")
                 if (settings.globalTunnelAppsOnly) {
                     val selectedProcs = (settings.globalTunnelProcesses +
@@ -5157,8 +5169,9 @@ object DesktopYamlHelper {
             }
         }
 
-        // 6. Анти-петля TUN: процессы локальных движков (ciadpi, pwdtt, winws, mwcore-desktop) всегда идут в DIRECT
-        yaml = prependLoopGuardRules(yaml)
+        // 6. Анти-петля TUN и временный DIRECT-обход процесса тестера DPI:
+        //    процессы локальных движков (ciadpi, pwdtt, winws, mwcore-desktop) и (на время теста) сам процесс тестера всегда идут DIRECT
+        yaml = prependLoopGuardRules(yaml, extraDirectProcesses)
 
         return expandMultiHopRules(yaml, priorityMode = settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY)
     }

@@ -61,13 +61,17 @@ import ru.mwar.extendedroutes.data.ProxyGroupYamlEntry
 import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.ProxyYamlEntry
 import ru.mwar.extendedroutes.jni.CoreBridge
+import ru.mwar.extendedroutes.service.ByeDpiHistoryStoreData
+import ru.mwar.extendedroutes.service.ByeDpiManualScanFilter
 import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiPreset
 import ru.mwar.extendedroutes.service.ByeDpiResultSort
+import ru.mwar.extendedroutes.service.ByeDpiScanKind
 import ru.mwar.extendedroutes.service.ByeDpiSettings
 import ru.mwar.extendedroutes.service.ByeDpiSniSummaryItem
 import ru.mwar.extendedroutes.service.ByeDpiSpeedTestResult
 import ru.mwar.extendedroutes.service.ByeDpiStrategyGroupResult
+import ru.mwar.extendedroutes.service.ByeDpiStrategyHistoryRecord
 import ru.mwar.extendedroutes.service.ByeDpiStrategyTestResult
 import ru.mwar.extendedroutes.service.ByeDpiTestPlanItem
 import ru.mwar.extendedroutes.service.ByeDpiTestScope
@@ -108,9 +112,12 @@ internal object ByeDpiLiveTesterState {
     var selectedSniByStrategy by mutableStateOf<Map<String, String>>(emptyMap())
     var sniTestStatsMap by mutableStateOf<Map<String, ByeDpiSniSummaryItem>>(emptyMap())
     var smartModeEnabled by mutableStateOf(true)
+    var smartPriorityGroups by mutableStateOf<List<List<String>>>(ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS)
     var smartTargets by mutableStateOf<List<String>>(ByeDpiSettings.DEFAULT_SMART_TARGETS)
     var smartAutoTested by mutableStateOf(false)
     var liveBestLabel by mutableStateOf("")
+    var manualFilter by mutableStateOf(ByeDpiManualScanFilter(enabled = true, best = true, blacklisted = false))
+    var historyStore by mutableStateOf(ByeDpiHistoryStoreData())
 
     val isBusy: Boolean
         get() = running || speedTestingKey != null
@@ -131,9 +138,11 @@ internal object ByeDpiLiveTesterState {
         speedTestEnabled = ByeDpiPrefs.loadSpeedTestEnabled(appCtx)
         speedTestTopN = ByeDpiPrefs.loadSpeedTestTopN(appCtx)
         smartModeEnabled = ByeDpiPrefs.loadSmartModeEnabled(appCtx)
-        smartTargets = ByeDpiPrefs.loadSmartTargets(appCtx)
+        smartPriorityGroups = ByeDpiPrefs.loadSmartPriorityGroups(appCtx)
+        smartTargets = smartPriorityGroups.flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
         smartAutoTested = ByeDpiPrefs.loadSmartAutoTested(appCtx)
         sniTestStatsMap = ByeDpiPrefs.loadSniTestStats(appCtx)
+        historyStore = ByeDpiPrefs.loadStrategyHistory(appCtx)
         val cached = ByeDpiPrefs.loadLastTestResults(appCtx)
         groupedResults = cached.groupedResults
         sniSummaries = cached.sniSummaries
@@ -148,15 +157,25 @@ internal object ByeDpiLiveTesterState {
         if (running || speedTestingKey != null) return
         val appCtx = context.applicationContext
         smartModeEnabled = ByeDpiPrefs.loadSmartModeEnabled(appCtx)
-        smartTargets = ByeDpiPrefs.loadSmartTargets(appCtx)
+        smartPriorityGroups = ByeDpiPrefs.loadSmartPriorityGroups(appCtx)
+        smartTargets = smartPriorityGroups.flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
         smartAutoTested = ByeDpiPrefs.loadSmartAutoTested(appCtx)
         sniTestStatsMap = ByeDpiPrefs.loadSniTestStats(appCtx)
+        historyStore = ByeDpiPrefs.loadStrategyHistory(appCtx)
         val cached = ByeDpiPrefs.loadLastTestResults(appCtx)
         if (cached.groupedResults.isNotEmpty()) {
             groupedResults = cached.groupedResults
             sniSummaries = cached.sniSummaries
             savedAtMs = cached.savedAtMs
         }
+    }
+
+    fun refreshHistory(context: Context) {
+        historyStore = ByeDpiPrefs.loadStrategyHistory(context.applicationContext)
+    }
+
+    fun setStrategyBlacklisted(context: Context, strategyKey: String, blacklisted: Boolean, reason: String = "") {
+        historyStore = ByeDpiPrefs.setStrategyBlacklisted(context.applicationContext, strategyKey, blacklisted, reason)
     }
 
     private fun persistCache(
@@ -334,6 +353,9 @@ internal object ByeDpiLiveTesterState {
         fallbackSni: String,
         smartMode: Boolean = false,
         smartTargetSites: List<String> = emptyList(),
+        priorityGroups: List<List<String>> = emptyList(),
+        scanKind: ByeDpiScanKind = ByeDpiScanKind.MANUAL,
+        countsForBlacklist: Boolean = true,
         onLiveBestStrategy: ((title: String, resolvedArgs: String, sni: String, hits: Int, total: Int, avgMs: Long, isFinal: Boolean) -> Unit)? = null
     ) {
         val appCtx = context.applicationContext
@@ -342,7 +364,7 @@ internal object ByeDpiLiveTesterState {
             currentLabel = if (scopeMode == ByeDpiTestScope.FAVORITES) {
                 "Нет включённых стратегий — включите нужные в списке стратегий"
             } else {
-                "Нет стратегий или SNI для проверки"
+                "Нет стратегий по выбранным фильтрам (проверьте галочки ВКЛЮЧЕННЫЕ / ЛУЧШИЕ / ЧС)"
             }
             return
         }
@@ -350,14 +372,22 @@ internal object ByeDpiLiveTesterState {
         val scopeAtStart = scopeMode
         val speedEnabledAtStart = speedTestEnabled
         val speedTopNAtStart = if (speedTestTopN <= 0) 0 else speedTestTopN.coerceIn(1, 100)
-        val effectiveSmartTargets = if (smartMode) {
-            smartTargetSites.map { ByeDpiSettings.normalizeTargetDomain(it) }
+        val effectiveTiers: List<List<String>> = if (smartMode || priorityGroups.isNotEmpty()) {
+            val cleaned = priorityGroups
+                .map { tier -> tier.map { ByeDpiSettings.normalizeTargetDomain(it) }.filter { it.isNotEmpty() }.distinct() }
                 .filter { it.isNotEmpty() }
-                .distinct()
-                .ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+            when {
+                cleaned.isNotEmpty() -> cleaned
+                smartTargetSites.isNotEmpty() -> listOf(
+                    smartTargetSites.map { ByeDpiSettings.normalizeTargetDomain(it) }.filter { it.isNotEmpty() }.distinct()
+                ).filter { it.isNotEmpty() }
+                else -> ByeDpiPrefs.loadSmartPriorityGroups(appCtx)
+            }
         } else {
             emptyList()
         }
+        val effectiveSmartTargets = effectiveTiers.flatten().distinct()
+        val tier1Targets = effectiveTiers.firstOrNull().orEmpty()
 
         cancelFlag.set(false)
         CoreState.uiByeDpiTestRunning = true
@@ -384,9 +414,7 @@ internal object ByeDpiLiveTesterState {
             val targetSites = (effectiveSmartTargets + sites).distinct().take(18).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
             val resultLock = Any()
             val collected = mutableListOf<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>()
-            var liveBestHits = 0
-            var liveBestTargetLat = Long.MAX_VALUE
-            var liveBestScore = -1
+            var liveBestRes: ByeDpiStrategyTestResult? = null
             var liveBestAppliedKey = ""
 
             withContext(Dispatchers.IO) {
@@ -400,24 +428,23 @@ internal object ByeDpiLiveTesterState {
                     var promotedLeader: Triple<ByeDpiStrategyGroupResult, Int, Long>? = null
                     val snapshot = synchronized(resultLock) {
                         collected.add(item to res)
-                        val agg = buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets)
-                        if (smartMode && effectiveSmartTargets.isNotEmpty()) {
+                        val agg = buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets, effectiveTiers)
+                        if (smartMode && effectiveTiers.isNotEmpty()) {
                             val topGrp = agg.first.firstOrNull()
                             if (topGrp != null) {
                                 val br = topGrp.bestResult
-                                val hits = br.targetHitsCount(effectiveSmartTargets)
-                                val tLat = br.targetAvgLatencyMs(effectiveSmartTargets)
-                                val isBetter = hits > 0 && (
-                                    hits > liveBestHits ||
-                                        (hits == liveBestHits && tLat < liveBestTargetLat) ||
-                                        (hits == liveBestHits && tLat == liveBestTargetLat && br.scorePercent > liveBestScore)
-                                    )
+                                val totalTargetHits = br.targetHitsCount(effectiveSmartTargets)
+                                val hasAnyProgress = totalTargetHits > 0 || br.successCount > 0
+                                val prev = liveBestRes
+                                val isBetter = hasAnyProgress && (
+                                    prev == null || ByeDpiTester.compareSmartResults(br, prev, effectiveTiers) < 0
+                                )
                                 if (isBetter && br.resolvedArgs != liveBestAppliedKey) {
-                                    liveBestHits = hits
-                                    liveBestTargetLat = tLat
-                                    liveBestScore = br.scorePercent
+                                    liveBestRes = br
                                     liveBestAppliedKey = br.resolvedArgs
-                                    promotedLeader = Triple(topGrp, hits, tLat)
+                                    val t1Hits = if (tier1Targets.isNotEmpty()) br.targetHitsCount(tier1Targets) else totalTargetHits
+                                    val pLat = br.priorityAvgLatencyMs(effectiveTiers)
+                                    promotedLeader = Triple(topGrp, t1Hits, pLat)
                                 }
                             }
                         }
@@ -439,13 +466,14 @@ internal object ByeDpiLiveTesterState {
                                 val br = grp.bestResult
                                 val effectiveSni = br.sni.ifBlank { fallbackSni }
                                 val latDisp = if (tLat in 1 until Long.MAX_VALUE) "${tLat} мс" else "${br.avgLatencyMs} мс"
-                                liveBestLabel = "${grp.title} (🎯 $hits/${effectiveSmartTargets.size} · $latDisp)"
+                                val t1Total = tier1Targets.size.coerceAtLeast(effectiveSmartTargets.size).coerceAtLeast(1)
+                                liveBestLabel = "${grp.title} (П1 $hits/$t1Total · $latDisp)"
                                 onLiveBestStrategy?.invoke(
                                     grp.title,
                                     br.resolvedArgs,
                                     effectiveSni,
                                     hits,
-                                    effectiveSmartTargets.size,
+                                    t1Total,
                                     if (tLat in 1 until Long.MAX_VALUE) tLat else br.avgLatencyMs,
                                     false
                                 )
@@ -458,7 +486,7 @@ internal object ByeDpiLiveTesterState {
 
             if (!cancelFlag.get()) {
                 val stage1Snapshot = synchronized(resultLock) {
-                    buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets)
+                    buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets, effectiveTiers)
                 }
                 groupedResults = stage1Snapshot.first
                 sniSummaries = stage1Snapshot.second
@@ -520,7 +548,7 @@ internal object ByeDpiLiveTesterState {
                                     val pair = collected[matchIdx]
                                     collected[matchIdx] = pair.first to pair.second.copy(speedTest = speedRes)
                                 }
-                                buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets)
+                                buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets, effectiveTiers)
                             }
                             groupedResults = updatedSnapshot.first
                             sniSummaries = updatedSnapshot.second
@@ -537,7 +565,7 @@ internal object ByeDpiLiveTesterState {
 
                 if (!cancelFlag.get()) {
                     val finalSnapshot = synchronized(resultLock) {
-                        buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets)
+                        buildByeDpiAggregatedResults(collected.toList(), effectiveSmartTargets, effectiveTiers)
                     }
                     groupedResults = finalSnapshot.first
                     sniSummaries = finalSnapshot.second
@@ -545,6 +573,18 @@ internal object ByeDpiLiveTesterState {
                         sniTestStatsMap = ByeDpiPrefs.saveSniTestStats(appCtx, finalSnapshot.second)
                     }
                     persistCache(appCtx, finalSnapshot.first, finalSnapshot.second)
+                    if (finalSnapshot.first.isNotEmpty()) {
+                        val historyTiers = effectiveTiers.ifEmpty { smartPriorityGroups }
+                        historyStore = withContext(Dispatchers.IO) {
+                            ByeDpiPrefs.recordScanIntoHistory(
+                                context = appCtx,
+                                groupedResults = finalSnapshot.first,
+                                priorityGroups = historyTiers,
+                                scanKind = scanKind,
+                                countsForBlacklist = countsForBlacklist
+                            )
+                        }
+                    }
                     progressDone = progressTotal.coerceAtLeast(1)
                     running = false
                     val bestGroup = finalSnapshot.first.firstOrNull()
@@ -552,21 +592,22 @@ internal object ByeDpiLiveTesterState {
                     if (smartMode) {
                         if (bestGroup != null) {
                             val br = bestGroup.bestResult
-                            val hits = br.targetHitsCount(effectiveSmartTargets)
-                            val tLat = br.targetAvgLatencyMs(effectiveSmartTargets)
-                            if (hits > 0 || br.successCount > 0) {
-                                // Фиксируем smartAutoTested только когда реально найдена рабочая стратегия
+                            val t1Total = tier1Targets.size.coerceAtLeast(effectiveSmartTargets.size).coerceAtLeast(1)
+                            val t1Hits = if (tier1Targets.isNotEmpty()) br.targetHitsCount(tier1Targets) else br.targetHitsCount(effectiveSmartTargets)
+                            val tLat = br.priorityAvgLatencyMs(effectiveTiers)
+                            if (t1Hits > 0 || br.successCount > 0) {
                                 smartAutoTested = true
                                 ByeDpiPrefs.saveSmartAutoTested(appCtx, true)
                                 val effectiveSni = br.sni.ifBlank { fallbackSni }
                                 val latDisp = if (tLat in 1 until Long.MAX_VALUE) "${tLat} мс" else "${br.avgLatencyMs} мс"
-                                liveBestLabel = "${bestGroup.title} (🎯 $hits/${effectiveSmartTargets.size} · $latDisp)"
+                                val spdDisp = if (br.effectiveSpeedMbps() > 0.0) " · " + String.format(Locale.US, "%.1f Мбит/с", br.effectiveSpeedMbps()) else ""
+                                liveBestLabel = "${bestGroup.title} (П1 $t1Hits/$t1Total$spdDisp · $latDisp)"
                                 onLiveBestStrategy?.invoke(
                                     bestGroup.title,
                                     br.resolvedArgs,
                                     effectiveSni,
-                                    hits,
-                                    effectiveSmartTargets.size,
+                                    t1Hits,
+                                    t1Total,
                                     if (tLat in 1 until Long.MAX_VALUE) tLat else br.avgLatencyMs,
                                     true
                                 )
@@ -580,8 +621,9 @@ internal object ByeDpiLiveTesterState {
                             val best = bestGroup.bestResult
                             val bestSniNote = if (bestGroup.usesSni && best.sni.isNotBlank()) " · SNI: ${best.sni}" else ""
                             val bestSpeedNote = best.speedTest?.let { " · ${it.summaryLabel}" } ?: ""
-                            val smartNote = if (smartMode && effectiveSmartTargets.isNotEmpty()) {
-                                " · 🎯 ${best.targetHitsCount(effectiveSmartTargets)}/${effectiveSmartTargets.size}"
+                            val smartNote = if (effectiveTiers.isNotEmpty()) {
+                                val t1Total = tier1Targets.size.coerceAtLeast(1)
+                                " · П1 ${best.targetHitsCount(tier1Targets)}/$t1Total"
                             } else ""
                             "Готово (${collected.size}/${plan.size}) · Лучшая: ${bestGroup.title} (${best.scorePercent}% · ${best.avgLatencyMs} мс$smartNote$bestSpeedNote$bestSniNote)"
                         }
@@ -653,13 +695,19 @@ internal data class DashboardByeDpiUiState(
     val rulesYaml: String,
     val minimalMode: Boolean = false,
     val smartModeEnabled: Boolean = true,
+    val smartPriorityGroups: List<List<String>> = ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS,
     val smartTargets: List<String> = ByeDpiSettings.DEFAULT_SMART_TARGETS,
     val smartLiveLeaderLabel: String = "",
     val smartWatchdogRunning: Boolean = false,
     val smartWatchdogStatus: String = "",
     val smartWatchdogDone: Int = 0,
     val smartWatchdogTotal: Int = 0,
-    val newSmartTargetInput: String = ""
+    val newSmartTargetInput: String = "",
+    val manualFilter: ByeDpiManualScanFilter = ByeDpiManualScanFilter(),
+    val historyStore: ByeDpiHistoryStoreData = ByeDpiHistoryStoreData(),
+    val top20Keys: Set<String> = emptySet(),
+    val blacklistedKeys: Set<String> = emptySet(),
+    val blacklistedRecords: List<ByeDpiStrategyHistoryRecord> = emptyList()
 )
 
 internal class DashboardByeDpiActions(
@@ -712,11 +760,14 @@ internal class DashboardByeDpiActions(
     val onCreateGroupForByeDpi: () -> Unit,
     val onMutateRulesYaml: (String, String) -> Unit,
     val onToggleSmartMode: (Boolean) -> Unit,
+    val onSetSmartPriorityGroups: (List<List<String>>) -> Unit,
     val onSetSmartTargets: (List<String>) -> Unit,
     val onNewSmartTargetInputChange: (String) -> Unit,
     val onAddSmartTarget: (String) -> Unit,
     val onRemoveSmartTarget: (String) -> Unit,
-    val onStartSmartTest: () -> Unit
+    val onStartSmartTest: () -> Unit,
+    val onUpdateManualFilter: (ByeDpiManualScanFilter) -> Unit,
+    val onSetStrategyBlacklisted: (strategyKey: String, blacklisted: Boolean) -> Unit
 )
 
 internal fun sortSniDomainsByTestsOrAlphabet(
@@ -966,13 +1017,24 @@ private fun ByeDpiSmartModeSection(
     compact: Boolean
 ) {
     var targetsEditorExpanded by remember { mutableStateOf(false) }
-    val targetSummary = remember(ui.smartTargets) {
-        val t = ui.smartTargets.ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
-        if (t.contains("youtube.com") && t.contains("googlevideo.com") && t.size == 2) {
-            "YouTube (youtube.com, googlevideo.com)"
-        } else {
-            t.joinToString(", ")
-        }
+    val priorityGroups = remember(ui.smartPriorityGroups) {
+        ui.smartPriorityGroups.filter { it.isNotEmpty() }.ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+    }
+    var selectedTierIdx by remember { mutableIntStateOf(0) }
+    if (selectedTierIdx >= priorityGroups.size) selectedTierIdx = (priorityGroups.size - 1).coerceAtLeast(0)
+
+    val targetSummary = remember(priorityGroups) {
+        priorityGroups.mapIndexed { idx, tier ->
+            "П${idx + 1}: ${tier.joinToString(", ")}"
+        }.joinToString(" · ")
+    }
+
+    fun updateGroups(next: List<List<String>>) {
+        val cleaned = next
+            .map { tier -> tier.map { ByeDpiSettings.normalizeTargetDomain(it) }.filter { it.isNotEmpty() }.distinct() }
+            .filter { it.isNotEmpty() }
+            .ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+        actions.onSetSmartPriorityGroups(cleaned)
     }
 
     Column(
@@ -997,16 +1059,24 @@ private fun ByeDpiSmartModeSection(
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "🧠 Умный режим стратегий",
+                    text = "🧠 Умный подбор стратегий (все режимы)",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (ui.smartModeEnabled) palette.primary else palette.textSecondary
                 )
                 Text(
-                    text = "Цель: $targetSummary",
+                    text = targetSummary,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     color = palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Топ-20: ${ui.top20Keys.size} · ЧС: ${ui.blacklistedKeys.size} · Авто: Топ-20 / 30 мин, полный ≤1/8ч",
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1117,7 +1187,7 @@ private fun ByeDpiSmartModeSection(
                 modifier = Modifier.height(30.dp)
             ) {
                 Text(
-                    text = if (targetsEditorExpanded) "🎯 Цели ▴" else "🎯 Цели ▾",
+                    text = if (targetsEditorExpanded) "🎯 Приоритеты ▴" else "🎯 Приоритеты (${priorityGroups.size}) ▾",
                     fontSize = 11.sp,
                     color = palette.textPrimary
                 )
@@ -1144,70 +1214,211 @@ private fun ByeDpiSmartModeSection(
                 }
             }
             Text(
-                text = "Быстрые цели (стратегии ранжируются по их доступности и минимальной задержке):",
+                text = "Приоритетные группы целей (сначала максимум по П1, затем П2…; при равенстве — скорость >35%, иначе пинг):",
                 fontSize = 10.sp,
                 color = palette.textSecondary
             )
+
+            priorityGroups.forEachIndexed { tierIdx, tierDomains ->
+                val isSelectedTier = tierIdx == selectedTierIdx
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (isSelectedTier) palette.surface else palette.editorBg)
+                        .border(
+                            1.dp,
+                            if (isSelectedTier) palette.primary else palette.border.copy(alpha = 0.7f),
+                            RoundedCornerShape(6.dp)
+                        )
+                        .clickable { selectedTierIdx = tierIdx }
+                        .padding(horizontal = 7.dp, vertical = 5.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            text = "Приоритет #${tierIdx + 1}" + if (isSelectedTier) " (активен)" else "",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSelectedTier) palette.primary else palette.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (tierIdx > 0) {
+                            Text(
+                                text = "↑",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(palette.primarySoftBg)
+                                    .clickable {
+                                        val mutable = priorityGroups.toMutableList()
+                                        val tmp = mutable[tierIdx - 1]
+                                        mutable[tierIdx - 1] = mutable[tierIdx]
+                                        mutable[tierIdx] = tmp
+                                        selectedTierIdx = tierIdx - 1
+                                        updateGroups(mutable)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                        if (tierIdx < priorityGroups.lastIndex) {
+                            Text(
+                                text = "↓",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(palette.primarySoftBg)
+                                    .clickable {
+                                        val mutable = priorityGroups.toMutableList()
+                                        val tmp = mutable[tierIdx + 1]
+                                        mutable[tierIdx + 1] = mutable[tierIdx]
+                                        mutable[tierIdx] = tmp
+                                        selectedTierIdx = tierIdx + 1
+                                        updateGroups(mutable)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                        if (priorityGroups.size > 1) {
+                            Text(
+                                text = "✕",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.danger,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable {
+                                        val mutable = priorityGroups.toMutableList()
+                                        mutable.removeAt(tierIdx)
+                                        selectedTierIdx = selectedTierIdx.coerceAtMost(mutable.lastIndex.coerceAtLeast(0))
+                                        updateGroups(mutable)
+                                    }
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        tierDomains.forEach { domain ->
+                            val canRemove = tierDomains.size > 1 || priorityGroups.size > 1
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.editorBg)
+                                    .border(1.dp, palette.primary.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                                    .clickable(enabled = canRemove) {
+                                        val mutable = priorityGroups.toMutableList()
+                                        val nextTier = tierDomains.filterNot { it.equals(domain, ignoreCase = true) }
+                                        if (nextTier.isEmpty()) {
+                                            if (mutable.size > 1) mutable.removeAt(tierIdx)
+                                        } else {
+                                            mutable[tierIdx] = nextTier
+                                        }
+                                        updateGroups(mutable)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (canRemove) "$domain ✕" else domain,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val existingAll = priorityGroups.flatten().map { it.lowercase() }.toSet()
+                        val nextPreset = ByeDpiSettings.SMART_TARGET_PRESETS
+                            .firstOrNull { (_, doms) -> doms.none { it.lowercase() in existingAll } }
+                            ?.second ?: listOf("discord.com")
+                        val next = priorityGroups + listOf(nextPreset)
+                        selectedTierIdx = next.lastIndex
+                        updateGroups(next)
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("+ Уровень #${priorityGroups.size + 1}", fontSize = 10.sp, color = palette.primary)
+                }
+                OutlinedButton(
+                    onClick = {
+                        selectedTierIdx = 0
+                        updateGroups(ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS)
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("Сброс (YouTube)", fontSize = 10.sp, color = palette.textSecondary)
+                }
+            }
+
+            Text(
+                text = "Добавить пресет в Приоритет #${selectedTierIdx + 1} (только DPI-доступные сервисы):",
+                fontSize = 9.5.sp,
+                color = palette.textMuted
+            )
+            val activeTierDomains = priorityGroups.getOrElse(selectedTierIdx) { emptyList() }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 ByeDpiSettings.SMART_TARGET_PRESETS.forEach { (presetLabel, presetDomains) ->
-                    val allSelected = presetDomains.all { d ->
-                        ui.smartTargets.any { it.equals(d, ignoreCase = true) }
+                    val allInTier = presetDomains.all { d ->
+                        activeTierDomains.any { it.equals(d, ignoreCase = true) }
                     }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (allSelected) palette.primary else palette.surface)
-                            .border(1.dp, if (allSelected) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .background(if (allInTier) palette.primary else palette.surface)
+                            .border(1.dp, if (allInTier) palette.primary else palette.border, RoundedCornerShape(6.dp))
                             .clickable {
-                                val next = if (allSelected) {
-                                    ui.smartTargets.filterNot { cur ->
-                                        presetDomains.any { it.equals(cur, ignoreCase = true) }
-                                    }
+                                val mutable = priorityGroups.toMutableList()
+                                val curTier = mutable.getOrElse(selectedTierIdx) { emptyList() }
+                                val nextTier = if (allInTier) {
+                                    curTier.filterNot { cur -> presetDomains.any { it.equals(cur, ignoreCase = true) } }
                                 } else {
-                                    (ui.smartTargets + presetDomains).distinct()
+                                    (curTier + presetDomains).distinct()
                                 }
-                                if (next.isNotEmpty()) {
-                                    actions.onSetSmartTargets(next)
+                                if (nextTier.isNotEmpty()) {
+                                    mutable[selectedTierIdx] = nextTier
+                                    updateGroups(mutable)
+                                } else if (mutable.size > 1) {
+                                    mutable.removeAt(selectedTierIdx)
+                                    updateGroups(mutable)
                                 }
                             }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = (if (allSelected) "✓ " else "+ ") + presetLabel,
+                            text = (if (allInTier) "✓ " else "+ ") + presetLabel,
                             fontSize = 10.sp,
-                            fontWeight = if (allSelected) FontWeight.Bold else FontWeight.Normal,
-                            color = if (allSelected) palette.primaryContent else palette.textPrimary
+                            fontWeight = if (allInTier) FontWeight.Bold else FontWeight.Normal,
+                            color = if (allInTier) palette.primaryContent else palette.textPrimary
                         )
                     }
                 }
             }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                ui.smartTargets.forEach { domain ->
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(palette.surface)
-                            .border(1.dp, palette.primary.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
-                            .clickable(enabled = ui.smartTargets.size > 1) {
-                                actions.onRemoveSmartTarget(domain)
-                            }
-                            .padding(horizontal = 6.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = if (ui.smartTargets.size > 1) "$domain ✕" else domain,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = palette.primary
-                        )
-                    }
-                }
-            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1218,11 +1429,20 @@ private fun ByeDpiSmartModeSection(
                     onValueChange = actions.onNewSmartTargetInputChange,
                     modifier = Modifier.weight(1f),
                     singleLine = true,
-                    placeholder = { Text("свой сайт, напр. rutracker.org", fontSize = 11.sp) },
+                    placeholder = { Text("свой домен в П${selectedTierIdx + 1}, напр. rutracker.org", fontSize = 10.sp) },
                     textStyle = TextStyle(fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary)
                 )
                 OutlinedButton(
-                    onClick = { actions.onAddSmartTarget(ui.newSmartTargetInput) },
+                    onClick = {
+                        val clean = ByeDpiSettings.normalizeTargetDomain(ui.newSmartTargetInput)
+                        if (clean.contains(".")) {
+                            val mutable = priorityGroups.toMutableList()
+                            val curTier = mutable.getOrElse(selectedTierIdx) { emptyList() }
+                            mutable[selectedTierIdx] = (curTier + clean).distinct()
+                            actions.onNewSmartTargetInputChange("")
+                            updateGroups(mutable)
+                        }
+                    },
                     enabled = ui.newSmartTargetInput.trim().contains("."),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                 ) {
@@ -1754,15 +1974,55 @@ private fun ByeDpiUnifiedTesterSection(
 
             ByeDpiTestSitesSubSection(palette = palette, ui = ui, actions = actions)
 
-            Text("Что тестировать:", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+            Text("Что тестировать (фильтры ручного сканирования):", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+            val isPoolMode = ui.testerScope == ByeDpiTestScope.ALL || ui.testerScope == ByeDpiTestScope.FAVORITES
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                val f = ui.manualFilter
+                val checkItems = listOf(
+                    Triple("ВСЕ (${ui.allStrategyCount})", isPoolMode && f.all) {
+                        val nextAll = !f.all
+                        actions.onChangeScope(ByeDpiTestScope.ALL)
+                        actions.onUpdateManualFilter(ByeDpiManualScanFilter(enabled = nextAll, best = nextAll, blacklisted = nextAll))
+                    },
+                    Triple("ВКЛЮЧЕННЫЕ", isPoolMode && f.enabled) {
+                        actions.onChangeScope(ByeDpiTestScope.ALL)
+                        actions.onUpdateManualFilter(f.copy(enabled = !f.enabled))
+                    },
+                    Triple("ЛУЧШИЕ (${ui.top20Keys.size})", isPoolMode && f.best) {
+                        actions.onChangeScope(ByeDpiTestScope.ALL)
+                        actions.onUpdateManualFilter(f.copy(best = !f.best))
+                    },
+                    Triple("ЧС (${ui.blacklistedKeys.size})", isPoolMode && f.blacklisted) {
+                        actions.onChangeScope(ByeDpiTestScope.ALL)
+                        actions.onUpdateManualFilter(f.copy(blacklisted = !f.blacklisted))
+                    }
+                )
+                checkItems.forEach { (label, checked, onToggle) ->
+                    val isBlackChip = label.startsWith("ЧС")
+                    val activeBg = if (isBlackChip) palette.danger.copy(alpha = 0.16f) else palette.primarySoftBg
+                    val activeBorder = if (isBlackChip) palette.danger else palette.primary
+                    val activeText = if (isBlackChip) palette.danger else palette.primary
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (checked) activeBg else palette.editorBg)
+                            .border(1.dp, if (checked) activeBorder else palette.border, RoundedCornerShape(6.dp))
+                            .clickable(enabled = !isAnyTesterBusy) { onToggle() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = (if (checked) "☑ " else "☐ ") + label,
+                            fontSize = 10.sp,
+                            fontWeight = if (checked) FontWeight.Bold else FontWeight.Medium,
+                            color = if (checked) activeText else palette.textPrimary
+                        )
+                    }
+                }
                 listOf(
-                    ByeDpiTestScope.ALL to "Все (${ui.allStrategyCount})",
-                    ByeDpiTestScope.FAVORITES to "Включённые (${ui.enabledStrategyCount})",
                     ByeDpiTestScope.CURRENT to "Текущая",
                     ByeDpiTestScope.SNI_ONLY to "Только SNI (${ui.sniList.size})"
                 ).forEach { (mode, label) ->
@@ -2125,9 +2385,9 @@ private fun ByeDpiTestResultsSubSection(
 
         if (ui.byeDpiTestResultsExpanded) {
             HorizontalDivider(color = palette.divider)
-            if (ui.testerGroupedResults.isEmpty() && ui.testerSniSummaries.isEmpty()) {
+            if (ui.testerGroupedResults.isEmpty() && ui.testerSniSummaries.isEmpty() && ui.blacklistedRecords.isEmpty()) {
                 Text(
-                    text = "Пока нет сохранённых результатов. Запустите тестирование — итоги автоматически сохранятся на устройство.",
+                    text = "Пока нет сохранённых результатов. Запустите тестирование — итоги и 3-скановая история автоматически сохранятся.",
                     fontSize = 10.sp,
                     color = palette.textMuted
                 )
@@ -2138,40 +2398,42 @@ private fun ByeDpiTestResultsSubSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     listOf(
-                        0 to "Стратегии (${filteredSortedResults.size}/${ui.testerGroupedResults.size})",
-                        1 to "Рейтинг SNI (${ui.testerSniSummaries.size})"
+                        0 to "Стратегии (${filteredSortedResults.size})",
+                        1 to "SNI (${ui.testerSniSummaries.size})",
+                        2 to "⛔ ЧС (${ui.blacklistedRecords.size})"
                     ).forEach { (idx, label) ->
                         val active = ui.testerResultTab == idx
+                        val activeBg = if (idx == 2) palette.danger else palette.primary
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.primary else palette.surface)
-                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .background(if (active) activeBg else palette.surface)
+                                .border(1.dp, if (active) activeBg else palette.border, RoundedCornerShape(6.dp))
                                 .clickable { actions.onChangeResultTab(idx) }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                .padding(horizontal = 5.dp, vertical = 4.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = label,
-                                fontSize = 10.sp,
+                                fontSize = 9.5.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                color = if (active) palette.primaryContent else palette.textPrimary,
+                                color = if (active) Color.White else if (idx == 2 && ui.blacklistedRecords.isNotEmpty()) palette.danger else palette.textPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    if (!isAnyTesterBusy) {
+                    if (!isAnyTesterBusy && (ui.testerGroupedResults.isNotEmpty() || ui.testerSniSummaries.isNotEmpty())) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(palette.surface)
                                 .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                                 .clickable { actions.onClearTestResults() }
-                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
                         ) {
-                            Text("Очистить", fontSize = 10.sp, color = palette.danger)
+                            Text("✕", fontSize = 10.sp, color = palette.danger)
                         }
                     }
                 }
@@ -2258,9 +2520,13 @@ private fun ByeDpiTestResultsSubSection(
                     if (filteredSortedResults.isEmpty()) {
                         Text("Нет стратегий, прошедших все выбранные сайты.", fontSize = 10.sp, color = palette.textMuted)
                     } else {
+                        val activeTiers = ui.smartPriorityGroups.filter { it.isNotEmpty() }
                         filteredSortedResults.forEachIndexed { idx, group ->
                             val run = activeRunForGroup(group)
                             val isExpanded = ui.testerExpandedKey == group.strategyKey
+                            val histRec = ui.historyStore.records[group.strategyKey]
+                            val isBlacklisted = group.strategyKey in ui.blacklistedKeys
+                            val isTop20 = group.strategyKey in ui.top20Keys
                             val scoreColor = when {
                                 run.scorePercent >= 75 -> palette.success
                                 run.scorePercent >= 40 -> palette.warning
@@ -2275,11 +2541,15 @@ private fun ByeDpiTestResultsSubSection(
                                     .background(palette.surface, RoundedCornerShape(6.dp))
                                     .border(
                                         1.dp,
-                                        if (isExpanded) palette.primary.copy(alpha = 0.7f) else palette.border.copy(alpha = 0.7f),
+                                        when {
+                                            isBlacklisted -> palette.danger.copy(alpha = 0.65f)
+                                            isExpanded -> palette.primary.copy(alpha = 0.7f)
+                                            else -> palette.border.copy(alpha = 0.7f)
+                                        },
                                         RoundedCornerShape(6.dp)
                                     )
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -2288,15 +2558,42 @@ private fun ByeDpiTestResultsSubSection(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                        Text(
-                                            text = "#${idx + 1} ${group.title}",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = palette.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = "#${idx + 1} ${group.title}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (isBlacklisted) {
+                                                Text(
+                                                    text = "⛔ ЧС",
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = palette.danger,
+                                                    modifier = Modifier
+                                                        .background(palette.danger.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            } else if (isTop20) {
+                                                Text(
+                                                    text = "⭐ Топ-20",
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = palette.primary,
+                                                    modifier = Modifier
+                                                        .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
                                         Text(
                                             text = buildString {
                                                 append("${run.scorePercent}% (${run.successCount}/${run.totalCount})")
@@ -2310,6 +2607,41 @@ private fun ByeDpiTestResultsSubSection(
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        if (activeTiers.isNotEmpty()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                activeTiers.forEachIndexed { tIdx, tier ->
+                                                    val hits = run.targetHitsCount(tier)
+                                                    val tCol = when {
+                                                        hits >= tier.size -> palette.success
+                                                        hits > 0 -> palette.warning
+                                                        else -> palette.danger
+                                                    }
+                                                    Text(
+                                                        text = "П${tIdx + 1}: $hits/${tier.size}",
+                                                        fontSize = 8.5.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = tCol,
+                                                        modifier = Modifier
+                                                            .background(tCol.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (histRec != null && histRec.lastScans.isNotEmpty()) {
+                                            Text(
+                                                text = "История (${histRec.lastScans.size}): ${histRec.summary3ScansLabel()}",
+                                                fontSize = 8.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = palette.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                     Box(
                                         modifier = Modifier
@@ -2351,6 +2683,49 @@ private fun ByeDpiTestResultsSubSection(
                                 if (isExpanded) {
                                     HorizontalDivider(color = palette.divider)
                                     Text(run.resolvedArgs, fontSize = 9.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
+                                    if (histRec != null && histRec.lastScans.isNotEmpty()) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(palette.editorBg, RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "Последние ${histRec.lastScans.size} сканирований (сбоев подряд: ${histRec.consecutiveFails}):",
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = palette.textSecondary
+                                                )
+                                                Text(
+                                                    text = if (isBlacklisted) "↩ Из ЧС" else "⛔ В ЧС",
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (isBlacklisted) palette.success else palette.danger,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .clickable { actions.onSetStrategyBlacklisted(group.strategyKey, !isBlacklisted) }
+                                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                            histRec.lastScans.forEachIndexed { sIdx, sc ->
+                                                val dt = runCatching {
+                                                    SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(sc.timestampMs))
+                                                }.getOrDefault("")
+                                                Text(
+                                                    text = "#${sIdx + 1} $dt (${sc.scanKind.label}): ${sc.shortLabel()} · всего ${sc.passed}/${sc.total}",
+                                                    fontSize = 8.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = if (sc.passedPrimaryTier) palette.success else palette.textMuted
+                                                )
+                                            }
+                                        }
+                                    }
                                     if (group.usesSni && group.sniResults.size > 1) {
                                         FlowRow(
                                             modifier = Modifier.fillMaxWidth(),
@@ -2414,7 +2789,7 @@ private fun ByeDpiTestResultsSubSection(
                             }
                         }
                     }
-                } else {
+                } else if (ui.testerResultTab == 1) {
                     if (ui.testerSniSummaries.isEmpty()) {
                         Text(
                             text = "Нет данных по SNI (протестируйте стратегии с -n или режим «Только SNI»).",
@@ -2431,6 +2806,83 @@ private fun ByeDpiTestResultsSubSection(
                                 isAnyTesterBusy = isAnyTesterBusy,
                                 actions = actions
                             )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "В Чёрный список автоматически попадают стратегии, не достигшие приоритетных целей 3 сканирования подряд. Авто-тесты их пропускают; при прохождении вручную или возврате они снова активны.",
+                        fontSize = 9.5.sp,
+                        color = palette.textMuted
+                    )
+                    if (ui.blacklistedRecords.isEmpty()) {
+                        Text(
+                            text = "Чёрный список пуст.",
+                            fontSize = 10.sp,
+                            color = palette.success
+                        )
+                    } else {
+                        ui.blacklistedRecords.forEach { rec ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.surface, RoundedCornerShape(6.dp))
+                                    .border(1.dp, palette.danger.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                        Text(
+                                            text = "⛔ ${rec.title}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.danger,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (rec.blacklistReason.isNotBlank()) {
+                                            Text(
+                                                text = rec.blacklistReason,
+                                                fontSize = 9.sp,
+                                                color = palette.textSecondary
+                                            )
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(palette.success.copy(alpha = 0.14f))
+                                            .border(1.dp, palette.success.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                                            .clickable { actions.onSetStrategyBlacklisted(rec.strategyKey, false) }
+                                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                                    ) {
+                                        Text("↩ Вернуть из ЧС", fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
+                                    }
+                                }
+                                Text(
+                                    text = rec.templateArgs,
+                                    fontSize = 8.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                rec.lastScans.forEachIndexed { sIdx, sc ->
+                                    val dt = runCatching {
+                                        SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(sc.timestampMs))
+                                    }.getOrDefault("")
+                                    Text(
+                                        text = "Скан #${sIdx + 1} $dt (${sc.scanKind.label}): ${sc.shortLabel()} · всего ${sc.passed}/${sc.total}",
+                                        fontSize = 8.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.textMuted
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -2853,80 +3305,14 @@ private fun speedRankScoreForByeDpi(st: ByeDpiSpeedTestResult?): Int = when {
 
 private fun buildByeDpiAggregatedResults(
     entries: List<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>,
-    smartTargets: List<String> = emptyList()
+    smartTargets: List<String> = emptyList(),
+    priorityGroups: List<List<String>> = if (smartTargets.isNotEmpty()) listOf(smartTargets) else emptyList()
 ): Pair<List<ByeDpiStrategyGroupResult>, List<ByeDpiSniSummaryItem>> {
-    val runComparator = compareByDescending<ByeDpiStrategyTestResult> {
-        if (smartTargets.isNotEmpty()) it.targetHitsCount(smartTargets) else 0
-    }
-        .thenBy {
-            if (smartTargets.isNotEmpty() && it.targetHitsCount(smartTargets) > 0) {
-                it.targetAvgLatencyMs(smartTargets)
-            } else {
-                Long.MAX_VALUE
-            }
-        }
-        .thenByDescending { it.scorePercent }
-        .thenByDescending { it.successCount }
-        .thenByDescending { speedRankScoreForByeDpi(it.speedTest) }
-        .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
-
-    val grouped = entries
-        .groupBy { it.first.strategyKey }
-        .values
-        .map { bucket ->
-            val firstItem = bucket.first().first
-            val sortedRuns = bucket.map { it.second }.sortedWith(runComparator)
-            ByeDpiStrategyGroupResult(
-                strategyKey = firstItem.strategyKey,
-                title = firstItem.title,
-                templateArgs = firstItem.rawArgs,
-                usesSni = firstItem.usesSni,
-                bestResult = sortedRuns.first(),
-                sniResults = sortedRuns
-            )
-        }
-        .sortedWith(
-            compareByDescending<ByeDpiStrategyGroupResult> {
-                if (smartTargets.isNotEmpty()) it.bestResult.targetHitsCount(smartTargets) else 0
-            }
-                .thenBy {
-                    if (smartTargets.isNotEmpty() && it.bestResult.targetHitsCount(smartTargets) > 0) {
-                        it.bestResult.targetAvgLatencyMs(smartTargets)
-                    } else {
-                        Long.MAX_VALUE
-                    }
-                }
-                .thenByDescending { it.bestResult.scorePercent }
-                .thenByDescending { it.bestResult.successCount }
-                .thenByDescending { speedRankScoreForByeDpi(it.bestResult.speedTest) }
-                .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
-        )
-
-    val sniSummaries = entries
-        .filter { it.first.usesSni && it.second.sni.isNotBlank() }
-        .groupBy { it.second.sni.lowercase() }
-        .map { (_, list) ->
-            val displaySni = list.first().second.sni
-            val scores = list.map { it.second.scorePercent }
-            val latencies = list.map { it.second.avgLatencyMs }.filter { it > 0L }
-            val speeds = list.mapNotNull { it.second.speedTest?.effectiveMbps?.takeIf { sp -> sp > 0.0 } }
-            ByeDpiSniSummaryItem(
-                sni = displaySni,
-                runsCount = list.size,
-                avgScorePercent = if (scores.isNotEmpty()) scores.sum() / scores.size else 0,
-                bestScorePercent = scores.maxOrNull() ?: 0,
-                avgLatencyMs = if (latencies.isNotEmpty()) latencies.sum() / latencies.size else 0L,
-                avgSpeedMbps = if (speeds.isNotEmpty()) speeds.sum() / speeds.size else 0.0
-            )
-        }
-        .sortedWith(
-            compareByDescending<ByeDpiSniSummaryItem> { it.avgScorePercent }
-                .thenByDescending { it.bestScorePercent }
-                .thenByDescending { (it.avgSpeedMbps * 10.0).roundToInt() }
-                .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
-        )
-
-    return grouped to sniSummaries
+    return ByeDpiTester.aggregateResults(
+        entries = entries,
+        smartTargets = smartTargets,
+        priorityGroups = priorityGroups
+    )
 }
 
 @Composable
@@ -3142,9 +3528,39 @@ internal fun DashboardByeDpiSection(
     val enabledSniCount = remember(sniList, disabledSniSet) {
         sniList.count { it.lowercase() !in disabledSniSet }
     }
+    val top20Keys = remember(testerState.historyStore, testerState.smartPriorityGroups) {
+        ByeDpiPrefs.computeTop20Records(testerState.historyStore, testerState.smartPriorityGroups, 20)
+            .map { it.strategyKey }
+            .toSet()
+    }
+    val blacklistedRecords = remember(testerState.historyStore) {
+        testerState.historyStore.records.values
+            .filter { it.blacklisted }
+            .sortedByDescending { it.latestScan?.timestampMs ?: 0L }
+    }
+    val blacklistedKeys = remember(blacklistedRecords) {
+        blacklistedRecords.map { it.strategyKey }.toSet()
+    }
+
+    fun buildManualOrScopedPlan(scopeMode: ByeDpiTestScope, sniMode: ByeDpiTestSniMode): List<ByeDpiTestPlanItem> {
+        return if (scopeMode == ByeDpiTestScope.CURRENT || scopeMode == ByeDpiTestScope.SNI_ONLY) {
+            buildTestPlan(scopeMode, sniMode)
+        } else {
+            val targetSnis = resolveTargetSnis(sniMode)
+            ByeDpiTester.buildFilteredManualPlan(
+                context = context,
+                filter = testerState.manualFilter,
+                snis = targetSnis,
+                fallbackSni = byeDpiSni
+            )
+        }
+    }
+
     val plannedRunsCount = remember(
         testerState.scopeMode,
         testerState.sniMode,
+        testerState.manualFilter,
+        testerState.historyStore,
         byeDpiArgs,
         byeDpiSni,
         customPresets,
@@ -3153,13 +3569,21 @@ internal fun DashboardByeDpiSection(
         disabledSniSet,
         enabledPresetKeys
     ) {
-        buildTestPlan(testerState.scopeMode, testerState.sniMode).size
+        buildManualOrScopedPlan(testerState.scopeMode, testerState.sniMode).size
     }
 
     fun triggerSmartStrategyTest() {
-        val smartPlan = buildTestPlan(ByeDpiTestScope.ALL, ByeDpiTestSniMode.CURRENT)
+        val currentSni = byeDpiSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        val smartPlan = ByeDpiTester.buildFilteredManualPlan(
+            context = context,
+            filter = ByeDpiManualScanFilter(enabled = true, best = true, blacklisted = false),
+            snis = listOf(currentSni),
+            fallbackSni = currentSni
+        )
         if (smartPlan.isEmpty()) return
-        val targetsNow = testerState.smartTargets.ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+        val tiersNow = testerState.smartPriorityGroups.filter { it.isNotEmpty() }
+            .ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+        val targetsNow = tiersNow.flatten().distinct()
         testerState.startConfiguredTest(
             context = context,
             plan = smartPlan,
@@ -3167,14 +3591,17 @@ internal fun DashboardByeDpiSection(
             fallbackSni = byeDpiSni,
             smartMode = true,
             smartTargetSites = targetsNow,
+            priorityGroups = tiersNow,
+            scanKind = ByeDpiScanKind.MANUAL,
+            countsForBlacklist = true,
             onLiveBestStrategy = { title, resolvedArgs, targetSni, hits, total, _, isFinal ->
                 if (isFinal) {
                     recentPresets = ByeDpiPrefs.recordRecentPreset(context, title, resolvedArgs)
                 }
                 val msg = if (isFinal) {
-                    "🧠 Умный выбор: $title (🎯 $hits/$total)"
+                    "🧠 Умный выбор: $title (П1 $hits/$total)"
                 } else {
-                    "⚡ На лету: $title (🎯 $hits/$total)"
+                    "⚡ На лету: $title (П1 $hits/$total)"
                 }
                 applyByeDpiSettings(true, resolvedArgs, targetSni, msg)
             }
@@ -3194,8 +3621,9 @@ internal fun DashboardByeDpiSection(
         }
     }
 
-    LaunchedEffect(byeDpiEnabled, testerState.smartModeEnabled, testerState.smartAutoTested, state.running, state.routingMode) {
-        val handledByServiceWatchdog = state.running && state.routingMode == ru.mwar.extendedroutes.data.RoutingMode.GLOBAL
+    LaunchedEffect(byeDpiEnabled, testerState.smartModeEnabled, testerState.smartAutoTested, state.running) {
+        // Когда VPN запущен, универсальный сторож MwVpnService работает во всех режимах (Rule, Global, Apps-Only, Minimal)
+        val handledByServiceWatchdog = state.running
         if (!handledByServiceWatchdog &&
             byeDpiEnabled &&
             testerState.smartModeEnabled &&
@@ -3273,13 +3701,19 @@ internal fun DashboardByeDpiSection(
             rulesYaml = rulesYaml,
             minimalMode = minimalMode,
             smartModeEnabled = testerState.smartModeEnabled,
+            smartPriorityGroups = testerState.smartPriorityGroups,
             smartTargets = testerState.smartTargets,
             smartLiveLeaderLabel = testerState.liveBestLabel,
             smartWatchdogRunning = state.byeDpiSmartAutoRunning,
             smartWatchdogStatus = state.byeDpiSmartStatus,
             smartWatchdogDone = state.byeDpiLiveTestProgressDone,
             smartWatchdogTotal = state.byeDpiLiveTestProgressTotal,
-            newSmartTargetInput = newSmartTargetInput
+            newSmartTargetInput = newSmartTargetInput,
+            manualFilter = testerState.manualFilter,
+            historyStore = testerState.historyStore,
+            top20Keys = top20Keys,
+            blacklistedKeys = blacklistedKeys,
+            blacklistedRecords = blacklistedRecords
         ),
         actions = DashboardByeDpiActions(
             onToggleBlockExpanded = { next ->
@@ -3420,7 +3854,7 @@ internal fun DashboardByeDpiSection(
                 testerState.runSingleSpeedTest(context, grp, run, byeDpiSni)
             },
             onStartTest = {
-                val plan = buildTestPlan(testerState.scopeMode, testerState.sniMode)
+                val plan = buildManualOrScopedPlan(testerState.scopeMode, testerState.sniMode)
                 if (plan.isNotEmpty()) {
                     byeDpiTesterExpanded = true
                     UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TESTER_EXPANDED, true)
@@ -3428,7 +3862,9 @@ internal fun DashboardByeDpiSection(
                     UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_BYEDPI_TEST_RESULTS_EXPANDED, true)
                 }
                 val smartOn = testerState.smartModeEnabled
-                val targetsNow = testerState.smartTargets.ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+                val tiersNow = testerState.smartPriorityGroups.filter { it.isNotEmpty() }
+                    .ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+                val targetsNow = tiersNow.flatten().distinct()
                 testerState.startConfiguredTest(
                     context = context,
                     plan = plan,
@@ -3436,6 +3872,9 @@ internal fun DashboardByeDpiSection(
                     fallbackSni = byeDpiSni,
                     smartMode = smartOn,
                     smartTargetSites = if (smartOn) targetsNow else emptyList(),
+                    priorityGroups = tiersNow,
+                    scanKind = ByeDpiScanKind.MANUAL,
+                    countsForBlacklist = true,
                     onLiveBestStrategy = if (smartOn) {
                         { title, resolvedArgs, targetSni, hits, total, _, isFinal ->
                             if (isFinal) {
@@ -3445,7 +3884,7 @@ internal fun DashboardByeDpiSection(
                                 true,
                                 resolvedArgs,
                                 targetSni,
-                                if (isFinal) "🧠 Умный выбор: $title (🎯 $hits/$total)" else "⚡ На лету: $title (🎯 $hits/$total)"
+                                if (isFinal) "🧠 Умный выбор: $title (П1 $hits/$total)" else "⚡ На лету: $title (П1 $hits/$total)"
                             )
                         }
                     } else null
@@ -3473,27 +3912,50 @@ internal fun DashboardByeDpiSection(
                 ByeDpiPrefs.saveSmartModeEnabled(context, enabled)
                 notifySmartWatchdogCheck()
             },
+            onSetSmartPriorityGroups = { groups ->
+                val saved = ByeDpiPrefs.saveSmartPriorityGroups(context, groups)
+                testerState.smartPriorityGroups = saved
+                testerState.smartTargets = saved.flatten().distinct()
+                notifySmartWatchdogCheck()
+            },
             onSetSmartTargets = { list ->
-                testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, list)
+                val saved = ByeDpiPrefs.saveSmartPriorityGroups(context, listOf(list))
+                testerState.smartPriorityGroups = saved
+                testerState.smartTargets = saved.flatten().distinct()
                 notifySmartWatchdogCheck()
             },
             onNewSmartTargetInputChange = { newSmartTargetInput = it },
             onAddSmartTarget = { raw ->
                 val clean = ByeDpiSettings.normalizeTargetDomain(raw)
                 if (clean.contains(".")) {
-                    testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, testerState.smartTargets + clean)
+                    val curGroups = testerState.smartPriorityGroups.toMutableList()
+                    if (curGroups.isEmpty()) curGroups.add(listOf(clean))
+                    else curGroups[0] = (curGroups[0] + clean).distinct()
+                    val saved = ByeDpiPrefs.saveSmartPriorityGroups(context, curGroups)
+                    testerState.smartPriorityGroups = saved
+                    testerState.smartTargets = saved.flatten().distinct()
                     newSmartTargetInput = ""
                     notifySmartWatchdogCheck()
                 }
             },
             onRemoveSmartTarget = { domain ->
-                val updated = testerState.smartTargets.filterNot { it.equals(domain, ignoreCase = true) }
+                val updated = testerState.smartPriorityGroups
+                    .map { tier -> tier.filterNot { it.equals(domain, ignoreCase = true) } }
+                    .filter { it.isNotEmpty() }
                 if (updated.isNotEmpty()) {
-                    testerState.smartTargets = ByeDpiPrefs.saveSmartTargets(context, updated)
+                    val saved = ByeDpiPrefs.saveSmartPriorityGroups(context, updated)
+                    testerState.smartPriorityGroups = saved
+                    testerState.smartTargets = saved.flatten().distinct()
                     notifySmartWatchdogCheck()
                 }
             },
-            onStartSmartTest = { triggerSmartStrategyTest() }
+            onStartSmartTest = { triggerSmartStrategyTest() },
+            onUpdateManualFilter = { nextFilter ->
+                testerState.manualFilter = nextFilter
+            },
+            onSetStrategyBlacklisted = { strategyKey, blacklisted ->
+                testerState.setStrategyBlacklisted(context, strategyKey, blacklisted)
+            }
         )
     )
 

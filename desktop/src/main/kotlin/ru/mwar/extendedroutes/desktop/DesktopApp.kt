@@ -409,6 +409,7 @@ class DesktopAppController {
     var sessionHotVersionIds by mutableStateOf<List<String>>(emptyList())
     var hasHotReloadChanges by mutableStateOf(false)
     var hotReloadNotice by mutableStateOf("")
+    var pendingChange by mutableStateOf<DesktopPendingChangeRecord?>(DesktopPendingChangeStore.load())
     var dnsFlushNotice by mutableStateOf("")
     var pendingSyncConflict by mutableStateOf<DesktopSyncConflict?>(null)
     var syncBannerMsg by mutableStateOf("")
@@ -565,10 +566,23 @@ class DesktopAppController {
     var dpiResultsEngineFilter by mutableStateOf<DesktopDpiEngineType?>(null)
     var dpiRequiredSites by mutableStateOf<Set<String>>(emptySet())
     var dpiLiveLeaderLabel by mutableStateOf("")
+    var dpiWatchdogStatus by mutableStateOf("")
+    var dpiManualFilter by mutableStateOf(DesktopManualScanFilter())
+    var dpiHistoryData by mutableStateOf(DesktopDpiHistoryStore.load())
     var dpiExpandedResultKey by mutableStateOf<String?>(null)
     var dpiExpandedSniKey by mutableStateOf<String?>(null)
     private var dpiCancelFlag = AtomicBoolean(false)
     private var dpiTestJob: Job? = null
+    private var smartWatchdogJob: Job? = null
+    private var lastKnownNetworkSig: String = ""
+
+    fun refreshDpiHistory() {
+        dpiHistoryData = DesktopDpiHistoryStore.load()
+    }
+
+    fun setDpiStrategyBlacklisted(key: String, blacklisted: Boolean, reason: String = "") {
+        dpiHistoryData = DesktopDpiHistoryStore.setBlacklisted(key, blacklisted, reason)
+    }
 
     fun enterAnonymizedSimulation(rawJson: String, sourceName: String): Result<DesktopSimValidationReport> {
         return runCatching {
@@ -722,11 +736,21 @@ class DesktopAppController {
         injectSniIfMissing: Boolean = false,
         initialResultsTab: Int = 0,
         smartMode: Boolean = settings.dpiSmartMode,
-        smartTargets: List<String> = if (smartMode) settings.resolvedSmartTargets() else emptyList()
+        smartTargets: List<String> = if (smartMode) settings.resolvedSmartTargets() else emptyList(),
+        priorityGroups: List<List<String>> = if (smartMode) settings.resolvedSmartPriorityGroups() else emptyList(),
+        scanKind: DesktopDpiScanKind = DesktopDpiScanKind.MANUAL,
+        countsForBlacklist: Boolean = !injectSniIfMissing
     ) {
         if (dpiTesting || simModeActive) return
         val s = settings
-        val effectiveSmartTargets = if (smartMode && !injectSniIfMissing) {
+        val effectivePriorityGroups = if (smartMode && !injectSniIfMissing) {
+            priorityGroups.map { tier -> tier.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct() }
+                .filter { it.isNotEmpty() }
+                .ifEmpty { s.resolvedSmartPriorityGroups() }
+        } else emptyList()
+        val effectiveSmartTargets = if (effectivePriorityGroups.isNotEmpty()) {
+            effectivePriorityGroups.flatten().distinct()
+        } else if (smartMode && !injectSniIfMissing) {
             smartTargets.ifEmpty { s.resolvedSmartTargets() }
         } else emptyList()
         val flag = AtomicBoolean(false)
@@ -762,13 +786,13 @@ class DesktopAppController {
                 cancelFlag = flag,
                 injectSniIfMissing = injectSniIfMissing,
                 smartTargets = effectiveSmartTargets,
+                priorityGroups = effectivePriorityGroups,
                 onLog = { lvl, m -> addLog(lvl, "DpiTest", m) },
                 onLiveLeader = if (effectiveSmartTargets.isNotEmpty()) { leader ->
                     val hits = leader.targetHitsCount(effectiveSmartTargets)
-                    val tMs = leader.targetAvgLatencyMs(effectiveSmartTargets)
+                    val tMs = leader.priorityAvgLatencyMs(effectivePriorityGroups)
                     val msText = if (tMs in 1..9998) "${tMs}мс" else "—"
                     dpiLiveLeaderLabel = "[${leader.engine.badge}] ${leader.title} (🎯 $hits/${effectiveSmartTargets.size} · $msText)"
-                    // Прямо во время теста активируем лучшую рабочую ByeDPI-стратегию на основном порту :10809
                     if (leader.engine == DesktopDpiEngineType.BYEDPI && !flag.get()) {
                         val cur = settings
                         val nextSni = leader.sni.ifBlank { cur.byeDpiSni }
@@ -811,12 +835,28 @@ class DesktopAppController {
                 finalRes
             }
             saveDpiTestCache(mergedFinal, accSniScores)
+            if (finalRes.isNotEmpty() && !injectSniIfMissing) {
+                val histGroups = effectivePriorityGroups.ifEmpty { s.resolvedSmartPriorityGroups() }
+                dpiHistoryData = DesktopDpiHistoryStore.recordScan(
+                    results = finalRes,
+                    priorityGroups = histGroups,
+                    scanKind = scanKind,
+                    countsForBlacklist = countsForBlacklist && !flag.get()
+                )
+                val nowMs = System.currentTimeMillis()
+                when (scanKind) {
+                    DesktopDpiScanKind.SMART_FULL -> dpiHistoryData = DesktopDpiHistoryStore.updateWatchdogTimestamps(lastAutoFullScanMs = nowMs, lastTop20CheckMs = nowMs)
+                    DesktopDpiScanKind.SMART_NETWORK -> dpiHistoryData = DesktopDpiHistoryStore.updateWatchdogTimestamps(lastNetworkFullScanMs = nowMs, lastTop20CheckMs = nowMs)
+                    DesktopDpiScanKind.SMART_TOP20 -> dpiHistoryData = DesktopDpiHistoryStore.updateWatchdogTimestamps(lastTop20CheckMs = nowMs)
+                    DesktopDpiScanKind.MANUAL -> {}
+                }
+            }
 
             var autoSelectedNote = ""
-            if (effectiveSmartTargets.isNotEmpty() && !flag.get() && mergedFinal.isNotEmpty()) {
-                val winner = mergedFinal.first()
+            if (effectiveSmartTargets.isNotEmpty() && !flag.get() && finalRes.isNotEmpty()) {
+                val winner = finalRes.first()
                 val winHits = winner.targetHitsCount(effectiveSmartTargets)
-                val winMs = winner.targetAvgLatencyMs(effectiveSmartTargets)
+                val winMs = winner.priorityAvgLatencyMs(effectivePriorityGroups)
                 val cur = settings
                 if (winHits > 0 || winner.passed > 0) {
                     val nextSettings = when (winner.engine) {
@@ -838,8 +878,9 @@ class DesktopAppController {
                     }
                     updateSettings(nextSettings, save = true, writeSync = false)
                     val msTxt = if (winMs in 1..9998) "${winMs}мс" else "—"
-                    autoSelectedNote = " · Выбрана лучшая: [${winner.engine.badge}] ${winner.title} (🎯 $winHits/${effectiveSmartTargets.size} · $msTxt)"
-                    dpiLiveLeaderLabel = "[${winner.engine.badge}] ${winner.title} (🎯 $winHits/${effectiveSmartTargets.size} · $msTxt)"
+                    val spTxt = winner.speedMbps?.takeIf { it > 0.0 }?.let { String.format(Locale.US, " · %.1f Mbps", it) } ?: ""
+                    autoSelectedNote = " · Выбрана лучшая: [${winner.engine.badge}] ${winner.title} (🎯 $winHits/${effectiveSmartTargets.size} · $msTxt$spTxt)"
+                    dpiLiveLeaderLabel = "[${winner.engine.badge}] ${winner.title} (🎯 $winHits/${effectiveSmartTargets.size} · $msTxt$spTxt)"
                     addLog("INFO", "DpiSmart", "Умный подбор завершён$autoSelectedNote")
                 } else if (!cur.dpiSmartAutoTested) {
                     updateSettings(cur.copy(dpiSmartAutoTested = true), save = true, writeSync = false)
@@ -856,6 +897,353 @@ class DesktopAppController {
                 else -> "Тестирование завершено (${finalRes.size} стратегий)"
             }
         }
+    }
+
+    /** Универсальная проверка: задействован ли ByeDPI или Zapret в текущей активной конфигурации (любой режим). */
+    fun isSmartDpiWatchdogEligible(s: DesktopSettings = settings, yaml: String = configYaml): Boolean {
+        if (!running || simModeActive || !s.byeDpiEnabled || !s.dpiSmartMode) return false
+        if (s.isZapretActiveStrategy) return zapretRunning
+        // ByeDPI может использоваться в Global, Apps-Only или Rule (если присутствует в правилах/группах)
+        if (s.routingMode == DesktopRoutingMode.GLOBAL) {
+            val g = s.globalSelectedGroup.trim()
+            if (g.equals("ByeDPI", ignoreCase = true) || s.globalProxyChain.any { it.equals("ByeDPI", ignoreCase = true) }) {
+                return true
+            }
+            val grp = DesktopYamlHelper.parseProxyGroupEntries(yaml).firstOrNull { !it.commented && it.name.equals(g, ignoreCase = true) }
+            if (grp != null && grp.proxies.any { it.equals("ByeDPI", ignoreCase = true) }) return true
+        }
+        if (s.routingMode == DesktopRoutingMode.APPS_ONLY) {
+            if (s.appsOnlyProxyTarget.equals("ByeDPI", ignoreCase = true)) return true
+        }
+        // В Rule или любом режиме проверяем наличие активного упоминания ByeDPI в YAML
+        return yaml.lines().any { ln ->
+            val t = ln.trim()
+            t.isNotEmpty() && !t.startsWith("#") && (
+                t.contains(",ByeDPI", ignoreCase = true) ||
+                    t.contains("- ByeDPI", ignoreCase = true)
+                )
+        }
+    }
+
+    private fun startSmartWatchdogLoop() {
+        smartWatchdogJob?.cancel()
+        lastKnownNetworkSig = DesktopNetworkSignatureHelper.currentSignature()
+        smartWatchdogJob = controllerScope.launch(Dispatchers.IO) {
+            var lastHealthCheckMs = 0L
+            while (running && !simModeActive) {
+                delay(10_000L)
+                if (!running || simModeActive) break
+                val s = settings
+                if (!isSmartDpiWatchdogEligible(s, configYaml)) {
+                    if (dpiWatchdogStatus.isNotBlank()) dpiWatchdogStatus = ""
+                    continue
+                }
+                if (dpiTesting || dpiSpeedTestingKey != null) continue
+
+                val now = System.currentTimeMillis()
+                val curSig = DesktopNetworkSignatureHelper.currentSignature()
+                val networkChanged = curSig.isNotBlank() && lastKnownNetworkSig.isNotBlank() && curSig != lastKnownNetworkSig
+                if (curSig.isNotBlank()) lastKnownNetworkSig = curSig
+
+                if (networkChanged) {
+                    addLog("INFO", "DpiSmart", "Смена сети на устройстве — запуск проверки Top-20 стратегий...")
+                    dpiWatchdogStatus = "🌐 Смена сети: проверка Top-20..."
+                    val topOk = runSmartTop20Check(stopOnBetter = false, reason = "смена сети")
+                    val histNow = DesktopDpiHistoryStore.load()
+                    if (!topOk && (now - histNow.lastNetworkFullScanMs) >= DesktopDpiHistoryStore.NETWORK_FULL_SCAN_COOLDOWN_MS) {
+                        addLog("INFO", "DpiSmart", "Top-20 не закрыл все приоритеты после смены сети — внеочередной полный подбор (не чаще 1р/ч)")
+                        runSmartWatchdogFullScan(DesktopDpiScanKind.SMART_NETWORK)
+                    }
+                    lastHealthCheckMs = System.currentTimeMillis()
+                    continue
+                }
+
+                // Периодическая мини-проверка Top-20 каждые 30 минут с авто-остановкой на первом лучшем варианте
+                val hist = DesktopDpiHistoryStore.load()
+                if ((now - hist.lastTop20CheckMs) >= DesktopDpiHistoryStore.TOP20_MINI_SCAN_INTERVAL_MS) {
+                    dpiWatchdogStatus = "🧠 Плановая проверка Top-20 (раз в 30 мин)..."
+                    val allOk = runSmartTop20Check(stopOnBetter = true, reason = "плановая 30м")
+                    val histAfter = DesktopDpiHistoryStore.load()
+                    if (!allOk && (now - histAfter.lastAutoFullScanMs) >= DesktopDpiHistoryStore.AUTO_FULL_SCAN_COOLDOWN_MS) {
+                        addLog("INFO", "DpiSmart", "Не все приоритеты достигнуты в Top-20 — запуск полного авто-скана (не чаще 1р/8ч)")
+                        runSmartWatchdogFullScan(DesktopDpiScanKind.SMART_FULL)
+                    }
+                    dpiWatchdogStatus = ""
+                    lastHealthCheckMs = System.currentTimeMillis()
+                    continue
+                }
+
+                // Проверка доступности приоритета №1 каждые 45 секунд
+                if (now - lastHealthCheckMs >= 45_000L) {
+                    lastHealthCheckMs = now
+                    val groups = s.resolvedSmartPriorityGroups()
+                    val primaryTier = groups.firstOrNull().orEmpty()
+                    if (primaryTier.isNotEmpty()) {
+                        val currentOk = probeCurrentStrategyTier(s, primaryTier)
+                        if (!currentOk) {
+                            addLog("WARN", "DpiSmart", "Потеря связи с приоритетом №1 (${primaryTier.joinToString(", ")}) — перебор Top-20...")
+                            dpiWatchdogStatus = "⚠ Сбой связи: перебор Top-20..."
+                            val failoverOk = runSmartTop20Check(stopOnBetter = false, reason = "сбой связи")
+                            val histAfter = DesktopDpiHistoryStore.load()
+                            if (!failoverOk && (System.currentTimeMillis() - histAfter.lastAutoFullScanMs) >= DesktopDpiHistoryStore.AUTO_FULL_SCAN_COOLDOWN_MS) {
+                                addLog("INFO", "DpiSmart", "Top-20 не восстановил все цели — запуск полного авто-скана (лимит 1р/8ч)")
+                                runSmartWatchdogFullScan(DesktopDpiScanKind.SMART_FULL)
+                            }
+                            dpiWatchdogStatus = ""
+                        }
+                    }
+                }
+            }
+            dpiWatchdogStatus = ""
+        }
+    }
+
+    private suspend fun probeCurrentStrategyTier(s: DesktopSettings, tierDomains: List<String>): Boolean {
+        val urls = tierDomains.map { d ->
+            when (d.lowercase(Locale.US)) {
+                "googlevideo.com" -> "https://redirector.googlevideo.com/generate_204"
+                "i.ytimg.com" -> "https://i.ytimg.com/generate_204"
+                "youtube.com" -> "https://www.youtube.com/generate_204"
+                else -> ZapretManager.normalizeTestUrl(d)
+            }
+        }
+        return if (!s.isZapretActiveStrategy) {
+            val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", s.byeDpiPort))
+            val checks = byeDpiManager.probeSitesDetailed(urls, proxy, 2500, AtomicBoolean(false))
+            checks.any { it.ok }
+        } else {
+            urls.any { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 2200).ok }
+        }
+    }
+
+    /**
+     * Мини-проверка по Top-20 лучшим стратегиям из последних 3 сканов.
+     * Если stopOnBetter = true (плановый 30-мин прогон), останавливается сразу при нахождении стратегии лучше текущей.
+     * Возвращает true, если лучшая (или текущая) стратегия достигла ВСЕХ приоритетных групп.
+     */
+    private suspend fun runSmartTop20Check(stopOnBetter: Boolean, reason: String): Boolean {
+        if (dpiTesting || !running || simModeActive) return true
+        val s = settings
+        val priorityGroups = s.resolvedSmartPriorityGroups()
+        val targetDomains = priorityGroups.flatten().distinct()
+        if (targetDomains.isEmpty()) return true
+        val probeUrls = targetDomains.map { d ->
+            when (d.lowercase(Locale.US)) {
+                "googlevideo.com" -> "https://redirector.googlevideo.com/generate_204"
+                "i.ytimg.com" -> "https://i.ytimg.com/generate_204"
+                "youtube.com" -> "https://www.youtube.com/generate_204"
+                else -> ZapretManager.normalizeTestUrl(d)
+            }
+        }
+
+        // Сначала замеряем текущую активную стратегию (только ByeDPI можно проверять параллельно без остановки основного стека;
+        // для Zapret проверяем текущую напрямую без перезапуска).
+        val curChecks = if (!s.isZapretActiveStrategy) {
+            val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", s.byeDpiPort))
+            byeDpiManager.probeSitesDetailed(probeUrls, proxy, 2400, AtomicBoolean(false))
+        } else {
+            probeUrls.map { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 1900) }
+        }
+        val curPassed = curChecks.count { it.ok }
+        val curAvgMs = curChecks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+        val currentResult = DesktopUnifiedDpiResult(
+            engine = if (s.isZapretActiveStrategy) DesktopDpiEngineType.ZAPRET else DesktopDpiEngineType.BYEDPI,
+            key = if (s.isZapretActiveStrategy) "ZAPRET|${s.zapretStrategy}" else "BYEDPI|CURRENT|${s.byeDpiSni}|${s.byeDpiArgs}",
+            title = if (s.isZapretActiveStrategy) s.zapretStrategy else "Текущая",
+            subtitle = if (s.isZapretActiveStrategy) s.zapretStrategy else s.byeDpiArgs,
+            sni = s.byeDpiSni,
+            resolvedArgs = s.byeDpiArgs,
+            passed = curPassed,
+            total = probeUrls.size,
+            avgLatencyMs = curAvgMs,
+            siteChecks = curChecks
+        )
+
+        val engineFilter = if (s.isZapretActiveStrategy && (!DesktopPlatform.isWindows || isAdmin)) {
+            null
+        } else if (DesktopPlatform.isWindows && !isAdmin) {
+            DesktopDpiEngineType.BYEDPI
+        } else {
+            null
+        }
+        val topRecords = DesktopDpiHistoryStore.computeTop20(priorityGroups, engineFilter)
+        if (topRecords.isEmpty()) {
+            dpiHistoryData = DesktopDpiHistoryStore.updateWatchdogTimestamps(lastTop20CheckMs = System.currentTimeMillis())
+            return currentResult.reachedAllTiers(priorityGroups)
+        }
+
+        val bin = DesktopDirs.resolveBin("ciadpi")
+        val zapDir = s.resolvedZapretDir()
+        val zapList = if (DesktopPlatform.isWindows && isAdmin) zapretManager.listStrategies(zapDir) else emptyList()
+        val collected = mutableListOf<DesktopUnifiedDpiResult>()
+        var bestResult = currentResult
+        var switched = false
+
+        for (rec in topRecords) {
+            if (!running || dpiTesting || simModeActive) break
+            val candidate: DesktopUnifiedDpiResult? = when (rec.engine) {
+                DesktopDpiEngineType.BYEDPI -> {
+                    if (!bin.exists()) null
+                    else {
+                        val testPort = 11889
+                        val resolved = DesktopByeDpiManager.ensureTtlGuard(
+                            DesktopByeDpiManager.applySniToArgs(
+                                rec.resolvedArgs.ifBlank { rec.subtitle },
+                                rec.sni.ifBlank { s.byeDpiSni },
+                                injectIfMissing = false
+                            )
+                        )
+                        val tokens = resolved.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                        val proc = runCatching {
+                            ProcessBuilder(listOf(bin.absolutePath, "-i", "127.0.0.1", "-p", testPort.toString()) + tokens)
+                                .redirectErrorStream(true).start()
+                        }.getOrNull()
+                        val checks = if (proc != null) {
+                            Thread { runCatching { proc.inputStream.use { inp -> val b = ByteArray(2048); while (inp.read(b) >= 0) {} } } }.apply { isDaemon = true }.start()
+                            Thread.sleep(150)
+                            val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", testPort))
+                            val c = if (proc.isAlive) byeDpiManager.probeSitesDetailed(probeUrls, proxy, 2300, AtomicBoolean(false)) else emptyList()
+                            runCatching { proc.destroyForcibly() }
+                            c
+                        } else emptyList()
+                        val p = checks.count { it.ok }
+                        val aMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+                        DesktopUnifiedDpiResult(
+                            engine = DesktopDpiEngineType.BYEDPI,
+                            key = rec.key,
+                            title = rec.title,
+                            subtitle = resolved,
+                            sni = rec.sni,
+                            resolvedArgs = resolved,
+                            usesSni = rec.usesSni,
+                            byeDpiPreset = DesktopByeDpiPreset(rec.title, resolved),
+                            passed = p,
+                            total = probeUrls.size,
+                            avgLatencyMs = aMs,
+                            siteChecks = checks,
+                            speedMbps = rec.avgSpeedMbps().takeIf { it > 0.0 }
+                        )
+                    }
+                }
+                DesktopDpiEngineType.ZAPRET -> {
+                    val zs = zapList.firstOrNull { it.fileName.equals(rec.zapretFileName, ignoreCase = true) }
+                    if (zs == null || !s.isZapretActiveStrategy) null
+                    else {
+                        zapretManager.stop(silent = true)
+                        val started = zapretManager.startStrategy(zapDir, zs, { lvl, m -> addLog(lvl, "DpiSmart", m) }, skipConflictScan = true)
+                        val checks = if (started) {
+                            Thread.sleep(160)
+                            probeUrls.map { url -> zapretManager.probeSiteDetailed(url, timeoutMs = 1700) }
+                        } else emptyList()
+                        zapretManager.stop(silent = true)
+                        val p = checks.count { it.ok }
+                        val aMs = checks.filter { it.ok }.map { it.latencyMs }.average().takeIf { !it.isNaN() }?.toInt() ?: 9999
+                        DesktopUnifiedDpiResult(
+                            engine = DesktopDpiEngineType.ZAPRET,
+                            key = rec.key,
+                            title = zs.displayName,
+                            subtitle = zs.fileName,
+                            zapretStrategy = zs,
+                            passed = p,
+                            total = probeUrls.size,
+                            avgLatencyMs = aMs,
+                            siteChecks = checks,
+                            speedMbps = rec.avgSpeedMbps().takeIf { it > 0.0 }
+                        )
+                    }
+                }
+            }
+            if (candidate != null) {
+                collected.add(candidate)
+                if (candidate.passed > 0 && byeDpiManager.compareSmartUnifiedResults(candidate, bestResult, priorityGroups) < 0) {
+                    bestResult = candidate
+                    if (stopOnBetter) {
+                        switched = applySmartWatchdogWinner(bestResult, priorityGroups, reason)
+                        break
+                    }
+                }
+            }
+        }
+
+        if (!switched && bestResult !== currentResult && bestResult.passed > 0) {
+            applySmartWatchdogWinner(bestResult, priorityGroups, reason)
+        } else if (s.isZapretActiveStrategy) {
+            syncDpiEngine(settings)
+        }
+
+        if (collected.isNotEmpty()) {
+            dpiHistoryData = DesktopDpiHistoryStore.recordScan(
+                results = collected,
+                priorityGroups = priorityGroups,
+                scanKind = DesktopDpiScanKind.SMART_TOP20,
+                countsForBlacklist = !stopOnBetter // при ранней остановке не наказываем непроверенные
+            )
+        }
+        dpiHistoryData = DesktopDpiHistoryStore.updateWatchdogTimestamps(lastTop20CheckMs = System.currentTimeMillis())
+        return bestResult.reachedAllTiers(priorityGroups)
+    }
+
+    private fun applySmartWatchdogWinner(
+        winner: DesktopUnifiedDpiResult,
+        priorityGroups: List<List<String>>,
+        reason: String
+    ): Boolean {
+        val cur = settings
+        val next = when (winner.engine) {
+            DesktopDpiEngineType.BYEDPI -> cur.copy(
+                byeDpiEnabled = true,
+                dpiActiveEngine = "BYEDPI",
+                byeDpiArgs = winner.byeDpiPreset?.args ?: winner.resolvedArgs,
+                byeDpiSni = winner.sni.ifBlank { cur.byeDpiSni },
+                zapretEnabled = false
+            )
+            DesktopDpiEngineType.ZAPRET -> cur.copy(
+                byeDpiEnabled = true,
+                dpiActiveEngine = "ZAPRET",
+                zapretEnabled = true,
+                zapretStrategy = winner.zapretStrategy?.fileName ?: cur.zapretStrategy
+            )
+        }
+        updateSettings(next, save = true, writeSync = false)
+        syncDpiEngine(next, forceStartByeDpi = true)
+        val targets = priorityGroups.flatten().distinct()
+        val hits = winner.targetHitsCount(targets)
+        val ms = winner.priorityAvgLatencyMs(priorityGroups)
+        val msTxt = if (ms in 1..9998) "${ms}мс" else "—"
+        dpiLiveLeaderLabel = "[${winner.engine.badge}] ${winner.title} (🎯 $hits/${targets.size} · $msTxt)"
+        addLog("INFO", "DpiSmart", "Умный подбор ($reason): переключено на [${winner.engine.badge}] ${winner.title} (🎯 $hits/${targets.size} · $msTxt)")
+        return true
+    }
+
+    private fun runSmartWatchdogFullScan(scanKind: DesktopDpiScanKind) {
+        if (dpiTesting || !running || simModeActive) return
+        val s = settings
+        val priorityGroups = s.resolvedSmartPriorityGroups()
+        val blKeys = DesktopDpiHistoryStore.getBlacklistedKeys()
+        val allBye = (DesktopByeDpiManager.PRESETS + s.byeDpiSyncedPresets + s.byeDpiCustomPresets)
+            .distinctBy { DesktopByeDpiManager.normalizeStrategyTemplate(it.args) }
+            .filterNot { p ->
+                val resolved = DesktopByeDpiManager.ensureTtlGuard(DesktopByeDpiManager.applySniToArgs(p.args, s.byeDpiSni))
+                val uSni = DesktopByeDpiManager.usesFakeSni(p.args)
+                val k = "BYEDPI|${p.title}|${if (uSni) s.byeDpiSni else ""}|$resolved"
+                k in blKeys
+            }
+        val allZap = if (!DesktopPlatform.isWindows || isAdmin) {
+            zapretManager.listStrategies(s.resolvedZapretDir()).filterNot { "ZAPRET|${it.fileName}" in blKeys }
+        } else emptyList()
+        startUnifiedDpiTest(
+            byeDpiPresets = allBye,
+            zapretStrategies = allZap,
+            snis = listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI }),
+            sites = s.resolvedTestSites(),
+            speedTopCount = 3,
+            injectSniIfMissing = false,
+            initialResultsTab = 0,
+            smartMode = true,
+            priorityGroups = priorityGroups,
+            scanKind = scanKind,
+            countsForBlacklist = true
+        )
     }
 
     fun runSingleDpiSpeedTest(res: DesktopUnifiedDpiResult) {
@@ -947,19 +1335,103 @@ class DesktopAppController {
         if (s.pwdttEnabled) appendLine("# PWDTT: :${s.pwdttPort}")
     }
 
+    private fun activeProfileName(): String =
+        profiles.firstOrNull { it.id == settings.activeProfileId }?.name
+            ?: profiles.firstOrNull()?.name
+            ?: "Профиль ${settings.deviceName}"
+
+    private fun recordPendingChange(
+        requiresRestart: Boolean,
+        summary: String,
+        beforeYaml: String,
+        beforeSet: DesktopSettings
+    ) {
+        if (simModeActive) return
+        val existing = pendingChange
+        val now = System.currentTimeMillis()
+        val profId = settings.activeProfileId
+        val profName = activeProfileName()
+        val rec = if (existing != null && existing.profileId == profId) {
+            existing.copy(
+                requiresRestart = existing.requiresRestart || requiresRestart,
+                timestampMs = now,
+                profileName = profName,
+                summary = summary.ifBlank { existing.summary }
+            )
+        } else {
+            val parts = DesktopYamlHelper.splitYamlInto3Parts(beforeYaml)
+            DesktopPendingChangeRecord(
+                requiresRestart = requiresRestart,
+                timestampMs = now,
+                profileId = profId,
+                profileName = profName,
+                summary = summary.ifBlank { if (requiresRestart) "Изменения требуют перезапуска" else "Применено на горячую" },
+                beforeBase = parts.first,
+                beforeProxies = parts.second,
+                beforeRules = parts.third,
+                beforeRoutingMode = beforeSet.routingMode.key,
+                beforeMultiProxyMode = beforeSet.multiProxyMode.key,
+                beforeGlobalGroup = beforeSet.globalSelectedGroup,
+                beforeGlobalChain = beforeSet.globalProxyChain,
+                beforeAppsOnlyBlacklist = beforeSet.appsOnlyBlacklist,
+                beforeAppsOnlyProxyTarget = beforeSet.appsOnlyProxyTarget,
+                beforeAppsOnlyBlacklistPackages = beforeSet.appsOnlyBlacklistProcesses
+            )
+        }
+        pendingChange = rec
+        DesktopPendingChangeStore.save(rec)
+        if (settings.autoSyncEnabled && settings.autoSyncFilePath.isNotBlank()) {
+            controllerScope.launch(Dispatchers.IO) {
+                runCatching { maybeWriteAutoSyncFile(settings, configYaml) }
+            }
+        }
+    }
+
+    fun clearPendingChangeFromHome() {
+        pendingChange = null
+        DesktopPendingChangeStore.save(null)
+    }
+
     fun computePendingRestartDiff(): DesktopConfigDiffResult {
-        val oldYaml = appliedConfigYaml ?: return DesktopConfigDiffResult(emptyList(), 0, 0)
-        val oldSet = appliedSettings ?: settings
+        val pc = pendingChange
+        val oldYaml = pc?.beforeCombinedYaml()?.takeIf { it.isNotBlank() }
+            ?: appliedConfigYaml
+            ?: return DesktopConfigDiffResult(emptyList(), 0, 0)
+        val oldSet = if (pc != null) {
+            settings.copy(
+                routingMode = DesktopRoutingMode.fromKey(pc.beforeRoutingMode),
+                multiProxyMode = DesktopMultiProxyMode.fromKey(pc.beforeMultiProxyMode),
+                globalSelectedGroup = pc.beforeGlobalGroup,
+                globalProxyChain = pc.beforeGlobalChain,
+                appsOnlyBlacklist = pc.beforeAppsOnlyBlacklist,
+                appsOnlyProxyTarget = pc.beforeAppsOnlyProxyTarget,
+                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages
+            )
+        } else {
+            appliedSettings ?: settings
+        }
         val oldDoc = buildSettingsDiffSummary(oldSet) + "\n" + DesktopYamlHelper.normalizeYaml(oldYaml)
         val newDoc = buildSettingsDiffSummary(settings) + "\n" + DesktopYamlHelper.normalizeYaml(configYaml)
         return computeDesktopConfigDiff(oldDoc, newDoc)
     }
 
     fun revertPendingChanges() {
-        val prevYaml = appliedConfigYaml
-        val prevSettings = appliedSettings
+        val pc = pendingChange
+        val prevYaml = pc?.beforeCombinedYaml()?.takeIf { it.isNotBlank() } ?: appliedConfigYaml
+        val prevSettings = if (pc != null) {
+            settings.copy(
+                routingMode = DesktopRoutingMode.fromKey(pc.beforeRoutingMode),
+                multiProxyMode = DesktopMultiProxyMode.fromKey(pc.beforeMultiProxyMode),
+                globalSelectedGroup = pc.beforeGlobalGroup.ifBlank { settings.globalSelectedGroup },
+                globalProxyChain = pc.beforeGlobalChain,
+                appsOnlyBlacklist = pc.beforeAppsOnlyBlacklist,
+                appsOnlyProxyTarget = pc.beforeAppsOnlyProxyTarget,
+                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages
+            )
+        } else appliedSettings
         if (prevYaml == null && prevSettings == null) {
             configNeedsRestart = false
+            clearPendingChangeFromHome()
             return
         }
         if (prevSettings != null) {
@@ -975,6 +1447,7 @@ class DesktopAppController {
             profiles = updatedProfiles
             DesktopStoreManager.saveProfiles(updatedProfiles)
         }
+        clearPendingChangeFromHome()
         pendingSyncConflict = null
         val wasExternal = pendingChangesFromExternalSync
         pendingChangesFromExternalSync = false
@@ -985,7 +1458,7 @@ class DesktopAppController {
             maybeWriteAutoSyncFile(settings, configYaml, forceOverwrite = true)
         }
         refreshConfigNeedsRestart()
-        addLog("INFO", "Config", "Изменения отменены — восстановлена активная конфигурация")
+        addLog("INFO", "Config", "Изменения отменены — восстановлена исходная конфигурация")
     }
 
     private val pendingCloseRerouteTargets = java.util.concurrent.CopyOnWriteArrayList<Pair<String, Boolean>>()
@@ -1113,7 +1586,7 @@ class DesktopAppController {
             )
     }
 
-    fun applyHotReloadIfPossible(reason: String = "") {
+    fun applyHotReloadIfPossible(reason: String = "", recordChange: Boolean = true) {
         if (simModeActive) {
             revalidateSimulation()
             return
@@ -1131,11 +1604,21 @@ class DesktopAppController {
         }
         if (requiresFullRestart(prevS, settings, prevYaml, configYaml)) {
             configNeedsRestart = true
+            if (recordChange) {
+                recordPendingChange(
+                    requiresRestart = true,
+                    summary = reason.ifBlank { "Изменения требуют перезапуска" },
+                    beforeYaml = sessionBaselineConfigYaml ?: prevYaml,
+                    beforeSet = sessionBaselineSettings ?: prevS
+                )
+            }
             return
         }
         val targetSettings = settings
         val targetYaml = configYaml
         val targetFp = computeRuntimeFingerprint(targetSettings, targetYaml)
+        val baseBeforeYaml = sessionBaselineConfigYaml ?: prevYaml
+        val baseBeforeSet = sessionBaselineSettings ?: prevS
         controllerScope.launch(Dispatchers.IO) {
             val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
                 rawYaml = targetYaml,
@@ -1164,12 +1647,28 @@ class DesktopAppController {
                     val portNote = if (activeMixedPort != targetSettings.mixedPort) " (порт $activeMixedPort)" else ""
                     statusText = "Активен · ${targetSettings.routingMode.label} · ${targetSettings.trafficMode.label}$portNote"
                     refreshHotReloadChangedFlag()
+                    if (recordChange) {
+                        recordPendingChange(
+                            requiresRestart = false,
+                            summary = reason.ifBlank { "Применено на горячую" },
+                            beforeYaml = baseBeforeYaml,
+                            beforeSet = baseBeforeSet
+                        )
+                    }
                     hotReloadNotice = if (reason.isNotBlank()) "На горячую: $reason" else "Применено на горячую"
                     addLog("INFO", "Router", "Применено на горячую без перезапуска${if (reason.isNotBlank()) " ($reason)" else ""}")
                 },
                 onFailure = { err ->
                     pendingCloseRerouteTargets.clear()
                     configNeedsRestart = true
+                    if (recordChange) {
+                        recordPendingChange(
+                            requiresRestart = true,
+                            summary = "Ошибка горячего применения: ${err.message ?: "нужен перезапуск"}",
+                            beforeYaml = baseBeforeYaml,
+                            beforeSet = baseBeforeSet
+                        )
+                    }
                     bannerText = "Ошибка горячего применения: ${err.message ?: "неизвестная ошибка"}"
                     addLog("ERROR", "Router", bannerText)
                 }
@@ -1177,26 +1676,39 @@ class DesktopAppController {
         }
     }
 
-    /** Откатывает все горячие изменения к исходному виду сессии и удаляет незакреплённые авто-версии этой сессии. */
+    /** Откатывает все горячие изменения к исходному виду сессии (или персистентному снимку PendingChangeRecord). */
     fun rollbackHotChanges() {
-        val baseYaml = sessionBaselineConfigYaml ?: return
-        val baseS = sessionBaselineSettings ?: return
+        val pc = pendingChange
+        val baseYaml = pc?.beforeCombinedYaml()?.takeIf { it.isNotBlank() } ?: sessionBaselineConfigYaml ?: return
+        val baseS = sessionBaselineSettings
         val idsToDrop = sessionHotVersionIds.toSet()
         if (idsToDrop.isNotEmpty()) {
             DesktopStoreManager.deleteUnnamedSnapshotsByIds(idsToDrop)
         }
         sessionHotVersionIds = emptyList()
-        val restoredSettings = settings.copy(
-            routingMode = baseS.routingMode,
-            multiProxyMode = baseS.multiProxyMode,
-            globalSelectedGroup = baseS.globalSelectedGroup,
-            globalProxyChain = baseS.globalProxyChain,
-            globalTunnelAppsOnly = baseS.globalTunnelAppsOnly,
-            globalTunnelProcesses = baseS.globalTunnelProcesses,
-            appsOnlyBlacklist = baseS.appsOnlyBlacklist,
-            appsOnlyProxyTarget = baseS.appsOnlyProxyTarget,
-            appsOnlyBlacklistProcesses = baseS.appsOnlyBlacklistProcesses
-        )
+        val restoredSettings = if (pc != null) {
+            settings.copy(
+                routingMode = DesktopRoutingMode.fromKey(pc.beforeRoutingMode),
+                multiProxyMode = DesktopMultiProxyMode.fromKey(pc.beforeMultiProxyMode),
+                globalSelectedGroup = pc.beforeGlobalGroup.ifBlank { settings.globalSelectedGroup },
+                globalProxyChain = pc.beforeGlobalChain,
+                appsOnlyBlacklist = pc.beforeAppsOnlyBlacklist,
+                appsOnlyProxyTarget = pc.beforeAppsOnlyProxyTarget,
+                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages
+            )
+        } else if (baseS != null) {
+            settings.copy(
+                routingMode = baseS.routingMode,
+                multiProxyMode = baseS.multiProxyMode,
+                globalSelectedGroup = baseS.globalSelectedGroup,
+                globalProxyChain = baseS.globalProxyChain,
+                globalTunnelAppsOnly = baseS.globalTunnelAppsOnly,
+                globalTunnelProcesses = baseS.globalTunnelProcesses,
+                appsOnlyBlacklist = baseS.appsOnlyBlacklist,
+                appsOnlyProxyTarget = baseS.appsOnlyProxyTarget,
+                appsOnlyBlacklistProcesses = baseS.appsOnlyBlacklistProcesses
+            )
+        } else settings
         settings = restoredSettings
         DesktopSettingsStore.save(restoredSettings)
         configYaml = baseYaml
@@ -1206,16 +1718,18 @@ class DesktopAppController {
         }
         profiles = updatedProfiles
         DesktopStoreManager.saveProfiles(updatedProfiles)
+        clearPendingChangeFromHome()
         pendingTopologyReroutes = emptyMap()
         topologyRerouteNotice = ""
         maybeWriteAutoSyncFile(restoredSettings, baseYaml, forceOverwrite = true)
         if (running) {
-            applyHotReloadIfPossible("откат к исходной сессии")
+            applyHotReloadIfPossible("откат к исходной сессии", recordChange = false)
         } else {
             hasHotReloadChanges = false
             hotReloadNotice = ""
+            configNeedsRestart = false
         }
-        addLog("INFO", "Router", "Горячие изменения откачены к исходной конфигурации сессии (незакреплённые авто-версии удалены)")
+        addLog("INFO", "Router", "Изменения откачены к исходной конфигурации (незакреплённые авто-версии удалены)")
     }
 
     fun flushDnsAndFakeIp() {
@@ -1729,6 +2243,7 @@ class DesktopAppController {
         syncLastError = ""
         pendingSyncConflict = null
         pendingChangesFromExternalSync = true
+        pendingChange = DesktopPendingChangeStore.load()
         pendingTopologyReroutes = emptyMap()
         topologyRerouteNotice = ""
         refreshConfigNeedsRestart()
@@ -1849,6 +2364,7 @@ class DesktopAppController {
                 topologyRerouteNotice = ""
                 syncBannerMsg = ""
                 running = true
+                startSmartWatchdogLoop()
                 val portNote = if (effMixedPort != s.mixedPort) " (порт $effMixedPort)" else ""
                 val dpiSummary = when {
                     !s.byeDpiEnabled -> "DPI: Выкл"
@@ -1885,17 +2401,20 @@ class DesktopAppController {
     }
 
     /**
-     * Полный чистый перезапуск маршрутизатора с актуальным config.yaml и настройками
-     * (эквивалентен ручной остановке и запуску: закрывает старые соединения, сбрасывает DNS и пересобирает TUN).
+     * Полный чистый перезапуск маршрутизатора с актуальным config.yaml и настройками.
+     * Сбрасывает персистентное предупреждение о горячих изменениях ТОЛЬКО при явном перезапуске с Главной (fromHomeUi = true).
      */
-    fun restartAll(): Boolean {
+    fun restartAll(fromHomeUi: Boolean = false): Boolean {
         if (!restartGuard.compareAndSet(false, true)) return false
         return try {
             restarting = true
             statusText = "Перезапуск..."
             addLog("INFO", "Router", "Перезапуск роутера с актуальным config.yaml...")
+            if (fromHomeUi || pendingChange?.requiresRestart == true) {
+                clearPendingChangeFromHome()
+            }
             if (running) {
-                stopAll(forRestart = true)
+                stopAll(forRestart = true, fromHomeUi = fromHomeUi)
                 Thread.sleep(220)
             }
             startAll()
@@ -1905,7 +2424,10 @@ class DesktopAppController {
         }
     }
 
-    fun stopAll(forRestart: Boolean = false) {
+    fun stopAll(forRestart: Boolean = false, fromHomeUi: Boolean = false) {
+        smartWatchdogJob?.cancel()
+        smartWatchdogJob = null
+        dpiWatchdogStatus = ""
         if (simModeActive) {
             running = false
             statusText = "🧪 Симуляция остановлена"
@@ -1938,6 +2460,9 @@ class DesktopAppController {
         sessionHotVersionIds = emptyList()
         hasHotReloadChanges = false
         hotReloadNotice = ""
+        if (fromHomeUi && !forRestart) {
+            clearPendingChangeFromHome()
+        }
         if (!forRestart) {
             appliedConfigYaml = null
             appliedSettings = null
@@ -1957,6 +2482,7 @@ class DesktopAppController {
     }
 
     fun shutdown() {
+        smartWatchdogJob?.cancel()
         dpiCancelFlag.set(true)
         runCatching { controllerScope.cancel() }
         SystemProxyHelper.disable()
@@ -3256,7 +3782,7 @@ private fun DesktopDashboardRoutingCard(
                                 .border(1.dp, startBrdBrush, RoundedCornerShape(8.dp))
                                 .clickable(enabled = !controller.restarting) {
                                     scope.launch(Dispatchers.IO) {
-                                        if (controller.running) controller.stopAll() else controller.startAll()
+                                        if (controller.running) controller.stopAll(fromHomeUi = true) else controller.startAll()
                                     }
                                 }
                                 .padding(horizontal = 14.dp, vertical = 8.dp),
@@ -3283,7 +3809,7 @@ private fun DesktopDashboardRoutingCard(
                                 borderColor = if (controller.configNeedsRestart) palette.warning else palette.border,
                                 containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent,
                                 contentColor = if (controller.configNeedsRestart) palette.warning else palette.primary,
-                                onClick = { scope.launch(Dispatchers.IO) { controller.restartAll() } }
+                                onClick = { scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) } }
                             )
                             DesktopTooltipIconButton(
                                 icon = "🧹",
@@ -3359,7 +3885,7 @@ private fun DesktopDashboardRoutingCard(
                                 borderColor = if (controller.configNeedsRestart) palette.warning else palette.border,
                                 containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent,
                                 contentColor = if (controller.configNeedsRestart) palette.warning else palette.primary,
-                                onClick = { scope.launch(Dispatchers.IO) { controller.restartAll() } }
+                                onClick = { scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) } }
                             )
                         }
                         DesktopTooltipIconButton(
@@ -3382,11 +3908,89 @@ private fun DesktopDashboardRoutingCard(
                             contentColor = if (controller.running) Color.White else palette.primaryContent,
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
-                                    if (controller.running) controller.stopAll() else controller.startAll()
+                                    if (controller.running) controller.stopAll(fromHomeUi = true) else controller.startAll()
                                 }
                             }
                         )
                     }
+                }
+            }
+
+            // Железобетонная плашка о горячих изменениях: отображается ТОЛЬКО на Главной, переживает перезапуск приложения/ПК и синхронизируется в JSON.
+            // Сбрасывается только при явной остановке/перезапуске с Главной или при откате.
+            val hotPending = controller.pendingChange
+            var showHomeHotDiffDialog by remember { mutableStateOf(false) }
+            if (hotPending != null && !hotPending.requiresRestart) {
+                val hotDiff = remember(controller.configYaml, controller.settings, hotPending) {
+                    controller.computePendingRestartDiff()
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = "⚡ Конфиг изменён на горячую · ${hotPending.formattedDateTime()} · Профиль: ${hotPending.profileName.ifBlank { "основной" }}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    if (hotPending.summary.isNotBlank()) {
+                        Text(
+                            text = hotPending.summary + if (hotDiff.addedCount + hotDiff.removedCount > 0) " (+${hotDiff.addedCount} / -${hotDiff.removedCount})" else "",
+                            fontSize = 10.5.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textSecondary
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { showHomeHotDiffDialog = true },
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(27.dp)
+                        ) {
+                            Text("± Посмотреть изменения", fontSize = 10.5.sp, color = palette.primary)
+                        }
+                        OutlinedButton(
+                            enabled = !controller.restarting,
+                            onClick = { controller.rollbackHotChanges() },
+                            border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.8f)),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(27.dp)
+                        ) {
+                            Text("↩ Откатить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.warning)
+                        }
+                    }
+                }
+                if (showHomeHotDiffDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showHomeHotDiffDialog = false },
+                        containerColor = palette.surface,
+                        title = {
+                            Text(
+                                text = "Горячие изменения · ${hotPending.formattedDateTime()} (${hotPending.profileName})",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                        },
+                        text = { DesktopConfigDiffView(hotDiff, palette) },
+                        confirmButton = {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(onClick = { showHomeHotDiffDialog = false }) { Text("Закрыть") }
+                                OutlinedButton(onClick = {
+                                    showHomeHotDiffDialog = false
+                                    controller.rollbackHotChanges()
+                                }) { Text("↩ Откатить", color = palette.warning) }
+                            }
+                        }
+                    )
                 }
             }
 
@@ -6095,18 +6699,51 @@ private fun DesktopDashboardByeDpiCard(
                 }
             }
 
-            // Умный режим выбора стратегий (ByeDPI + Zapret): по умолчанию цель YouTube (youtube.com, googlevideo.com),
-            // во время тестов переключает активную стратегию на лучшего лидера, а по завершении выбирает №1 по цели.
+            // Универсальный умный режим выбора стратегий (ByeDPI + Zapret) для ВСЕХ режимов маршрутизации:
+            // приоритетные группы целей (Приоритет №1, №2...), скорость/35%-пинг, Top-20 из последних 3 сканов, ЧС и авто-наблюдатель (30м / 8ч / 1ч при смене сети).
             var smartTargetsExpanded by remember { mutableStateOf(false) }
             var newSmartTargetInput by remember { mutableStateOf("") }
-            val smartTargets = remember(s.dpiSmartTargets) { s.resolvedSmartTargets() }
+            var selectedPriorityTierIdx by remember { mutableIntStateOf(0) }
+            val priorityGroups = remember(s.dpiSmartPriorityGroups, s.dpiSmartTargets) { s.resolvedSmartPriorityGroups() }
+            val smartTargets = remember(priorityGroups) { priorityGroups.flatten().distinct() }
+            val activeTierIdx = selectedPriorityTierIdx.coerceIn(0, (priorityGroups.size - 1).coerceAtLeast(0))
+            val activeTierDomains = priorityGroups.getOrNull(activeTierIdx).orEmpty()
+            val historySnapshot = controller.dpiHistoryData
+            val blacklistedRecords = remember(historySnapshot) {
+                historySnapshot.records.values.filter { it.blacklisted }.sortedByDescending { it.blacklistedAtMs }
+            }
+            val top20KeySet = remember(historySnapshot, priorityGroups) {
+                DesktopDpiHistoryStore.getTop20Keys(priorityGroups)
+            }
+            fun savePriorityGroups(nextGroups: List<List<String>>) {
+                val cleaned = nextGroups.map { t ->
+                    t.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct()
+                }.filter { it.isNotEmpty() }.ifEmpty { DesktopSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+                controller.updateSettings(
+                    s.copy(
+                        dpiSmartPriorityGroups = cleaned,
+                        dpiSmartTargets = cleaned.flatten().distinct()
+                    )
+                )
+                if (selectedPriorityTierIdx >= cleaned.size) {
+                    selectedPriorityTierIdx = (cleaned.size - 1).coerceAtLeast(0)
+                }
+            }
             LaunchedEffect(s.byeDpiEnabled, s.dpiSmartMode, s.dpiSmartAutoTested, controller.running, controller.simModeActive) {
                 if (s.byeDpiEnabled && s.dpiSmartMode && !s.dpiSmartAutoTested && !controller.simModeActive &&
                     controller.running && !controller.dpiTesting && controller.lastDpiTestResults.isEmpty()
                 ) {
-                    val autoZapret = if (!DesktopPlatform.isWindows || controller.isAdmin) zapretStrategies else emptyList()
+                    val blKeys = DesktopDpiHistoryStore.getBlacklistedKeys()
+                    val filteredBye = allPresets.filterNot { p ->
+                        val resolved = DesktopByeDpiManager.ensureTtlGuard(DesktopByeDpiManager.applySniToArgs(p.args, s.byeDpiSni))
+                        val uSni = DesktopByeDpiManager.usesFakeSni(p.args)
+                        "BYEDPI|${p.title}|${if (uSni) s.byeDpiSni else ""}|$resolved" in blKeys
+                    }
+                    val autoZapret = if (!DesktopPlatform.isWindows || controller.isAdmin) {
+                        zapretStrategies.filterNot { "ZAPRET|${it.fileName}" in blKeys }
+                    } else emptyList()
                     controller.startUnifiedDpiTest(
-                        byeDpiPresets = allPresets,
+                        byeDpiPresets = filteredBye,
                         zapretStrategies = autoZapret,
                         snis = listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI }),
                         sites = activeTestSites,
@@ -6114,7 +6751,9 @@ private fun DesktopDashboardByeDpiCard(
                         injectSniIfMissing = false,
                         initialResultsTab = 0,
                         smartMode = true,
-                        smartTargets = smartTargets
+                        priorityGroups = priorityGroups,
+                        scanKind = DesktopDpiScanKind.SMART_FULL,
+                        countsForBlacklist = true
                     )
                 }
             }
@@ -6133,13 +6772,16 @@ private fun DesktopDashboardByeDpiCard(
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "🧠 Умный режим стратегий (ByeDPI + Zapret)",
+                            text = "🧠 Умный подбор стратегий (ByeDPI + Zapret · все режимы)",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = palette.textPrimary
                         )
+                        val tiersSummary = priorityGroups.mapIndexed { idx, tier ->
+                            "П${idx + 1}: ${tier.joinToString(", ")}"
+                        }.joinToString(" → ")
                         Text(
-                            text = "Цели: ${smartTargets.joinToString(", ")} · в реальном времени включает лучшего лидера по цели",
+                            text = "$tiersSummary · Топ-20: ${top20KeySet.size} · ЧС: ${blacklistedRecords.size} · авто: 30м Top-20 / 8ч полный / 1ч при смене сети",
                             fontSize = 10.sp,
                             fontFamily = DesktopMonoFont,
                             color = palette.textSecondary,
@@ -6154,9 +6796,17 @@ private fun DesktopDashboardByeDpiCard(
                         }
                     )
                 }
+                if (controller.dpiWatchdogStatus.isNotBlank()) {
+                    Text(
+                        text = controller.dpiWatchdogStatus,
+                        fontSize = 10.5.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.warning
+                    )
+                }
                 if (controller.dpiLiveLeaderLabel.isNotBlank()) {
                     Text(
-                        text = "⚡ Активный лидер по цели: ${controller.dpiLiveLeaderLabel}",
+                        text = "⚡ Активный лидер по целям: ${controller.dpiLiveLeaderLabel}",
                         fontSize = 10.5.sp,
                         fontFamily = DesktopMonoFont,
                         fontWeight = FontWeight.SemiBold,
@@ -6176,46 +6826,146 @@ private fun DesktopDashboardByeDpiCard(
                         Button(
                             enabled = !controller.simModeActive,
                             onClick = {
-                                val smartZapret = if (!DesktopPlatform.isWindows || controller.isAdmin) zapretStrategies else emptyList()
+                                val blKeys = DesktopDpiHistoryStore.getBlacklistedKeys()
+                                val filteredBye = allPresets.filterNot { p ->
+                                    val resolved = DesktopByeDpiManager.ensureTtlGuard(DesktopByeDpiManager.applySniToArgs(p.args, s.byeDpiSni))
+                                    val uSni = DesktopByeDpiManager.usesFakeSni(p.args)
+                                    "BYEDPI|${p.title}|${if (uSni) s.byeDpiSni else ""}|$resolved" in blKeys
+                                }
+                                val smartZapret = if (!DesktopPlatform.isWindows || controller.isAdmin) {
+                                    zapretStrategies.filterNot { "ZAPRET|${it.fileName}" in blKeys }
+                                } else emptyList()
                                 controller.homeTesterExpanded = true
                                 controller.startUnifiedDpiTest(
-                                    byeDpiPresets = allPresets,
+                                    byeDpiPresets = filteredBye,
                                     zapretStrategies = smartZapret,
                                     snis = listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI }),
                                     sites = activeTestSites,
-                                    speedTopCount = controller.dpiSpeedTop,
+                                    speedTopCount = controller.dpiSpeedTop.coerceAtLeast(3),
                                     injectSniIfMissing = false,
                                     initialResultsTab = 0,
                                     smartMode = true,
-                                    smartTargets = smartTargets
+                                    priorityGroups = priorityGroups,
+                                    scanKind = DesktopDpiScanKind.SMART_FULL,
+                                    countsForBlacklist = true
                                 )
                             }
-                        ) { Text("🧠 Умный подбор сейчас", fontSize = 11.sp) }
+                        ) { Text("🧠 Умный подбор (без ЧС)", fontSize = 11.sp) }
                     }
                     OutlinedButton(onClick = { smartTargetsExpanded = !smartTargetsExpanded }) {
-                        Text(if (smartTargetsExpanded) "🎯 Цели (ручной выбор) ▴" else "🎯 Свои цели (${smartTargets.size}) ▾", fontSize = 11.sp)
+                        Text(if (smartTargetsExpanded) "🎯 Приоритетные цели ▴" else "🎯 Приоритеты (${priorityGroups.size} ур., ${smartTargets.size} доменов) ▾", fontSize = 11.sp)
                     }
                 }
                 if (smartTargetsExpanded) {
+                    // Вкладки уровней приоритета (Приоритет №1, №2...) + управление порядком
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        priorityGroups.forEachIndexed { idx, tier ->
+                            val selected = idx == activeTierIdx
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (selected) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                    .clickable { selectedPriorityTierIdx = idx }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Приоритет №${idx + 1} (${tier.size})",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (selected) palette.primaryContent else palette.textPrimary
+                                )
+                                if (selected && idx > 0) {
+                                    Text(
+                                        "↑",
+                                        fontSize = 10.5.sp,
+                                        color = palette.primaryContent,
+                                        modifier = Modifier.clickable {
+                                            val mut = priorityGroups.toMutableList()
+                                            val tmp = mut[idx - 1]
+                                            mut[idx - 1] = mut[idx]
+                                            mut[idx] = tmp
+                                            selectedPriorityTierIdx = idx - 1
+                                            savePriorityGroups(mut)
+                                        }
+                                    )
+                                }
+                                if (selected && idx < priorityGroups.lastIndex) {
+                                    Text(
+                                        "↓",
+                                        fontSize = 10.5.sp,
+                                        color = palette.primaryContent,
+                                        modifier = Modifier.clickable {
+                                            val mut = priorityGroups.toMutableList()
+                                            val tmp = mut[idx + 1]
+                                            mut[idx + 1] = mut[idx]
+                                            mut[idx] = tmp
+                                            selectedPriorityTierIdx = idx + 1
+                                            savePriorityGroups(mut)
+                                        }
+                                    )
+                                }
+                                if (priorityGroups.size > 1) {
+                                    Text(
+                                        "✕",
+                                        fontSize = 10.sp,
+                                        color = if (selected) palette.primaryContent else palette.danger,
+                                        modifier = Modifier.clickable {
+                                            val mut = priorityGroups.toMutableList()
+                                            mut.removeAt(idx)
+                                            savePriorityGroups(mut)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val nextPreset = DesktopSettings.SMART_TARGET_PRESETS
+                                    .firstOrNull { (_, doms) -> doms.none { d -> d in smartTargets } }
+                                    ?.second ?: listOf("discord.com")
+                                val mut = priorityGroups + listOf(nextPreset)
+                                selectedPriorityTierIdx = mut.lastIndex
+                                savePriorityGroups(mut)
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) { Text("+ Приоритет №${priorityGroups.size + 1}", fontSize = 10.sp) }
+                    }
+                    Text(
+                        text = "Сервисы для «Приоритет №${activeTierIdx + 1}» (все сайты внутри одного приоритета оцениваются вместе; скорость >35% важнее пинга):",
+                        fontSize = 10.sp,
+                        color = palette.textSecondary
+                    )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         DesktopSettings.SMART_TARGET_PRESETS.forEach { (presetLabel, domains) ->
-                            val allIncluded = domains.all { d -> smartTargets.any { it.equals(d, ignoreCase = true) } }
+                            val allIncluded = domains.all { d -> activeTierDomains.any { it.equals(d, ignoreCase = true) } }
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(5.dp))
                                     .background(if (allIncluded) palette.primary else palette.editorBg)
                                     .border(1.dp, if (allIncluded) palette.primary else palette.border, RoundedCornerShape(5.dp))
                                     .clickable {
-                                        val nextTargets = if (allIncluded) {
-                                            smartTargets.filterNot { t -> domains.any { it.equals(t, ignoreCase = true) } }
-                                                .ifEmpty { DesktopSettings.DEFAULT_SMART_TARGETS }
+                                        val mut = priorityGroups.toMutableList()
+                                        val nextTier = if (allIncluded) {
+                                            activeTierDomains.filterNot { t -> domains.any { it.equals(t, ignoreCase = true) } }
                                         } else {
-                                            (smartTargets + domains).distinctBy { it.lowercase(Locale.US) }
+                                            (activeTierDomains + domains).distinctBy { it.lowercase(Locale.US) }
                                         }
-                                        controller.updateSettings(s.copy(dpiSmartTargets = nextTargets))
+                                        if (nextTier.isEmpty() && mut.size > 1) {
+                                            mut.removeAt(activeTierIdx)
+                                        } else {
+                                            mut[activeTierIdx] = nextTier.ifEmpty { DesktopSettings.DEFAULT_SMART_TARGETS }
+                                        }
+                                        savePriorityGroups(mut)
                                     }
                                     .padding(horizontal = 8.dp, vertical = 4.dp)
                             ) {
@@ -6227,29 +6977,32 @@ private fun DesktopDashboardByeDpiCard(
                         OutlinedTextField(
                             value = newSmartTargetInput,
                             onValueChange = { newSmartTargetInput = it },
-                            label = { Text("Добавить целевой сайт (напр. discord.com)", fontSize = 10.sp) },
+                            label = { Text("Добавить домен в Приоритет №${activeTierIdx + 1}", fontSize = 10.sp) },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                         OutlinedButton(
                             enabled = newSmartTargetInput.isNotBlank(),
                             onClick = {
-                                val clean = ZapretManager.displaySiteName(newSmartTargetInput.trim())
+                                val clean = ZapretManager.displaySiteName(newSmartTargetInput.trim()).lowercase(Locale.US)
                                 if (clean.isNotBlank()) {
-                                    controller.updateSettings(s.copy(dpiSmartTargets = (smartTargets + clean).distinctBy { it.lowercase(Locale.US) }))
+                                    val mut = priorityGroups.toMutableList()
+                                    mut[activeTierIdx] = (activeTierDomains + clean).distinct()
+                                    savePriorityGroups(mut)
                                     newSmartTargetInput = ""
                                 }
                             }
                         ) { Text("+ Цель", fontSize = 10.sp) }
                         TextButton(onClick = {
-                            controller.updateSettings(s.copy(dpiSmartTargets = DesktopSettings.DEFAULT_SMART_TARGETS))
+                            selectedPriorityTierIdx = 0
+                            savePriorityGroups(DesktopSettings.DEFAULT_SMART_PRIORITY_GROUPS)
                         }) { Text("YouTube по умолч.", fontSize = 10.sp) }
                     }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        smartTargets.forEach { tgt ->
+                        activeTierDomains.forEach { tgt ->
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(5.dp))
@@ -6259,14 +7012,21 @@ private fun DesktopDashboardByeDpiCard(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("🎯 $tgt", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.primary)
-                                if (smartTargets.size > 1) {
+                                Text("П${activeTierIdx + 1} · $tgt", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.primary)
+                                if (activeTierDomains.size > 1 || priorityGroups.size > 1) {
                                     Text(
                                         text = "✕",
                                         fontSize = 10.sp,
                                         color = palette.danger,
                                         modifier = Modifier.clickable {
-                                            controller.updateSettings(s.copy(dpiSmartTargets = smartTargets.filterNot { it == tgt }))
+                                            val mut = priorityGroups.toMutableList()
+                                            val nextTier = activeTierDomains.filterNot { it == tgt }
+                                            if (nextTier.isEmpty() && mut.size > 1) {
+                                                mut.removeAt(activeTierIdx)
+                                            } else if (nextTier.isNotEmpty()) {
+                                                mut[activeTierIdx] = nextTier
+                                            }
+                                            savePriorityGroups(mut)
                                         }
                                     )
                                 }
@@ -7149,8 +7909,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                 Text("Охват:", fontSize = 11.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
                 listOf(
                     DesktopUnifiedTestScope.CURRENT to "Текущая",
-                    DesktopUnifiedTestScope.ENABLED to "Включённые ($totalEnabledCount)",
-                    DesktopUnifiedTestScope.ALL to "Все ($totalStrategiesCount)",
+                    DesktopUnifiedTestScope.ALL to "ByeDPI + Zapret",
                     DesktopUnifiedTestScope.BYEDPI_ONLY to "Только ByeDPI (${allPresets.size})",
                     DesktopUnifiedTestScope.ZAPRET_ONLY to "Только Zapret (${zapretStrategies.size})",
                     DesktopUnifiedTestScope.SNI_ONLY to "Только SNI"
@@ -7164,6 +7923,47 @@ private fun DesktopByeDpiTesterAndResultsSection(
                             .clickable(enabled = !byeDpiTesting) { controller.dpiTestScope = sc }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.primaryContent else palette.textPrimary) }
+                }
+            }
+
+            // 4 чекбокса ручного сканирования: ВСЕ (главный), ВКЛЮЧЕННЫЕ, ЛУЧШИЕ (Top-20), ЧС (по умолч. снят)
+            if (controller.dpiTestScope != DesktopUnifiedTestScope.SNI_ONLY && controller.dpiTestScope != DesktopUnifiedTestScope.CURRENT) {
+                val mf = controller.dpiManualFilter
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text("Наборы:", fontSize = 11.sp, color = palette.textSecondary, modifier = Modifier.align(Alignment.CenterVertically))
+                    listOf(
+                        Triple("ВСЕ", mf.allChecked) {
+                            val nextVal = !mf.allChecked
+                            controller.dpiManualFilter = DesktopManualScanFilter(enabled = nextVal, best = nextVal, blacklisted = nextVal)
+                        },
+                        Triple("ВКЛЮЧЕННЫЕ ($totalEnabledCount)", mf.enabled) {
+                            controller.dpiManualFilter = mf.copy(enabled = !mf.enabled)
+                        },
+                        Triple("ЛУЧШИЕ (${top20KeySet.size})", mf.best) {
+                            controller.dpiManualFilter = mf.copy(best = !mf.best)
+                        },
+                        Triple("ЧС (${blacklistedRecords.size})", mf.blacklisted) {
+                            controller.dpiManualFilter = mf.copy(blacklisted = !mf.blacklisted)
+                        }
+                    ).forEach { (lbl, checked, onToggle) ->
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(if (checked) palette.primarySoftBg else palette.editorBg)
+                                .border(1.dp, if (checked) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                .clickable(enabled = !byeDpiTesting) { onToggle() }
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(if (checked) "☑" else "☐", fontSize = 11.sp, color = if (checked) palette.primary else palette.textMuted)
+                            Text(lbl, fontSize = 10.5.sp, fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal, color = palette.textPrimary)
+                        }
+                    }
                 }
             }
 
@@ -7222,37 +8022,66 @@ private fun DesktopByeDpiTesterAndResultsSection(
                     Button(
                         onClick = {
                             val sc = controller.dpiTestScope
+                            val mf = controller.dpiManualFilter
+                            val blKeys = DesktopDpiHistoryStore.getBlacklistedKeys()
+                            val topKeys = DesktopDpiHistoryStore.getTop20Keys(priorityGroups)
                             val targetSnis = when (controller.dpiSniMode) {
                                 DesktopByeDpiSniMode.CURRENT -> listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI })
                                 DesktopByeDpiSniMode.ENABLED -> enabledSnisList.ifEmpty { allSnis }
                                 DesktopByeDpiSniMode.ALL -> allSnis
                             }
                             if (sc == DesktopUnifiedTestScope.SNI_ONLY) {
-                                val snisForTest = when (controller.dpiSniMode) {
-                                    DesktopByeDpiSniMode.CURRENT -> listOf(s.byeDpiSni.ifBlank { DesktopByeDpiManager.DEFAULT_FAKE_SNI })
-                                    DesktopByeDpiSniMode.ENABLED -> enabledSnisList.ifEmpty { allSnis }
-                                    DesktopByeDpiSniMode.ALL -> allSnis
-                                }
                                 controller.startUnifiedDpiTest(
                                     byeDpiPresets = listOf(DesktopByeDpiPreset(activePresetTitle, s.byeDpiArgs)),
                                     zapretStrategies = emptyList(),
-                                    snis = snisForTest,
+                                    snis = targetSnis,
                                     sites = activeTestSites,
                                     speedTopCount = controller.dpiSpeedTop,
                                     injectSniIfMissing = true,
-                                    initialResultsTab = 1
+                                    initialResultsTab = 1,
+                                    scanKind = DesktopDpiScanKind.MANUAL,
+                                    countsForBlacklist = false
                                 )
                                 return@Button
                             }
+                            fun byePresetKey(p: DesktopByeDpiPreset): String {
+                                val resolved = DesktopByeDpiManager.ensureTtlGuard(DesktopByeDpiManager.applySniToArgs(p.args, s.byeDpiSni))
+                                val uSni = DesktopByeDpiManager.usesFakeSni(p.args)
+                                return "BYEDPI|${p.title}|${if (uSni) s.byeDpiSni else ""}|$resolved"
+                            }
+                            fun filterByeByCheckboxes(pool: List<DesktopByeDpiPreset>): List<DesktopByeDpiPreset> {
+                                if (!mf.anySelected) return emptyList()
+                                if (mf.allChecked) return pool
+                                val out = linkedSetOf<DesktopByeDpiPreset>()
+                                if (mf.enabled) out.addAll(enabledByePresets)
+                                if (mf.best) {
+                                    out.addAll(pool.filter { byePresetKey(it) in topKeys })
+                                }
+                                if (mf.blacklisted) {
+                                    out.addAll(pool.filter { byePresetKey(it) in blKeys })
+                                }
+                                return if (mf.blacklisted) out.toList() else out.filterNot { byePresetKey(it) in blKeys }
+                            }
+                            fun filterZapByCheckboxes(pool: List<ZapretStrategyItem>): List<ZapretStrategyItem> {
+                                if (!mf.anySelected) return emptyList()
+                                if (mf.allChecked) return pool
+                                val out = linkedSetOf<ZapretStrategyItem>()
+                                if (mf.enabled) out.addAll(enabledZapretStrategies)
+                                if (mf.best) {
+                                    out.addAll(pool.filter { "ZAPRET|${it.fileName}" in topKeys })
+                                }
+                                if (mf.blacklisted) {
+                                    out.addAll(pool.filter { "ZAPRET|${it.fileName}" in blKeys })
+                                }
+                                return if (mf.blacklisted) out.toList() else out.filterNot { "ZAPRET|${it.fileName}" in blKeys }
+                            }
                             val targetByePresets: List<DesktopByeDpiPreset> = when (sc) {
-                                DesktopUnifiedTestScope.ALL, DesktopUnifiedTestScope.BYEDPI_ONLY -> allPresets
-                                DesktopUnifiedTestScope.ENABLED -> enabledByePresets
+                                DesktopUnifiedTestScope.ALL, DesktopUnifiedTestScope.BYEDPI_ONLY, DesktopUnifiedTestScope.ENABLED -> filterByeByCheckboxes(allPresets)
                                 DesktopUnifiedTestScope.ZAPRET_ONLY, DesktopUnifiedTestScope.SNI_ONLY -> emptyList()
                                 DesktopUnifiedTestScope.CURRENT -> if (!s.isZapretActiveStrategy) listOf(DesktopByeDpiPreset(activePresetTitle, s.byeDpiArgs)) else emptyList()
                             }
                             val targetZapret: List<ZapretStrategyItem> = when (sc) {
-                                DesktopUnifiedTestScope.ALL, DesktopUnifiedTestScope.ZAPRET_ONLY -> zapretStrategies
-                                DesktopUnifiedTestScope.ENABLED -> enabledZapretStrategies
+                                DesktopUnifiedTestScope.ALL, DesktopUnifiedTestScope.ZAPRET_ONLY, DesktopUnifiedTestScope.ENABLED -> filterZapByCheckboxes(zapretStrategies)
                                 DesktopUnifiedTestScope.BYEDPI_ONLY, DesktopUnifiedTestScope.SNI_ONLY -> emptyList()
                                 DesktopUnifiedTestScope.CURRENT -> if (s.isZapretActiveStrategy) {
                                     zapretStrategies.filter { it.fileName.equals(s.zapretStrategy, ignoreCase = true) }.ifEmpty { zapretStrategies.take(1) }
@@ -7271,7 +8100,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                 return@Button
                             }
                             if (targetByePresets.isEmpty() && targetZapret.isEmpty()) {
-                                controller.dpiBusyMsg = "Нет включённых стратегий для выбранного охвата — включите нужные в списке выше"
+                                controller.dpiBusyMsg = "Нет стратегий по выбранным чекбоксам (отметьте «ВСЕ» или «ВКЛЮЧЕННЫЕ»)"
                                 return@Button
                             }
                             controller.startUnifiedDpiTest(
@@ -7281,7 +8110,11 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                 sites = activeTestSites,
                                 speedTopCount = controller.dpiSpeedTop,
                                 injectSniIfMissing = false,
-                                initialResultsTab = 0
+                                initialResultsTab = 0,
+                                smartMode = s.dpiSmartMode,
+                                priorityGroups = if (s.dpiSmartMode) priorityGroups else emptyList(),
+                                scanKind = DesktopDpiScanKind.MANUAL,
+                                countsForBlacklist = true
                             )
                         }
                     ) {
@@ -7305,21 +8138,21 @@ private fun DesktopByeDpiTesterAndResultsSection(
                 Text(controller.dpiBusyMsg, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.primary)
             }
 
-            // Подблок В2: Детальные результаты тестирования (Стратегии + раскрываемый Рейтинг SNI)
-            if (unifiedTestResults.isNotEmpty() || sniSummaries.isNotEmpty()) {
+            // Подблок В2: Детальные результаты тестирования (Стратегии + Рейтинг SNI + ЧС)
+            if (unifiedTestResults.isNotEmpty() || sniSummaries.isNotEmpty() || blacklistedRecords.isNotEmpty()) {
                 val availableSiteDomains = remember(unifiedTestResults, activeTestSites) {
                     val fromResults = unifiedTestResults.flatMap { r -> r.siteChecks.map { it.domain } }.distinct()
                     fromResults.ifEmpty { activeTestSites.map { ZapretManager.displaySiteName(it) }.distinct() }
                 }
-                val smartTargetsForList = remember(s.dpiSmartMode, s.dpiSmartTargets) {
-                    if (s.dpiSmartMode) s.resolvedSmartTargets() else emptyList()
+                val smartGroupsForList = remember(s.dpiSmartMode, priorityGroups) {
+                    if (s.dpiSmartMode) priorityGroups else emptyList()
                 }
                 val filteredSortedResults = remember(
                     unifiedTestResults,
                     controller.dpiRequiredSites,
                     controller.dpiResultsEngineFilter,
                     controller.dpiResultsSort,
-                    smartTargetsForList
+                    smartGroupsForList
                 ) {
                     val base = unifiedTestResults.filter { res ->
                         (controller.dpiResultsEngineFilter == null || res.engine == controller.dpiResultsEngineFilter) &&
@@ -7327,20 +8160,9 @@ private fun DesktopByeDpiTesterAndResultsSection(
                     }
                     when (controller.dpiResultsSort) {
                         DesktopDpiResultSort.SCORE -> base.sortedWith(
-                            compareByDescending<DesktopUnifiedDpiResult> {
-                                if (smartTargetsForList.isNotEmpty()) it.targetHitsCount(smartTargetsForList) else 0
+                            Comparator<DesktopUnifiedDpiResult> { a, b ->
+                                controller.byeDpiManager.compareSmartUnifiedResults(a, b, smartGroupsForList)
                             }
-                                .thenBy {
-                                    if (smartTargetsForList.isNotEmpty() && it.targetHitsCount(smartTargetsForList) > 0) {
-                                        it.targetAvgLatencyMs(smartTargetsForList)
-                                    } else {
-                                        Int.MAX_VALUE
-                                    }
-                                }
-                                .thenByDescending { it.scorePercent }
-                                .thenByDescending { it.passed }
-                                .thenByDescending { it.speedMbps ?: -1.0 }
-                                .thenBy { it.avgLatencyForSites(controller.dpiRequiredSites) }
                         )
                         DesktopDpiResultSort.LATENCY -> base.sortedWith(
                             compareBy<DesktopUnifiedDpiResult> { if (it.passed <= 0) Int.MAX_VALUE else it.avgLatencyForSites(controller.dpiRequiredSites) }
@@ -7411,7 +8233,8 @@ private fun DesktopByeDpiTesterAndResultsSection(
                         ) {
                             listOf(
                                 0 to "Стратегии (${filteredSortedResults.size}/${unifiedTestResults.size})",
-                                1 to "Рейтинг SNI (${sniSummaries.size})"
+                                1 to "Рейтинг SNI (${sniSummaries.size})",
+                                2 to "⛔ ЧС (${blacklistedRecords.size})"
                             ).forEach { (tabIdx, lbl) ->
                                 val active = controller.dpiResultsTab == tabIdx
                                 Box(
@@ -7560,7 +8383,7 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                     )
                                 }
                             }
-                        } else {
+                        } else if (controller.dpiResultsTab == 1) {
                             // Вкладка «Рейтинг SNI» с раскрытием всех проведённых тестов, кнопкой Вкл/Выкл, принудительным ⚡ тестом скорости и Выбрать
                             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                 if (sniSummaries.isEmpty()) {
@@ -7582,6 +8405,62 @@ private fun DesktopByeDpiTesterAndResultsSection(
                                         onApplyByeDpi = onApplyByeDpi,
                                         onApplyZapret = onApplyZapret
                                     )
+                                }
+                            }
+                        } else {
+                            // Вкладка «ЧС» — стратегии, не прошедшие базовый приоритет 3 скана подряд
+                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                if (blacklistedRecords.isEmpty()) {
+                                    Text(
+                                        "Чёрный список пуст. Сюда попадают стратегии, не пробившие приоритетную цель 3 скана подряд (авто-подбор их пропускает).",
+                                        fontSize = 11.sp,
+                                        color = palette.textMuted
+                                    )
+                                }
+                                blacklistedRecords.forEach { rec ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(palette.surface)
+                                            .border(1.dp, palette.danger.copy(alpha = 0.55f), RoundedCornerShape(7.dp))
+                                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "[${rec.engine.badge}] ${rec.title}" + if (rec.sni.isNotBlank()) " · ${rec.sni}" else "",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = palette.textPrimary
+                                            )
+                                            Text(
+                                                text = rec.blacklistReason.ifBlank { "3 провала подряд" },
+                                                fontSize = 10.sp,
+                                                color = palette.danger
+                                            )
+                                            if (rec.scans.isNotEmpty()) {
+                                                val scansText = rec.scans.mapIndexed { idx, sc ->
+                                                    val sp = sc.speedMbps?.takeIf { it > 0.0 }?.let { String.format(Locale.US, " %.1fM", it) } ?: ""
+                                                    "#${idx + 1}: ${sc.passed}/${sc.total} ${if (sc.avgLatencyMs < 9999) "${sc.avgLatencyMs}мс" else "—"}$sp"
+                                                }.joinToString(" · ")
+                                                Text(
+                                                    text = "Последние сканы (${rec.scans.size}): $scansText",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = palette.textSecondary
+                                                )
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            onClick = { controller.setDpiStrategyBlacklisted(rec.key, false) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(27.dp)
+                                        ) {
+                                            Text("↩ Вернуть из ЧС", fontSize = 10.sp, color = palette.primary)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7679,27 +8558,42 @@ private fun DesktopDpiResultCard(
                         )
                     }
                     if (s.dpiSmartMode) {
-                        val smartTargets = s.resolvedSmartTargets()
-                        val tHits = res.targetHitsCount(smartTargets)
-                        val tTotal = smartTargets.size
-                        val tLat = res.targetAvgLatencyMs(smartTargets)
-                        val tColor = when {
-                            tTotal > 0 && tHits >= tTotal -> palette.success
-                            tHits > 0 -> palette.warning
-                            else -> palette.danger
+                        val pGroups = s.resolvedSmartPriorityGroups()
+                        pGroups.forEachIndexed { idx, tier ->
+                            val tHits = res.targetHitsCount(tier)
+                            val tTotal = tier.size
+                            val tLat = res.targetAvgLatencyMs(tier)
+                            val tColor = when {
+                                tTotal > 0 && tHits >= tTotal -> palette.success
+                                tHits > 0 -> palette.warning
+                                else -> palette.danger
+                            }
+                            Text(
+                                text = if (tHits > 0 && tLat in 1..9998) {
+                                    "П${idx + 1}: $tHits/$tTotal · ${tLat}ms"
+                                } else {
+                                    "П${idx + 1}: $tHits/$tTotal"
+                                },
+                                fontSize = 10.sp,
+                                fontFamily = DesktopMonoFont,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tColor,
+                                modifier = Modifier
+                                    .background(tColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
                         }
+                    }
+                    val histRec = controller.dpiHistoryData.records[res.key]
+                    if (histRec?.blacklisted == true) {
                         Text(
-                            text = if (tHits > 0 && tLat in 1 until Int.MAX_VALUE) {
-                                "🎯 $tHits/$tTotal · ${tLat}ms"
-                            } else {
-                                "🎯 $tHits/$tTotal"
-                            },
+                            text = "⛔ ЧС",
                             fontSize = 10.sp,
                             fontFamily = DesktopMonoFont,
-                            fontWeight = FontWeight.SemiBold,
-                            color = tColor,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.danger,
                             modifier = Modifier
-                                .background(tColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                                .background(palette.danger.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
                                 .padding(horizontal = 5.dp, vertical = 1.dp)
                         )
                     }
@@ -7713,6 +8607,22 @@ private fun DesktopDpiResultCard(
                     fontFamily = DesktopMonoFont,
                     color = scoreColor
                 )
+                val histScans = controller.dpiHistoryData.records[res.key]?.scans.orEmpty()
+                if (histScans.isNotEmpty()) {
+                    val histSummary = histScans.mapIndexed { idx, sc ->
+                        val msS = if (sc.avgLatencyMs in 1..9998) "${sc.avgLatencyMs}ms" else "—"
+                        val spS = sc.speedMbps?.takeIf { it > 0.0 }?.let { String.format(Locale.US, " %.1fM", it) } ?: ""
+                        "S${idx + 1}:${sc.passed}/${sc.total} $msS$spS"
+                    }.joinToString(" | ")
+                    Text(
+                        text = "История (${histScans.size}/3): $histSummary",
+                        fontSize = 9.5.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             Box(
                 modifier = Modifier
@@ -8980,12 +9890,17 @@ private fun DesktopRestartNeededBanner(
     controller: DesktopAppController,
     palette: DesktopPalette
 ) {
-    if (!controller.running || !controller.configNeedsRestart) return
+    val pc = controller.pendingChange
+    val showRestartBanner = (controller.running && controller.configNeedsRestart) || (pc != null && pc.requiresRestart)
+    if (!showRestartBanner) return
     val scope = rememberCoroutineScope()
     var showDiffDialog by remember { mutableStateOf(false) }
-    val diff = remember(controller.configYaml, controller.settings, controller.appliedConfigYaml, controller.appliedSettings) {
+    val diff = remember(controller.configYaml, controller.settings, controller.appliedConfigYaml, controller.appliedSettings, pc) {
         controller.computePendingRestartDiff()
     }
+    val metaSuffix = if (pc != null) {
+        " · ${pc.formattedDateTime()} · Профиль: ${pc.profileName.ifBlank { "основной" }}"
+    } else ""
     FlowRow(
         modifier = Modifier
             .fillMaxWidth()
@@ -8996,7 +9911,7 @@ private fun DesktopRestartNeededBanner(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Text(
-            text = "⚠ В конфиг внесены изменения" + if (diff.addedCount + diff.removedCount > 0) " (+${diff.addedCount} / -${diff.removedCount})" else "",
+            text = "⚠ Требуется перезапуск$metaSuffix" + if (diff.addedCount + diff.removedCount > 0) " (+${diff.addedCount} / -${diff.removedCount})" else "",
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             color = palette.textPrimary,
@@ -9016,11 +9931,11 @@ private fun DesktopRestartNeededBanner(
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
             modifier = Modifier.height(28.dp)
         ) {
-            Text("↺ Отменить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
+            Text("↺ Откатить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
         }
         Button(
             enabled = !controller.restarting,
-            onClick = { scope.launch(Dispatchers.IO) { controller.restartAll() } },
+            onClick = { scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) } },
             colors = ButtonDefaults.buttonColors(
                 containerColor = palette.warning,
                 contentColor = Color.White
@@ -9029,7 +9944,7 @@ private fun DesktopRestartNeededBanner(
             modifier = Modifier.height(28.dp)
         ) {
             Text(
-                text = if (controller.restarting) "Перезапуск..." else "↻ Перезапустить",
+                text = if (controller.restarting) "Перезапуск..." else "↻ Перезагрузить",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White
@@ -9043,8 +9958,8 @@ private fun DesktopRestartNeededBanner(
             containerColor = palette.surface,
             title = {
                 Text(
-                    text = "Неприменённые изменения (+${diff.addedCount} / -${diff.removedCount})",
-                    fontSize = 14.sp,
+                    text = "Неприменённые изменения$metaSuffix (+${diff.addedCount} / -${diff.removedCount})",
+                    fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
@@ -9056,11 +9971,11 @@ private fun DesktopRestartNeededBanner(
                     OutlinedButton(onClick = {
                         showDiffDialog = false
                         controller.revertPendingChanges()
-                    }) { Text("↺ Отменить", color = palette.danger) }
+                    }) { Text("↺ Откатить", color = palette.danger) }
                     Button(onClick = {
                         showDiffDialog = false
-                        scope.launch(Dispatchers.IO) { controller.restartAll() }
-                    }) { Text("↻ Перезапустить") }
+                        scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) }
+                    }) { Text("↻ Перезагрузить") }
                 }
             }
         )

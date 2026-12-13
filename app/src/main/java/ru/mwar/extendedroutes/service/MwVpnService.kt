@@ -44,11 +44,12 @@ class MwVpnService : VpnService() {
     private val smartWatchdogGen = AtomicInteger(0)
     private val smartWatchdogCancel = AtomicBoolean(false)
     private val smartWatchdogWake = java.lang.Object()
-    private val smartLastFullRescanMs = AtomicLong(0L)
     @Volatile
     private var smartWatchdogActive = false
     @Volatile
     private var smartForceImmediateCheck = false
+    @Volatile
+    private var smartPendingNetworkChange = false
     private lateinit var connectivityManager: ConnectivityManager
     private val byeDpiManager by lazy { ByeDpiManager(this) }
     private val tgWsManager by lazy { TgWsManager(this) }
@@ -81,8 +82,8 @@ class MwVpnService : VpnService() {
                 val prev = lastTransportTag
                 lastTransportTag = nextTag
                 if (prev.isNotEmpty() && prev != nextTag && CoreState.state.value.running) {
-                    // При смене сети (Wi-Fi ↔ Мобильная) сбрасываем кулдаун и мгновенно перепроверяем стратегию ByeDPI
-                    smartLastFullRescanMs.set(0L)
+                    // При смене сети (Wi-Fi ↔ Мобильная) мгновенно запускаем подбор по Топ-20 и разрешаем внеочередной скан (не чаще 1 раза/час)
+                    smartPendingNetworkChange = true
                     wakeSmartWatchdog(forceCheck = true)
                     executor.execute { maybeAutoSwitchProfileOnNetwork(isWifi, nextTag) }
                 }
@@ -105,27 +106,34 @@ class MwVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val fromHomeUi = intent?.getBooleanExtra(EXTRA_FROM_HOME_UI, false) == true
         when (intent?.action) {
             ACTION_STOP -> {
+                if (fromHomeUi) {
+                    CoreState.clearPendingChangeFromHome(this)
+                }
                 val gen = sessionGen.incrementAndGet()
                 executor.execute {
                     if (sessionGen.get() != gen) return@execute
-                    stopEngine("Остановлен")
+                    stopEngine("Остановлен", clearPendingFromHome = fromHomeUi)
                     teardownForeground()
                 }
                 return START_NOT_STICKY
             }
             ACTION_RESTART -> {
+                if (fromHomeUi) {
+                    CoreState.clearPendingChangeFromHome(this)
+                }
                 val gen = sessionGen.incrementAndGet()
                 startInForeground("Перезапуск mihomo + ByeDPI + PWDTT...")
                 executor.execute {
                     if (sessionGen.get() != gen) return@execute
                     CoreState.appendLog("INFO", "VpnService", "Полный перезапуск: остановка текущих туннелей и закрытие tun0...")
-                    stopEngine("Перезапуск...", silent = false)
+                    stopEngine("Перезапуск...", silent = false, clearPendingFromHome = fromHomeUi)
                     runCatching { Thread.sleep(450) }
                     if (sessionGen.get() != gen) return@execute
                     updateNotification("Запуск mihomo + ByeDPI + PWDTT...")
-                    startEngine(skipPreStop = true, expectedGen = gen)
+                    startEngine(skipPreStop = true, expectedGen = gen, clearPendingFromHome = fromHomeUi)
                 }
                 return START_STICKY
             }
@@ -163,7 +171,11 @@ class MwVpnService : VpnService() {
         }
     }
 
-    private fun startEngine(skipPreStop: Boolean = false, expectedGen: Int = sessionGen.get()) {
+    private fun startEngine(
+        skipPreStop: Boolean = false,
+        expectedGen: Int = sessionGen.get(),
+        clearPendingFromHome: Boolean = false
+    ) {
         if (sessionGen.get() != expectedGen) return
         CoreState.clearErrorBanner()
         if (!CoreBridge.isNativeLoaded()) {
@@ -235,9 +247,50 @@ class MwVpnService : VpnService() {
                 builder.addRoute("0.0.0.0", 0)
             }
 
-            // Исключаем собственное приложение из tun0 — дочерние процессы (libciadpi.so)
-            // наследуют UID приложения и автоматически ходят напрямую в физическую сеть без петель.
-            runCatching { builder.addDisallowedApplication(packageName) }
+            // На уровне Android VpnService.Builder полностью изолируем DIRECT-приложения (и белый список в режиме Приложения):
+            // 1) Режим «Только выбранные приложения» (Белый список): через addAllowedApplication в tun0 идут ТОЛЬКО не-DIRECT приложения;
+            //    наше приложение и все DIRECT-приложения автоматически идут напрямую в обход VPN.
+            // 2) Все остальные режимы (Rules, Global, Приложения ЧС, Direct): через addDisallowedApplication исключаем наше приложение
+            //    и ВСЕ приложения с активным правилом DIRECT (плюс ЧС-исключения) — они вообще не попадают в mihomo и правила!
+            val directPkgsFromYaml = extractActiveDirectProcessApps(rawYaml).toSet()
+            var osBypassSummary = "self"
+            if (uiState.routingMode == RoutingMode.APPS_ONLY && !uiState.appsOnlyBlacklist) {
+                val allowedNonDirect = extractActiveNonDirectProcessApps(rawYaml)
+                    .filter { it.isNotBlank() && it != packageName && it !in directPkgsFromYaml }
+                    .distinct()
+                if (allowedNonDirect.isNotEmpty()) {
+                    var addedCount = 0
+                    allowedNonDirect.forEach { pkg ->
+                        if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
+                            addedCount++
+                        }
+                    }
+                    osBypassSummary = "whitelist-TUN ($addedCount прил.)"
+                } else {
+                    runCatching { builder.addDisallowedApplication(packageName) }
+                    directPkgsFromYaml.forEach { pkg ->
+                        if (pkg.isNotBlank() && pkg != packageName) {
+                            runCatching { builder.addDisallowedApplication(pkg) }
+                        }
+                    }
+                    osBypassSummary = "whitelist-empty (DIRECT)"
+                }
+            } else {
+                runCatching { builder.addDisallowedApplication(packageName) }
+                val disallowed = LinkedHashSet<String>()
+                disallowed.addAll(directPkgsFromYaml)
+                if (uiState.routingMode == RoutingMode.APPS_ONLY && uiState.appsOnlyBlacklist) {
+                    disallowed.addAll(uiState.appsOnlyBlacklistPackages)
+                }
+                disallowed.remove(packageName)
+                var excludedOk = 0
+                disallowed.forEach { pkg ->
+                    if (pkg.isNotBlank() && runCatching { builder.addDisallowedApplication(pkg) }.isSuccess) {
+                        excludedOk++
+                    }
+                }
+                osBypassSummary = if (excludedOk > 0) "OS-bypass DIRECT: $excludedOk прил." else "self"
+            }
 
             val pfd = builder.establish() ?: error("VpnService.Builder.establish() вернул null")
             tunInterface = pfd
@@ -248,7 +301,7 @@ class MwVpnService : VpnService() {
 
             CoreState.setCoreInfo(CoreBridge.nativeGetCoreInfo())
             val lanTag = if (uiState.lanBypassEnabled) "LAN bypass ON" else "LAN bypass OFF"
-            CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, $lanTag, режим: $modeLabel)")
+            CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, $lanTag, $osBypassSummary, режим: $modeLabel)")
 
             // При ошибке парсинга Go сам закрывает coreTunFd (syscall.Close),
             // а здесь мы закрываем tunInterface и полностью завершаем foreground-сервис,
@@ -262,8 +315,15 @@ class MwVpnService : VpnService() {
                 return
             }
 
-            CoreState.setConfigNeedsRestart(false)
-            CoreState.captureSessionBaseline(ru.mwar.extendedroutes.data.ConfigHistoryManager.loadOrMigrate(filesDir).parts)
+            if (clearPendingFromHome || CoreState.state.value.pendingChange?.requiresRestart == true) {
+                CoreState.clearPendingChangeFromHome(this)
+            } else {
+                CoreState.setConfigNeedsRestart(false)
+            }
+            CoreState.captureSessionBaseline(
+                ru.mwar.extendedroutes.data.ConfigHistoryManager.loadOrMigrate(filesDir).parts,
+                clearPendingNotice = clearPendingFromHome
+            )
             CoreState.setRunning(true, "Активен · $modeLabel · tun0")
             CoreState.appendLog("INFO", "VpnService", "Ядро mihomo успешно запущено ($modeLabel)")
             updateNotification(buildActiveNotificationText(modeLabel, byeDpiOk, pwdttCount > 0, tgWsOk))
@@ -373,7 +433,11 @@ class MwVpnService : VpnService() {
         }
     }
 
-    private fun stopEngine(finalStatus: String = "Остановлен", silent: Boolean = false) {
+    private fun stopEngine(
+        finalStatus: String = "Остановлен",
+        silent: Boolean = false,
+        clearPendingFromHome: Boolean = false
+    ) {
         stopSmartWatchdog()
         CoreBridge.setProtectCallback(null)
         val tgWsSettings = TgWsPrefs.load(this)
@@ -390,8 +454,10 @@ class MwVpnService : VpnService() {
         uidPackageCache.clear()
         CoreState.setCachedPackages(0)
         if (!silent) {
-            CoreState.setConfigNeedsRestart(false)
-            CoreState.clearSessionBaseline()
+            if (clearPendingFromHome) {
+                CoreState.clearPendingChangeFromHome(this)
+            }
+            CoreState.clearSessionBaseline(clearPendingNotice = clearPendingFromHome)
         }
         CoreState.setRunning(false, finalStatus)
         MihomoMonitor.onVpnStopped()
@@ -861,17 +927,71 @@ class MwVpnService : VpnService() {
         super.onDestroy()
     }
 
-    // ==================== ГАРАНТИРОВАННЫЙ УМНЫЙ АВТОПОДБОР И САМОВОССТАНОВЛЕНИЕ BYEDPI (GLOBAL) ====================
+    // ==================== УНИВЕРСАЛЬНЫЙ УМНЫЙ АВТОПОДБОР И САМОВОССТАНОВЛЕНИЕ BYEDPI (ВСЕ РЕЖИМЫ) ====================
 
-    private fun isGlobalSmartByeDpiEligible(): Boolean {
+    private fun isByeDpiReferencedInYaml(rawYaml: String, ui: ru.mwar.extendedroutes.data.CoreUiState): Boolean {
+        if (rawYaml.isBlank()) return false
+        return when (ui.routingMode) {
+            RoutingMode.DIRECT -> false
+            RoutingMode.GLOBAL -> {
+                val g = ui.globalProxyGroup.trim()
+                val chainHasBye = ui.globalProxyChain.any { it.contains("ByeDPI", ignoreCase = true) }
+                if (g.isEmpty() || g.contains("ByeDPI", ignoreCase = true) || chainHasBye) return true
+                // Проверяем, входит ли ByeDPI внутрь выбранной группы
+                val groups = ProxyLinkParser.extractProxyGroupsDetailed(rawYaml).filter { it.enabled }
+                groups.any { grp ->
+                    (grp.name.equals(g, ignoreCase = true) || ui.globalProxyChain.any { it.equals(grp.name, ignoreCase = true) }) &&
+                        grp.members.any { it.contains("ByeDPI", ignoreCase = true) }
+                }
+            }
+            RoutingMode.APPS_ONLY -> {
+                val groups = ProxyLinkParser.extractProxyGroupsDetailed(rawYaml).filter { it.enabled }
+                val byeGroups = groups.filter { grp ->
+                    grp.name.contains("ByeDPI", ignoreCase = true) || grp.members.any { it.contains("ByeDPI", ignoreCase = true) }
+                }.map { it.name.lowercase(java.util.Locale.US) }.toSet()
+                if (ui.appsOnlyBlacklist) {
+                    val hops = ui.appsOnlyProxyTarget.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    hops.any { it.contains("ByeDPI", ignoreCase = true) || it.lowercase(java.util.Locale.US) in byeGroups }
+                } else {
+                    extractActiveNonDirectProcessRuleLines(rawYaml).any { line ->
+                        val target = line.substringAfterLast(",", "").trim()
+                        target.contains("ByeDPI", ignoreCase = true) || target.lowercase(java.util.Locale.US) in byeGroups
+                    }
+                }
+            }
+            RoutingMode.RULE -> {
+                val activeProxies = ProxyLinkParser.extractProxiesFromYaml(rawYaml).filter { it.enabled }
+                if (activeProxies.none { it.name.contains("ByeDPI", ignoreCase = true) }) return false
+                val groups = ProxyLinkParser.extractProxyGroupsDetailed(rawYaml).filter { it.enabled }
+                val byeGroupNames = groups.filter { grp ->
+                    grp.name.contains("ByeDPI", ignoreCase = true) || grp.members.any { it.contains("ByeDPI", ignoreCase = true) }
+                }.map { it.name.lowercase(java.util.Locale.US) }.toSet()
+                var inRules = false
+                for (line in rawYaml.replace("\r\n", "\n").lines()) {
+                    val t = line.trim()
+                    if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                        inRules = t.startsWith("rules:")
+                        continue
+                    }
+                    if (!inRules || t.isEmpty() || t.startsWith("#") || !t.startsWith("-")) continue
+                    val rawRule = t.removePrefix("-").substringBefore("#").trim()
+                    if (rawRule.contains("ByeDPI", ignoreCase = true)) return true
+                    val low = rawRule.lowercase(java.util.Locale.US)
+                    if (byeGroupNames.any { g -> low.contains(",$g") || low.endsWith(",$g") }) return true
+                }
+                false
+            }
+        }
+    }
+
+    private fun isSmartByeDpiEligible(): Boolean {
         val ui = CoreState.state.value
         if (!ui.running) return false
-        if (ui.routingMode != RoutingMode.GLOBAL) return false
+        if (ui.routingMode == RoutingMode.DIRECT) return false
         if (!ByeDpiPrefs.load(this).enabled) return false
         if (!ByeDpiPrefs.loadSmartModeEnabled(this)) return false
-        val g = ui.globalProxyGroup.trim()
-        val chainHasBye = ui.globalProxyChain.any { it.contains("ByeDPI", ignoreCase = true) }
-        return g.isEmpty() || g.contains("ByeDPI", ignoreCase = true) || chainHasBye
+        val rawYaml = runCatching { ensureConfigFile().readText() }.getOrDefault("")
+        return isByeDpiReferencedInYaml(rawYaml, ui)
     }
 
     private fun hasPhysicalInternet(): Boolean {
@@ -913,12 +1033,13 @@ class MwVpnService : VpnService() {
         smartWatchdogCancel.set(true)
         smartWatchdogActive = false
         smartForceImmediateCheck = false
+        smartPendingNetworkChange = false
         wakeSmartWatchdog(forceCheck = false)
         CoreState.setByeDpiSmartState(false, "")
     }
 
     private fun syncSmartWatchdogForState(forceImmediate: Boolean) {
-        if (!isGlobalSmartByeDpiEligible()) {
+        if (!isSmartByeDpiEligible()) {
             stopSmartWatchdog()
             return
         }
@@ -973,13 +1094,44 @@ class MwVpnService : VpnService() {
         return ok
     }
 
+    private fun probeCurrentStrategyResult(
+        curSettings: ByeDpiSettings,
+        priorityGroups: List<List<String>>
+    ): ByeDpiStrategyTestResult {
+        val flatTargets = priorityGroups.flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+        val checks = ByeDpiTester.probeTargetsThroughRunningProxy(flatTargets)
+        val okChecks = checks.filter { it.ok }
+        val avgLat = if (okChecks.isNotEmpty()) okChecks.sumOf { it.latencyMs } / okChecks.size else 0L
+        val scorePct = if (checks.isNotEmpty()) ((okChecks.size * 100.0) / checks.size).toInt() else 0
+        return ByeDpiStrategyTestResult(
+            title = "Текущая стратегия",
+            args = curSettings.args,
+            resolvedArgs = curSettings.args,
+            sni = curSettings.selectedSni,
+            successCount = okChecks.size,
+            totalCount = checks.size.coerceAtLeast(1),
+            scorePercent = scorePct,
+            avgLatencyMs = avgLat,
+            siteResults = checks,
+            usesSni = ByeDpiSettings.usesFakeSni(curSettings.args),
+            speedTest = null
+        )
+    }
+
+    private fun formatTierProgress(res: ByeDpiStrategyTestResult, priorityGroups: List<List<String>>): String {
+        if (priorityGroups.isEmpty()) return "${res.successCount}/${res.totalCount}"
+        return priorityGroups.mapIndexed { idx, tier ->
+            val h = res.targetHitsCount(tier)
+            "П${idx + 1}:$h/${tier.size}"
+        }.joinToString(" ")
+    }
+
     private fun runSmartWatchdogLoop(gen: Int) {
-        // Короткая пауза после старта VPN, чтобы локальный :10809 и сеть стабилизировались
         sleepSmartWatchdog(gen, 1_500L)
         smartForceImmediateCheck = false
 
         while (smartWatchdogGen.get() == gen && !smartWatchdogCancel.get()) {
-            if (!isGlobalSmartByeDpiEligible()) {
+            if (!isSmartByeDpiEligible()) {
                 CoreState.setByeDpiSmartState(false, "")
                 return
             }
@@ -994,32 +1146,30 @@ class MwVpnService : VpnService() {
                 continue
             }
 
-            val targets = ByeDpiPrefs.loadSmartTargets(this).ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
+            val priorityGroups = ByeDpiPrefs.loadSmartPriorityGroups(this)
+            val flatTargets = priorityGroups.flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
             val autoTested = ByeDpiPrefs.loadSmartAutoTested(this)
+            val historyData = ByeDpiPrefs.loadStrategyHistory(this)
+            val nowMs = System.currentTimeMillis()
+            val networkChanged = smartPendingNetworkChange
+            smartPendingNetworkChange = false
 
-            // 1) Гарантированный первичный автоподбор при первом запуске (или если прошлый запуск дал 0 попаданий)
-            if (!autoTested) {
-                val nowMs = System.currentTimeMillis()
-                val lastScan = smartLastFullRescanMs.get()
-                if (lastScan == 0L || nowMs - lastScan >= SMART_FULL_RESCAN_COOLDOWN_MS) {
-                    smartLastFullRescanMs.set(nowMs)
-                    CoreState.appendLog("INFO", "ByeDPI-Smart", "Гарантированный автоподбор стратегии для Global-режима (цели: ${targets.joinToString(", ")})...")
-                    val found = runBackgroundSmartScan(
-                        gen = gen,
-                        targets = targets,
-                        reason = "Автоподбор",
-                        allowFallbackSniPass = true
-                    )
-                    if (found) {
-                        smartLastFullRescanMs.set(0L)
-                    }
-                    smartForceImmediateCheck = false
-                    sleepSmartWatchdog(gen, SMART_HEALTH_CHECK_INTERVAL_MS)
-                    continue
-                }
+            // 1) Первичный автоподбор при самом первом запуске (если ещё ни разу не сканировалось)
+            if (!autoTested && (historyData.lastAutoFullScanMs == 0L || nowMs - historyData.lastAutoFullScanMs >= SMART_FULL_RESCAN_COOLDOWN_MS)) {
+                ByeDpiPrefs.updateWatchdogTimestamps(this, lastAutoFullScanMs = nowMs, lastMiniScanMs = nowMs)
+                CoreState.appendLog("INFO", "ByeDPI-Smart", "Первичный умный подбор стратегии (цели: ${flatTargets.joinToString(", ")})...")
+                runBackgroundSmartScan(
+                    gen = gen,
+                    priorityGroups = priorityGroups,
+                    reason = "Автоподбор",
+                    allowFallbackSniPass = true
+                )
+                smartForceImmediateCheck = false
+                sleepSmartWatchdog(gen, SMART_HEALTH_CHECK_INTERVAL_MS)
+                continue
             }
 
-            // 2) Проверяем, что локальный ByeDPI :10809 запущен
+            // 2) Гарантируем, что локальный ByeDPI :10809 запущен
             if (!CoreState.state.value.byeDpiRunning || !ByeDpiManager.probePortStatic(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LISTEN_PORT)) {
                 val cur = ByeDpiPrefs.load(this)
                 if (cur.enabled) {
@@ -1029,121 +1179,140 @@ class MwVpnService : VpnService() {
                 }
             }
 
-            // 3) Периодический контроль соединения с целевыми адресами через рабочий ByeDPI :10809
-            val probeResults = ByeDpiTester.probeTargetsThroughRunningProxy(targets)
-            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || !isGlobalSmartByeDpiEligible()) return
+            // 3) Проверка текущей стратегии по приоритетным целям
+            val curSettings = ByeDpiPrefs.load(this)
+            val currentProbe = probeCurrentStrategyResult(curSettings, priorityGroups)
+            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || !isSmartByeDpiEligible()) return
 
-            val okProbe = probeResults.filter { it.ok }
-            val hits = okProbe.size
-            val cached = ByeDpiPrefs.loadLastTestResults(this)
-            val bestCachedHits = cached.groupedResults.maxOfOrNull { it.bestResult.targetHitsCount(targets) } ?: 0
-            val requiredHits = when {
-                bestCachedHits > 0 -> bestCachedHits.coerceAtMost(targets.size)
-                else -> targets.size
-            }.coerceAtLeast(1)
+            val reachedAll = currentProbe.reachedAllTiers(priorityGroups)
+            val tier1 = priorityGroups.firstOrNull().orEmpty()
+            val reachedTier1 = tier1.isNotEmpty() && currentProbe.targetHitsCount(tier1) >= tier1.size
+            val tierLabel = formatTierProgress(currentProbe, priorityGroups)
+            val avgMs = currentProbe.priorityAvgLatencyMs(priorityGroups)
+            val msDisp = if (avgMs in 1L until Long.MAX_VALUE) "${avgMs} мс" else "—"
 
-            if (hits >= requiredHits) {
-                val avgMs = if (okProbe.isNotEmpty()) okProbe.sumOf { it.latencyMs } / okProbe.size else 0L
+            // 4) При смене сети ИЛИ каждые 30 минут — мини-сканирование по Топ-20 с авто-остановкой на первой лучшей стратегии
+            val miniScanDue = (nowMs - historyData.lastMiniScanMs) >= SMART_MINI_SCAN_INTERVAL_MS
+            val needsImmediateFailover = !reachedTier1 || currentProbe.successCount == 0
+
+            if (!needsImmediateFailover && reachedAll && !networkChanged && !miniScanDue) {
                 CoreState.setByeDpiSmartState(
                     autoRunning = false,
-                    status = "✓ Global-контроль: цель доступна ($hits/${targets.size} · ${avgMs} мс)"
+                    status = "✓ Умный контроль: $tierLabel · $msDisp"
                 )
                 smartForceImmediateCheck = false
                 sleepSmartWatchdog(gen, SMART_HEALTH_CHECK_INTERVAL_MS)
                 continue
             }
 
-            // 4) Подтверждающая перепроверка через 3.5с, чтобы исключить случайный микросбой сети
+            // Если это плановый 30-минутный мини-прогон при частично достигнутых целях (или смене сети)
+            if (!needsImmediateFailover && (miniScanDue || networkChanged)) {
+                ByeDpiPrefs.updateWatchdogTimestamps(this, lastMiniScanMs = System.currentTimeMillis())
+                if (!reachedAll || networkChanged) {
+                    val reasonTag = if (networkChanged) "Смена сети · Топ-20" else "Плановая проверка Топ-20 (30м)"
+                    CoreState.appendLog("INFO", "ByeDPI-Smart", "$reasonTag: текущая $tierLabel ($msDisp) — ищем лучше среди Топ-20...")
+                    tryTop20AlternativeStrategies(
+                        gen = gen,
+                        priorityGroups = priorityGroups,
+                        currentBest = currentProbe,
+                        origSettings = curSettings,
+                        stopOnFirstBetter = true,
+                        reasonTag = reasonTag
+                    )
+                } else {
+                    CoreState.setByeDpiSmartState(
+                        autoRunning = false,
+                        status = "✓ Умный контроль: $tierLabel · $msDisp"
+                    )
+                }
+                smartForceImmediateCheck = false
+                sleepSmartWatchdog(gen, SMART_HEALTH_CHECK_INTERVAL_MS)
+                continue
+            }
+
+            // 5) Проблема подключения (Приоритет #1 не достигнут / сбой) — подтверждающая проверка через 3.5с
             CoreState.setByeDpiSmartState(
                 autoRunning = true,
-                status = "⚠ Сбой связи с целью ($hits/${targets.size}) · повторная проверка..."
+                status = "⚠ Проблема с целями ($tierLabel) · повторная проверка..."
             )
             sleepSmartWatchdog(gen, 3_500L)
             smartForceImmediateCheck = false
-            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || !isGlobalSmartByeDpiEligible()) return
+            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || !isSmartByeDpiEligible()) return
             if (CoreState.uiByeDpiTestRunning || !hasPhysicalInternet()) continue
 
-            val confirmResults = ByeDpiTester.probeTargetsThroughRunningProxy(targets)
-            val confirmOk = confirmResults.filter { it.ok }
-            val confirmHits = confirmOk.size
-            if (confirmHits >= requiredHits) {
-                val avgMs = if (confirmOk.isNotEmpty()) confirmOk.sumOf { it.latencyMs } / confirmOk.size else 0L
+            val confirmProbe = probeCurrentStrategyResult(ByeDpiPrefs.load(this), priorityGroups)
+            val confirmAll = confirmProbe.reachedAllTiers(priorityGroups)
+            val confirmTier1 = tier1.isNotEmpty() && confirmProbe.targetHitsCount(tier1) >= tier1.size
+            if (confirmAll || (confirmTier1 && !networkChanged && !miniScanDue)) {
+                val cMs = confirmProbe.priorityAvgLatencyMs(priorityGroups)
+                val cMsDisp = if (cMs in 1L until Long.MAX_VALUE) "${cMs} мс" else "—"
                 CoreState.setByeDpiSmartState(
                     autoRunning = false,
-                    status = "✓ Global-контроль: цель доступна ($confirmHits/${targets.size} · ${avgMs} мс)"
+                    status = "✓ Умный контроль: ${formatTierProgress(confirmProbe, priorityGroups)} · $cMsDisp"
                 )
                 sleepSmartWatchdog(gen, SMART_HEALTH_CHECK_INTERVAL_MS)
                 continue
             }
 
-            // 5) Проблема подтверждена: сначала пробуем переключиться на другие лучшие стратегии из рейтинга
+            // 6) Проблема подтверждена: принудительно пробегаемся по Топ-20 прошлых лучших стратегий
+            val origSettings = ByeDpiPrefs.load(this)
             CoreState.appendLog(
                 "WARN",
                 "ByeDPI-Smart",
-                "Проблема соединения с целевым адресом ($confirmHits/${targets.size}) — пробуем другие лучшие стратегии..."
+                "Цели недоступны (${formatTierProgress(confirmProbe, priorityGroups)}) — принудительный подбор среди Топ-20..."
             )
-            val origSettings = ByeDpiPrefs.load(this)
-            val recoveredViaTop = tryTopAlternativeStrategies(
+            ByeDpiPrefs.updateWatchdogTimestamps(this, lastMiniScanMs = System.currentTimeMillis())
+            val top20FullMatch = tryTop20AlternativeStrategies(
                 gen = gen,
-                targets = targets,
-                requiredHits = requiredHits,
-                currentHits = confirmHits,
-                origSettings = origSettings
+                priorityGroups = priorityGroups,
+                currentBest = confirmProbe,
+                origSettings = origSettings,
+                stopOnFirstBetter = false,
+                reasonTag = if (networkChanged) "Смена сети · Топ-20" else "Авто-подбор Топ-20"
             )
-            if (recoveredViaTop) {
-                smartLastFullRescanMs.set(0L)
+            if (top20FullMatch) {
                 smartForceImmediateCheck = false
                 sleepSmartWatchdog(gen, SMART_HEALTH_CHECK_INTERVAL_MS)
                 continue
             }
 
-            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || !isGlobalSmartByeDpiEligible()) return
+            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || !isSmartByeDpiEligible()) return
             if (CoreState.uiByeDpiTestRunning || !hasPhysicalInternet()) continue
 
-            // 6) Если топ-стратегии не помогли — принудительно запускаем фоновый тест стратегий с подбором на лету
-            val nowMs = System.currentTimeMillis()
-            val sinceLastFull = nowMs - smartLastFullRescanMs.get()
-            if (smartLastFullRescanMs.get() == 0L || sinceLastFull >= SMART_FULL_RESCAN_COOLDOWN_MS) {
-                smartLastFullRescanMs.set(nowMs)
-                CoreState.appendLog(
-                    "WARN",
-                    "ByeDPI-Smart",
-                    "Резервные лучшие стратегии не помогли — принудительный фоновый тест всех стратегий на лету..."
-                )
-                val recoveredViaScan = runBackgroundSmartScan(
+            // 7) Если ни одна из Топ-20 не достигла всех целей — полный обход (кроме ЧС),
+            //    но НЕ ЧАЩЕ 1 раза в 8 часов (при смене сети разрешён внеочередной, но не чаще 1 раза в час!)
+            val freshHist = ByeDpiPrefs.loadStrategyHistory(this)
+            val checkNow = System.currentTimeMillis()
+            val sinceAutoFull = checkNow - freshHist.lastAutoFullScanMs
+            val sinceNetFull = checkNow - freshHist.lastNetworkFullScanMs
+            val allowRegularFull = freshHist.lastAutoFullScanMs == 0L || sinceAutoFull >= SMART_FULL_RESCAN_COOLDOWN_MS
+            val allowNetworkFull = networkChanged && (freshHist.lastNetworkFullScanMs == 0L || sinceNetFull >= SMART_NETWORK_RESCAN_COOLDOWN_MS)
+
+            if (allowRegularFull || allowNetworkFull) {
+                if (allowNetworkFull && !allowRegularFull) {
+                    ByeDpiPrefs.updateWatchdogTimestamps(this, lastNetworkFullScanMs = checkNow, lastMiniScanMs = checkNow)
+                    CoreState.appendLog("WARN", "ByeDPI-Smart", "Смена сети: Топ-20 не покрыл все цели — внеочередной полный обход (лимит 1 раз/час)...")
+                } else {
+                    ByeDpiPrefs.updateWatchdogTimestamps(
+                        this,
+                        lastAutoFullScanMs = checkNow,
+                        lastNetworkFullScanMs = if (networkChanged) checkNow else null,
+                        lastMiniScanMs = checkNow
+                    )
+                    CoreState.appendLog("WARN", "ByeDPI-Smart", "Топ-20 не покрыл все цели — полный фоновый обход (кроме ЧС, лимит 1 раз/8ч)...")
+                }
+                runBackgroundSmartScan(
                     gen = gen,
-                    targets = targets,
-                    reason = "Автовосстановление",
+                    priorityGroups = priorityGroups,
+                    reason = if (networkChanged) "Смена сети" else "Полный автоподбор",
                     allowFallbackSniPass = true
                 )
-                if (recoveredViaScan) {
-                    smartLastFullRescanMs.set(0L)
-                } else {
-                    // Если ни одна стратегия не пробила цель — возвращаем исходную, чтобы не оставлять случайную
-                    applySmartStrategyLive(
-                        title = "Предыдущая стратегия",
-                        resolvedArgs = origSettings.args,
-                        sni = origSettings.selectedSni,
-                        recordRecent = false,
-                        logNote = "Фоновый подбор не восстановил доступ к цели — повторная попытка после паузы"
-                    )
-                    CoreState.setByeDpiSmartState(
-                        autoRunning = false,
-                        status = "⚠ Цель временно недоступна · автоповтор через 3 мин"
-                    )
-                }
             } else {
-                val waitSec = ((SMART_FULL_RESCAN_COOLDOWN_MS - sinceLastFull) / 1000L).coerceAtLeast(10L)
-                applySmartStrategyLive(
-                    title = "Предыдущая стратегия",
-                    resolvedArgs = origSettings.args,
-                    sni = origSettings.selectedSni,
-                    recordRecent = false,
-                    logNote = ""
-                )
+                val remMin = (((SMART_FULL_RESCAN_COOLDOWN_MS - sinceAutoFull).coerceAtLeast(60_000L)) / 60_000L)
+                val postProbe = probeCurrentStrategyResult(ByeDpiPrefs.load(this), priorityGroups)
                 CoreState.setByeDpiSmartState(
                     autoRunning = false,
-                    status = "⚠ Цель недоступна · повторный полный тест через ~${waitSec} с"
+                    status = "⚠ Лучшая из Топ-20: ${formatTierProgress(postProbe, priorityGroups)} · полный скан через ~${remMin}м"
                 )
             }
 
@@ -1159,137 +1328,172 @@ class MwVpnService : VpnService() {
         val normKey: String
     )
 
-    private fun tryTopAlternativeStrategies(
+    /**
+     * Пробегает до 20 лучших стратегий из истории последних 3 сканирований.
+     * - stopOnFirstBetter = true (30-минутное мини-сканирование): останавливается сразу, как найдена стратегия лучше текущей.
+     * - stopOnFirstBetter = false (аварийный подбор): останавливается при 100% покрытии всех целей, иначе выбирает лучшую найденную.
+     * Возвращает true, если найдена стратегия, достигшая ВСЕХ целевых приоритетов.
+     */
+    private fun tryTop20AlternativeStrategies(
         gen: Int,
-        targets: List<String>,
-        requiredHits: Int,
-        currentHits: Int,
-        origSettings: ByeDpiSettings
+        priorityGroups: List<List<String>>,
+        currentBest: ByeDpiStrategyTestResult,
+        origSettings: ByeDpiSettings,
+        stopOnFirstBetter: Boolean,
+        reasonTag: String
     ): Boolean {
+        val flatTargets = priorityGroups.flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
         val currentNorm = ByeDpiSettings.normalizeStrategyTemplate(origSettings.args)
         val currentSni = origSettings.selectedSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
 
         val candidates = ArrayList<SmartCandidate>()
         val seen = HashSet<String>()
-        seen.add("$currentNorm|${currentSni.lowercase()}")
+        seen.add("$currentNorm|${currentSni.lowercase(java.util.Locale.US)}")
 
-        val cached = ByeDpiPrefs.loadLastTestResults(this)
-        val rankedCached = cached.groupedResults
-            .sortedWith(
-                compareByDescending<ByeDpiStrategyGroupResult> { it.bestResult.targetHitsCount(targets) }
-                    .thenBy {
-                        val l = it.bestResult.targetAvgLatencyMs(targets)
-                        if (l <= 0L) Long.MAX_VALUE else l
-                    }
-                    .thenByDescending { it.bestResult.scorePercent }
-            )
-
-        for (grp in rankedCached) {
-            val br = grp.bestResult
-            if (br.targetHitsCount(targets) <= 0 && br.scorePercent <= 0) continue
-            val sni = br.sni.ifBlank { currentSni }
-            val args = br.resolvedArgs.ifBlank { ByeDpiSettings.applySniToArgs(grp.templateArgs, sni, false) }
+        val history = ByeDpiPrefs.loadStrategyHistory(this)
+        val top20 = ByeDpiPrefs.computeTop20Records(history, priorityGroups, 20)
+        for (rec in top20) {
+            val latest = rec.latestScan
+            val sni = latest?.bestSni?.ifBlank { currentSni } ?: currentSni
+            val args = latest?.resolvedArgs?.ifBlank { ByeDpiSettings.applySniToArgs(rec.templateArgs, sni, false) }
+                ?: ByeDpiSettings.applySniToArgs(rec.templateArgs, sni, false)
             val norm = ByeDpiSettings.normalizeStrategyTemplate(args)
-            if (seen.add("$norm|${sni.lowercase()}")) {
-                candidates.add(SmartCandidate(grp.title, args, sni, norm))
+            if (seen.add("$norm|${sni.lowercase(java.util.Locale.US)}")) {
+                candidates.add(SmartCandidate(rec.title, args, sni, norm))
             }
-            if (candidates.size >= 5) break
+            if (candidates.size >= 20) break
         }
 
-        if (candidates.size < 5) {
+        if (candidates.size < 20) {
+            val blacklistKeys = history.records.values.filter { it.blacklisted }.map { it.strategyKey }.toSet()
+            val cached = ByeDpiPrefs.loadLastTestResults(this)
+            val rankedCached = cached.groupedResults
+                .filter { it.strategyKey !in blacklistKeys }
+                .sortedWith(Comparator { a, b -> ByeDpiTester.compareSmartResults(a.bestResult, b.bestResult, priorityGroups) })
+            for (grp in rankedCached) {
+                val br = grp.bestResult
+                if (br.successCount <= 0) continue
+                val sni = br.sni.ifBlank { currentSni }
+                val args = br.resolvedArgs.ifBlank { ByeDpiSettings.applySniToArgs(grp.templateArgs, sni, false) }
+                val norm = ByeDpiSettings.normalizeStrategyTemplate(args)
+                if (seen.add("$norm|${sni.lowercase(java.util.Locale.US)}")) {
+                    candidates.add(SmartCandidate(grp.title, args, sni, norm))
+                }
+                if (candidates.size >= 20) break
+            }
+        }
+
+        if (candidates.isEmpty()) {
             val presetPool = ByeDpiPrefs.loadCustomPresets(this) + ByeDpiSettings.PRESETS
-            for (preset in presetPool) {
+            for (preset in presetPool.take(10)) {
                 val args = ByeDpiSettings.applySniToArgs(preset.args, currentSni, false)
                 val norm = ByeDpiSettings.normalizeStrategyTemplate(args)
-                if (seen.add("$norm|${currentSni.lowercase()}")) {
+                if (seen.add("$norm|${currentSni.lowercase(java.util.Locale.US)}")) {
                     candidates.add(SmartCandidate(preset.title, args, currentSni, norm))
                 }
-                if (candidates.size >= 5) break
             }
         }
 
-        var bestPartial: SmartCandidate? = null
-        var bestPartialHits = currentHits
-        var bestPartialAvgMs = Long.MAX_VALUE
+        var bestCand: SmartCandidate? = null
+        var bestRes: ByeDpiStrategyTestResult = currentBest
+        val recordedGroups = mutableListOf<ByeDpiStrategyGroupResult>()
 
         for ((idx, cand) in candidates.withIndex()) {
-            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || !isGlobalSmartByeDpiEligible() || CoreState.uiByeDpiTestRunning) {
-                return false
+            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || !isSmartByeDpiEligible() || CoreState.uiByeDpiTestRunning) {
+                break
             }
             CoreState.setByeDpiSmartState(
                 autoRunning = true,
-                status = "↻ Проблема с целью · пробую лучшую #${idx + 1}/${candidates.size}: ${cand.title}...",
+                status = "↻ $reasonTag #${idx + 1}/${candidates.size}: ${cand.title}...",
                 progressDone = idx + 1,
                 progressTotal = candidates.size
             )
-            val started = applySmartStrategyLive(
+            // Тестируем на отдельном тестовом порту без разрыва рабочего :10809, переключаем только если лучше!
+            val testRes = ByeDpiTester.testSingleStrategy(
+                context = this,
                 title = cand.title,
-                resolvedArgs = cand.resolvedArgs,
+                rawArgs = cand.resolvedArgs,
                 sni = cand.sni,
-                recordRecent = false,
-                logNote = ""
+                sites = flatTargets,
+                cancelFlag = smartWatchdogCancel,
+                port = ByeDpiSettings.TEST_PORT,
+                usesSni = ByeDpiSettings.usesFakeSni(cand.resolvedArgs)
             )
-            if (!started) continue
-            sleepSmartWatchdog(gen, 650L)
-            if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get()) return false
-
-            val res = ByeDpiTester.probeTargetsThroughRunningProxy(targets)
-            val okList = res.filter { it.ok }
-            val candHits = okList.size
-            val candAvgMs = if (okList.isNotEmpty()) okList.sumOf { it.latencyMs } / okList.size else Long.MAX_VALUE
-
-            if (candHits >= requiredHits) {
-                ByeDpiPrefs.recordRecentPreset(this, cand.title, cand.resolvedArgs)
-                ByeDpiPrefs.saveSmartAutoTested(this, true)
-                CoreState.bumpByeDpiStrategyRevision()
-                val latDisp = if (candAvgMs in 1 until Long.MAX_VALUE) "${candAvgMs} мс" else "—"
-                CoreState.appendLog(
-                    "INFO",
-                    "ByeDPI-Smart",
-                    "Умное переключение: «${cand.title}» восстановила доступ к цели (🎯 $candHits/${targets.size} · $latDisp)"
+            recordedGroups.add(
+                ByeDpiStrategyGroupResult(
+                    strategyKey = cand.normKey,
+                    title = cand.title,
+                    templateArgs = cand.normKey,
+                    usesSni = testRes.usesSni,
+                    bestResult = testRes,
+                    sniResults = listOf(testRes)
                 )
-                CoreState.setByeDpiSmartState(
-                    autoRunning = false,
-                    status = "✓ Авто-переключение: ${cand.title} (🎯 $candHits/${targets.size} · $latDisp)"
-                )
-                return true
-            }
-
-            if (candHits > bestPartialHits || (candHits == bestPartialHits && candHits > 0 && candAvgMs < bestPartialAvgMs)) {
-                bestPartial = cand
-                bestPartialHits = candHits
-                bestPartialAvgMs = candAvgMs
+            )
+            val isBetterThanBest = ByeDpiTester.compareSmartResults(testRes, bestRes, priorityGroups) < 0
+            if (isBetterThanBest) {
+                bestCand = cand
+                bestRes = testRes
+                if (stopOnFirstBetter || testRes.reachedAllTiers(priorityGroups)) {
+                    applySmartStrategyLive(
+                        title = cand.title,
+                        resolvedArgs = cand.resolvedArgs,
+                        sni = cand.sni,
+                        recordRecent = true,
+                        logNote = "⚡ $reasonTag: переключено на «${cand.title}» (${formatTierProgress(testRes, priorityGroups)} · ${testRes.priorityAvgLatencyMs(priorityGroups)} мс)"
+                    )
+                    if (recordedGroups.isNotEmpty()) {
+                        ByeDpiPrefs.recordScanIntoHistory(this, recordedGroups, priorityGroups, ByeDpiScanKind.AUTO_TOP20, countsForBlacklist = false)
+                    }
+                    ByeDpiPrefs.saveSmartAutoTested(this, true)
+                    val latMs = testRes.priorityAvgLatencyMs(priorityGroups)
+                    val latDisp = if (latMs in 1L until Long.MAX_VALUE) "${latMs} мс" else "—"
+                    CoreState.setByeDpiSmartState(
+                        autoRunning = false,
+                        status = "✓ $reasonTag: ${cand.title} (${formatTierProgress(testRes, priorityGroups)} · $latDisp)"
+                    )
+                    return testRes.reachedAllTiers(priorityGroups)
+                }
             }
         }
 
-        if (bestPartial != null && bestPartialHits > currentHits) {
+        if (recordedGroups.isNotEmpty()) {
+            ByeDpiPrefs.recordScanIntoHistory(this, recordedGroups, priorityGroups, ByeDpiScanKind.AUTO_TOP20, countsForBlacklist = false)
+        }
+
+        if (bestCand != null) {
+            val latMs = bestRes.priorityAvgLatencyMs(priorityGroups)
+            val latDisp = if (latMs in 1L until Long.MAX_VALUE) "${latMs} мс" else "—"
             applySmartStrategyLive(
-                title = bestPartial.title,
-                resolvedArgs = bestPartial.resolvedArgs,
-                sni = bestPartial.sni,
+                title = bestCand.title,
+                resolvedArgs = bestCand.resolvedArgs,
+                sni = bestCand.sni,
                 recordRecent = true,
-                logNote = "Частичное восстановление на «${bestPartial.title}» ($bestPartialHits/${targets.size}), запускаем полный подбор..."
+                logNote = "✓ $reasonTag: выбрана лучшая доступная «${bestCand.title}» (${formatTierProgress(bestRes, priorityGroups)} · $latDisp)"
             )
+            CoreState.setByeDpiSmartState(
+                autoRunning = false,
+                status = "✓ Выбрана лучшая из Топ-20: ${bestCand.title} (${formatTierProgress(bestRes, priorityGroups)} · $latDisp)"
+            )
+            return bestRes.reachedAllTiers(priorityGroups)
         }
-        return false
+        return currentBest.reachedAllTiers(priorityGroups)
     }
 
     private fun runBackgroundSmartScan(
         gen: Int,
-        targets: List<String>,
+        priorityGroups: List<List<String>>,
         reason: String,
         allowFallbackSniPass: Boolean
     ): Boolean {
+        val flatTargets = priorityGroups.flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
         val baseSites = ByeDpiPrefs.loadTestSites(this)
-        val scanSites = (targets + baseSites).distinct().take(12).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
+        val scanSites = (flatTargets + baseSites).distinct().take(14).ifEmpty { ByeDpiSettings.DEFAULT_TEST_SITES }
         val curSettings = ByeDpiPrefs.load(this)
         val fallbackSni = curSettings.selectedSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
 
         val resultLock = Any()
         val collected = ArrayList<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>()
-        var liveBestHits = 0
-        var liveBestTargetLat = Long.MAX_VALUE
-        var liveBestScore = -1
+        var liveBestResult: ByeDpiStrategyTestResult? = null
         var liveBestAppliedKey = ""
         var liveBestTitle = ""
 
@@ -1311,47 +1515,43 @@ class MwVpnService : VpnService() {
                 if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || CoreState.uiByeDpiTestRunning) {
                     return@runParallelPlan
                 }
-                var promoted: Triple<ByeDpiStrategyGroupResult, Int, Long>? = null
+                var promoted: Pair<ByeDpiStrategyGroupResult, ByeDpiStrategyTestResult>? = null
                 synchronized(resultLock) {
                     collected.add(item to res)
-                    val agg = ByeDpiTester.aggregateResults(collected.toList(), targets)
+                    val agg = ByeDpiTester.aggregateResults(collected.toList(), flatTargets, priorityGroups)
                     val topGrp = agg.first.firstOrNull()
                     if (topGrp != null) {
                         val br = topGrp.bestResult
-                        val hits = br.targetHitsCount(targets)
-                        val tLat = br.targetAvgLatencyMs(targets)
-                        val isBetter = hits > 0 && (
-                            hits > liveBestHits ||
-                                (hits == liveBestHits && tLat < liveBestTargetLat) ||
-                                (hits == liveBestHits && tLat == liveBestTargetLat && br.scorePercent > liveBestScore)
-                            )
+                        val hasAnyHit = br.targetHitsCount(flatTargets) > 0 || br.successCount > 0
+                        val prev = liveBestResult
+                        val isBetter = hasAnyHit && (prev == null || ByeDpiTester.compareSmartResults(br, prev, priorityGroups) < 0)
                         if (isBetter && br.resolvedArgs != liveBestAppliedKey) {
-                            liveBestHits = hits
-                            liveBestTargetLat = tLat
-                            liveBestScore = br.scorePercent
+                            liveBestResult = br
                             liveBestAppliedKey = br.resolvedArgs
                             liveBestTitle = topGrp.title
-                            promoted = Triple(topGrp, hits, tLat)
+                            promoted = topGrp to br
                         }
                     }
                 }
                 val prom = promoted
                 if (prom != null) {
-                    val (grp, hits, tLat) = prom
-                    val br = grp.bestResult
+                    val (grp, br) = prom
                     val effSni = br.sni.ifBlank { fallbackSni }
-                    val latDisp = if (tLat in 1 until Long.MAX_VALUE) "${tLat} мс" else "${br.avgLatencyMs} мс"
+                    val tLat = br.priorityAvgLatencyMs(priorityGroups)
+                    val latDisp = if (tLat in 1L until Long.MAX_VALUE) "${tLat} мс" else "${br.avgLatencyMs} мс"
                     applySmartStrategyLive(
                         title = grp.title,
                         resolvedArgs = br.resolvedArgs,
                         sni = effSni,
                         recordRecent = false,
-                        logNote = "⚡ На лету ($passLabel): ${grp.title} (🎯 $hits/${targets.size} · $latDisp)"
+                        logNote = "⚡ На лету ($passLabel): ${grp.title} (${formatTierProgress(br, priorityGroups)} · $latDisp)"
                     )
                 }
-                val statusText = if (liveBestHits > 0 && liveBestTitle.isNotBlank()) {
-                    val latDisp = if (liveBestTargetLat in 1 until Long.MAX_VALUE) "${liveBestTargetLat} мс" else "—"
-                    "⚡ На лету: $liveBestTitle (🎯 $liveBestHits/${targets.size} · $latDisp) · $done/$total"
+                val bestNow = liveBestResult
+                val statusText = if (bestNow != null && liveBestTitle.isNotBlank()) {
+                    val tLat = bestNow.priorityAvgLatencyMs(priorityGroups)
+                    val latDisp = if (tLat in 1L until Long.MAX_VALUE) "${tLat} мс" else "—"
+                    "⚡ На лету: $liveBestTitle (${formatTierProgress(bestNow, priorityGroups)} · $latDisp) · $done/$total"
                 } else {
                     "🧠 $passLabel: $done/$total · ${item.title}..."
                 }
@@ -1364,7 +1564,8 @@ class MwVpnService : VpnService() {
             }
         }
 
-        val pass1Plan = ByeDpiTester.buildSmartPlan(this)
+        // Автоматический полный обход исключает стратегии из Чёрного списка
+        val pass1Plan = ByeDpiTester.buildSmartPlan(this, excludeBlacklisted = true)
         executePlanPass(pass1Plan, reason)
 
         if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || CoreState.uiByeDpiTestRunning) {
@@ -1373,9 +1574,10 @@ class MwVpnService : VpnService() {
         }
 
         // Если на текущем SNI ни одна стратегия не пробила целевой адрес — пробуем 2 резервных SNI
-        if (allowFallbackSniPass && liveBestHits == 0 && hasPhysicalInternet()) {
+        val bestHitsAfterPass1 = liveBestResult?.targetHitsCount(flatTargets) ?: 0
+        if (allowFallbackSniPass && bestHitsAfterPass1 == 0 && hasPhysicalInternet()) {
             val altSnis = (ByeDpiSettings.PINNED_RECOMMENDED_SNI + ByeDpiPrefs.loadEnabledSniList(this))
-                .map { it.trim().lowercase() }
+                .map { it.trim().lowercase(java.util.Locale.US) }
                 .filter { it.isNotEmpty() && !it.equals(fallbackSni, ignoreCase = true) }
                 .distinct()
                 .take(2)
@@ -1385,7 +1587,7 @@ class MwVpnService : VpnService() {
                     "ByeDPI-Smart",
                     "На SNI $fallbackSni цель недоступна — проверяем резервные SNI: ${altSnis.joinToString(", ")}"
                 )
-                val pass2Plan = ByeDpiTester.buildSmartPlan(this, overrideSnis = altSnis)
+                val pass2Plan = ByeDpiTester.buildSmartPlan(this, overrideSnis = altSnis, excludeBlacklisted = true)
                 executePlanPass(pass2Plan, "$reason (резерв SNI)")
             }
         }
@@ -1395,11 +1597,54 @@ class MwVpnService : VpnService() {
             return false
         }
 
-        val finalSnapshot = synchronized(resultLock) {
-            ByeDpiTester.aggregateResults(collected.toList(), targets)
+        var finalSnapshot = synchronized(resultLock) {
+            ByeDpiTester.aggregateResults(collected.toList(), flatTargets, priorityGroups)
         }
+
+        // Финальный замер скорости для топ-3 лидеров (чтобы сработал выбор по скорости > 35% vs пинг!)
+        val speedCandidates = finalSnapshot.first.take(3).filter { it.bestResult.successCount > 0 }
+        if (speedCandidates.size >= 2 && ByeDpiPrefs.loadSpeedTestEnabled(this) && !smartWatchdogCancel.get()) {
+            val speedMap = HashMap<String, ByeDpiSpeedTestResult>()
+            speedCandidates.forEachIndexed { idx, grp ->
+                if (smartWatchdogGen.get() != gen || smartWatchdogCancel.get() || CoreState.uiByeDpiTestRunning) return@forEachIndexed
+                CoreState.setByeDpiSmartState(
+                    autoRunning = true,
+                    status = "🚀 Замер скорости лидера ${idx + 1}/${speedCandidates.size}: ${grp.title}...",
+                    progressDone = idx + 1,
+                    progressTotal = speedCandidates.size
+                )
+                val br = grp.bestResult
+                val sp = ByeDpiTester.testStrategySpeed(
+                    context = this,
+                    rawArgs = br.resolvedArgs,
+                    sni = br.sni.ifBlank { fallbackSni },
+                    cancelFlag = smartWatchdogCancel,
+                    port = ByeDpiSettings.TEST_PORT
+                )
+                speedMap[grp.strategyKey] = sp
+            }
+            if (speedMap.isNotEmpty()) {
+                val updatedGroups = finalSnapshot.first.map { grp ->
+                    val sp = speedMap[grp.strategyKey] ?: return@map grp
+                    val updatedBest = grp.bestResult.copy(speedTest = sp)
+                    val updatedRuns = grp.sniResults.map { r ->
+                        if (r.resolvedArgs == updatedBest.resolvedArgs && r.sni == updatedBest.sni) updatedBest else r
+                    }
+                    grp.copy(bestResult = updatedBest, sniResults = updatedRuns)
+                }.sortedWith(Comparator { a, b -> ByeDpiTester.compareSmartResults(a.bestResult, b.bestResult, priorityGroups) })
+                finalSnapshot = updatedGroups to finalSnapshot.second
+            }
+        }
+
         if (finalSnapshot.first.isNotEmpty()) {
             ByeDpiPrefs.saveLastTestResults(this, finalSnapshot.first, finalSnapshot.second, System.currentTimeMillis())
+            ByeDpiPrefs.recordScanIntoHistory(
+                context = this,
+                groupedResults = finalSnapshot.first,
+                priorityGroups = priorityGroups,
+                scanKind = ByeDpiScanKind.AUTO_FULL,
+                countsForBlacklist = true
+            )
         }
         if (finalSnapshot.second.isNotEmpty()) {
             ByeDpiPrefs.saveSniTestStats(this, finalSnapshot.second)
@@ -1407,28 +1652,29 @@ class MwVpnService : VpnService() {
 
         val bestGroup = finalSnapshot.first.firstOrNull()
         val bestRun = bestGroup?.bestResult
-        val bestHits = bestRun?.targetHitsCount(targets) ?: 0
-        if (bestGroup != null && bestRun != null && (bestHits > 0 || bestRun.successCount > 0)) {
+        if (bestGroup != null && bestRun != null && (bestRun.targetHitsCount(flatTargets) > 0 || bestRun.successCount > 0)) {
             val effSni = bestRun.sni.ifBlank { fallbackSni }
-            val bestLat = bestRun.targetAvgLatencyMs(targets)
-            val latDisp = if (bestLat in 1 until Long.MAX_VALUE) "${bestLat} мс" else "${bestRun.avgLatencyMs} мс"
+            val bestLat = bestRun.priorityAvgLatencyMs(priorityGroups)
+            val latDisp = if (bestLat in 1L until Long.MAX_VALUE) "${bestLat} мс" else "${bestRun.avgLatencyMs} мс"
+            val spdDisp = bestRun.effectiveSpeedMbps().takeIf { it > 0.0 }?.let { " · " + String.format(java.util.Locale.US, "%.1f Mbps", it) }.orEmpty()
             ByeDpiPrefs.saveSmartAutoTested(this, true)
             applySmartStrategyLive(
                 title = bestGroup.title,
                 resolvedArgs = bestRun.resolvedArgs,
                 sni = effSni,
                 recordRecent = true,
-                logNote = "🧠 $reason завершён: выбрана «${bestGroup.title}» (🎯 $bestHits/${targets.size} · $latDisp · SNI: $effSni)"
+                logNote = "🧠 $reason завершён: выбрана «${bestGroup.title}» (${formatTierProgress(bestRun, priorityGroups)}$spdDisp · $latDisp · SNI: $effSni)"
             )
             CoreState.setByeDpiSmartState(
                 autoRunning = false,
-                status = "✓ Подобрано: ${bestGroup.title} (🎯 $bestHits/${targets.size} · $latDisp)"
+                status = "✓ Подобрано: ${bestGroup.title} (${formatTierProgress(bestRun, priorityGroups)}$spdDisp · $latDisp)"
             )
-            return bestHits > 0
+            return bestRun.reachedAllTiers(priorityGroups)
         }
 
+        ByeDpiPrefs.saveSmartAutoTested(this, true)
         CoreState.bumpByeDpiStrategyRevision()
-        CoreState.setByeDpiSmartState(false, "⚠ Автоподбор не нашёл рабочую стратегию · повтор позже")
+        CoreState.setByeDpiSmartState(false, "⚠ Не все цели достигнуты · следующий полный авто-скан не ранее чем через 8ч")
         return false
     }
 
@@ -1494,10 +1740,13 @@ class MwVpnService : VpnService() {
         const val ACTION_RESTART_TGWS = "ru.mwar.extendedroutes.RESTART_TGWS"
         const val ACTION_RESTART_PWDTT = "ru.mwar.extendedroutes.RESTART_PWDTT"
         const val ACTION_SMART_WATCHDOG_CHECK = "ru.mwar.extendedroutes.SMART_WATCHDOG_CHECK"
+        const val EXTRA_FROM_HOME_UI = "from_home_ui"
         const val CONFIG_FILE_NAME = "config.yaml"
         private const val CHANNEL_ID = "mw_vpn_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val SMART_HEALTH_CHECK_INTERVAL_MS = 35_000L
-        private const val SMART_FULL_RESCAN_COOLDOWN_MS = 180_000L
+        private const val SMART_HEALTH_CHECK_INTERVAL_MS = 60_000L
+        private const val SMART_MINI_SCAN_INTERVAL_MS = 30L * 60L * 1000L
+        private const val SMART_FULL_RESCAN_COOLDOWN_MS = 8L * 60L * 60L * 1000L
+        private const val SMART_NETWORK_RESCAN_COOLDOWN_MS = 60L * 60L * 1000L
     }
 }

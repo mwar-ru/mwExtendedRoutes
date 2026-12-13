@@ -60,7 +60,6 @@ class ZapretManager {
             "https://discord.com/api/v10/gateway",
             "https://cdn.discordapp.com/",
             "https://www.instagram.com/",
-            "https://www.tiktok.com/",
             "https://x.com/",
             "https://www.facebook.com/",
             "https://www.threads.net/",
@@ -72,7 +71,7 @@ class ZapretManager {
             "https://cloudflare-ech.com/"
         )
 
-        const val TEST_SITES_SUMMARY = "YouTube, Discord, Instagram, TikTok, X, Facebook, Threads, Telegram, Twitch, SoundCloud, RuTracker, NTC, ECH"
+        const val TEST_SITES_SUMMARY = "YouTube, Discord, Instagram, X, Facebook, Threads, Telegram, Twitch, SoundCloud, RuTracker, NTC, ECH"
 
         fun normalizeTestUrl(raw: String): String {
             val trimmed = raw.trim()

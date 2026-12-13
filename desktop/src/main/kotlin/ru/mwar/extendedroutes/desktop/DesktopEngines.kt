@@ -700,6 +700,7 @@ data class DesktopUnifiedDpiResult(
     val speedTested: Boolean = false
 ) {
     val scorePercent: Int get() = if (total <= 0) 0 else ((passed * 100.0) / total).toInt().coerceIn(0, 100)
+    val effectiveSpeedMbps: Double get() = speedMbps ?: 0.0
     fun matchesRequiredSites(requiredDomains: Set<String>): Boolean {
         if (requiredDomains.isEmpty()) return true
         return targetHitsCount(requiredDomains.toList()) >= requiredDomains.size
@@ -711,6 +712,17 @@ data class DesktopUnifiedDpiResult(
             val clean = ZapretManager.displaySiteName(rawTarget).lowercase(Locale.US)
             passedDomains.any { d -> d == clean || d.endsWith(".$clean") || clean.endsWith(".$d") }
         }
+    }
+    fun tierHitsList(priorityGroups: List<List<String>>): List<Int> =
+        priorityGroups.map { tier -> targetHitsCount(tier) }
+    fun reachedAllTiers(priorityGroups: List<List<String>>): Boolean {
+        if (priorityGroups.isEmpty()) return passed > 0
+        return priorityGroups.all { tier -> tier.isEmpty() || targetHitsCount(tier) >= tier.size }
+    }
+    fun priorityAvgLatencyMs(priorityGroups: List<List<String>>): Int {
+        val allPriority = priorityGroups.flatten().distinct()
+        if (allPriority.isEmpty()) return avgLatencyMs
+        return targetAvgLatencyMs(allPriority)
     }
     fun targetAvgLatencyMs(targets: List<String>): Int {
         if (targets.isEmpty()) return avgLatencyMs
@@ -937,6 +949,389 @@ object DesktopDpiTestCacheStore {
             DesktopDpiTestCache(results = results, sniScores = sniScores, savedAtMs = savedAtMs)
         }.getOrDefault(DesktopDpiTestCache())
     }
+}
+
+enum class DesktopDpiScanKind(val key: String) {
+    MANUAL("manual"),
+    SMART_FULL("smart_full"),
+    SMART_TOP20("smart_top20"),
+    SMART_NETWORK("smart_network")
+}
+
+data class DesktopManualScanFilter(
+    val enabled: Boolean = true,
+    val best: Boolean = true,
+    val blacklisted: Boolean = false
+) {
+    val allChecked: Boolean get() = enabled && best && blacklisted
+    val anySelected: Boolean get() = enabled || best || blacklisted
+}
+
+data class DesktopDpiScanEntry(
+    val timestampMs: Long,
+    val scanKind: String,
+    val passed: Int,
+    val total: Int,
+    val avgLatencyMs: Int,
+    val speedMbps: Double?,
+    val tierHits: List<Int>,
+    val tierTotals: List<Int>,
+    val reachedPrimary: Boolean
+)
+
+data class DesktopDpiHistoryRecord(
+    val key: String,
+    val engine: DesktopDpiEngineType,
+    val title: String,
+    val subtitle: String,
+    val sni: String = "",
+    val resolvedArgs: String = "",
+    val usesSni: Boolean = false,
+    val zapretFileName: String = "",
+    val scans: List<DesktopDpiScanEntry> = emptyList(),
+    val consecutivePrimaryFails: Int = 0,
+    val blacklisted: Boolean = false,
+    val blacklistedAtMs: Long = 0L,
+    val blacklistReason: String = ""
+) {
+    fun avgTierHitRatio(tierIdx: Int): Double {
+        if (scans.isEmpty()) return 0.0
+        val vals = scans.mapNotNull { s ->
+            val tot = s.tierTotals.getOrNull(tierIdx) ?: return@mapNotNull null
+            if (tot <= 0) null else (s.tierHits.getOrNull(tierIdx) ?: 0).toDouble() / tot.toDouble()
+        }
+        return if (vals.isNotEmpty()) vals.average() else 0.0
+    }
+
+    fun avgSpeedMbps(): Double {
+        val sp = scans.mapNotNull { it.speedMbps }.filter { it > 0.0 }
+        return if (sp.isNotEmpty()) sp.average() else 0.0
+    }
+
+    fun avgLatencyMs(): Int {
+        val lt = scans.map { it.avgLatencyMs }.filter { it in 1..9998 }
+        return if (lt.isNotEmpty()) lt.average().toInt() else 9999
+    }
+
+    fun avgPassedRatio(): Double {
+        val vals = scans.filter { it.total > 0 }.map { it.passed.toDouble() / it.total.toDouble() }
+        return if (vals.isNotEmpty()) vals.average() else 0.0
+    }
+}
+
+data class DesktopDpiHistoryData(
+    val records: Map<String, DesktopDpiHistoryRecord> = emptyMap(),
+    val lastAutoFullScanMs: Long = 0L,
+    val lastNetworkFullScanMs: Long = 0L,
+    val lastTop20CheckMs: Long = 0L
+)
+
+object DesktopDpiHistoryStore {
+    const val MAX_SCANS_PER_STRATEGY = 3
+    const val TOP_BEST_LIMIT = 20
+    const val BLACKLIST_FAIL_STREAK = 3
+    const val AUTO_FULL_SCAN_COOLDOWN_MS = 8L * 60L * 60L * 1000L
+    const val NETWORK_FULL_SCAN_COOLDOWN_MS = 1L * 60L * 60L * 1000L
+    const val TOP20_MINI_SCAN_INTERVAL_MS = 30L * 60L * 1000L
+
+    private val historyFile: File get() = File(DesktopDirs.dataDir, "dpi_strategy_history.json")
+
+    @Synchronized
+    fun load(): DesktopDpiHistoryData {
+        val f = historyFile
+        if (!f.exists()) return DesktopDpiHistoryData()
+        return runCatching {
+            val root = JSONObject(f.readText(Charsets.UTF_8))
+            val recMap = linkedMapOf<String, DesktopDpiHistoryRecord>()
+            val recArr = root.optJSONArray("records") ?: JSONArray()
+            for (i in 0 until recArr.length()) {
+                val o = recArr.optJSONObject(i) ?: continue
+                val key = o.optString("key", "").trim()
+                if (key.isEmpty()) continue
+                val engine = runCatching { DesktopDpiEngineType.valueOf(o.optString("engine", "BYEDPI")) }
+                    .getOrDefault(DesktopDpiEngineType.BYEDPI)
+                val scansArr = o.optJSONArray("scans") ?: JSONArray()
+                val scans = mutableListOf<DesktopDpiScanEntry>()
+                for (si in 0 until scansArr.length()) {
+                    val so = scansArr.optJSONObject(si) ?: continue
+                    val hitsArr = so.optJSONArray("tierHits") ?: JSONArray()
+                    val totArr = so.optJSONArray("tierTotals") ?: JSONArray()
+                    val hits = (0 until hitsArr.length()).map { hitsArr.optInt(it, 0) }
+                    val tots = (0 until totArr.length()).map { totArr.optInt(it, 0) }
+                    scans.add(
+                        DesktopDpiScanEntry(
+                            timestampMs = so.optLong("timestampMs", 0L),
+                            scanKind = so.optString("scanKind", "manual"),
+                            passed = so.optInt("passed", 0),
+                            total = so.optInt("total", 0),
+                            avgLatencyMs = so.optInt("avgLatencyMs", 9999),
+                            speedMbps = if (so.has("speedMbps") && !so.isNull("speedMbps")) so.optDouble("speedMbps") else null,
+                            tierHits = hits,
+                            tierTotals = tots,
+                            reachedPrimary = so.optBoolean("reachedPrimary", false)
+                        )
+                    )
+                }
+                recMap[key] = DesktopDpiHistoryRecord(
+                    key = key,
+                    engine = engine,
+                    title = o.optString("title", ""),
+                    subtitle = o.optString("subtitle", ""),
+                    sni = o.optString("sni", ""),
+                    resolvedArgs = o.optString("resolvedArgs", ""),
+                    usesSni = o.optBoolean("usesSni", false),
+                    zapretFileName = o.optString("zapretFileName", ""),
+                    scans = scans.takeLast(MAX_SCANS_PER_STRATEGY),
+                    consecutivePrimaryFails = o.optInt("consecutivePrimaryFails", 0),
+                    blacklisted = o.optBoolean("blacklisted", false),
+                    blacklistedAtMs = o.optLong("blacklistedAtMs", 0L),
+                    blacklistReason = o.optString("blacklistReason", "")
+                )
+            }
+            DesktopDpiHistoryData(
+                records = recMap,
+                lastAutoFullScanMs = root.optLong("lastAutoFullScanMs", 0L),
+                lastNetworkFullScanMs = root.optLong("lastNetworkFullScanMs", 0L),
+                lastTop20CheckMs = root.optLong("lastTop20CheckMs", 0L)
+            )
+        }.getOrDefault(DesktopDpiHistoryData())
+    }
+
+    @Synchronized
+    fun save(data: DesktopDpiHistoryData) {
+        runCatching {
+            val root = JSONObject()
+            root.put("lastAutoFullScanMs", data.lastAutoFullScanMs)
+            root.put("lastNetworkFullScanMs", data.lastNetworkFullScanMs)
+            root.put("lastTop20CheckMs", data.lastTop20CheckMs)
+            val recArr = JSONArray()
+            data.records.values.forEach { rec ->
+                val o = JSONObject().apply {
+                    put("key", rec.key)
+                    put("engine", rec.engine.name)
+                    put("title", rec.title)
+                    put("subtitle", rec.subtitle)
+                    put("sni", rec.sni)
+                    put("resolvedArgs", rec.resolvedArgs)
+                    put("usesSni", rec.usesSni)
+                    put("zapretFileName", rec.zapretFileName)
+                    put("consecutivePrimaryFails", rec.consecutivePrimaryFails)
+                    put("blacklisted", rec.blacklisted)
+                    put("blacklistedAtMs", rec.blacklistedAtMs)
+                    put("blacklistReason", rec.blacklistReason)
+                    val sArr = JSONArray()
+                    rec.scans.takeLast(MAX_SCANS_PER_STRATEGY).forEach { s ->
+                        sArr.put(JSONObject().apply {
+                            put("timestampMs", s.timestampMs)
+                            put("scanKind", s.scanKind)
+                            put("passed", s.passed)
+                            put("total", s.total)
+                            put("avgLatencyMs", s.avgLatencyMs)
+                            if (s.speedMbps != null) put("speedMbps", s.speedMbps)
+                            put("tierHits", JSONArray(s.tierHits))
+                            put("tierTotals", JSONArray(s.tierTotals))
+                            put("reachedPrimary", s.reachedPrimary)
+                        })
+                    }
+                    put("scans", sArr)
+                }
+                recArr.put(o)
+            }
+            root.put("records", recArr)
+            historyFile.parentFile?.mkdirs()
+            historyFile.writeText(root.toString(2), Charsets.UTF_8)
+        }
+    }
+
+    @Synchronized
+    fun updateWatchdogTimestamps(
+        lastAutoFullScanMs: Long? = null,
+        lastNetworkFullScanMs: Long? = null,
+        lastTop20CheckMs: Long? = null
+    ): DesktopDpiHistoryData {
+        val cur = load()
+        val next = cur.copy(
+            lastAutoFullScanMs = lastAutoFullScanMs ?: cur.lastAutoFullScanMs,
+            lastNetworkFullScanMs = lastNetworkFullScanMs ?: cur.lastNetworkFullScanMs,
+            lastTop20CheckMs = lastTop20CheckMs ?: cur.lastTop20CheckMs
+        )
+        save(next)
+        return next
+    }
+
+    @Synchronized
+    fun setBlacklisted(key: String, blacklisted: Boolean, reason: String = ""): DesktopDpiHistoryData {
+        val cur = load()
+        val rec = cur.records[key] ?: return cur
+        val updated = cur.records.toMutableMap()
+        updated[key] = rec.copy(
+            blacklisted = blacklisted,
+            consecutivePrimaryFails = if (blacklisted) rec.consecutivePrimaryFails.coerceAtLeast(BLACKLIST_FAIL_STREAK) else 0,
+            blacklistedAtMs = if (blacklisted) System.currentTimeMillis() else 0L,
+            blacklistReason = if (blacklisted) reason.ifBlank { "Добавлена в ЧС вручную" } else ""
+        )
+        val next = cur.copy(records = updated)
+        save(next)
+        return next
+    }
+
+    /**
+     * Записывает результаты сканирования в кольцевую историю (последние 3 скана),
+     * обновляет счетчик провалов и ЧС (3 провала подряд по базовому достижимому приоритету).
+     * Если ни одна стратегия в скане ничего не пробила — ЧС не пополняется (защита от обрыва интернета).
+     */
+    @Synchronized
+    fun recordScan(
+        results: List<DesktopUnifiedDpiResult>,
+        priorityGroups: List<List<String>>,
+        scanKind: DesktopDpiScanKind,
+        countsForBlacklist: Boolean = true
+    ): DesktopDpiHistoryData {
+        if (results.isEmpty()) return load()
+        val now = System.currentTimeMillis()
+        val cur = load()
+        val updated = cur.records.toMutableMap()
+        val tierTotals = priorityGroups.map { it.size }
+
+        // Определяем опорный приоритет: самый высокий тир, по которому хотя бы одна стратегия в этом скане дала > 0 хитов
+        var evalTierIdx = -1
+        for (ti in priorityGroups.indices) {
+            if (results.any { it.targetHitsCount(priorityGroups[ti]) > 0 }) {
+                evalTierIdx = ti
+                break
+            }
+        }
+        val anyStrategyPassedAnything = results.any { it.passed > 0 }
+        val allowBlacklistUpdate = countsForBlacklist && anyStrategyPassedAnything
+
+        for (r in results) {
+            val hitsList = r.tierHitsList(priorityGroups)
+            val reachedPrimary = when {
+                evalTierIdx >= 0 -> (hitsList.getOrNull(evalTierIdx) ?: 0) > 0
+                else -> r.passed > 0
+            }
+            val entry = DesktopDpiScanEntry(
+                timestampMs = now,
+                scanKind = scanKind.key,
+                passed = r.passed,
+                total = r.total,
+                avgLatencyMs = r.priorityAvgLatencyMs(priorityGroups),
+                speedMbps = r.speedMbps,
+                tierHits = hitsList,
+                tierTotals = tierTotals,
+                reachedPrimary = reachedPrimary
+            )
+            val prev = updated[r.key]
+            val newScans = ((prev?.scans ?: emptyList()) + entry).takeLast(MAX_SCANS_PER_STRATEGY)
+            var failStreak = prev?.consecutivePrimaryFails ?: 0
+            var isBlacklisted = prev?.blacklisted ?: false
+            var blAt = prev?.blacklistedAtMs ?: 0L
+            var blReason = prev?.blacklistReason ?: ""
+
+            if (reachedPrimary) {
+                failStreak = 0
+                isBlacklisted = false
+                blAt = 0L
+                blReason = ""
+            } else if (allowBlacklistUpdate) {
+                failStreak += 1
+                if (failStreak >= BLACKLIST_FAIL_STREAK && !isBlacklisted) {
+                    isBlacklisted = true
+                    blAt = now
+                    val tierLabel = if (evalTierIdx >= 0) "приоритет №${evalTierIdx + 1}" else "базовые сайты"
+                    blReason = "Не пробила $tierLabel $failStreak скана подряд"
+                }
+            }
+            updated[r.key] = DesktopDpiHistoryRecord(
+                key = r.key,
+                engine = r.engine,
+                title = r.title,
+                subtitle = r.subtitle,
+                sni = r.sni,
+                resolvedArgs = r.resolvedArgs,
+                usesSni = r.usesSni,
+                zapretFileName = r.zapretStrategy?.fileName ?: (prev?.zapretFileName ?: ""),
+                scans = newScans,
+                consecutivePrimaryFails = failStreak,
+                blacklisted = isBlacklisted,
+                blacklistedAtMs = blAt,
+                blacklistReason = blReason
+            )
+        }
+        val next = cur.copy(records = updated)
+        save(next)
+        return next
+    }
+
+    fun compareHistoryRecords(
+        a: DesktopDpiHistoryRecord,
+        b: DesktopDpiHistoryRecord,
+        priorityTierCount: Int
+    ): Int {
+        for (ti in 0 until priorityTierCount) {
+            val ra = a.avgTierHitRatio(ti)
+            val rb = b.avgTierHitRatio(ti)
+            if (kotlin.math.abs(ra - rb) > 0.001) return rb.compareTo(ra)
+        }
+        // Speed > 35% beats Ping; otherwise lower Ping
+        val sa = a.avgSpeedMbps()
+        val sb = b.avgSpeedMbps()
+        if (sa > 0.0 && sb > 0.0) {
+            val maxS = maxOf(sa, sb)
+            val minS = minOf(sa, sb)
+            if ((maxS - minS) / maxS > 0.35) return sb.compareTo(sa)
+        } else if ((sa > 0.0) != (sb > 0.0)) {
+            return sb.compareTo(sa)
+        }
+        val la = a.avgLatencyMs()
+        val lb = b.avgLatencyMs()
+        if (la != lb) return la.compareTo(lb)
+        return b.avgPassedRatio().compareTo(a.avgPassedRatio())
+    }
+
+    fun computeTop20(
+        priorityGroups: List<List<String>>,
+        engineFilter: DesktopDpiEngineType? = null
+    ): List<DesktopDpiHistoryRecord> {
+        val data = load()
+        return data.records.values
+            .filter { !it.blacklisted && it.scans.isNotEmpty() }
+            .filter { engineFilter == null || it.engine == engineFilter }
+            .sortedWith { a, b -> compareHistoryRecords(a, b, priorityGroups.size) }
+            .take(TOP_BEST_LIMIT)
+    }
+
+    fun getTop20Keys(
+        priorityGroups: List<List<String>>,
+        engineFilter: DesktopDpiEngineType? = null
+    ): Set<String> = computeTop20(priorityGroups, engineFilter).map { it.key }.toSet()
+
+    fun getBlacklistedRecords(): List<DesktopDpiHistoryRecord> =
+        load().records.values.filter { it.blacklisted }.sortedByDescending { it.blacklistedAtMs }
+
+    fun getBlacklistedKeys(): Set<String> =
+        load().records.values.filter { it.blacklisted }.map { it.key }.toSet()
+}
+
+object DesktopNetworkSignatureHelper {
+    fun currentSignature(): String = runCatching {
+        val parts = mutableListOf<String>()
+        val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+        while (ifaces != null && ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement()
+            if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+            val nLower = nif.name.lowercase(Locale.US)
+            if (nLower.contains("tun") || nLower.contains("tap") || nLower.contains("wintun") || nLower.contains("mihomo")) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
+                val host = addr.hostAddress?.substringBefore('%') ?: continue
+                parts.add("${nif.name}=$host")
+            }
+        }
+        parts.sorted().joinToString("|")
+    }.getOrDefault("")
 }
 
 class DesktopByeDpiManager {
@@ -1303,7 +1698,7 @@ class DesktopByeDpiManager {
         statusText = "Остановлен"
     }
 
-    private fun probeSitesDetailed(sites: List<String>, proxy: Proxy, timeoutMs: Int, cancelFlag: AtomicBoolean? = null): List<DesktopByeDpiSiteCheck> {
+    fun probeSitesDetailed(sites: List<String>, proxy: Proxy, timeoutMs: Int, cancelFlag: AtomicBoolean? = null): List<DesktopByeDpiSiteCheck> {
         val pool = Executors.newFixedThreadPool(minOf(8, sites.size.coerceAtLeast(1)))
         return try {
             val futures = sites.map { rawSite ->
@@ -1615,6 +2010,41 @@ class DesktopByeDpiManager {
      * - На этапе замера скорости гарантированно проверяет скорость как у лучших Топ-N стратегий ByeDPI,
      *   так и у лучших Топ-N стратегий Zapret (даже если один из движков занял весь общий топ по числу сайтов/пингу).
      */
+    fun compareSmartUnifiedResults(
+        a: DesktopUnifiedDpiResult,
+        b: DesktopUnifiedDpiResult,
+        priorityGroups: List<List<String>>
+    ): Int {
+        // 1. Вариант А по приоритетным группам: строго сравниваем Тир 1, затем Тир 2, Тир 3...
+        for (tier in priorityGroups) {
+            if (tier.isEmpty()) continue
+            val ha = a.targetHitsCount(tier)
+            val hb = b.targetHitsCount(tier)
+            if (ha != hb) return hb.compareTo(ha)
+        }
+        // 2. При равенстве приоритетов — скорость в приоритете, если разница > 35%; иначе пинг
+        val sa = a.effectiveSpeedMbps
+        val sb = b.effectiveSpeedMbps
+        if (sa > 0.0 && sb > 0.0) {
+            val maxS = maxOf(sa, sb)
+            val minS = minOf(sa, sb)
+            if ((maxS - minS) / maxS > 0.35) {
+                return sb.compareTo(sa)
+            }
+        } else if ((sa > 0.0) != (sb > 0.0)) {
+            return sb.compareTo(sa)
+        }
+        // 3. Пинг по приоритетным целям (или общий пинг)
+        val la = if (priorityGroups.isNotEmpty()) a.priorityAvgLatencyMs(priorityGroups) else a.avgLatencyMs
+        val lb = if (priorityGroups.isNotEmpty()) b.priorityAvgLatencyMs(priorityGroups) else b.avgLatencyMs
+        if (la != lb) return la.compareTo(lb)
+        // 4. Общее число пробитых сайтов
+        if (a.passed != b.passed) return b.passed.compareTo(a.passed)
+        // 5. Fallback: скорость и общий пинг
+        if (sa != sb) return sb.compareTo(sa)
+        return a.avgLatencyMs.compareTo(b.avgLatencyMs)
+    }
+
     suspend fun runUnifiedDpiTester(
         byeDpiPresets: List<DesktopByeDpiPreset>,
         zapretStrategies: List<ZapretStrategyItem>,
@@ -1627,13 +2057,22 @@ class DesktopByeDpiManager {
         cancelFlag: AtomicBoolean,
         injectSniIfMissing: Boolean = false,
         smartTargets: List<String> = emptyList(),
+        priorityGroups: List<List<String>> = emptyList(),
         onLog: (String, String) -> Unit,
         onLiveLeader: ((DesktopUnifiedDpiResult) -> Unit)? = null,
         onUpdate: (done: Int, total: Int, status: String, results: List<DesktopUnifiedDpiResult>, sniScores: Map<String, Int>) -> Unit
     ): List<DesktopUnifiedDpiResult> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val cleanSmartTargets = smartTargets.map { ZapretManager.displaySiteName(it).lowercase(Locale.US) }.filter { it.isNotBlank() }.distinct()
+        val effectivePriorityGroups: List<List<String>> = priorityGroups.map { tier ->
+            tier.map { ZapretManager.displaySiteName(it).lowercase(Locale.US) }.filter { it.isNotBlank() }.distinct()
+        }.filter { it.isNotEmpty() }.ifEmpty {
+            val flat = smartTargets.map { ZapretManager.displaySiteName(it).lowercase(Locale.US) }.filter { it.isNotBlank() }.distinct()
+            if (flat.isNotEmpty()) listOf(flat) else emptyList()
+        }
+        val cleanSmartTargets = effectivePriorityGroups.flatten().distinct()
         fun smartProbeUrl(domain: String): String = when (domain.lowercase(Locale.US)) {
-            "googlevideo.com" -> "https://redirector.googlevideo.com"
+            "googlevideo.com" -> "https://redirector.googlevideo.com/generate_204"
+            "i.ytimg.com" -> "https://i.ytimg.com/generate_204"
+            "youtube.com" -> "https://www.youtube.com/generate_204"
             else -> ZapretManager.normalizeTestUrl(domain)
         }
         val baseSites = sites.map { ZapretManager.normalizeTestUrl(it) }.distinct().ifEmpty { ZapretManager.DEFAULT_TEST_SITES }
@@ -1660,16 +2099,8 @@ class DesktopByeDpiManager {
             return@withContext emptyList()
         }
 
-        val unifiedComp = if (cleanSmartTargets.isNotEmpty()) {
-            compareByDescending<DesktopUnifiedDpiResult> { it.targetHitsCount(cleanSmartTargets) }
-                .thenBy { if (it.targetHitsCount(cleanSmartTargets) > 0) it.targetAvgLatencyMs(cleanSmartTargets) else Int.MAX_VALUE }
-                .thenByDescending { it.passed }
-                .thenByDescending { it.speedMbps ?: -1.0 }
-                .thenBy { it.avgLatencyMs }
-        } else {
-            compareByDescending<DesktopUnifiedDpiResult> { it.passed }
-                .thenByDescending { it.speedMbps ?: -1.0 }
-                .thenBy { it.avgLatencyMs }
+        val unifiedComp = Comparator<DesktopUnifiedDpiResult> { a, b ->
+            compareSmartUnifiedResults(a, b, effectivePriorityGroups)
         }
 
         val collected = mutableListOf<DesktopUnifiedDpiResult>()
@@ -1679,16 +2110,13 @@ class DesktopByeDpiManager {
         var liveBestCandidate: DesktopUnifiedDpiResult? = null
 
         fun maybeEmitLiveLeader(candidate: DesktopUnifiedDpiResult) {
-            if (onLiveLeader == null || cleanSmartTargets.isEmpty()) return
-            val hits = candidate.targetHitsCount(cleanSmartTargets)
-            if (hits <= 0) return
+            if (onLiveLeader == null || effectivePriorityGroups.isEmpty()) return
+            val anyHit = candidate.targetHitsCount(cleanSmartTargets) > 0
+            if (!anyHit) return
             val prev = liveBestCandidate
             val isStrictlyBetter = when {
                 prev == null -> true
-                hits > prev.targetHitsCount(cleanSmartTargets) -> true
-                hits == prev.targetHitsCount(cleanSmartTargets) &&
-                    candidate.targetAvgLatencyMs(cleanSmartTargets) + 25 < prev.targetAvgLatencyMs(cleanSmartTargets) -> true
-                else -> false
+                else -> compareSmartUnifiedResults(candidate, prev, effectivePriorityGroups) < 0
             }
             if (isStrictlyBetter) {
                 liveBestCandidate = candidate

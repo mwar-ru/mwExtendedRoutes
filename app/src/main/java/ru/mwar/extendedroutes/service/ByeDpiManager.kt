@@ -100,7 +100,117 @@ data class ByeDpiStrategyTestResult(
         }
         return if (matched.isNotEmpty()) matched.sum() / matched.size else Long.MAX_VALUE
     }
+
+    fun tierHitsList(priorityGroups: List<List<String>>): List<Int> {
+        if (priorityGroups.isEmpty()) return emptyList()
+        return priorityGroups.map { tier -> targetHitsCount(tier) }
+    }
+
+    fun reachedAllTiers(priorityGroups: List<List<String>>): Boolean {
+        if (priorityGroups.isEmpty()) return successCount > 0 && successCount >= totalCount
+        return priorityGroups.all { tier -> tier.isNotEmpty() && targetHitsCount(tier) >= tier.size }
+    }
+
+    fun effectiveSpeedMbps(): Double {
+        val sp = speedTest ?: return 0.0
+        if (!sp.ok || sp.youtubeStalled) return 0.0
+        return sp.effectiveMbps.takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+    }
+
+    fun priorityAvgLatencyMs(priorityGroups: List<List<String>>): Long {
+        val flat = priorityGroups.flatten().distinct()
+        if (flat.isNotEmpty()) {
+            val tLat = targetAvgLatencyMs(flat)
+            if (tLat in 1L until Long.MAX_VALUE) return tLat
+        }
+        return if (avgLatencyMs > 0L) avgLatencyMs else Long.MAX_VALUE
+    }
 }
+
+enum class ByeDpiScanKind(val key: String, val label: String) {
+    MANUAL("manual", "Ручной"),
+    AUTO_FULL("auto_full", "Авто-полный"),
+    AUTO_TOP20("auto_top20", "Топ-20");
+
+    companion object {
+        fun fromKey(k: String?): ByeDpiScanKind =
+            entries.firstOrNull { it.key.equals(k, ignoreCase = true) } ?: MANUAL
+    }
+}
+
+data class ByeDpiManualScanFilter(
+    val enabled: Boolean = true,
+    val best: Boolean = true,
+    val blacklisted: Boolean = false
+) {
+    val all: Boolean get() = enabled && best && blacklisted
+    val hasAny: Boolean get() = enabled || best || blacklisted
+}
+
+data class ByeDpiStrategyScanEntry(
+    val timestampMs: Long,
+    val scanKind: ByeDpiScanKind,
+    val tierHits: List<Int>,
+    val tierTotals: List<Int>,
+    val passed: Int,
+    val total: Int,
+    val avgLatencyMs: Long,
+    val speedMbps: Double,
+    val bestSni: String,
+    val resolvedArgs: String,
+    val passedPrimaryTier: Boolean
+) {
+    fun shortLabel(): String {
+        val tierStr = if (tierHits.isNotEmpty() && tierTotals.isNotEmpty()) {
+            tierHits.zip(tierTotals).joinToString("|") { (h, t) -> "$h/$t" }
+        } else {
+            "$passed/$total"
+        }
+        val spdStr = if (speedMbps > 0.0) " · " + String.format(Locale.US, "%.1fM", speedMbps) else ""
+        val msStr = if (avgLatencyMs in 1L..99998L) " · ${avgLatencyMs}мс" else ""
+        return "[$tierStr$spdStr$msStr]"
+    }
+}
+
+data class ByeDpiStrategyHistoryRecord(
+    val strategyKey: String,
+    val title: String,
+    val templateArgs: String,
+    val usesSni: Boolean,
+    val lastScans: List<ByeDpiStrategyScanEntry> = emptyList(),
+    val consecutiveFails: Int = 0,
+    val blacklisted: Boolean = false,
+    val blacklistReason: String = ""
+) {
+    val latestScan: ByeDpiStrategyScanEntry? get() = lastScans.firstOrNull()
+
+    fun avgTierHits(tierIndex: Int): Double {
+        val vals = lastScans.mapNotNull { it.tierHits.getOrNull(tierIndex) }
+        return if (vals.isNotEmpty()) vals.average() else 0.0
+    }
+
+    fun avgSpeedMbps(): Double {
+        val vals = lastScans.map { it.speedMbps }.filter { it > 0.0 }
+        return if (vals.isNotEmpty()) vals.average() else 0.0
+    }
+
+    fun avgLatencyMs(): Long {
+        val vals = lastScans.map { it.avgLatencyMs }.filter { it in 1L..99998L }
+        return if (vals.isNotEmpty()) vals.sum() / vals.size else Long.MAX_VALUE
+    }
+
+    fun summary3ScansLabel(): String {
+        if (lastScans.isEmpty()) return "Нет сканирований"
+        return lastScans.take(3).joinToString(" ← ") { it.shortLabel() }
+    }
+}
+
+data class ByeDpiHistoryStoreData(
+    val records: Map<String, ByeDpiStrategyHistoryRecord> = emptyMap(),
+    val lastAutoFullScanMs: Long = 0L,
+    val lastNetworkFullScanMs: Long = 0L,
+    val lastMiniScanMs: Long = 0L
+)
 
 data class ByeDpiTestPlanItem(
     val strategyKey: String,
@@ -186,21 +296,28 @@ data class ByeDpiSettings(
             "one.one.one.one"
         )
 
-        // Целевые сайты по умолчанию для Умного режима стратегий (YouTube без лишних вопросов при старте)
+        // Целевые сайты по умолчанию для Умного режима стратегий (Приоритет #1: YouTube + медиа-домены)
         val DEFAULT_SMART_TARGETS: List<String> = listOf(
             "youtube.com",
-            "googlevideo.com"
+            "googlevideo.com",
+            "i.ytimg.com"
         )
 
+        val DEFAULT_SMART_PRIORITY_GROUPS: List<List<String>> = listOf(
+            listOf("youtube.com", "googlevideo.com", "i.ytimg.com")
+        )
+
+        // Только реальные DPI-блокируемые/замедляемые сайты (исключены геоблокировки вроде ChatGPT/Netflix/Spotify/TikTok)
         val SMART_TARGET_PRESETS: List<Pair<String, List<String>>> = listOf(
-            "YouTube" to listOf("youtube.com", "googlevideo.com"),
+            "YouTube" to listOf("youtube.com", "googlevideo.com", "i.ytimg.com"),
             "Discord" to listOf("discord.com", "gateway.discord.gg"),
             "Instagram" to listOf("instagram.com"),
+            "Facebook" to listOf("facebook.com"),
             "Telegram Web" to listOf("telegram.org"),
             "X / Twitter" to listOf("x.com"),
             "Twitch" to listOf("twitch.tv"),
             "SoundCloud" to listOf("soundcloud.com"),
-            "ChatGPT" to listOf("chatgpt.com")
+            "RuTracker" to listOf("rutracker.org")
         )
 
         fun normalizeTargetDomain(raw: String): String =
@@ -221,7 +338,7 @@ data class ByeDpiSettings(
             return s == t || s.endsWith(".$t") || t.endsWith(".$s")
         }
 
-        // Расширенный набор реальных проверочных доменов (видео, мессенджеры, соцсети, CDN, ECH)
+        // Актуальная база DPI-проверяемых доменов (без сервисов с серверной/геоблокировкой IP)
         val DEFAULT_TEST_SITES: List<String> = listOf(
             "youtube.com",
             "i.ytimg.com",
@@ -230,7 +347,6 @@ data class ByeDpiSettings(
             "cdn.discordapp.com",
             "gateway.discord.gg",
             "instagram.com",
-            "tiktok.com",
             "x.com",
             "facebook.com",
             "threads.net",
@@ -415,6 +531,7 @@ object ByeDpiPrefs {
     private const val KEY_SPEED_TEST_TOP_N = "tester_speed_test_top_n"
     private const val KEY_SMART_MODE_ENABLED = "smart_mode_enabled"
     private const val KEY_SMART_TARGETS = "smart_targets_json"
+    private const val KEY_SMART_PRIORITY_GROUPS = "smart_priority_groups_json"
     private const val KEY_SMART_AUTO_TESTED = "smart_auto_tested"
 
     fun loadSmartModeEnabled(context: Context): Boolean {
@@ -429,7 +546,55 @@ object ByeDpiPrefs {
             .apply()
     }
 
-    fun loadSmartTargets(context: Context): List<String> {
+    fun loadSmartPriorityGroups(context: Context): List<List<String>> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val rawGroups = prefs.getString(KEY_SMART_PRIORITY_GROUPS, null)
+        if (!rawGroups.isNullOrBlank()) {
+            val parsed = runCatching {
+                val outer = JSONArray(rawGroups)
+                val tiers = mutableListOf<List<String>>()
+                for (i in 0 until outer.length()) {
+                    val inner = outer.optJSONArray(i) ?: continue
+                    val doms = LinkedHashSet<String>()
+                    for (j in 0 until inner.length()) {
+                        val norm = ByeDpiSettings.normalizeTargetDomain(inner.optString(j))
+                        if (norm.isNotEmpty()) doms.add(norm)
+                    }
+                    if (doms.isNotEmpty()) tiers.add(doms.toList())
+                }
+                tiers
+            }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) return parsed
+        }
+        val legacyFlat = loadSmartTargetsLegacy(context)
+        return if (legacyFlat.isNotEmpty()) listOf(legacyFlat) else ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS
+    }
+
+    fun saveSmartPriorityGroups(context: Context, groups: List<List<String>>): List<List<String>> {
+        val cleaned = groups.mapNotNull { tier ->
+            val doms = tier.map { ByeDpiSettings.normalizeTargetDomain(it) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            doms.takeIf { it.isNotEmpty() }
+        }.ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+        val outer = JSONArray()
+        cleaned.forEach { tier ->
+            val inner = JSONArray()
+            tier.forEach { inner.put(it) }
+            outer.put(inner)
+        }
+        val flat = cleaned.flatten().distinct()
+        val flatArr = JSONArray()
+        flat.forEach { flatArr.put(it) }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SMART_PRIORITY_GROUPS, outer.toString())
+            .putString(KEY_SMART_TARGETS, flatArr.toString())
+            .apply()
+        return cleaned
+    }
+
+    private fun loadSmartTargetsLegacy(context: Context): List<String> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_SMART_TARGETS, null)
         if (!raw.isNullOrBlank()) {
@@ -444,15 +609,18 @@ object ByeDpiPrefs {
             }.getOrDefault(emptyList())
             if (parsed.isNotEmpty()) return parsed
         }
-        return ByeDpiSettings.DEFAULT_SMART_TARGETS
+        return emptyList()
     }
+
+    fun loadSmartTargets(context: Context): List<String> =
+        loadSmartPriorityGroups(context).flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
 
     fun saveSmartTargets(context: Context, targets: List<String>): List<String> {
         val clean = targets.map { ByeDpiSettings.normalizeTargetDomain(it) }
             .filter { it.isNotEmpty() }
             .distinct()
             .ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
-        persistStringList(context, KEY_SMART_TARGETS, clean)
+        saveSmartPriorityGroups(context, listOf(clean))
         return clean
     }
 
@@ -467,6 +635,280 @@ object ByeDpiPrefs {
             .putBoolean(KEY_SMART_AUTO_TESTED, done)
             .apply()
     }
+
+    private fun strategyHistoryFile(context: Context): File =
+        File(context.filesDir, "byedpi_strategy_history.json")
+
+    fun loadStrategyHistory(context: Context): ByeDpiHistoryStoreData {
+        val f = strategyHistoryFile(context)
+        if (!f.exists()) return ByeDpiHistoryStoreData()
+        return runCatching {
+            val root = JSONObject(f.readText(Charsets.UTF_8))
+            val map = LinkedHashMap<String, ByeDpiStrategyHistoryRecord>()
+            val recArr = root.optJSONArray("records") ?: JSONArray()
+            for (i in 0 until recArr.length()) {
+                val o = recArr.optJSONObject(i) ?: continue
+                val key = o.optString("strategyKey", "").trim()
+                if (key.isEmpty()) continue
+                val scansArr = o.optJSONArray("lastScans") ?: JSONArray()
+                val scans = mutableListOf<ByeDpiStrategyScanEntry>()
+                for (j in 0 until scansArr.length()) {
+                    val s = scansArr.optJSONObject(j) ?: continue
+                    val hitsArr = s.optJSONArray("tierHits") ?: JSONArray()
+                    val totsArr = s.optJSONArray("tierTotals") ?: JSONArray()
+                    val tHits = (0 until hitsArr.length()).map { hitsArr.optInt(it, 0) }
+                    val tTots = (0 until totsArr.length()).map { totsArr.optInt(it, 0) }
+                    scans.add(
+                        ByeDpiStrategyScanEntry(
+                            timestampMs = s.optLong("timestampMs", 0L),
+                            scanKind = ByeDpiScanKind.fromKey(s.optString("scanKind")),
+                            tierHits = tHits,
+                            tierTotals = tTots,
+                            passed = s.optInt("passed", 0),
+                            total = s.optInt("total", 0),
+                            avgLatencyMs = s.optLong("avgLatencyMs", 0L),
+                            speedMbps = s.optDouble("speedMbps", 0.0).let { if (it.isNaN() || it < 0.0) 0.0 else it },
+                            bestSni = s.optString("bestSni", ""),
+                            resolvedArgs = s.optString("resolvedArgs", ""),
+                            passedPrimaryTier = s.optBoolean("passedPrimaryTier", false)
+                        )
+                    )
+                }
+                map[key] = ByeDpiStrategyHistoryRecord(
+                    strategyKey = key,
+                    title = o.optString("title", key),
+                    templateArgs = o.optString("templateArgs", key),
+                    usesSni = o.optBoolean("usesSni", false),
+                    lastScans = scans.take(3),
+                    consecutiveFails = o.optInt("consecutiveFails", 0).coerceAtLeast(0),
+                    blacklisted = o.optBoolean("blacklisted", false),
+                    blacklistReason = o.optString("blacklistReason", "")
+                )
+            }
+            ByeDpiHistoryStoreData(
+                records = map,
+                lastAutoFullScanMs = root.optLong("lastAutoFullScanMs", 0L),
+                lastNetworkFullScanMs = root.optLong("lastNetworkFullScanMs", 0L),
+                lastMiniScanMs = root.optLong("lastMiniScanMs", 0L)
+            )
+        }.getOrDefault(ByeDpiHistoryStoreData())
+    }
+
+    fun saveStrategyHistory(context: Context, data: ByeDpiHistoryStoreData) {
+        runCatching {
+            val root = JSONObject()
+            root.put("lastAutoFullScanMs", data.lastAutoFullScanMs)
+            root.put("lastNetworkFullScanMs", data.lastNetworkFullScanMs)
+            root.put("lastMiniScanMs", data.lastMiniScanMs)
+            val recArr = JSONArray()
+            data.records.values.forEach { rec ->
+                val scansArr = JSONArray()
+                rec.lastScans.take(3).forEach { sc ->
+                    scansArr.put(JSONObject().apply {
+                        put("timestampMs", sc.timestampMs)
+                        put("scanKind", sc.scanKind.key)
+                        put("tierHits", JSONArray(sc.tierHits))
+                        put("tierTotals", JSONArray(sc.tierTotals))
+                        put("passed", sc.passed)
+                        put("total", sc.total)
+                        put("avgLatencyMs", sc.avgLatencyMs)
+                        put("speedMbps", sc.speedMbps)
+                        put("bestSni", sc.bestSni)
+                        put("resolvedArgs", sc.resolvedArgs)
+                        put("passedPrimaryTier", sc.passedPrimaryTier)
+                    })
+                }
+                recArr.put(JSONObject().apply {
+                    put("strategyKey", rec.strategyKey)
+                    put("title", rec.title)
+                    put("templateArgs", rec.templateArgs)
+                    put("usesSni", rec.usesSni)
+                    put("lastScans", scansArr)
+                    put("consecutiveFails", rec.consecutiveFails)
+                    put("blacklisted", rec.blacklisted)
+                    put("blacklistReason", rec.blacklistReason)
+                })
+            }
+            root.put("records", recArr)
+            strategyHistoryFile(context).writeText(root.toString(), Charsets.UTF_8)
+        }
+    }
+
+    fun updateWatchdogTimestamps(
+        context: Context,
+        lastAutoFullScanMs: Long? = null,
+        lastNetworkFullScanMs: Long? = null,
+        lastMiniScanMs: Long? = null
+    ) {
+        val cur = loadStrategyHistory(context)
+        saveStrategyHistory(
+            context,
+            cur.copy(
+                lastAutoFullScanMs = lastAutoFullScanMs ?: cur.lastAutoFullScanMs,
+                lastNetworkFullScanMs = lastNetworkFullScanMs ?: cur.lastNetworkFullScanMs,
+                lastMiniScanMs = lastMiniScanMs ?: cur.lastMiniScanMs
+            )
+        )
+    }
+
+    fun setStrategyBlacklisted(
+        context: Context,
+        strategyKey: String,
+        blacklisted: Boolean,
+        reason: String = ""
+    ): ByeDpiHistoryStoreData {
+        val cur = loadStrategyHistory(context)
+        val map = LinkedHashMap(cur.records)
+        val existing = map[strategyKey] ?: return cur
+        map[strategyKey] = existing.copy(
+            blacklisted = blacklisted,
+            consecutiveFails = if (blacklisted) existing.consecutiveFails.coerceAtLeast(3) else 0,
+            blacklistReason = if (blacklisted) reason.ifBlank { "Добавлена вручную в ЧС" } else ""
+        )
+        val next = cur.copy(records = map)
+        saveStrategyHistory(context, next)
+        return next
+    }
+
+    /**
+     * Обновляет скользящую историю до 3 последних сканирований, Топ-20 и Чёрный список.
+     * Работает и для автоматических, и для ручных тестов.
+     * Логика ЧС: если есть стратегии, прошедшие Приоритет #1 (или ниже по цепочке, если #1 не прошёл никто),
+     * то стратегии, не прошедшие этот эффективный приоритет 3 полных/ручных скана подряд, уходят в ЧС.
+     */
+    fun recordScanIntoHistory(
+        context: Context,
+        groupedResults: List<ByeDpiStrategyGroupResult>,
+        priorityGroups: List<List<String>>,
+        scanKind: ByeDpiScanKind,
+        countsForBlacklist: Boolean
+    ): ByeDpiHistoryStoreData {
+        val cur = loadStrategyHistory(context)
+        if (groupedResults.isEmpty()) return cur
+        val tiers = priorityGroups.filter { it.isNotEmpty() }.ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+        val tierTotals = tiers.map { it.size }
+        val nowMs = System.currentTimeMillis()
+
+        // Определяем наивысший достижимый приоритет в этом сканировании (Приоритет #1, если никто не достиг — #2 и т.д.)
+        var effectiveTierIdx = -1
+        var effectiveRequireFull = true
+        for (idx in tiers.indices) {
+            if (groupedResults.any { it.bestResult.targetHitsCount(tiers[idx]) >= tiers[idx].size }) {
+                effectiveTierIdx = idx
+                effectiveRequireFull = true
+                break
+            }
+        }
+        if (effectiveTierIdx < 0) {
+            for (idx in tiers.indices) {
+                if (groupedResults.any { it.bestResult.targetHitsCount(tiers[idx]) > 0 }) {
+                    effectiveTierIdx = idx
+                    effectiveRequireFull = false
+                    break
+                }
+            }
+        }
+        val anyPassedAnything = groupedResults.any { it.bestResult.successCount > 0 }
+
+        val map = LinkedHashMap(cur.records)
+        for (grp in groupedResults) {
+            val br = grp.bestResult
+            val tHits = br.tierHitsList(tiers)
+            val passedTier1 = tiers.isNotEmpty() && (tHits.firstOrNull() ?: 0) >= tiers[0].size
+            val passedEffective = when {
+                effectiveTierIdx >= 0 && effectiveRequireFull -> (tHits.getOrNull(effectiveTierIdx) ?: 0) >= tiers[effectiveTierIdx].size
+                effectiveTierIdx >= 0 -> (tHits.getOrNull(effectiveTierIdx) ?: 0) > 0
+                else -> br.successCount > 0
+            }
+            val entry = ByeDpiStrategyScanEntry(
+                timestampMs = nowMs,
+                scanKind = scanKind,
+                tierHits = tHits,
+                tierTotals = tierTotals,
+                passed = br.successCount,
+                total = br.totalCount,
+                avgLatencyMs = br.priorityAvgLatencyMs(tiers).let { if (it == Long.MAX_VALUE) br.avgLatencyMs else it },
+                speedMbps = br.effectiveSpeedMbps(),
+                bestSni = br.sni,
+                resolvedArgs = br.resolvedArgs,
+                passedPrimaryTier = passedTier1 || passedEffective
+            )
+            val prev = map[grp.strategyKey]
+            val nextScans = (listOf(entry) + (prev?.lastScans ?: emptyList())).take(3)
+            var nextFails = prev?.consecutiveFails ?: 0
+            var nextBlacklisted = prev?.blacklisted ?: false
+            var nextReason = prev?.blacklistReason ?: ""
+
+            if (passedTier1 || (effectiveTierIdx >= 0 && passedEffective)) {
+                nextFails = 0
+                nextBlacklisted = false
+                nextReason = ""
+            } else if (countsForBlacklist && anyPassedAnything) {
+                nextFails += 1
+                if (nextFails >= 3) {
+                    nextBlacklisted = true
+                    val tierNum = if (effectiveTierIdx >= 0) effectiveTierIdx + 1 else 1
+                    nextReason = "Не достигла Приоритет #$tierNum в $nextFails сканах подряд"
+                }
+            }
+
+            map[grp.strategyKey] = ByeDpiStrategyHistoryRecord(
+                strategyKey = grp.strategyKey,
+                title = grp.title,
+                templateArgs = grp.templateArgs,
+                usesSni = grp.usesSni,
+                lastScans = nextScans,
+                consecutiveFails = nextFails,
+                blacklisted = nextBlacklisted,
+                blacklistReason = nextReason
+            )
+        }
+        val next = cur.copy(records = map)
+        saveStrategyHistory(context, next)
+        return next
+    }
+
+    /** Формирует Топ-20 лучших стратегий по сводке за последние до 3 сканирований (исключая ЧС). */
+    fun computeTop20Records(
+        history: ByeDpiHistoryStoreData,
+        priorityGroups: List<List<String>>,
+        limit: Int = 20
+    ): List<ByeDpiStrategyHistoryRecord> {
+        val tiers = priorityGroups.filter { it.isNotEmpty() }.ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+        return history.records.values
+            .filter { !it.blacklisted && it.lastScans.isNotEmpty() }
+            .filter { rec -> rec.lastScans.any { sc -> sc.passed > 0 || sc.tierHits.any { h -> h > 0 } } }
+            .sortedWith { a, b ->
+                // Вариант А по среднему числу попаданий в каждом приоритетном уровне за последние 3 скана
+                for (i in tiers.indices) {
+                    val diff = b.avgTierHits(i).compareTo(a.avgTierHits(i))
+                    if (diff != 0) return@sortedWith diff
+                }
+                // Скорость с порогом 35%, иначе пинг
+                val sA = a.avgSpeedMbps()
+                val sB = b.avgSpeedMbps()
+                if (sA > 0.0 || sB > 0.0) {
+                    val maxS = maxOf(sA, sB)
+                    val minS = minOf(sA, sB)
+                    if (minS <= 0.0 || (maxS - minS) / maxS > 0.35) {
+                        val spDiff = sB.compareTo(sA)
+                        if (spDiff != 0) return@sortedWith spDiff
+                    }
+                }
+                val latDiff = a.avgLatencyMs().compareTo(b.avgLatencyMs())
+                if (latDiff != 0) return@sortedWith latDiff
+                val passA = a.lastScans.map { it.passed }.average()
+                val passB = b.lastScans.map { it.passed }.average()
+                passB.compareTo(passA)
+            }
+            .take(limit)
+    }
+
+    fun getTop20StrategyKeys(context: Context, priorityGroups: List<List<String>> = loadSmartPriorityGroups(context)): Set<String> =
+        computeTop20Records(loadStrategyHistory(context), priorityGroups, 20).map { it.strategyKey }.toSet()
+
+    fun getBlacklistedKeys(context: Context): Set<String> =
+        loadStrategyHistory(context).records.values.filter { it.blacklisted }.map { it.strategyKey }.toSet()
 
     fun loadSpeedTestEnabled(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -1495,7 +1937,8 @@ object ByeDpiTester {
 
     fun buildSmartPlan(
         context: Context,
-        overrideSnis: List<String> = emptyList()
+        overrideSnis: List<String> = emptyList(),
+        excludeBlacklisted: Boolean = true
     ): List<ByeDpiTestPlanItem> {
         val cur = ByeDpiPrefs.load(context)
         val currentSni = cur.selectedSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
@@ -1504,6 +1947,7 @@ object ByeDpiTester {
             .filter { it.isNotEmpty() }
             .distinct()
             .ifEmpty { listOf(currentSni) }
+        val blacklistKeys = if (excludeBlacklisted) ByeDpiPrefs.getBlacklistedKeys(context) else emptySet()
 
         val currentPreset = ByeDpiPreset(
             title = "Текущая стратегия",
@@ -1516,6 +1960,10 @@ object ByeDpiTester {
             addAll(ByeDpiSettings.PRESETS)
             addAll(ByeDpiPrefs.loadSyncedPresets(context))
         }.distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
+            .filter { preset ->
+                val key = ByeDpiSettings.normalizeStrategyTemplate(preset.args)
+                !excludeBlacklisted || key !in blacklistKeys
+            }
 
         return buildList {
             for (preset in candidates) {
@@ -1548,6 +1996,58 @@ object ByeDpiTester {
         }
     }
 
+    fun buildFilteredManualPlan(
+        context: Context,
+        filter: ByeDpiManualScanFilter,
+        snis: List<String>,
+        fallbackSni: String
+    ): List<ByeDpiTestPlanItem> {
+        val history = ByeDpiPrefs.loadStrategyHistory(context)
+        val priorityGroups = ByeDpiPrefs.loadSmartPriorityGroups(context)
+        val top20Keys = ByeDpiPrefs.computeTop20Records(history, priorityGroups, 20).map { it.strategyKey }.toSet()
+        val blacklistKeys = history.records.values.filter { it.blacklisted }.map { it.strategyKey }.toSet()
+        val favKeys = ByeDpiPrefs.loadFavoritePresetKeys(context)
+        val cur = ByeDpiPrefs.load(context)
+        val targetSnis = snis.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+            .ifEmpty { listOf(fallbackSni.ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI }) }
+
+        val allPresets = buildList {
+            add(ByeDpiPreset("Текущая стратегия", "Активные аргументы", cur.args.ifBlank { ByeDpiSettings.DEFAULT_ARGS }))
+            addAll(ByeDpiPrefs.loadCustomPresets(context))
+            addAll(ByeDpiSettings.PRESETS)
+            addAll(ByeDpiPrefs.loadSyncedPresets(context))
+        }.distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
+
+        val filtered = allPresets.filter { preset ->
+            val key = ByeDpiSettings.normalizeStrategyTemplate(preset.args)
+            val isBlacklisted = key in blacklistKeys
+            val isTop20 = key in top20Keys || key in favKeys
+            when {
+                filter.all -> true
+                else -> {
+                    val matchBlack = filter.blacklisted && isBlacklisted
+                    val matchBest = filter.best && isTop20 && !isBlacklisted
+                    val matchEnabled = filter.enabled && !isBlacklisted
+                    matchBlack || matchBest || matchEnabled
+                }
+            }
+        }
+
+        return buildList {
+            for (preset in filtered) {
+                val strategyKey = ByeDpiSettings.normalizeStrategyTemplate(preset.args)
+                val usesSni = ByeDpiSettings.usesFakeSni(preset.args)
+                if (usesSni) {
+                    for (sni in targetSnis) {
+                        add(ByeDpiTestPlanItem(strategyKey, preset.title, preset.args, sni, true))
+                    }
+                } else {
+                    add(ByeDpiTestPlanItem(strategyKey, preset.title, preset.args, fallbackSni.ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI }, false))
+                }
+            }
+        }
+    }
+
     fun speedRankScore(st: ByeDpiSpeedTestResult?): Int = when {
         st == null -> 0
         st.ok && !st.youtubeStalled && st.effectiveMbps > 0.0 -> (st.effectiveMbps * 10.0).roundToInt().coerceAtLeast(1)
@@ -1555,24 +2055,63 @@ object ByeDpiTester {
         else -> -50
     }
 
+    /**
+     * Вариант А по приоритетным группам целей + финальный выбор:
+     * 1) Строго сверху вниз по Приоритету #1, #2, #3... (каждый уровень — массив целей)
+     * 2) При равенстве целей: скорость, если лидер обгоняет более чем на 35% (иначе — минимальный пинг)
+     */
+    fun compareSmartResults(
+        a: ByeDpiStrategyTestResult,
+        b: ByeDpiStrategyTestResult,
+        priorityGroups: List<List<String>>
+    ): Int {
+        val tiers = priorityGroups.filter { it.isNotEmpty() }
+        if (tiers.isNotEmpty()) {
+            for (tier in tiers) {
+                val hitsA = a.targetHitsCount(tier)
+                val hitsB = b.targetHitsCount(tier)
+                if (hitsA != hitsB) return hitsB.compareTo(hitsA)
+            }
+        } else {
+            val pctDiff = b.scorePercent.compareTo(a.scorePercent)
+            if (pctDiff != 0) return pctDiff
+            val cntDiff = b.successCount.compareTo(a.successCount)
+            if (cntDiff != 0) return cntDiff
+        }
+
+        val sA = a.effectiveSpeedMbps()
+        val sB = b.effectiveSpeedMbps()
+        if (sA > 0.0 || sB > 0.0) {
+            val maxS = maxOf(sA, sB)
+            val minS = minOf(sA, sB)
+            if (minS <= 0.0 || (maxS - minS) / maxS > 0.35) {
+                val spDiff = sB.compareTo(sA)
+                if (spDiff != 0) return spDiff
+            }
+        } else {
+            val stallDiff = speedRankScore(b.speedTest).compareTo(speedRankScore(a.speedTest))
+            if (stallDiff != 0) return stallDiff
+        }
+
+        val latA = a.priorityAvgLatencyMs(tiers)
+        val latB = b.priorityAvgLatencyMs(tiers)
+        if (latA != latB) return latA.compareTo(latB)
+
+        val pctDiff = b.scorePercent.compareTo(a.scorePercent)
+        if (pctDiff != 0) return pctDiff
+        return b.successCount.compareTo(a.successCount)
+    }
+
     fun aggregateResults(
         entries: List<Pair<ByeDpiTestPlanItem, ByeDpiStrategyTestResult>>,
-        smartTargets: List<String> = emptyList()
+        smartTargets: List<String> = emptyList(),
+        priorityGroups: List<List<String>> = if (smartTargets.isNotEmpty()) listOf(smartTargets) else emptyList()
     ): Pair<List<ByeDpiStrategyGroupResult>, List<ByeDpiSniSummaryItem>> {
-        val runComparator = compareByDescending<ByeDpiStrategyTestResult> {
-            if (smartTargets.isNotEmpty()) it.targetHitsCount(smartTargets) else 0
+        val effectiveTiers = priorityGroups.filter { it.isNotEmpty() }
+            .ifEmpty { if (smartTargets.isNotEmpty()) listOf(smartTargets) else emptyList() }
+        val runComparator = Comparator<ByeDpiStrategyTestResult> { a, b ->
+            compareSmartResults(a, b, effectiveTiers)
         }
-            .thenBy {
-                if (smartTargets.isNotEmpty() && it.targetHitsCount(smartTargets) > 0) {
-                    it.targetAvgLatencyMs(smartTargets)
-                } else {
-                    Long.MAX_VALUE
-                }
-            }
-            .thenByDescending { it.scorePercent }
-            .thenByDescending { it.successCount }
-            .thenByDescending { speedRankScore(it.speedTest) }
-            .thenBy { if (it.avgLatencyMs <= 0L) Long.MAX_VALUE else it.avgLatencyMs }
 
         val grouped = entries
             .groupBy { it.first.strategyKey }
@@ -1589,22 +2128,7 @@ object ByeDpiTester {
                     sniResults = sortedRuns
                 )
             }
-            .sortedWith(
-                compareByDescending<ByeDpiStrategyGroupResult> {
-                    if (smartTargets.isNotEmpty()) it.bestResult.targetHitsCount(smartTargets) else 0
-                }
-                    .thenBy {
-                        if (smartTargets.isNotEmpty() && it.bestResult.targetHitsCount(smartTargets) > 0) {
-                            it.bestResult.targetAvgLatencyMs(smartTargets)
-                        } else {
-                            Long.MAX_VALUE
-                        }
-                    }
-                    .thenByDescending { it.bestResult.scorePercent }
-                    .thenByDescending { it.bestResult.successCount }
-                    .thenByDescending { speedRankScore(it.bestResult.speedTest) }
-                    .thenBy { if (it.bestResult.avgLatencyMs <= 0L) Long.MAX_VALUE else it.bestResult.avgLatencyMs }
-            )
+            .sortedWith(Comparator { a, b -> compareSmartResults(a.bestResult, b.bestResult, effectiveTiers) })
 
         val sniSummaries = entries
             .filter { it.first.usesSni && it.second.sni.isNotBlank() }

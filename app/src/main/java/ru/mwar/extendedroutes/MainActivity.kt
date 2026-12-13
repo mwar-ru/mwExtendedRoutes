@@ -208,6 +208,7 @@ import ru.mwar.extendedroutes.data.ExternalSyncCheckResult
 import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.MultiProxyMode
 import ru.mwar.extendedroutes.data.ParsedProxyLink
+import ru.mwar.extendedroutes.data.PendingChangeRecord
 import ru.mwar.extendedroutes.data.ProfileCollection
 import ru.mwar.extendedroutes.data.ProfileStore
 import ru.mwar.extendedroutes.data.ProxyGroupRuleBackupPrefs
@@ -1640,6 +1641,7 @@ class MainActivity : ComponentActivity() {
                         restartVpnService()
                     },
                     onSaveParts = { parts, markRestartIfRunning, note, isNamed ->
+                        val prevDiskParts = ConfigHistoryManager.loadOrMigrate(filesDir).parts
                         val prevIds = ConfigHistoryManager.listVersions(filesDir).map { it.id }.toSet()
                         val versions = ConfigHistoryManager.saveParts(filesDir, parts, note, isNamed)
                         val newlyCreated = versions.firstOrNull { it.id !in prevIds && !it.isNamed }
@@ -1647,16 +1649,53 @@ class MainActivity : ComponentActivity() {
                         val combinedLen = parts.combineToConfigYaml().length
                         if (markRestartIfRunning && CoreState.state.value.running) {
                             val baseline = CoreState.getSessionBaseline()
-                            val structuralChanged = baseline != null &&
-                                YamlValidatorAndSimulator.extractStructuralCoreFingerprint(baseline.parts.base) !=
+                            val beforeSnap = baseline?.parts ?: prevDiskParts
+                            val structuralChanged = YamlValidatorAndSimulator.extractStructuralCoreFingerprint(beforeSnap.base) !=
                                 YamlValidatorAndSimulator.extractStructuralCoreFingerprint(parts.base)
-                            if (structuralChanged) {
+                            val beforeDirectApps = extractAppRuleStatuses(beforeSnap.rules)
+                                .filterValues { it.enabled && it.target.equals("DIRECT", ignoreCase = true) }.keys
+                            val afterDirectApps = extractAppRuleStatuses(parts.rules)
+                                .filterValues { it.enabled && it.target.equals("DIRECT", ignoreCase = true) }.keys
+                            val directAppsChanged = beforeDirectApps != afterDirectApps
+                            val syncCfg = ProfileStore.loadSyncConfig(this)
+                            val activeProf = ProfileStore.loadCollection(this).profiles
+                                .firstOrNull { it.id == syncCfg.activeProfileId }
+                            val profId = activeProf?.id ?: syncCfg.activeProfileId
+                            val profName = activeProf?.name ?: "Основной"
+                            if (structuralChanged || directAppsChanged) {
                                 CoreState.setConfigNeedsRestart(true)
-                                CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $note) — требуется перезапуск службы")
+                                val reasonNote = if (directAppsChanged && !structuralChanged) {
+                                    "$note (изменён список DIRECT-приложений ОС)"
+                                } else note
+                                CoreState.recordPendingChange(
+                                    context = this,
+                                    requiresRestart = true,
+                                    beforeParts = beforeSnap,
+                                    profileId = profId,
+                                    profileName = profName,
+                                    summary = reasonNote,
+                                    beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
+                                    beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
+                                    beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                )
+                                CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $reasonNote) — требуется перезапуск службы")
                             } else {
                                 if (newlyCreated != null) {
                                     CoreState.recordSessionHotVersionId(newlyCreated.id)
                                 }
+                                CoreState.recordPendingChange(
+                                    context = this,
+                                    requiresRestart = false,
+                                    beforeParts = beforeSnap,
+                                    profileId = profId,
+                                    profileName = profName,
+                                    summary = note,
+                                    beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
+                                    beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
+                                    beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                )
                                 startService(
                                     Intent(this, MwVpnService::class.java)
                                         .setAction(MwVpnService.ACTION_RELOAD)
@@ -1749,7 +1788,9 @@ class MainActivity : ComponentActivity() {
             vpnPermissionLauncher.launch(prep)
         } else {
             runCatching {
-                val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_RESTART)
+                val intent = Intent(this, MwVpnService::class.java)
+                    .setAction(MwVpnService.ACTION_RESTART)
+                    .putExtra(MwVpnService.EXTRA_FROM_HOME_UI, true)
                 startForegroundService(intent)
             }.onFailure { t ->
                 val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
@@ -1760,7 +1801,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopVpnService() {
-        val intent = Intent(this, MwVpnService::class.java).setAction(MwVpnService.ACTION_STOP)
+        val intent = Intent(this, MwVpnService::class.java)
+            .setAction(MwVpnService.ACTION_STOP)
+            .putExtra(MwVpnService.EXTRA_FROM_HOME_UI, true)
         startService(intent)
     }
 
@@ -2356,12 +2399,16 @@ private fun AndroidRestartNeededBanner(
     palette: MwPalette,
     oldYaml: String,
     newYaml: String,
+    pendingRecord: PendingChangeRecord? = null,
     onRestartVpn: () -> Unit,
     onRevertChanges: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showDiffModal by remember { mutableStateOf(false) }
     val diff = remember(oldYaml, newYaml) { computeConfigLineDiff(oldYaml, newYaml) }
+    val metaText = if (pendingRecord != null) {
+        " · ${pendingRecord.formattedDateTime()} · ${pendingRecord.profileName.ifBlank { "Основной" }}"
+    } else ""
 
     Column(
         modifier = modifier
@@ -2377,11 +2424,11 @@ private fun AndroidRestartNeededBanner(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "⚠ Изменения ждут перезапуска" + if (diff.hasChanges) " (+${diff.addedCount}/-${diff.removedCount})" else "",
+                text = "⚠ Требуется перезагрузка$metaText" + if (diff.hasChanges) " (+${diff.addedCount}/-${diff.removedCount})" else "",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = palette.textPrimary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
@@ -2408,7 +2455,7 @@ private fun AndroidRestartNeededBanner(
                     .clickable(onClick = onRevertChanges)
                     .padding(horizontal = 7.dp, vertical = 4.dp)
             ) {
-                Text("↺ Отменить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
+                Text("↺ Откатить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
             }
             Box(
                 modifier = Modifier
@@ -2417,14 +2464,14 @@ private fun AndroidRestartNeededBanner(
                     .clickable(onClick = onRestartVpn)
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
-                Text("↻ Перезапустить", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Text("↻ Перезагрузить", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
             }
         }
     }
 
     if (showDiffModal) {
         CompactModalDialog(
-            title = "Неприменённые изменения конфига",
+            title = "Неприменённые изменения$metaText",
             palette = palette,
             fillHeightFraction = 0.78f,
             onDismiss = { showDiffModal = false },
@@ -2432,11 +2479,11 @@ private fun AndroidRestartNeededBanner(
                 TextButton(onClick = {
                     showDiffModal = false
                     onRevertChanges()
-                }) { Text("↺ Отменить", color = palette.danger) }
+                }) { Text("↺ Откатить", color = palette.danger) }
                 TextButton(onClick = {
                     showDiffModal = false
                     onRestartVpn()
-                }) { Text("↻ Перезапустить", color = palette.primary) }
+                }) { Text("↻ Перезагрузить", color = palette.primary) }
                 TextButton(onClick = { showDiffModal = false }) { Text("Закрыть") }
             }
         ) {
@@ -3222,7 +3269,12 @@ private fun MwAppRoot(
     }
 
     fun revertPendingChanges() {
-        val snap = appliedParts
+        val pc = CoreState.state.value.pendingChange
+        val snap = if (pc != null && (pc.beforeBase.isNotBlank() || pc.beforeProxies.isNotBlank() || pc.beforeRules.isNotBlank())) {
+            ConfigParts(pc.beforeBase, pc.beforeProxies, pc.beforeRules)
+        } else {
+            appliedParts
+        }
         baseField = TextFieldValue(snap.base)
         proxiesField = TextFieldValue(snap.proxies)
         rulesField = TextFieldValue(snap.rules)
@@ -3230,15 +3282,24 @@ private fun MwAppRoot(
         unifiedField = TextFieldValue(comb)
         lastUnifiedSyncedCombined = comb
         savedParts = snap
-        if (CoreState.state.value.multiProxyMode != appliedMultiProxyMode) {
+        if (pc != null) {
+            CoreState.setRoutingMode(context, RoutingMode.fromKey(pc.beforeRoutingMode))
+            CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(pc.beforeMultiProxyMode))
+            if (pc.beforeGlobalGroup.isNotBlank()) CoreState.setGlobalProxyGroup(context, pc.beforeGlobalGroup)
+            CoreState.setGlobalProxyChain(context, pc.beforeGlobalChain)
+            CoreState.setAppsOnlyBlacklist(context, pc.beforeAppsOnlyBlacklist)
+            CoreState.setAppsOnlyProxyTarget(context, pc.beforeAppsOnlyProxyTarget)
+            CoreState.setAppsOnlyBlacklistPackages(context, pc.beforeAppsOnlyBlacklistPackages)
+        } else if (CoreState.state.value.multiProxyMode != appliedMultiProxyMode) {
             CoreState.setMultiProxyMode(context, appliedMultiProxyMode)
         }
-        configVersions = onSaveParts(snap, false, "Отмена неприменённых изменений", false)
+        configVersions = onSaveParts(snap, false, "Откат неприменённых изменений", false)
+        CoreState.clearPendingChangeFromHome(context)
         CoreState.setConfigNeedsRestart(false)
         externalSyncBanner = ""
         pendingTopologyReroutes = emptyMap()
         topologyRerouteNotice = ""
-        CoreState.appendLog("INFO", "UI", "Неприменённые изменения конфига отменены")
+        CoreState.appendLog("INFO", "UI", "Неприменённые изменения конфига откачены")
     }
 
     val topActiveConnNames = remember(
@@ -3469,13 +3530,19 @@ private fun MwAppRoot(
                     )
                 }
             }
-            if (coreState.running && coreState.configNeedsRestart && hasPendingRuntimeChanges) {
-                val appliedYamlText = remember(appliedParts) { appliedParts.combineToConfigYaml() }
+            val showGlobalRestartBanner = (coreState.running && coreState.configNeedsRestart && hasPendingRuntimeChanges) ||
+                coreState.pendingChange?.requiresRestart == true
+            if (showGlobalRestartBanner) {
+                val appliedYamlText = remember(appliedParts, coreState.pendingChange) {
+                    coreState.pendingChange?.beforeCombinedYaml()?.takeIf { it.isNotBlank() }
+                        ?: appliedParts.combineToConfigYaml()
+                }
                 val currentSavedYamlText = remember(savedParts) { savedParts.combineToConfigYaml() }
                 AndroidRestartNeededBanner(
                     palette = palette,
                     oldYaml = appliedYamlText,
                     newYaml = currentSavedYamlText,
+                    pendingRecord = coreState.pendingChange,
                     onRestartVpn = {
                         externalSyncBanner = ""
                         onRestartVpn()
@@ -3644,33 +3711,51 @@ private fun MwAppRoot(
                         }
                     },
                     onRollbackHotChanges = {
+                        val pc = CoreState.state.value.pendingChange
                         val base = CoreState.getSessionBaseline()
-                        if (base != null) {
+                        val restoreParts = when {
+                            pc != null && (pc.beforeBase.isNotBlank() || pc.beforeProxies.isNotBlank() || pc.beforeRules.isNotBlank()) ->
+                                ConfigParts(pc.beforeBase, pc.beforeProxies, pc.beforeRules)
+                            base != null -> base.parts
+                            else -> null
+                        }
+                        if (restoreParts != null) {
                             val dropIds = CoreState.takeSessionHotVersionIds()
-                            ConfigHistoryManager.writeActivePartsWithoutSnapshot(context.filesDir, base.parts)
+                            ConfigHistoryManager.writeActivePartsWithoutSnapshot(context.filesDir, restoreParts)
                             configVersions = ConfigHistoryManager.deleteUnnamedVersionsByIds(context.filesDir, dropIds)
-                            CoreState.setRoutingMode(context, base.routingMode)
-                            CoreState.setMultiProxyMode(context, base.multiProxyMode)
-                            CoreState.setGlobalProxyGroup(context, base.globalProxyGroup)
-                            CoreState.setGlobalProxyChain(context, base.globalProxyChain)
-                            baseField = TextFieldValue(base.parts.base)
-                            proxiesField = TextFieldValue(base.parts.proxies)
-                            rulesField = TextFieldValue(base.parts.rules)
-                            val comb = base.parts.combineToConfigYaml()
+                            if (pc != null) {
+                                CoreState.setRoutingMode(context, RoutingMode.fromKey(pc.beforeRoutingMode))
+                                CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(pc.beforeMultiProxyMode))
+                                if (pc.beforeGlobalGroup.isNotBlank()) CoreState.setGlobalProxyGroup(context, pc.beforeGlobalGroup)
+                                CoreState.setGlobalProxyChain(context, pc.beforeGlobalChain)
+                                CoreState.setAppsOnlyBlacklist(context, pc.beforeAppsOnlyBlacklist)
+                                CoreState.setAppsOnlyProxyTarget(context, pc.beforeAppsOnlyProxyTarget)
+                                CoreState.setAppsOnlyBlacklistPackages(context, pc.beforeAppsOnlyBlacklistPackages)
+                            } else if (base != null) {
+                                CoreState.setRoutingMode(context, base.routingMode)
+                                CoreState.setMultiProxyMode(context, base.multiProxyMode)
+                                CoreState.setGlobalProxyGroup(context, base.globalProxyGroup)
+                                CoreState.setGlobalProxyChain(context, base.globalProxyChain)
+                            }
+                            baseField = TextFieldValue(restoreParts.base)
+                            proxiesField = TextFieldValue(restoreParts.proxies)
+                            rulesField = TextFieldValue(restoreParts.rules)
+                            val comb = restoreParts.combineToConfigYaml()
                             unifiedField = TextFieldValue(comb)
                             lastUnifiedSyncedCombined = comb
-                            savedParts = base.parts
+                            savedParts = restoreParts
                             pendingTopologyReroutes = emptyMap()
                             topologyRerouteNotice = ""
-                            ProfileStore.snapshotCurrentIntoActiveProfile(context, base.parts)
+                            ProfileStore.snapshotCurrentIntoActiveProfile(context, restoreParts)
+                            CoreState.clearPendingChangeFromHome(context)
                             if (CoreState.state.value.running) {
                                 context.startService(
                                     Intent(context, MwVpnService::class.java)
                                         .setAction(MwVpnService.ACTION_RELOAD)
                                 )
                             }
-                            CoreState.refreshHotReloadState(base.parts, "")
-                            CoreState.appendLog("INFO", "UI", "Горячие изменения откачены к исходной конфигурации сессии (незакреплённые авто-версии удалены)")
+                            CoreState.refreshHotReloadState(restoreParts, "")
+                            CoreState.appendLog("INFO", "UI", "Изменения откачены к исходной конфигурации (незакреплённые авто-версии удалены)")
                         }
                     },
                     onSelectRoutingMode = { mode ->
@@ -3697,6 +3782,19 @@ private fun MwAppRoot(
                             if (needsTunRebuild) {
                                 onRestartVpn()
                             } else {
+                                val baseline = CoreState.getSessionBaseline()
+                                CoreState.recordPendingChange(
+                                    context = context,
+                                    requiresRestart = false,
+                                    beforeParts = baseline?.parts ?: savedParts,
+                                    profileId = syncConfig.activeProfileId,
+                                    profileName = topProfileName.ifBlank { "Основной" },
+                                    summary = "Режим: ${mode.label}",
+                                    beforeRoutingMode = baseline?.routingMode ?: prevMode,
+                                    beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
+                                    beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                )
                                 context.startService(
                                     Intent(context, MwVpnService::class.java)
                                         .setAction(MwVpnService.ACTION_RELOAD)
@@ -8050,6 +8148,89 @@ private fun DashboardVpnRoutingCard(
             )
         }
 
+        // Железобетонная плашка о горячих изменениях: отображается ТОЛЬКО на Главной, переживает перезапуск приложения/устройства и синхронизируется в JSON.
+        val hotPending = state.pendingChange
+        if (hotPending != null && !hotPending.requiresRestart) {
+            val homeCtx = LocalContext.current
+            var showHomeHotDiff by remember { mutableStateOf(false) }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = "⚡ Конфиг изменён на горячую · ${hotPending.formattedDateTime()} · Профиль: ${hotPending.profileName.ifBlank { "Основной" }}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                if (hotPending.summary.isNotBlank()) {
+                    Text(
+                        text = hotPending.summary,
+                        fontSize = 10.sp,
+                        color = palette.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                            .clickable { showHomeHotDiff = true }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("± Посмотреть изменения", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.primary)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.warningSoftBg)
+                            .border(1.dp, palette.warning.copy(alpha = 0.8f), RoundedCornerShape(6.dp))
+                            .clickable { onRollbackHotChanges() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("↩ Откатить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.warning)
+                    }
+                }
+            }
+            if (showHomeHotDiff) {
+                val hotDiff = remember(hotPending, rulesYaml) {
+                    val currentYaml = ConfigHistoryManager.loadOrMigrate(homeCtx.filesDir).parts.combineToConfigYaml()
+                    computeConfigLineDiff(hotPending.beforeCombinedYaml(), currentYaml)
+                }
+                CompactModalDialog(
+                    title = "Горячие изменения · ${hotPending.formattedDateTime()} (${hotPending.profileName})",
+                    palette = palette,
+                    fillHeightFraction = 0.78f,
+                    onDismiss = { showHomeHotDiff = false },
+                    footer = {
+                        TextButton(onClick = {
+                            showHomeHotDiff = false
+                            onRollbackHotChanges()
+                        }) { Text("↩ Откатить", color = palette.warning) }
+                        TextButton(onClick = { showHomeHotDiff = false }) { Text("Закрыть") }
+                    }
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        AndroidConfigDiffView(diff = hotDiff, palette = palette)
+                    }
+                }
+            }
+        }
+
         HorizontalDivider(color = palette.divider)
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -8691,8 +8872,8 @@ private fun DashboardVpnRoutingCard(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         listOf(
-                            false to "Белый список",
-                            true to "Чёрный список"
+                            true to "Чёрный список",
+                            false to "Белый список"
                         ).forEach { (isBlacklist, title) ->
                             val selected = state.appsOnlyBlacklist == isBlacklist
                             Box(

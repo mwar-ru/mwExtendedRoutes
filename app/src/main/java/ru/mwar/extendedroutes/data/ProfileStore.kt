@@ -970,6 +970,10 @@ object ProfileStore {
                     put("topologySimTargets", JSONArray(uiState.topologySimTargets))
                     put("topologySimEnabled", uiState.topologySimEnabled)
                     put("geoAutoUpdateDays", uiState.geoAutoUpdateDays)
+                    put("dpiSmartMode", ByeDpiPrefs.loadSmartModeEnabled(context))
+                    put("smartPriorityGroups", JSONArray().apply {
+                        ByeDpiPrefs.loadSmartPriorityGroups(context).forEach { tier -> put(JSONArray(tier)) }
+                    })
                 }
             )
             val tgWs = TgWsPrefs.load(context)
@@ -982,6 +986,9 @@ object ProfileStore {
                     put("verbose", tgWs.verbose)
                 }
             )
+            CoreState.loadPendingChangeFromDisk(context)?.let { pending ->
+                extras.put("pendingHotChange", pending.toJson())
+            }
             root.put("backupExtras", extras)
         }
         return root.toString(2)
@@ -1152,7 +1159,7 @@ object ProfileStore {
                         CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(sys.optString("multiProxyMode")))
                     }
                     if (sys.has("appsOnlyBlacklist")) {
-                        CoreState.setAppsOnlyBlacklist(context, sys.optBoolean("appsOnlyBlacklist", false))
+                        CoreState.setAppsOnlyBlacklist(context, sys.optBoolean("appsOnlyBlacklist", true))
                     }
                     if (sys.has("appsOnlyProxyTarget")) {
                         CoreState.setAppsOnlyProxyTarget(context, sys.optString("appsOnlyProxyTarget", ""))
@@ -1177,6 +1184,26 @@ object ProfileStore {
                     if (sys.has("geoAutoUpdateDays")) {
                         CoreState.setGeoAutoUpdateDays(context, sys.optInt("geoAutoUpdateDays", 0))
                     }
+                    if (sys.has("dpiSmartMode")) {
+                        ByeDpiPrefs.saveSmartModeEnabled(
+                            context,
+                            sys.optBoolean("dpiSmartMode", ByeDpiPrefs.loadSmartModeEnabled(context))
+                        )
+                    }
+                    sys.optJSONArray("smartPriorityGroups")?.let { arr ->
+                        val tiers = mutableListOf<List<String>>()
+                        for (ti in 0 until arr.length()) {
+                            val sub = arr.optJSONArray(ti) ?: continue
+                            val doms = mutableListOf<String>()
+                            for (di in 0 until sub.length()) {
+                                sub.optString(di).trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }?.let { doms.add(it) }
+                            }
+                            if (doms.isNotEmpty()) tiers.add(doms.distinct())
+                        }
+                        if (tiers.isNotEmpty()) {
+                            ByeDpiPrefs.saveSmartPriorityGroups(context, tiers)
+                        }
+                    }
                 }
                 extras.optJSONObject("tgWsSettings")?.let { tg ->
                     TgWsPrefs.save(
@@ -1188,6 +1215,14 @@ object ProfileStore {
                             verbose = tg.optBoolean("verbose", false)
                         )
                     )
+                }
+                extras.optJSONObject("pendingHotChange")?.let { pObj ->
+                    PendingChangeRecord.fromJson(pObj)?.let { incomingPending ->
+                        val localPending = CoreState.loadPendingChangeFromDisk(context)
+                        if (localPending == null || incomingPending.timestampMs >= localPending.timestampMs) {
+                            CoreState.persistPendingChange(context, incomingPending)
+                        }
+                    }
                 }
             }
 

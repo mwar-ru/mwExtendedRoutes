@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.2"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.3"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -487,7 +487,8 @@ data class DesktopSettings(
     val byeDpiFavoritePresetKeys: List<String> = emptyList(),
     val dpiTestSites: List<String> = emptyList(),
     val dpiSmartMode: Boolean = true,
-    val dpiSmartTargets: List<String> = listOf("youtube.com", "googlevideo.com"),
+    val dpiSmartTargets: List<String> = DEFAULT_SMART_TARGETS,
+    val dpiSmartPriorityGroups: List<List<String>> = DEFAULT_SMART_PRIORITY_GROUPS,
     val dpiSmartAutoTested: Boolean = false,
     val dpiActiveEngine: String = "BYEDPI", // "BYEDPI" | "ZAPRET" — единый блок обхода DPI под именем прокси ByeDPI
     val zapretEnabled: Boolean = false,
@@ -538,20 +539,33 @@ data class DesktopSettings(
     fun resolvedTestSites(): List<String> =
         if (dpiTestSites.isNotEmpty()) dpiTestSites else ZapretManager.DEFAULT_TEST_SITES
 
+    fun resolvedSmartPriorityGroups(): List<List<String>> {
+        val cleaned = dpiSmartPriorityGroups.map { tier ->
+            tier.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct()
+        }.filter { it.isNotEmpty() }
+        if (cleaned.isNotEmpty()) return cleaned
+        val flat = dpiSmartTargets.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct()
+        return if (flat.isNotEmpty()) listOf(flat) else DEFAULT_SMART_PRIORITY_GROUPS
+    }
+
     fun resolvedSmartTargets(): List<String> =
-        dpiSmartTargets.map { it.trim() }.filter { it.isNotEmpty() }.distinct().ifEmpty { DEFAULT_SMART_TARGETS }
+        resolvedSmartPriorityGroups().flatten().distinct().ifEmpty { DEFAULT_SMART_TARGETS }
 
     companion object {
-        val DEFAULT_SMART_TARGETS: List<String> = listOf("youtube.com", "googlevideo.com")
+        val DEFAULT_SMART_PRIORITY_GROUPS: List<List<String>> = listOf(
+            listOf("youtube.com", "googlevideo.com", "i.ytimg.com")
+        )
+        val DEFAULT_SMART_TARGETS: List<String> = listOf("youtube.com", "googlevideo.com", "i.ytimg.com")
         val SMART_TARGET_PRESETS: List<Pair<String, List<String>>> = listOf(
-            "YouTube" to listOf("youtube.com", "googlevideo.com"),
-            "Discord" to listOf("discord.com", "gateway.discord.gg"),
+            "YouTube" to listOf("youtube.com", "googlevideo.com", "i.ytimg.com"),
+            "Discord" to listOf("discord.com", "gateway.discord.gg", "cdn.discordapp.com"),
             "Instagram" to listOf("instagram.com"),
+            "Facebook" to listOf("facebook.com"),
             "Telegram Web" to listOf("web.telegram.org"),
             "X (Twitter)" to listOf("x.com"),
             "SoundCloud" to listOf("soundcloud.com"),
             "Twitch" to listOf("twitch.tv"),
-            "ChatGPT" to listOf("chatgpt.com")
+            "RuTracker" to listOf("rutracker.org")
         )
 
         fun defaultDeviceName(): String =
@@ -661,6 +675,117 @@ object DesktopRuleBackupStore {
     }
 }
 
+/**
+ * Персистентная запись об изменённом конфиге (горячее применение или требуемый перезапуск).
+ * Сохраняется на диске и синхронизируется между Android и Desktop через Sync JSON.
+ * Сбрасывается ТОЛЬКО при явной остановке/перезапуске с Главной или при откате.
+ */
+data class DesktopPendingChangeRecord(
+    val requiresRestart: Boolean,
+    val timestampMs: Long,
+    val profileId: String,
+    val profileName: String,
+    val summary: String,
+    val beforeBase: String,
+    val beforeProxies: String,
+    val beforeRules: String,
+    val beforeRoutingMode: String = DesktopRoutingMode.RULE.key,
+    val beforeMultiProxyMode: String = DesktopMultiProxyMode.CHAIN.key,
+    val beforeGlobalGroup: String = "PROXY",
+    val beforeGlobalChain: List<String> = emptyList(),
+    val beforeAppsOnlyBlacklist: Boolean = false,
+    val beforeAppsOnlyProxyTarget: String = "",
+    val beforeAppsOnlyBlacklistPackages: List<String> = emptyList()
+) {
+    fun formattedDateTime(): String = runCatching {
+        java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(java.util.Date(timestampMs))
+    }.getOrDefault("")
+
+    fun beforeCombinedYaml(): String =
+        DesktopYamlHelper.mergeYaml3Parts(beforeBase, beforeProxies, beforeRules)
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("requiresRestart", requiresRestart)
+        put("timestampMs", timestampMs)
+        put("profileId", profileId)
+        put("profileName", profileName)
+        put("summary", summary)
+        put("beforeBase", beforeBase)
+        put("beforeProxies", beforeProxies)
+        put("beforeRules", beforeRules)
+        put("beforeRoutingMode", beforeRoutingMode)
+        put("beforeMultiProxyMode", beforeMultiProxyMode)
+        put("beforeGlobalGroup", beforeGlobalGroup)
+        put("beforeGlobalChain", JSONArray(beforeGlobalChain))
+        put("beforeAppsOnlyBlacklist", beforeAppsOnlyBlacklist)
+        put("beforeAppsOnlyProxyTarget", beforeAppsOnlyProxyTarget)
+        put("beforeAppsOnlyBlacklistPackages", JSONArray(beforeAppsOnlyBlacklistPackages))
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): DesktopPendingChangeRecord? {
+            if (obj == null) return null
+            val ts = obj.optLong("timestampMs", 0L)
+            if (ts <= 0L) return null
+            val chainArr = obj.optJSONArray("beforeGlobalChain")
+            val chain = mutableListOf<String>()
+            if (chainArr != null) {
+                for (i in 0 until chainArr.length()) {
+                    chainArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { chain.add(it) }
+                }
+            }
+            val blArr = obj.optJSONArray("beforeAppsOnlyBlacklistPackages")
+            val blPkgs = mutableListOf<String>()
+            if (blArr != null) {
+                for (i in 0 until blArr.length()) {
+                    blArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { blPkgs.add(it) }
+                }
+            }
+            return DesktopPendingChangeRecord(
+                requiresRestart = obj.optBoolean("requiresRestart", false),
+                timestampMs = ts,
+                profileId = obj.optString("profileId", ""),
+                profileName = obj.optString("profileName", ""),
+                summary = obj.optString("summary", ""),
+                beforeBase = obj.optString("beforeBase", ""),
+                beforeProxies = obj.optString("beforeProxies", ""),
+                beforeRules = obj.optString("beforeRules", ""),
+                beforeRoutingMode = obj.optString("beforeRoutingMode", DesktopRoutingMode.RULE.key),
+                beforeMultiProxyMode = obj.optString("beforeMultiProxyMode", DesktopMultiProxyMode.CHAIN.key),
+                beforeGlobalGroup = obj.optString("beforeGlobalGroup", "PROXY"),
+                beforeGlobalChain = chain,
+                beforeAppsOnlyBlacklist = obj.optBoolean("beforeAppsOnlyBlacklist", false),
+                beforeAppsOnlyProxyTarget = obj.optString("beforeAppsOnlyProxyTarget", ""),
+                beforeAppsOnlyBlacklistPackages = blPkgs
+            )
+        }
+    }
+}
+
+object DesktopPendingChangeStore {
+    private val storeFile: File get() = File(DesktopDirs.dataDir, "pending_hot_change.json")
+
+    fun load(): DesktopPendingChangeRecord? {
+        val f = storeFile
+        if (!f.exists()) return null
+        return runCatching {
+            DesktopPendingChangeRecord.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+        }.getOrNull()
+    }
+
+    fun save(record: DesktopPendingChangeRecord?) {
+        runCatching {
+            val f = storeFile
+            if (record == null) {
+                if (f.exists()) f.delete()
+            } else {
+                f.parentFile?.mkdirs()
+                f.writeText(record.toJson().toString(2), Charsets.UTF_8)
+            }
+        }
+    }
+}
+
 object DesktopSettingsStore {
     private fun parsePresetsArray(arr: JSONArray?, forceCustom: Boolean = false): List<DesktopByeDpiPreset> {
         if (arr == null) return emptyList()
@@ -719,6 +844,20 @@ object DesktopSettingsStore {
             val smartTargets = if (smartTargetsArr != null) {
                 (0 until smartTargetsArr.length()).mapNotNull { smartTargetsArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             } else DesktopSettings.DEFAULT_SMART_TARGETS
+            val smartGroupsArr = j.optJSONArray("dpiSmartPriorityGroups")
+            val smartPriorityGroups: List<List<String>> = if (smartGroupsArr != null && smartGroupsArr.length() > 0) {
+                buildList {
+                    for (gi in 0 until smartGroupsArr.length()) {
+                        val sub = smartGroupsArr.optJSONArray(gi) ?: continue
+                        val tier = (0 until sub.length()).mapNotNull { sub.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
+                        if (tier.isNotEmpty()) add(tier)
+                    }
+                }.ifEmpty {
+                    if (smartTargets.isNotEmpty()) listOf(smartTargets) else DesktopSettings.DEFAULT_SMART_PRIORITY_GROUPS
+                }
+            } else {
+                if (smartTargets.isNotEmpty()) listOf(smartTargets) else DesktopSettings.DEFAULT_SMART_PRIORITY_GROUPS
+            }
             val zapRecArr = j.optJSONArray("zapretRecentStrategies") ?: JSONArray()
             val zapRecents = (0 until zapRecArr.length()).mapNotNull { zapRecArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             val zapFavArr = j.optJSONArray("zapretFavoriteStrategies") ?: JSONArray()
@@ -763,7 +902,8 @@ object DesktopSettingsStore {
                 byeDpiFavoritePresetKeys = favPresetKeys,
                 dpiTestSites = testSites,
                 dpiSmartMode = j.optBoolean("dpiSmartMode", true),
-                dpiSmartTargets = smartTargets.ifEmpty { DesktopSettings.DEFAULT_SMART_TARGETS },
+                dpiSmartTargets = smartPriorityGroups.flatten().distinct().ifEmpty { DesktopSettings.DEFAULT_SMART_TARGETS },
+                dpiSmartPriorityGroups = smartPriorityGroups,
                 dpiSmartAutoTested = j.optBoolean("dpiSmartAutoTested", false),
                 dpiActiveEngine = resolvedDpiEngine,
                 zapretEnabled = resolvedDpiEnabled && resolvedDpiEngine == "ZAPRET",
@@ -846,6 +986,9 @@ object DesktopSettingsStore {
             put("dpiTestSites", JSONArray(s.dpiTestSites))
             put("dpiSmartMode", s.dpiSmartMode)
             put("dpiSmartTargets", JSONArray(s.resolvedSmartTargets()))
+            put("dpiSmartPriorityGroups", JSONArray().apply {
+                s.resolvedSmartPriorityGroups().forEach { tier -> put(JSONArray(tier)) }
+            })
             put("dpiSmartAutoTested", s.dpiSmartAutoTested)
             put("dpiActiveEngine", s.dpiActiveEngine)
             put("zapretEnabled", s.byeDpiEnabled && s.isZapretActiveStrategy)
@@ -1000,6 +1143,10 @@ object DesktopSettingsStore {
                     put("topologySimTargets", JSONArray(settings.topologySimTargets))
                     put("topologySimEnabled", settings.topologySimEnabled)
                     put("geoAutoUpdateDays", settings.geoAutoUpdateDays)
+                    put("dpiSmartMode", settings.dpiSmartMode)
+                    put("smartPriorityGroups", JSONArray().apply {
+                        settings.resolvedSmartPriorityGroups().forEach { tier -> put(JSONArray(tier)) }
+                    })
                 })
                 put("tgWsSettings", JSONObject().apply {
                     put("enabled", settings.tgWsEnabled)
@@ -1014,6 +1161,9 @@ object DesktopSettingsStore {
                     put("strategy", settings.zapretStrategy)
                     put("favoriteKeys", JSONArray(settings.byeDpiFavoritePresetKeys))
                 })
+                DesktopPendingChangeStore.load()?.let { pending ->
+                    put("pendingHotChange", pending.toJson())
+                }
             })
         }
         return root.toString(2)
@@ -1072,6 +1222,23 @@ object DesktopSettingsStore {
         }
         val mergedFavKeys = if (importedFavKeys != null) (current.byeDpiFavoritePresetKeys + importedFavKeys).distinct() else current.byeDpiFavoritePresetKeys
         val importedDpiEngine = zap?.optString("dpiActiveEngine", current.dpiActiveEngine)?.ifBlank { current.dpiActiveEngine } ?: current.dpiActiveEngine
+        val importedPriorityGroups: List<List<String>> = sys?.optJSONArray("smartPriorityGroups")?.let { arr ->
+            buildList {
+                for (gi in 0 until arr.length()) {
+                    val sub = arr.optJSONArray(gi) ?: continue
+                    val tier = (0 until sub.length()).mapNotNull { sub.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
+                    if (tier.isNotEmpty()) add(tier)
+                }
+            }.takeIf { it.isNotEmpty() }
+        } ?: current.resolvedSmartPriorityGroups()
+        extras?.optJSONObject("pendingHotChange")?.let { pObj ->
+            DesktopPendingChangeRecord.fromJson(pObj)?.let { incomingPending ->
+                val localPending = DesktopPendingChangeStore.load()
+                if (localPending == null || incomingPending.timestampMs >= localPending.timestampMs) {
+                    DesktopPendingChangeStore.save(incomingPending)
+                }
+            }
+        }
 
         val next = current.copy(
             routingMode = DesktopRoutingMode.fromKey(chosenProfile?.optString("routingMode", current.routingMode.key)),
@@ -1079,6 +1246,9 @@ object DesktopSettingsStore {
             byeDpiArgs = chosenProfile?.optString("byeDpiArgs", current.byeDpiArgs)?.ifBlank { current.byeDpiArgs } ?: current.byeDpiArgs,
             byeDpiSni = chosenProfile?.optString("byeDpiSni", current.byeDpiSni)?.ifBlank { current.byeDpiSni } ?: current.byeDpiSni,
             byeDpiFavoritePresetKeys = mergedFavKeys,
+            dpiSmartMode = sys?.optBoolean("dpiSmartMode", current.dpiSmartMode) ?: current.dpiSmartMode,
+            dpiSmartPriorityGroups = importedPriorityGroups,
+            dpiSmartTargets = importedPriorityGroups.flatten().distinct().ifEmpty { current.resolvedSmartTargets() },
             lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", current.lanBypassEnabled) ?: current.lanBypassEnabled,
             themeMode = DesktopThemeMode.fromKey(sys?.optString("themeMode", current.themeMode.key)),
             accentColorHex = sys?.optString("accentColorHex", current.accentColorHex)?.ifBlank { current.accentColorHex } ?: current.accentColorHex,

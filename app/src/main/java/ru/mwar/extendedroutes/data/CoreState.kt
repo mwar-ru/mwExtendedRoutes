@@ -5,10 +5,95 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+
+data class PendingChangeRecord(
+    val requiresRestart: Boolean,
+    val timestampMs: Long,
+    val profileId: String,
+    val profileName: String,
+    val summary: String,
+    val beforeBase: String,
+    val beforeProxies: String,
+    val beforeRules: String,
+    val beforeRoutingMode: String = RoutingMode.RULE.key,
+    val beforeMultiProxyMode: String = MultiProxyMode.CHAIN.key,
+    val beforeGlobalGroup: String = "",
+    val beforeGlobalChain: List<String> = emptyList(),
+    val beforeAppsOnlyBlacklist: Boolean = true,
+    val beforeAppsOnlyProxyTarget: String = "",
+    val beforeAppsOnlyBlacklistPackages: List<String> = emptyList()
+) {
+    fun formattedDateTime(): String = runCatching {
+        SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))
+    }.getOrDefault("")
+
+    fun beforeCombinedYaml(): String =
+        ru.mwar.extendedroutes.data.ConfigParts(beforeBase, beforeProxies, beforeRules).combineToConfigYaml()
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("requiresRestart", requiresRestart)
+        put("timestampMs", timestampMs)
+        put("profileId", profileId)
+        put("profileName", profileName)
+        put("summary", summary)
+        put("beforeBase", beforeBase)
+        put("beforeProxies", beforeProxies)
+        put("beforeRules", beforeRules)
+        put("beforeRoutingMode", beforeRoutingMode)
+        put("beforeMultiProxyMode", beforeMultiProxyMode)
+        put("beforeGlobalGroup", beforeGlobalGroup)
+        put("beforeGlobalChain", JSONArray(beforeGlobalChain))
+        put("beforeAppsOnlyBlacklist", beforeAppsOnlyBlacklist)
+        put("beforeAppsOnlyProxyTarget", beforeAppsOnlyProxyTarget)
+        put("beforeAppsOnlyBlacklistPackages", JSONArray(beforeAppsOnlyBlacklistPackages))
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): PendingChangeRecord? {
+            if (obj == null) return null
+            val ts = obj.optLong("timestampMs", 0L)
+            if (ts <= 0L) return null
+            val chainArr = obj.optJSONArray("beforeGlobalChain")
+            val chain = mutableListOf<String>()
+            if (chainArr != null) {
+                for (i in 0 until chainArr.length()) {
+                    chainArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { chain.add(it) }
+                }
+            }
+            val blArr = obj.optJSONArray("beforeAppsOnlyBlacklistPackages")
+            val blPkgs = mutableListOf<String>()
+            if (blArr != null) {
+                for (i in 0 until blArr.length()) {
+                    blArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { blPkgs.add(it) }
+                }
+            }
+            return PendingChangeRecord(
+                requiresRestart = obj.optBoolean("requiresRestart", false),
+                timestampMs = ts,
+                profileId = obj.optString("profileId", ""),
+                profileName = obj.optString("profileName", ""),
+                summary = obj.optString("summary", ""),
+                beforeBase = obj.optString("beforeBase", ""),
+                beforeProxies = obj.optString("beforeProxies", ""),
+                beforeRules = obj.optString("beforeRules", ""),
+                beforeRoutingMode = obj.optString("beforeRoutingMode", RoutingMode.RULE.key),
+                beforeMultiProxyMode = obj.optString("beforeMultiProxyMode", MultiProxyMode.CHAIN.key),
+                beforeGlobalGroup = obj.optString("beforeGlobalGroup", ""),
+                beforeGlobalChain = chain,
+                beforeAppsOnlyBlacklist = obj.optBoolean("beforeAppsOnlyBlacklist", true),
+                beforeAppsOnlyProxyTarget = obj.optString("beforeAppsOnlyProxyTarget", ""),
+                beforeAppsOnlyBlacklistPackages = blPkgs
+            )
+        }
+    }
+}
 
 data class CoreLogItem(
     val time: String,
@@ -94,7 +179,7 @@ data class CoreUiState(
     val globalProxyGroup: String = "",
     val globalProxyChain: List<String> = emptyList(),
     val globalSelectedAppsOnly: Boolean = false,
-    val appsOnlyBlacklist: Boolean = false,
+    val appsOnlyBlacklist: Boolean = true,
     val appsOnlyProxyTarget: String = "",
     val appsOnlyBlacklistPackages: List<String> = emptyList(),
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
@@ -115,6 +200,7 @@ data class CoreUiState(
     val geoLastUpdatedMs: Long = 0L,
     val hasHotReloadChanges: Boolean = false,
     val hotReloadNotice: String = "",
+    val pendingChange: PendingChangeRecord? = null,
     val errorBanner: CoreErrorBannerEvent? = null,
     val logs: List<CoreLogItem> = emptyList()
 )
@@ -189,7 +275,7 @@ object CoreState {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         val savedGlobalSelectedApps = prefs.getBoolean(KEY_GLOBAL_SELECTED_APPS_ONLY, false)
-        val savedAppsOnlyBlacklist = prefs.getBoolean(KEY_APPS_ONLY_BLACKLIST, false)
+        val savedAppsOnlyBlacklist = prefs.getBoolean(KEY_APPS_ONLY_BLACKLIST, true)
         val savedAppsOnlyProxyTarget = prefs.getString(KEY_APPS_ONLY_PROXY_TARGET, "").orEmpty().trim()
         val savedAppsOnlyBlacklistPkgs = prefs.getString(KEY_APPS_ONLY_BLACKLIST_PACKAGES, "").orEmpty()
             .split("|")
@@ -230,6 +316,7 @@ object CoreState {
         val savedSimEnabled = prefs.getBoolean(KEY_TOPOLOGY_SIM_ENABLED, true)
         val savedGeoAutoDays = prefs.getInt(KEY_GEO_AUTO_UPDATE_DAYS, 0).coerceIn(0, 90)
         val savedGeoLastMs = prefs.getLong(KEY_GEO_LAST_UPDATED_MS, 0L).coerceAtLeast(0L)
+        val savedPendingChange = loadPendingChangeFromDisk(context)
         _state.update {
             it.copy(
                 maxLogs = savedLogs,
@@ -260,9 +347,97 @@ object CoreState {
                 topologySimTargets = savedSimTargets,
                 topologySimEnabled = savedSimEnabled,
                 geoAutoUpdateDays = savedGeoAutoDays,
-                geoLastUpdatedMs = savedGeoLastMs
+                geoLastUpdatedMs = savedGeoLastMs,
+                pendingChange = savedPendingChange,
+                hasHotReloadChanges = savedPendingChange != null && !savedPendingChange.requiresRestart,
+                configNeedsRestart = savedPendingChange?.requiresRestart == true || it.configNeedsRestart
             )
         }
+    }
+
+    private fun pendingChangeFile(context: Context): File = File(context.filesDir, "pending_hot_change.json")
+
+    fun loadPendingChangeFromDisk(context: Context): PendingChangeRecord? {
+        val f = pendingChangeFile(context)
+        if (!f.exists()) return null
+        return runCatching {
+            PendingChangeRecord.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+        }.getOrNull()
+    }
+
+    fun persistPendingChange(context: Context, record: PendingChangeRecord?) {
+        runCatching {
+            val f = pendingChangeFile(context)
+            if (record == null) {
+                if (f.exists()) f.delete()
+            } else {
+                f.writeText(record.toJson().toString(), Charsets.UTF_8)
+            }
+        }
+        _state.update {
+            it.copy(
+                pendingChange = record,
+                hasHotReloadChanges = record != null && !record.requiresRestart,
+                hotReloadNotice = if (record == null) "" else it.hotReloadNotice,
+                configNeedsRestart = if (record != null) record.requiresRestart else false
+            )
+        }
+    }
+
+    /**
+     * Фиксирует изменение конфига (на горячую или требующее перезапуска).
+     * Если уже есть активная незакрытая запись отката — сохраняет исходный before-снимок
+     * (чтобы пользователь мог откатиться к состоянию ДО всей серии изменений), обновляя дату, профиль и флаг restart.
+     */
+    fun recordPendingChange(
+        context: Context,
+        requiresRestart: Boolean,
+        beforeParts: ru.mwar.extendedroutes.data.ConfigParts,
+        profileId: String,
+        profileName: String,
+        summary: String,
+        beforeRoutingMode: RoutingMode = _state.value.routingMode,
+        beforeMultiProxyMode: MultiProxyMode = _state.value.multiProxyMode,
+        beforeGlobalGroup: String = _state.value.globalProxyGroup,
+        beforeGlobalChain: List<String> = _state.value.globalProxyChain,
+        beforeAppsOnlyBlacklist: Boolean = _state.value.appsOnlyBlacklist,
+        beforeAppsOnlyProxyTarget: String = _state.value.appsOnlyProxyTarget,
+        beforeAppsOnlyBlacklistPackages: List<String> = _state.value.appsOnlyBlacklistPackages
+    ) {
+        val existing = _state.value.pendingChange ?: loadPendingChangeFromDisk(context)
+        val merged = if (existing != null) {
+            existing.copy(
+                requiresRestart = existing.requiresRestart || requiresRestart,
+                timestampMs = System.currentTimeMillis(),
+                profileId = profileId.ifBlank { existing.profileId },
+                profileName = profileName.ifBlank { existing.profileName },
+                summary = summary.ifBlank { existing.summary }
+            )
+        } else {
+            PendingChangeRecord(
+                requiresRestart = requiresRestart,
+                timestampMs = System.currentTimeMillis(),
+                profileId = profileId,
+                profileName = profileName.ifBlank { "Основной" },
+                summary = summary.ifBlank { if (requiresRestart) "Изменения конфига" else "Горячие изменения" },
+                beforeBase = beforeParts.base,
+                beforeProxies = beforeParts.proxies,
+                beforeRules = beforeParts.rules,
+                beforeRoutingMode = beforeRoutingMode.key,
+                beforeMultiProxyMode = beforeMultiProxyMode.key,
+                beforeGlobalGroup = beforeGlobalGroup,
+                beforeGlobalChain = beforeGlobalChain,
+                beforeAppsOnlyBlacklist = beforeAppsOnlyBlacklist,
+                beforeAppsOnlyProxyTarget = beforeAppsOnlyProxyTarget,
+                beforeAppsOnlyBlacklistPackages = beforeAppsOnlyBlacklistPackages
+            )
+        }
+        persistPendingChange(context, merged)
+    }
+
+    /** Очищает уведомление об изменениях ИСКЛЮЧИТЕЛЬНО при явном действии на главной странице (Стоп/Перезапуск/Откат). */
+    fun clearPendingChangeFromHome(context: Context) {
+        persistPendingChange(context, null)
     }
 
     fun setTopologySimTargets(context: Context, targets: List<String>) {
@@ -300,7 +475,7 @@ object CoreState {
         _state.update { it.copy(geoLastUpdatedMs = clamped) }
     }
 
-    fun captureSessionBaseline(parts: ru.mwar.extendedroutes.data.ConfigParts) {
+    fun captureSessionBaseline(parts: ru.mwar.extendedroutes.data.ConfigParts, clearPendingNotice: Boolean = false) {
         val st = _state.value
         sessionBaseline = SessionHotBaseline(
             parts = parts,
@@ -309,14 +484,18 @@ object CoreState {
             globalProxyGroup = st.globalProxyGroup,
             globalProxyChain = st.globalProxyChain
         )
-        sessionHotVersionIds.clear()
-        _state.update { it.copy(hasHotReloadChanges = false, hotReloadNotice = "") }
+        if (clearPendingNotice) {
+            sessionHotVersionIds.clear()
+            _state.update { it.copy(hasHotReloadChanges = false, hotReloadNotice = "") }
+        }
     }
 
-    fun clearSessionBaseline() {
+    fun clearSessionBaseline(clearPendingNotice: Boolean = false) {
         sessionBaseline = null
-        sessionHotVersionIds.clear()
-        _state.update { it.copy(hasHotReloadChanges = false, hotReloadNotice = "") }
+        if (clearPendingNotice) {
+            sessionHotVersionIds.clear()
+            _state.update { it.copy(hasHotReloadChanges = false, hotReloadNotice = "") }
+        }
     }
 
     fun getSessionBaseline(): SessionHotBaseline? = sessionBaseline
@@ -342,14 +521,20 @@ object CoreState {
     fun refreshHotReloadState(currentParts: ru.mwar.extendedroutes.data.ConfigParts, notice: String = "") {
         val base = sessionBaseline
         val st = _state.value
-        val changed = st.running && base != null && (
+        val persistedHot = st.pendingChange != null && !st.pendingChange.requiresRestart
+        val changed = persistedHot || (st.running && base != null && (
             base.parts != currentParts ||
                 base.routingMode != st.routingMode ||
                 base.multiProxyMode != st.multiProxyMode ||
                 base.globalProxyGroup != st.globalProxyGroup ||
                 base.globalProxyChain != st.globalProxyChain
+            ))
+        _state.update {
+            it.copy(
+                hasHotReloadChanges = changed,
+                hotReloadNotice = if (notice.isNotBlank()) notice else if (changed) it.hotReloadNotice else ""
             )
-        _state.update { it.copy(hasHotReloadChanges = changed, hotReloadNotice = if (changed) notice else "") }
+        }
     }
 
     fun setHotReloadNotice(notice: String) {

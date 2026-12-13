@@ -1658,8 +1658,8 @@ class MainActivity : ComponentActivity() {
                                 .filterValues { it.enabled && it.target.equals("DIRECT", ignoreCase = true) }.keys
                             val directAppsChanged = beforeDirectApps != afterDirectApps
                             val syncCfg = ProfileStore.loadSyncConfig(this)
-                            val activeProf = ProfileStore.loadCollection(this).profiles
-                                .firstOrNull { it.id == syncCfg.activeProfileId }
+                            val activeProf = ProfileStore.loadCollection(this)?.profiles
+                                ?.firstOrNull { it.id == syncCfg.activeProfileId }
                             val profId = activeProf?.id ?: syncCfg.activeProfileId
                             val profName = activeProf?.name ?: "Основной"
                             if (structuralChanged || directAppsChanged) {

@@ -1509,7 +1509,7 @@ class DesktopByeDpiManager {
             }
         }
 
-        private fun ensureTtlGuard(rawArgs: String): String {
+        fun ensureTtlGuard(rawArgs: String): String {
             val hasFake = Regex("(^|\\s)-f").containsMatchIn(rawArgs)
             val hasFooling = Regex("(^|\\s)(--ttl|-t\\d*|-Qr|-S|--md5sig|--fake-seq|--auto-ttl)(\\s|=|$)").containsMatchIn(rawArgs)
             return if (hasFake && !hasFooling) {

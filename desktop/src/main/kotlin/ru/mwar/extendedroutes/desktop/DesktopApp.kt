@@ -1220,7 +1220,7 @@ class DesktopAppController {
         val s = settings
         val priorityGroups = s.resolvedSmartPriorityGroups()
         val blKeys = DesktopDpiHistoryStore.getBlacklistedKeys()
-        val allBye = (DesktopByeDpiManager.PRESETS + s.byeDpiSyncedPresets + s.byeDpiCustomPresets)
+        val allBye = (DesktopByeDpiManager.BUILTIN_PRESETS + s.byeDpiSyncedPresets + s.byeDpiCustomPresets)
             .distinctBy { DesktopByeDpiManager.normalizeStrategyTemplate(it.args) }
             .filterNot { p ->
                 val resolved = DesktopByeDpiManager.ensureTtlGuard(DesktopByeDpiManager.applySniToArgs(p.args, s.byeDpiSni))
@@ -7761,6 +7761,14 @@ private fun DesktopByeDpiTesterAndResultsSection(
     val totalStrategiesCount = allPresets.size + zapretStrategies.size
     val totalEnabledCount = enabledByePresets.size + enabledZapretStrategies.size
     val enabledSnisList = remember(allSnis, enabledSniSet) { allSnis.filter { it in enabledSniSet } }
+    val priorityGroups = remember(s.dpiSmartPriorityGroups, s.dpiSmartTargets) { s.resolvedSmartPriorityGroups() }
+    val historySnapshot = controller.dpiHistoryData
+    val blacklistedRecords = remember(historySnapshot) {
+        historySnapshot.records.values.filter { it.blacklisted }.sortedByDescending { it.blacklistedAtMs }
+    }
+    val top20KeySet = remember(historySnapshot, priorityGroups) {
+        DesktopDpiHistoryStore.getTop20Keys(priorityGroups)
+    }
 
     Column(
         modifier = Modifier

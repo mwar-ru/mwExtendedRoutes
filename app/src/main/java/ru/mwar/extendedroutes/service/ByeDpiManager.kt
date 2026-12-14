@@ -2855,7 +2855,7 @@ object SmartRulesOptimizer {
 
             val mixedPort = extractMixedPort(sourceParts.base)
             val rulesProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort))
-            val dpiProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LOCAL_PORT))
+            val dpiProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LISTEN_PORT))
 
             var workingRules = sourceParts.rules
             val changedDomains = mutableListOf<String>()

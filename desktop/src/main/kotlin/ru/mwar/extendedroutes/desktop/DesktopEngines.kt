@@ -1334,6 +1334,13 @@ object DesktopNetworkSignatureHelper {
     }.getOrDefault("")
 }
 
+data class DesktopRouteProbeMetrics(
+    val domain: String,
+    val ok: Boolean,
+    val pingMs: Int,
+    val speedMbps: Double
+)
+
 class DesktopByeDpiManager {
     companion object {
         const val DEFAULT_FAKE_SNI = "gosuslugi.ru"
@@ -1564,6 +1571,145 @@ class DesktopByeDpiManager {
                 }
             }
             out
+        }
+
+        fun normalizeRuleDomain(raw: String): String {
+            var s = raw.trim().lowercase(Locale.US)
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore("/")
+                .substringBefore("?")
+                .substringBefore("#")
+                .substringBefore(":")
+                .trimEnd('.')
+            if (s.startsWith("www.") && s.count { it == '.' } >= 2) {
+                s = s.removePrefix("www.")
+            }
+            return s
+        }
+
+        fun probeDomainRouteMetrics(
+            rawDomain: String,
+            proxy: Proxy,
+            timeoutMs: Int = 2800
+        ): DesktopRouteProbeMetrics {
+            val domain = normalizeRuleDomain(rawDomain)
+            if (domain.isEmpty()) return DesktopRouteProbeMetrics(domain, false, 9999, 0.0)
+            val initialUrl = when (domain) {
+                "googlevideo.com" -> "https://redirector.googlevideo.com/generate_204"
+                "i.ytimg.com" -> "https://i.ytimg.com/generate_204"
+                else -> "https://$domain/"
+            }
+            var currentUrl = initialUrl
+            var lastOk = false
+            var lastPing = 9999
+            var lastSpeed = 0.0
+
+            for (hop in 0..1) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val t0 = System.currentTimeMillis()
+                    conn = (URL(currentUrl).openConnection(proxy) as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = timeoutMs
+                        readTimeout = timeoutMs
+                        instanceFollowRedirects = false
+                        useCaches = false
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        setRequestProperty("Accept-Encoding", "identity")
+                        setRequestProperty("Connection", "close")
+                    }
+                    val code = conn.responseCode
+                    val tHeaders = System.currentTimeMillis()
+                    val pingMs = (tHeaders - t0).toInt().coerceAtLeast(1)
+                    if (code in 300..399 && hop == 0) {
+                        val loc = conn.getHeaderField("Location").orEmpty().trim()
+                        val nextUrl = runCatching { URL(URL(currentUrl), loc).toString() }.getOrNull()
+                        val nextHost = runCatching { URI(nextUrl ?: "").host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
+                        if (!nextUrl.isNullOrBlank() && (nextHost == domain || nextHost.endsWith(".$domain"))) {
+                            lastOk = true
+                            lastPing = pingMs
+                            currentUrl = nextUrl
+                            continue
+                        }
+                    }
+                    val ok = code in 200..499
+                    var speedMbps = 0.0
+                    if (ok) {
+                        val maxBytes = 512 * 1024
+                        val maxReadWindowMs = 1800L
+                        val buf = ByteArray(16 * 1024)
+                        var totalBytes = 0L
+                        val readStart = System.currentTimeMillis()
+                        runCatching {
+                            val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                            stream?.use { inp ->
+                                while (totalBytes < maxBytes) {
+                                    if (System.currentTimeMillis() - readStart >= maxReadWindowMs) break
+                                    val n = inp.read(buf)
+                                    if (n <= 0) break
+                                    totalBytes += n
+                                }
+                            }
+                        }
+                        val readMs = (System.currentTimeMillis() - readStart).coerceAtLeast(1L)
+                        if (totalBytes >= 16_384L) {
+                            speedMbps = (totalBytes.toDouble() * 8.0) / (readMs.toDouble() * 1000.0)
+                        }
+                    }
+                    lastOk = ok
+                    lastPing = if (ok) pingMs else 9999
+                    lastSpeed = speedMbps
+                    break
+                } catch (_: Throwable) {
+                    if (hop == 0) {
+                        lastOk = false
+                        lastPing = 9999
+                        lastSpeed = 0.0
+                    }
+                    break
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+            }
+            return DesktopRouteProbeMetrics(domain, lastOk, lastPing, lastSpeed)
+        }
+
+        /**
+         * Сравнение маршрута по текущим rules пользователя и маршрута через DPI-стратегию:
+         * - если rules не открывают сайт, а DPI открывает -> побеждает DPI;
+         * - если оба открывают и измерена скорость с разрывом > 35% -> побеждает более быстрый по скорости;
+         * - иначе (разрыв <= 35% или скорость не измеряется) -> побеждает меньший пинг.
+         */
+        fun shouldDpiWinOverCurrentRule(
+            cur: DesktopRouteProbeMetrics,
+            dpi: DesktopRouteProbeMetrics
+        ): Pair<Boolean, String> {
+            if (!dpi.ok) return false to "DPI недоступен на проверке"
+            if (!cur.ok) {
+                return true to "по rules недоступен, через DPI OK (${dpi.pingMs}мс)"
+            }
+            if (dpi.speedMbps > 0.0 && cur.speedMbps > 0.0) {
+                val maxS = maxOf(dpi.speedMbps, cur.speedMbps)
+                val minS = minOf(dpi.speedMbps, cur.speedMbps)
+                if ((maxS - minS) / maxS > 0.35) {
+                    val dpiFaster = dpi.speedMbps > cur.speedMbps
+                    val pct = (((maxS - minS) / minS) * 100.0).toInt().coerceAtLeast(36)
+                    val dpiStr = String.format(Locale.US, "%.1f", dpi.speedMbps)
+                    val curStr = String.format(Locale.US, "%.1f", cur.speedMbps)
+                    return if (dpiFaster) {
+                        true to "DPI быстрее по скорости (+$pct%: $dpiStr vs $curStr Mbps)"
+                    } else {
+                        false to "rules быстрее по скорости (+$pct%: $curStr vs $dpiStr Mbps)"
+                    }
+                }
+            }
+            val dpiBetterPing = dpi.pingMs in 1..9998 && (cur.pingMs !in 1..9998 || dpi.pingMs < cur.pingMs)
+            return if (dpiBetterPing) {
+                true to "DPI быстрее по пингу (${dpi.pingMs}мс vs ${cur.pingMs}мс)"
+            } else {
+                false to "rules оптимальны по пингу (${cur.pingMs}мс vs ${dpi.pingMs}мс)"
+            }
         }
     }
 
@@ -3268,7 +3414,7 @@ object DesktopStoreManager {
     fun recordYamlSnapshot(yaml: String, label: String = "Изменение конфига", isNamed: Boolean = false): String? {
         val current = loadYamlHistory().toMutableList()
         if (!isNamed && current.firstOrNull { !it.isNamed }?.yaml == yaml) return null
-        val ts = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date())
+        val ts = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
         val newId = UUID.randomUUID().toString()
         current.add(0, DesktopYamlSnapshot(newId, label, ts, yaml, isNamed = isNamed))
         // Сохраняем все именованные версии + до 25 авто-снимков

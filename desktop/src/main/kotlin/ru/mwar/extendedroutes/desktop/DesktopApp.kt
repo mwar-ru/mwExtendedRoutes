@@ -514,6 +514,149 @@ class DesktopAppController {
         }
     }
     var statusText by mutableStateOf("Остановлен")
+    var smartRulesChecking by mutableStateOf(false)
+    var smartRulesUpdateNotice by mutableStateOf("")
+    var smartRulesUpdateDetails by mutableStateOf<List<String>>(emptyList())
+
+    private fun buildSmartRulesNamedSnapshotTitle(sourceYaml: String): String {
+        val normSource = DesktopYamlHelper.normalizeYaml(sourceYaml)
+        val matchedSnap = DesktopStoreManager.loadYamlHistory().firstOrNull {
+            DesktopYamlHelper.normalizeYaml(it.yaml) == normSource
+        }
+        val baseName = matchedSnap?.label?.trim()?.takeIf { it.isNotEmpty() } ?: activeProfileName()
+        val fallbackTime = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(
+            Date(DesktopDirs.configFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis())
+        )
+        val baseDate = matchedSnap?.timestamp?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackTime
+        val linesCount = if (sourceYaml.isEmpty()) 0 else sourceYaml.lines().size
+        val sizeBytes = sourceYaml.toByteArray(Charsets.UTF_8).size
+        return "Автоматическое улучшение: $baseName, $baseDate, $linesCount строк, $sizeBytes байт"
+    }
+
+    /**
+     * «Умное обновление Rules»: проверяет сайты, до которых успешно достучалась DPI-стратегия,
+     * сравнивает доступ по текущим rules пользователя (через локальный mixed-port) с доступом через DPI
+     * (при разрыве скорости >35% побеждает скорость, иначе — меньший пинг) и при улучшении обновляет/добавляет
+     * правила в config.yaml с созданием Именованной версии в Истории версий.
+     */
+    private suspend fun runSmartRulesOptimizationInternal(candidateDomains: List<String>) {
+        if (simModeActive || !running || smartRulesChecking) return
+        val s = settings
+        if (s.routingMode != DesktopRoutingMode.RULE || !s.byeDpiEnabled) return
+        val normalizedCandidates = candidateDomains
+            .map { DesktopByeDpiManager.normalizeRuleDomain(it) }
+            .filter { it.isNotEmpty() && it.contains(".") }
+            .distinct()
+        if (normalizedCandidates.isEmpty()) return
+
+        val dpiTargetProxy = if (s.isZapretActiveStrategy) "DIRECT" else "ByeDPI"
+        val sourceYaml = configYaml
+        val domainsToCheck = normalizedCandidates.filter { domain ->
+            DesktopYamlHelper.applyTopologyRerouteRule(
+                yaml = sourceYaml,
+                targetValue = domain,
+                isProcess = false,
+                newProxyTarget = dpiTargetProxy
+            ).changed
+        }
+        if (domainsToCheck.isEmpty()) {
+            addLog("INFO", "SmartRules", "Все ${normalizedCandidates.size} проверенных сайтов уже направлены через $dpiTargetProxy — изменения rules не требуются")
+            return
+        }
+
+        smartRulesChecking = true
+        dpiBusyMsg = "✨ Умное обновление Rules: сравнение ${domainsToCheck.size} сайтов (текущие rules vs $dpiTargetProxy)..."
+        try {
+            val rulesProxy = java.net.Proxy(
+                java.net.Proxy.Type.HTTP,
+                java.net.InetSocketAddress("127.0.0.1", activeMixedPort)
+            )
+            // Фаза 1: измеряем доступ строго по текущим rules пользователя (через локальный mixed-port, без DIRECT-обхода)
+            val currentMetricsMap = LinkedHashMap<String, DesktopRouteProbeMetrics>()
+            for ((idx, domain) in domainsToCheck.withIndex()) {
+                dpiBusyMsg = "✨ Умное обновление Rules [${idx + 1}/${domainsToCheck.size}]: тест по rules ($domain)..."
+                currentMetricsMap[domain] = DesktopByeDpiManager.probeDomainRouteMetrics(domain, rulesProxy, timeoutMs = 2800)
+            }
+
+            // Фаза 2: измеряем доступ по тем же самым адресам через победившую DPI-стратегию
+            val dpiMetricsMap = LinkedHashMap<String, DesktopRouteProbeMetrics>()
+            if (!s.isZapretActiveStrategy) {
+                val dpiProxy = java.net.Proxy(
+                    java.net.Proxy.Type.SOCKS,
+                    java.net.InetSocketAddress("127.0.0.1", s.byeDpiPort)
+                )
+                for ((idx, domain) in domainsToCheck.withIndex()) {
+                    dpiBusyMsg = "✨ Умное обновление Rules [${idx + 1}/${domainsToCheck.size}]: тест через ByeDPI ($domain)..."
+                    dpiMetricsMap[domain] = DesktopByeDpiManager.probeDomainRouteMetrics(domain, dpiProxy, timeoutMs = 2800)
+                }
+            } else {
+                withDirectDpiTestBypass {
+                    for ((idx, domain) in domainsToCheck.withIndex()) {
+                        dpiBusyMsg = "✨ Умное обновление Rules [${idx + 1}/${domainsToCheck.size}]: тест через Zapret ($domain)..."
+                        dpiMetricsMap[domain] = DesktopByeDpiManager.probeDomainRouteMetrics(domain, java.net.Proxy.NO_PROXY, timeoutMs = 2800)
+                    }
+                }
+            }
+
+            var workingYaml = configYaml
+            val appliedSourceYaml = workingYaml
+            val changedDetails = mutableListOf<String>()
+            val changedDomains = mutableListOf<String>()
+
+            for (domain in domainsToCheck) {
+                val curM = currentMetricsMap[domain] ?: continue
+                val dpiM = dpiMetricsMap[domain] ?: continue
+                val (dpiWins, reason) = DesktopByeDpiManager.shouldDpiWinOverCurrentRule(curM, dpiM)
+                addLog("INFO", "SmartRules", "$domain: rules=${if (curM.ok) "${curM.pingMs}мс/${String.format(Locale.US, "%.1f", curM.speedMbps)}Mbps" else "FAIL"} vs DPI=${if (dpiM.ok) "${dpiM.pingMs}мс/${String.format(Locale.US, "%.1f", dpiM.speedMbps)}Mbps" else "FAIL"} → ${if (dpiWins) "обновить → $dpiTargetProxy" else "оставить"} ($reason)")
+                if (dpiWins) {
+                    val res = DesktopYamlHelper.applyTopologyRerouteRule(
+                        yaml = workingYaml,
+                        targetValue = domain,
+                        isProcess = false,
+                        newProxyTarget = dpiTargetProxy
+                    )
+                    if (res.changed) {
+                        workingYaml = res.yaml
+                        changedDomains.add(domain)
+                        changedDetails.add("$domain → $dpiTargetProxy ($reason)")
+                    }
+                }
+            }
+
+            if (changedDomains.isNotEmpty() &&
+                DesktopYamlHelper.normalizeYaml(workingYaml) != DesktopYamlHelper.normalizeYaml(appliedSourceYaml)
+            ) {
+                val namedTitle = buildSmartRulesNamedSnapshotTitle(appliedSourceYaml)
+                changedDomains.forEach { d -> pendingCloseRerouteTargets.add(d to false) }
+                saveConfigYaml(
+                    newYaml = workingYaml,
+                    label = namedTitle,
+                    writeSync = true,
+                    isNamedSnapshot = true
+                )
+                smartRulesUpdateDetails = changedDetails
+                smartRulesUpdateNotice = "Конфиг обновлён по результатам умного тестирования Rules (оптимизировано доменов: ${changedDomains.size}). В Истории версий создана именованная версия: «$namedTitle»"
+                dpiBusyMsg = "✨ Rules обновлены (${changedDomains.size} доменов) · создана именованная версия"
+                addLog("WARN", "SmartRules", smartRulesUpdateNotice)
+            } else {
+                dpiBusyMsg = "✨ Проверка Rules завершена: текущие правила уже оптимальны (${domainsToCheck.size} доменов)"
+                addLog("INFO", "SmartRules", "Проверка Rules завершена: текущие правила уже оптимальны для ${domainsToCheck.size} проверенных доменов")
+            }
+        } finally {
+            smartRulesChecking = false
+        }
+    }
+
+    fun runSmartRulesOptimizationNow() {
+        if (dpiTesting || smartRulesChecking || simModeActive || !running) return
+        val s = settings
+        if (s.routingMode != DesktopRoutingMode.RULE || !s.byeDpiEnabled) return
+        controllerScope.launch(Dispatchers.IO) {
+            val fromLastBest = lastDpiTestResults.firstOrNull()?.siteChecks?.filter { it.ok }?.map { it.domain }.orEmpty()
+            val candidates = (fromLastBest.ifEmpty { s.resolvedTestSites() + s.resolvedSmartTargets() }).distinct()
+            runSmartRulesOptimizationInternal(candidates)
+        }
+    }
     var coreInfo by mutableStateOf("mwcore-desktop (mihomo + tg-ws v1.12.0)")
     var bannerText by mutableStateOf("")
     var snapshot by mutableStateOf(DesktopConnectionsSnapshot())
@@ -965,6 +1108,9 @@ class DesktopAppController {
             }
 
             syncDpiEngine(settings)
+            val passedDomainsForRules = if (smartMode && !injectSniIfMissing && !flag.get()) {
+                finalRes.firstOrNull()?.siteChecks?.filter { it.ok }?.map { it.domain }.orEmpty()
+            } else emptyList()
             dpiTesting = false
             dpiSpeedPhase = false
             dpiBusyMsg = when {
@@ -972,6 +1118,13 @@ class DesktopAppController {
                 injectSniIfMissing -> "Тест SNI завершён (${finalRes.size} проверок)"
                 autoSelectedNote.isNotBlank() -> "🧠 Умный подбор завершён$autoSelectedNote"
                 else -> "Тестирование завершено (${finalRes.size} стратегий)"
+            }
+            if (smartMode && !injectSniIfMissing && !flag.get() && running && !simModeActive &&
+                settings.routingMode == DesktopRoutingMode.RULE && settings.dpiSmartAutoUpdateRules &&
+                passedDomainsForRules.isNotEmpty()
+            ) {
+                delay(350L)
+                runSmartRulesOptimizationInternal(passedDomainsForRules)
             }
         }
     }
@@ -2106,7 +2259,12 @@ class DesktopAppController {
         }
     }
 
-    fun saveConfigYaml(newYaml: String, label: String = "Сохранение YAML", writeSync: Boolean = true): Boolean {
+    fun saveConfigYaml(
+        newYaml: String,
+        label: String = "Сохранение YAML",
+        writeSync: Boolean = true,
+        isNamedSnapshot: Boolean = false
+    ): Boolean {
         val normalized = DesktopYamlHelper.normalizeYaml(newYaml)
         if (simModeActive) {
             if (normalized == DesktopYamlHelper.normalizeYaml(configYaml)) return false
@@ -2123,8 +2281,8 @@ class DesktopAppController {
         }
         configYaml = normalized
         DesktopDirs.configFile.writeText(normalized, Charsets.UTF_8)
-        val createdId = DesktopStoreManager.recordYamlSnapshot(normalized, label, isNamed = false)
-        if (running && !createdId.isNullOrBlank()) {
+        val createdId = DesktopStoreManager.recordYamlSnapshot(normalized, label, isNamed = isNamedSnapshot)
+        if (running && !isNamedSnapshot && !createdId.isNullOrBlank()) {
             sessionHotVersionIds = sessionHotVersionIds + createdId
         }
         val updatedProfiles = profiles.map { p ->
@@ -3995,6 +4153,51 @@ private fun DesktopDashboardRoutingCard(
                                     if (controller.running) controller.stopAll(fromHomeUi = true) else controller.startAll()
                                 }
                             }
+                        )
+                    }
+                }
+            }
+
+            if (controller.smartRulesUpdateNotice.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.warning.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.warning.copy(alpha = 0.8f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "⚠ Конфиг обновлён по результатам умного тестирования Rules",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.warning,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                controller.smartRulesUpdateNotice = ""
+                                controller.smartRulesUpdateDetails = emptyList()
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("✕ Скрыть", fontSize = 10.sp) }
+                    }
+                    Text(
+                        text = controller.smartRulesUpdateNotice,
+                        fontSize = 10.5.sp,
+                        color = palette.textPrimary
+                    )
+                    if (controller.smartRulesUpdateDetails.isNotEmpty()) {
+                        Text(
+                            text = controller.smartRulesUpdateDetails.take(8).joinToString(" · "),
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textSecondary
                         )
                     }
                 }
@@ -6880,6 +7083,35 @@ private fun DesktopDashboardByeDpiCard(
                         }
                     )
                 }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(6.dp))
+                        .border(1.dp, if (s.dpiSmartAutoUpdateRules) palette.warning.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = "✨ Умное обновление Rules (только в режиме Правила)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (s.dpiSmartAutoUpdateRules) palette.warning else palette.textPrimary
+                        )
+                        Text(
+                            text = "После умного сканирования сравнивает доступные через DPI сайты с текущими rules (скорость >35% или пинг), оптимизирует правила и сохраняет именованную версию конфига",
+                            fontSize = 9.5.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                    Switch(
+                        checked = s.dpiSmartAutoUpdateRules,
+                        onCheckedChange = { enabled ->
+                            controller.updateSettings(s.copy(dpiSmartAutoUpdateRules = enabled), recordChange = false)
+                        }
+                    )
+                }
                 if (controller.dpiWatchdogStatus.isNotBlank()) {
                     Text(
                         text = controller.dpiWatchdogStatus,
@@ -6908,7 +7140,7 @@ private fun DesktopDashboardByeDpiCard(
                         ) { Text("⏹ Остановить подбор", fontSize = 11.sp) }
                     } else {
                         Button(
-                            enabled = !controller.simModeActive,
+                            enabled = !controller.simModeActive && !controller.smartRulesChecking,
                             onClick = {
                                 val blKeys = DesktopDpiHistoryStore.getBlacklistedKeys()
                                 val filteredBye = allPresets.filterNot { p ->
@@ -6935,6 +7167,14 @@ private fun DesktopDashboardByeDpiCard(
                                 )
                             }
                         ) { Text("🧠 Умный подбор (без ЧС)", fontSize = 11.sp) }
+                    }
+                    if (s.dpiSmartAutoUpdateRules && s.routingMode == DesktopRoutingMode.RULE) {
+                        OutlinedButton(
+                            enabled = controller.running && !controller.simModeActive && !controller.dpiTesting && !controller.smartRulesChecking,
+                            onClick = { controller.runSmartRulesOptimizationNow() }
+                        ) {
+                            Text(if (controller.smartRulesChecking) "✨ Проверка Rules..." else "✨ Проверить Rules", fontSize = 11.sp)
+                        }
                     }
                     OutlinedButton(onClick = { smartTargetsExpanded = !smartTargetsExpanded }) {
                         Text(if (smartTargetsExpanded) "🎯 Приоритетные цели ▴" else "🎯 Приоритеты (${priorityGroups.size} ур., ${smartTargets.size} доменов) ▾", fontSize = 11.sp)

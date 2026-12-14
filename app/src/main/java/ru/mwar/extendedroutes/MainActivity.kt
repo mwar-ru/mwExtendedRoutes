@@ -3182,6 +3182,27 @@ private fun MwAppRoot(
         }
     }
 
+    // Синхронизация редактора, savedParts и истории версий при фоновом обновлении конфига (например, «Умное обновление Rules»)
+    LaunchedEffect(coreState.configExternalRevision) {
+        if (coreState.configExternalRevision > 0L) {
+            val loadedParts = withContext(Dispatchers.IO) {
+                ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+            }
+            val loadedVersions = withContext(Dispatchers.IO) {
+                ConfigHistoryManager.listVersions(context.filesDir)
+            }
+            baseField = TextFieldValue(loadedParts.base)
+            proxiesField = TextFieldValue(loadedParts.proxies)
+            rulesField = TextFieldValue(loadedParts.rules)
+            val comb = loadedParts.combineToConfigYaml()
+            unifiedField = TextFieldValue(comb)
+            lastUnifiedSyncedCombined = comb
+            savedParts = loadedParts
+            appliedParts = loadedParts
+            configVersions = loadedVersions
+        }
+    }
+
     // Живой опрос внешнего файла синхронизации (JSON) на лету без автоперезапуска VPN
     LaunchedEffect(syncConfig.syncUri, syncConfig.autoSyncOnSave) {
         if (!syncConfig.autoSyncOnSave || syncConfig.syncUri.isBlank()) return@LaunchedEffect
@@ -8146,6 +8167,66 @@ private fun DashboardVpnRoutingCard(
                 color = palette.primary,
                 modifier = Modifier.padding(top = 2.dp)
             )
+        }
+
+        if (state.smartRulesUpdateNotice.isNotBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.warningSoftBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.warning.copy(alpha = 0.85f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "⚠ Конфиг обновлён по результатам умного тестирования Rules",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.warning,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.warning.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                            .clickable { CoreState.setSmartRulesUpdateNotice("") }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text("✕ Скрыть", fontSize = 10.sp, fontWeight = FontWeight.Medium, color = palette.warning)
+                    }
+                }
+                Text(
+                    text = state.smartRulesUpdateNotice,
+                    fontSize = 10.5.sp,
+                    color = palette.textPrimary,
+                    lineHeight = 14.sp
+                )
+                if (state.smartRulesUpdateDetails.isNotEmpty()) {
+                    state.smartRulesUpdateDetails.take(8).forEach { line ->
+                        Text(
+                            text = "• $line",
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (state.smartRulesUpdateDetails.size > 8) {
+                        Text(
+                            text = "… и ещё ${state.smartRulesUpdateDetails.size - 8}",
+                            fontSize = 9.5.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                }
+            }
         }
 
         // Железобетонная плашка о горячих изменениях: отображается ТОЛЬКО на Главной, переживает перезапуск приложения/устройства и синхронизируется в JSON.

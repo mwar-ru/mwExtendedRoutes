@@ -216,7 +216,7 @@ object ConfigHistoryManager {
 
     fun renameVersion(filesDir: File, version: ConfigVersion, newTitle: String): List<ConfigVersion> {
         if (!version.file.exists()) return listVersions(filesDir)
-        val trimmed = newTitle.replace('\n', ' ').replace('\r', ' ').trim().take(48)
+        val trimmed = newTitle.replace('\n', ' ').replace('\r', ' ').trim().take(180)
         val isNowNamed = trimmed.isNotEmpty()
         val finalTitle = if (isNowNamed) trimmed else "Сохранено"
         val parts = readVersionParts(version)
@@ -297,7 +297,7 @@ object ConfigHistoryManager {
     }
 
     private fun sanitizeTitle(raw: String): String {
-        return raw.replace('\n', ' ').replace('\r', ' ').trim().take(48).ifBlank { "Сохранено" }
+        return raw.replace('\n', ' ').replace('\r', ' ').trim().take(180).ifBlank { "Сохранено" }
     }
 
     private fun serializeSnapshot(parts: ConfigParts, title: String, isNamed: Boolean): String {

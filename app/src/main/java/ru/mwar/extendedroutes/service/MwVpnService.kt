@@ -1669,6 +1669,26 @@ class MwVpnService : VpnService() {
                 autoRunning = false,
                 status = "✓ Подобрано: ${bestGroup.title} (${formatTierProgress(bestRun, priorityGroups)}$spdDisp · $latDisp)"
             )
+            if (ByeDpiPrefs.loadSmartAutoUpdateRules(this) &&
+                CoreState.state.value.routingMode == RoutingMode.RULE &&
+                !smartWatchdogCancel.get()
+            ) {
+                val passedDomains = bestRun.siteResults.filter { it.ok }.map { it.domain }
+                if (passedDomains.isNotEmpty()) {
+                    runCatching { Thread.sleep(350L) }
+                    val opt = SmartRulesOptimizer.optimizeRulesForDomains(this, passedDomains) { st ->
+                        CoreState.setByeDpiSmartState(autoRunning = true, status = st)
+                    }
+                    CoreState.setByeDpiSmartState(
+                        autoRunning = false,
+                        status = if (opt.changedDomains.isNotEmpty()) {
+                            "✨ Rules обновлены (${opt.changedDomains.size}) · ${bestGroup.title}"
+                        } else {
+                            "✓ Подобрано: ${bestGroup.title} (${formatTierProgress(bestRun, priorityGroups)}$spdDisp · $latDisp)"
+                        }
+                    )
+                }
+            }
             return bestRun.reachedAllTiers(priorityGroups)
         }
 

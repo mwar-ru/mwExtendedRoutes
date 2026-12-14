@@ -200,6 +200,9 @@ data class CoreUiState(
     val geoLastUpdatedMs: Long = 0L,
     val hasHotReloadChanges: Boolean = false,
     val hotReloadNotice: String = "",
+    val smartRulesUpdateNotice: String = "",
+    val smartRulesUpdateDetails: List<String> = emptyList(),
+    val configExternalRevision: Long = 0L,
     val pendingChange: PendingChangeRecord? = null,
     val errorBanner: CoreErrorBannerEvent? = null,
     val logs: List<CoreLogItem> = emptyList()
@@ -539,6 +542,14 @@ object CoreState {
 
     fun setHotReloadNotice(notice: String) {
         _state.update { it.copy(hotReloadNotice = notice) }
+    }
+
+    fun setSmartRulesUpdateNotice(notice: String, details: List<String> = emptyList()) {
+        _state.update { it.copy(smartRulesUpdateNotice = notice, smartRulesUpdateDetails = details) }
+    }
+
+    fun bumpConfigExternalRevision() {
+        _state.update { it.copy(configExternalRevision = it.configExternalRevision + 1L) }
     }
 
     fun getEditorFontSize(context: Context): Int {

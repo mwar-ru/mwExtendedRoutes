@@ -971,6 +971,7 @@ object ProfileStore {
                     put("topologySimEnabled", uiState.topologySimEnabled)
                     put("geoAutoUpdateDays", uiState.geoAutoUpdateDays)
                     put("dpiSmartMode", ByeDpiPrefs.loadSmartModeEnabled(context))
+                    put("dpiSmartAutoUpdateRules", ByeDpiPrefs.loadSmartAutoUpdateRules(context))
                     put("smartPriorityGroups", JSONArray().apply {
                         ByeDpiPrefs.loadSmartPriorityGroups(context).forEach { tier -> put(JSONArray(tier)) }
                     })
@@ -1188,6 +1189,12 @@ object ProfileStore {
                         ByeDpiPrefs.saveSmartModeEnabled(
                             context,
                             sys.optBoolean("dpiSmartMode", ByeDpiPrefs.loadSmartModeEnabled(context))
+                        )
+                    }
+                    if (sys.has("dpiSmartAutoUpdateRules")) {
+                        ByeDpiPrefs.saveSmartAutoUpdateRules(
+                            context,
+                            sys.optBoolean("dpiSmartAutoUpdateRules", ByeDpiPrefs.loadSmartAutoUpdateRules(context))
                         )
                     }
                     sys.optJSONArray("smartPriorityGroups")?.let { arr ->

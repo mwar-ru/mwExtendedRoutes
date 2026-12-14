@@ -53,6 +53,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.mwar.extendedroutes.data.CoreState
@@ -60,6 +61,7 @@ import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.ProxyGroupYamlEntry
 import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.ProxyYamlEntry
+import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.jni.CoreBridge
 import ru.mwar.extendedroutes.service.ByeDpiHistoryStoreData
 import ru.mwar.extendedroutes.service.ByeDpiManualScanFilter
@@ -78,6 +80,7 @@ import ru.mwar.extendedroutes.service.ByeDpiTestScope
 import ru.mwar.extendedroutes.service.ByeDpiTestSniMode
 import ru.mwar.extendedroutes.service.ByeDpiTester
 import ru.mwar.extendedroutes.service.MwVpnService
+import ru.mwar.extendedroutes.service.SmartRulesOptimizer
 import ru.mwar.extendedroutes.ui.ProxyColorPalette
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -112,6 +115,8 @@ internal object ByeDpiLiveTesterState {
     var selectedSniByStrategy by mutableStateOf<Map<String, String>>(emptyMap())
     var sniTestStatsMap by mutableStateOf<Map<String, ByeDpiSniSummaryItem>>(emptyMap())
     var smartModeEnabled by mutableStateOf(true)
+    var smartAutoUpdateRules by mutableStateOf(false)
+    var smartRulesChecking by mutableStateOf(false)
     var smartPriorityGroups by mutableStateOf<List<List<String>>>(ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS)
     var smartTargets by mutableStateOf<List<String>>(ByeDpiSettings.DEFAULT_SMART_TARGETS)
     var smartAutoTested by mutableStateOf(false)
@@ -120,10 +125,11 @@ internal object ByeDpiLiveTesterState {
     var historyStore by mutableStateOf(ByeDpiHistoryStoreData())
 
     val isBusy: Boolean
-        get() = running || speedTestingKey != null
+        get() = running || speedTestingKey != null || smartRulesChecking
 
     val shortStatusBadge: String
         get() = when {
+            smartRulesChecking -> "✨ Проверка Rules…"
             speedTestingKey != null && !running -> "⚡ Скорость…"
             speedPhase && progressTotal > 0 -> "⚡ Скорость $progressDone/$progressTotal"
             running && progressTotal > 0 -> "⚡ Тест $progressDone/$progressTotal"
@@ -138,6 +144,7 @@ internal object ByeDpiLiveTesterState {
         speedTestEnabled = ByeDpiPrefs.loadSpeedTestEnabled(appCtx)
         speedTestTopN = ByeDpiPrefs.loadSpeedTestTopN(appCtx)
         smartModeEnabled = ByeDpiPrefs.loadSmartModeEnabled(appCtx)
+        smartAutoUpdateRules = ByeDpiPrefs.loadSmartAutoUpdateRules(appCtx)
         smartPriorityGroups = ByeDpiPrefs.loadSmartPriorityGroups(appCtx)
         smartTargets = smartPriorityGroups.flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
         smartAutoTested = ByeDpiPrefs.loadSmartAutoTested(appCtx)
@@ -154,9 +161,10 @@ internal object ByeDpiLiveTesterState {
     }
 
     fun reloadFromCache(context: Context) {
-        if (running || speedTestingKey != null) return
+        if (running || speedTestingKey != null || smartRulesChecking) return
         val appCtx = context.applicationContext
         smartModeEnabled = ByeDpiPrefs.loadSmartModeEnabled(appCtx)
+        smartAutoUpdateRules = ByeDpiPrefs.loadSmartAutoUpdateRules(appCtx)
         smartPriorityGroups = ByeDpiPrefs.loadSmartPriorityGroups(appCtx)
         smartTargets = smartPriorityGroups.flatten().distinct().ifEmpty { ByeDpiSettings.DEFAULT_SMART_TARGETS }
         smartAutoTested = ByeDpiPrefs.loadSmartAutoTested(appCtx)
@@ -167,6 +175,39 @@ internal object ByeDpiLiveTesterState {
             groupedResults = cached.groupedResults
             sniSummaries = cached.sniSummaries
             savedAtMs = cached.savedAtMs
+        }
+    }
+
+    fun runSmartRulesOptimizationNow(context: Context, fallbackSites: List<String>) {
+        if (running || speedTestingKey != null || smartRulesChecking) return
+        val appCtx = context.applicationContext
+        val passedFromBest = groupedResults.firstOrNull()?.bestResult?.siteResults
+            ?.filter { it.ok }
+            ?.map { it.domain }
+            ?.distinct()
+            .orEmpty()
+        val candidates = if (passedFromBest.isNotEmpty()) passedFromBest else fallbackSites
+        if (candidates.isEmpty()) {
+            currentLabel = "Нет доменов для проверки Rules — сначала запустите тест стратегий"
+            return
+        }
+        smartRulesChecking = true
+        currentLabel = "✨ Умное обновление Rules: сравнение ${candidates.size} сайтов..."
+        testerScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    SmartRulesOptimizer.optimizeRulesForDomains(appCtx, candidates) { step ->
+                        testerScope.launch(Dispatchers.Main.immediate) {
+                            currentLabel = step
+                        }
+                    }
+                }
+                if (res.summary.isNotBlank()) {
+                    currentLabel = res.summary
+                }
+            } finally {
+                smartRulesChecking = false
+            }
         }
     }
 
@@ -629,12 +670,42 @@ internal object ByeDpiLiveTesterState {
                         }
                         else -> "Проверка завершена без результатов"
                     }
+                    if (
+                        smartMode &&
+                        !cancelFlag.get() &&
+                        smartAutoUpdateRules &&
+                        bestGroup != null &&
+                        CoreState.state.value.running &&
+                        CoreState.state.value.routingMode == RoutingMode.RULE
+                    ) {
+                        val passedDomains = bestGroup.bestResult.siteResults
+                            .filter { it.ok }
+                            .map { it.domain }
+                            .distinct()
+                        if (passedDomains.isNotEmpty()) {
+                            smartRulesChecking = true
+                            currentLabel = "✨ Умное обновление Rules: сравнение ${passedDomains.size} сайтов..."
+                            delay(350L)
+                            val optRes = withContext(Dispatchers.IO) {
+                                SmartRulesOptimizer.optimizeRulesForDomains(appCtx, passedDomains) { step ->
+                                    testerScope.launch(Dispatchers.Main.immediate) {
+                                        currentLabel = step
+                                    }
+                                }
+                            }
+                            if (optRes.summary.isNotBlank()) {
+                                currentLabel = optRes.summary
+                            }
+                            smartRulesChecking = false
+                        }
+                    }
                 }
             }
             } finally {
                 running = false
                 speedPhase = false
                 speedTestingKey = null
+                smartRulesChecking = false
                 CoreState.uiByeDpiTestRunning = false
             }
         }
@@ -695,6 +766,9 @@ internal data class DashboardByeDpiUiState(
     val rulesYaml: String,
     val minimalMode: Boolean = false,
     val smartModeEnabled: Boolean = true,
+    val smartAutoUpdateRules: Boolean = false,
+    val smartRulesChecking: Boolean = false,
+    val canRunSmartRulesCheck: Boolean = false,
     val smartPriorityGroups: List<List<String>> = ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS,
     val smartTargets: List<String> = ByeDpiSettings.DEFAULT_SMART_TARGETS,
     val smartLiveLeaderLabel: String = "",
@@ -760,6 +834,8 @@ internal class DashboardByeDpiActions(
     val onCreateGroupForByeDpi: () -> Unit,
     val onMutateRulesYaml: (String, String) -> Unit,
     val onToggleSmartMode: (Boolean) -> Unit,
+    val onToggleSmartAutoUpdateRules: (Boolean) -> Unit,
+    val onRunSmartRulesCheckNow: () -> Unit,
     val onSetSmartPriorityGroups: (List<List<String>>) -> Unit,
     val onSetSmartTargets: (List<String>) -> Unit,
     val onNewSmartTargetInputChange: (String) -> Unit,
@@ -1146,6 +1222,20 @@ private fun ByeDpiSmartModeSection(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+        } else if (ui.smartRulesChecking) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                color = palette.primary,
+                trackColor = palette.surface
+            )
+            Text(
+                text = ui.testerCurrentLabel.ifBlank { "✨ Умное обновление Rules: сравнение маршрутов..." },
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                color = palette.primarySoftText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         } else if (ui.smartLiveLeaderLabel.isNotBlank()) {
             Text(
                 text = "✓ Подобрано: ${ui.smartLiveLeaderLabel}",
@@ -1157,10 +1247,45 @@ private fun ByeDpiSmartModeSection(
             )
         }
 
+        // Отдельная функция «Умное обновление Rules»
         Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .background(palette.surface.copy(alpha = 0.72f))
+                .border(
+                    1.dp,
+                    if (ui.smartAutoUpdateRules) palette.primary.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.6f),
+                    RoundedCornerShape(6.dp)
+                )
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = "✨ Умное обновление Rules",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (ui.smartAutoUpdateRules) palette.primary else palette.textPrimary
+                )
+                Text(
+                    text = "В режиме Правила после умного теста сравнивает доступ через текущие rules и ByeDPI (скорость >35%, иначе пинг), обновляет конфиг и создаёт именованную версию.",
+                    fontSize = 9.sp,
+                    color = palette.textSecondary,
+                    lineHeight = 12.sp
+                )
+            }
+            Switch(
+                checked = ui.smartAutoUpdateRules,
+                onCheckedChange = actions.onToggleSmartAutoUpdateRules
+            )
+        }
+
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (ui.testerRunning) {
                 OutlinedButton(
@@ -1173,13 +1298,25 @@ private fun ByeDpiSmartModeSection(
             } else {
                 Button(
                     onClick = actions.onStartSmartTest,
-                    enabled = ui.byeDpiEnabled,
+                    enabled = ui.byeDpiEnabled && !ui.smartRulesChecking,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.height(30.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = palette.primary)
                 ) {
                     Text("🧠 Умный подбор", fontSize = 11.sp)
                 }
+            }
+            OutlinedButton(
+                onClick = actions.onRunSmartRulesCheckNow,
+                enabled = ui.canRunSmartRulesCheck,
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
+                modifier = Modifier.height(30.dp)
+            ) {
+                Text(
+                    text = if (ui.smartRulesChecking) "✨ Проверка…" else "✨ Проверить Rules",
+                    fontSize = 11.sp,
+                    color = if (ui.canRunSmartRulesCheck) palette.primary else palette.textMuted
+                )
             }
             OutlinedButton(
                 onClick = { targetsEditorExpanded = !targetsEditorExpanded },
@@ -3701,6 +3838,9 @@ internal fun DashboardByeDpiSection(
             rulesYaml = rulesYaml,
             minimalMode = minimalMode,
             smartModeEnabled = testerState.smartModeEnabled,
+            smartAutoUpdateRules = testerState.smartAutoUpdateRules,
+            smartRulesChecking = testerState.smartRulesChecking,
+            canRunSmartRulesCheck = state.running && state.routingMode == RoutingMode.RULE && byeDpiEnabled && !testerState.running && !testerState.smartRulesChecking,
             smartPriorityGroups = testerState.smartPriorityGroups,
             smartTargets = testerState.smartTargets,
             smartLiveLeaderLabel = testerState.liveBestLabel,
@@ -3911,6 +4051,14 @@ internal fun DashboardByeDpiSection(
                 testerState.smartModeEnabled = enabled
                 ByeDpiPrefs.saveSmartModeEnabled(context, enabled)
                 notifySmartWatchdogCheck()
+            },
+            onToggleSmartAutoUpdateRules = { enabled ->
+                testerState.smartAutoUpdateRules = enabled
+                ByeDpiPrefs.saveSmartAutoUpdateRules(context, enabled)
+            },
+            onRunSmartRulesCheckNow = {
+                val fallback = testerState.smartTargets.ifEmpty { testSites }
+                testerState.runSmartRulesOptimizationNow(context, fallback)
             },
             onSetSmartPriorityGroups = { groups ->
                 val saved = ByeDpiPrefs.saveSmartPriorityGroups(context, groups)

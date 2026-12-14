@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.4"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.5"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -487,6 +487,7 @@ data class DesktopSettings(
     val byeDpiFavoritePresetKeys: List<String> = emptyList(),
     val dpiTestSites: List<String> = emptyList(),
     val dpiSmartMode: Boolean = true,
+    val dpiSmartAutoUpdateRules: Boolean = false,
     val dpiSmartTargets: List<String> = DEFAULT_SMART_TARGETS,
     val dpiSmartPriorityGroups: List<List<String>> = DEFAULT_SMART_PRIORITY_GROUPS,
     val dpiSmartAutoTested: Boolean = false,
@@ -902,6 +903,7 @@ object DesktopSettingsStore {
                 byeDpiFavoritePresetKeys = favPresetKeys,
                 dpiTestSites = testSites,
                 dpiSmartMode = j.optBoolean("dpiSmartMode", true),
+                dpiSmartAutoUpdateRules = j.optBoolean("dpiSmartAutoUpdateRules", false),
                 dpiSmartTargets = smartPriorityGroups.flatten().distinct().ifEmpty { DesktopSettings.DEFAULT_SMART_TARGETS },
                 dpiSmartPriorityGroups = smartPriorityGroups,
                 dpiSmartAutoTested = j.optBoolean("dpiSmartAutoTested", false),
@@ -985,6 +987,7 @@ object DesktopSettingsStore {
             put("byeDpiFavoritePresetKeys", JSONArray(s.byeDpiFavoritePresetKeys))
             put("dpiTestSites", JSONArray(s.dpiTestSites))
             put("dpiSmartMode", s.dpiSmartMode)
+            put("dpiSmartAutoUpdateRules", s.dpiSmartAutoUpdateRules)
             put("dpiSmartTargets", JSONArray(s.resolvedSmartTargets()))
             put("dpiSmartPriorityGroups", JSONArray().apply {
                 s.resolvedSmartPriorityGroups().forEach { tier -> put(JSONArray(tier)) }
@@ -1144,6 +1147,7 @@ object DesktopSettingsStore {
                     put("topologySimEnabled", settings.topologySimEnabled)
                     put("geoAutoUpdateDays", settings.geoAutoUpdateDays)
                     put("dpiSmartMode", settings.dpiSmartMode)
+                    put("dpiSmartAutoUpdateRules", settings.dpiSmartAutoUpdateRules)
                     put("smartPriorityGroups", JSONArray().apply {
                         settings.resolvedSmartPriorityGroups().forEach { tier -> put(JSONArray(tier)) }
                     })
@@ -1247,6 +1251,7 @@ object DesktopSettingsStore {
             byeDpiSni = chosenProfile?.optString("byeDpiSni", current.byeDpiSni)?.ifBlank { current.byeDpiSni } ?: current.byeDpiSni,
             byeDpiFavoritePresetKeys = mergedFavKeys,
             dpiSmartMode = sys?.optBoolean("dpiSmartMode", current.dpiSmartMode) ?: current.dpiSmartMode,
+            dpiSmartAutoUpdateRules = sys?.optBoolean("dpiSmartAutoUpdateRules", current.dpiSmartAutoUpdateRules) ?: current.dpiSmartAutoUpdateRules,
             dpiSmartPriorityGroups = importedPriorityGroups,
             dpiSmartTargets = importedPriorityGroups.flatten().distinct().ifEmpty { current.resolvedSmartTargets() },
             lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", current.lanBypassEnabled) ?: current.lanBypassEnabled,

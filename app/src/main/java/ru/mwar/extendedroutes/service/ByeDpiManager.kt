@@ -530,6 +530,7 @@ object ByeDpiPrefs {
     private const val KEY_SPEED_TEST_ENABLED = "tester_speed_test_enabled"
     private const val KEY_SPEED_TEST_TOP_N = "tester_speed_test_top_n"
     private const val KEY_SMART_MODE_ENABLED = "smart_mode_enabled"
+    private const val KEY_SMART_AUTO_UPDATE_RULES = "smart_auto_update_rules"
     private const val KEY_SMART_TARGETS = "smart_targets_json"
     private const val KEY_SMART_PRIORITY_GROUPS = "smart_priority_groups_json"
     private const val KEY_SMART_AUTO_TESTED = "smart_auto_tested"
@@ -543,6 +544,18 @@ object ByeDpiPrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_SMART_MODE_ENABLED, enabled)
+            .apply()
+    }
+
+    fun loadSmartAutoUpdateRules(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SMART_AUTO_UPDATE_RULES, false)
+    }
+
+    fun saveSmartAutoUpdateRules(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SMART_AUTO_UPDATE_RULES, enabled)
             .apply()
     }
 
@@ -2601,6 +2614,329 @@ object ByeDpiTester {
             }
         }
         return StreamMeasure(false, 0L, 0L, 0.0, false)
+    }
+}
+
+data class ByeDpiRouteProbeMetrics(
+    val domain: String,
+    val ok: Boolean,
+    val pingMs: Int,
+    val speedMbps: Double
+)
+
+data class SmartRulesOptResult(
+    val checkedCount: Int,
+    val changedDomains: List<String>,
+    val changedDetails: List<String>,
+    val namedVersionTitle: String = "",
+    val summary: String = ""
+)
+
+object SmartRulesOptimizer {
+    private val runningGuard = AtomicBoolean(false)
+
+    fun normalizeRuleDomain(raw: String): String {
+        var s = raw.trim().lowercase(java.util.Locale.US)
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore("?")
+            .substringBefore("#")
+            .substringBefore(":")
+            .trimEnd('.')
+        if (s.startsWith("www.") && s.count { it == '.' } >= 2) {
+            s = s.removePrefix("www.")
+        }
+        return s
+    }
+
+    fun extractMixedPort(baseYaml: String): Int {
+        for (line in baseYaml.lines()) {
+            val t = line.trim()
+            if (t.startsWith("#")) continue
+            if (t.startsWith("mixed-port:") || t.startsWith("port:")) {
+                val p = t.substringAfter(":").trim().takeWhile(Char::isDigit).toIntOrNull()
+                if (p != null && p in 1024..65535) return p
+            }
+        }
+        return 7897
+    }
+
+    fun probeDomainRouteMetrics(
+        rawDomain: String,
+        proxy: Proxy,
+        timeoutMs: Int = 2800
+    ): ByeDpiRouteProbeMetrics {
+        val domain = normalizeRuleDomain(rawDomain)
+        if (domain.isEmpty()) return ByeDpiRouteProbeMetrics(domain, false, 9999, 0.0)
+        val initialUrl = when (domain) {
+            "googlevideo.com" -> "https://redirector.googlevideo.com/generate_204"
+            "i.ytimg.com" -> "https://i.ytimg.com/generate_204"
+            else -> "https://$domain/"
+        }
+        var currentUrl = initialUrl
+        var lastOk = false
+        var lastPing = 9999
+        var lastSpeed = 0.0
+
+        for (hop in 0..1) {
+            var conn: HttpURLConnection? = null
+            try {
+                val t0 = System.currentTimeMillis()
+                conn = (URL(currentUrl).openConnection(proxy) as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = timeoutMs
+                    readTimeout = timeoutMs
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    setRequestProperty("Connection", "close")
+                }
+                val code = conn.responseCode
+                val tHeaders = System.currentTimeMillis()
+                val pingMs = (tHeaders - t0).toInt().coerceAtLeast(1)
+                if (code in 300..399 && hop == 0) {
+                    val loc = conn.getHeaderField("Location").orEmpty().trim()
+                    val nextUrl = runCatching { URL(URL(currentUrl), loc).toString() }.getOrNull()
+                    val nextHost = runCatching { java.net.URI(nextUrl ?: "").host?.lowercase(java.util.Locale.US).orEmpty() }.getOrDefault("")
+                    if (!nextUrl.isNullOrBlank() && (nextHost == domain || nextHost.endsWith(".$domain"))) {
+                        lastOk = true
+                        lastPing = pingMs
+                        currentUrl = nextUrl
+                        continue
+                    }
+                }
+                val ok = code in 200..499
+                var speedMbps = 0.0
+                if (ok) {
+                    val maxBytes = 512 * 1024
+                    val maxReadWindowMs = 1800L
+                    val buf = ByteArray(16 * 1024)
+                    var totalBytes = 0L
+                    val readStart = System.currentTimeMillis()
+                    runCatching {
+                        val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                        stream?.use { inp ->
+                            while (totalBytes < maxBytes) {
+                                if (System.currentTimeMillis() - readStart >= maxReadWindowMs) break
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                totalBytes += n
+                            }
+                        }
+                    }
+                    val readMs = (System.currentTimeMillis() - readStart).coerceAtLeast(1L)
+                    if (totalBytes >= 16_384L) {
+                        speedMbps = (totalBytes.toDouble() * 8.0) / (readMs.toDouble() * 1000.0)
+                    }
+                }
+                lastOk = ok
+                lastPing = if (ok) pingMs else 9999
+                lastSpeed = speedMbps
+                break
+            } catch (_: Throwable) {
+                if (hop == 0) {
+                    lastOk = false
+                    lastPing = 9999
+                    lastSpeed = 0.0
+                }
+                break
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+        return ByeDpiRouteProbeMetrics(domain, lastOk, lastPing, lastSpeed)
+    }
+
+    fun shouldDpiWinOverCurrentRule(
+        cur: ByeDpiRouteProbeMetrics,
+        dpi: ByeDpiRouteProbeMetrics
+    ): Pair<Boolean, String> {
+        if (!dpi.ok) return false to "DPI недоступен на проверке"
+        if (!cur.ok) {
+            return true to "по rules недоступен, через DPI OK (${dpi.pingMs}мс)"
+        }
+        if (dpi.speedMbps > 0.0 && cur.speedMbps > 0.0) {
+            val maxS = maxOf(dpi.speedMbps, cur.speedMbps)
+            val minS = minOf(dpi.speedMbps, cur.speedMbps)
+            if ((maxS - minS) / maxS > 0.35) {
+                val dpiFaster = dpi.speedMbps > cur.speedMbps
+                val pct = (((maxS - minS) / minS) * 100.0).toInt().coerceAtLeast(36)
+                val dpiStr = String.format(java.util.Locale.US, "%.1f", dpi.speedMbps)
+                val curStr = String.format(java.util.Locale.US, "%.1f", cur.speedMbps)
+                return if (dpiFaster) {
+                    true to "DPI быстрее по скорости (+$pct%: $dpiStr vs $curStr Mbps)"
+                } else {
+                    false to "rules быстрее по скорости (+$pct%: $curStr vs $dpiStr Mbps)"
+                }
+            }
+        }
+        val dpiBetterPing = dpi.pingMs in 1..9998 && (cur.pingMs !in 1..9998 || dpi.pingMs < cur.pingMs)
+        return if (dpiBetterPing) {
+            true to "DPI быстрее по пингу (${dpi.pingMs}мс vs ${cur.pingMs}мс)"
+        } else {
+            false to "rules оптимальны по пингу (${cur.pingMs}мс vs ${dpi.pingMs}мс)"
+        }
+    }
+
+    private fun buildNamedSnapshotTitle(
+        context: Context,
+        sourceParts: ru.mwar.extendedroutes.data.ConfigParts
+    ): String {
+        val sourceCombined = sourceParts.combineToConfigYaml()
+        val sourceLines = if (sourceCombined.isEmpty()) 0 else sourceCombined.count { it == '\n' } + 1
+        val sourceBytes = sourceCombined.toByteArray(Charsets.UTF_8).size
+        val matchedVer = ru.mwar.extendedroutes.data.ConfigHistoryManager.listVersions(context.filesDir).firstOrNull { v ->
+            ru.mwar.extendedroutes.data.ConfigHistoryManager.readVersionParts(v) == sourceParts
+        }
+        val syncCfg = ru.mwar.extendedroutes.data.ProfileStore.loadSyncConfig(context)
+        val activeProfName = ru.mwar.extendedroutes.data.ProfileStore.loadCollection(context)?.profiles
+            ?.firstOrNull { it.id == syncCfg.activeProfileId }?.name
+            ?.takeIf { it.isNotBlank() } ?: "Основной"
+        val baseName = matchedVer?.note?.trim()?.takeIf { it.isNotEmpty() } ?: activeProfName
+        val fmt = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss", java.util.Locale.getDefault())
+        val fallbackDate = fmt.format(
+            java.util.Date(
+                File(context.filesDir, MwVpnService.CONFIG_FILE_NAME).lastModified().takeIf { it > 0L }
+                    ?: System.currentTimeMillis()
+            )
+        )
+        val baseDate = matchedVer?.formattedTime?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackDate
+        return "Автоматическое улучшение: $baseName, $baseDate, $sourceLines строк, $sourceBytes байт"
+    }
+
+    /**
+     * «Умное обновление Rules» для Android:
+     * сравнивает доступ к сайтам, прошедшим DPI-тест, через текущие rules (127.0.0.1:mixed-port)
+     * против активного ByeDPI (127.0.0.1:10809) по правилу скорости (>35%) или пинга.
+     * При улучшении обновляет rules, создаёт Именованную версию в Истории версий,
+     * применяет конфиг на горячую и показывает предупреждение пользователю.
+     */
+    fun optimizeRulesForDomains(
+        context: Context,
+        candidateDomains: List<String>,
+        onProgress: ((String) -> Unit)? = null
+    ): SmartRulesOptResult {
+        val appCtx = context.applicationContext
+        val ui = CoreState.state.value
+        if (!ui.running || ui.routingMode != ru.mwar.extendedroutes.data.RoutingMode.RULE) {
+            return SmartRulesOptResult(0, emptyList(), emptyList(), summary = "Доступно при запущенном VPN в режиме Правила (Rules)")
+        }
+        if (!ByeDpiPrefs.load(appCtx).enabled) {
+            return SmartRulesOptResult(0, emptyList(), emptyList(), summary = "ByeDPI отключён")
+        }
+        if (!runningGuard.compareAndSet(false, true)) {
+            return SmartRulesOptResult(0, emptyList(), emptyList(), summary = "Проверка Rules уже выполняется")
+        }
+        return try {
+            val normalizedCandidates = candidateDomains
+                .map { normalizeRuleDomain(it) }
+                .filter { it.isNotEmpty() && it.contains(".") }
+                .distinct()
+            if (normalizedCandidates.isEmpty()) {
+                return SmartRulesOptResult(0, emptyList(), emptyList(), summary = "Нет доменов для проверки Rules")
+            }
+
+            val sourceParts = ru.mwar.extendedroutes.data.ConfigHistoryManager.loadOrMigrate(appCtx.filesDir).parts
+            val domainsToCheck = normalizedCandidates.filter { domain ->
+                ru.mwar.extendedroutes.data.ProxyLinkParser.applyTopologyRerouteRule(
+                    rulesYaml = sourceParts.rules,
+                    targetValue = domain,
+                    isProcess = false,
+                    newProxyTarget = "ByeDPI"
+                ).changed
+            }
+            if (domainsToCheck.isEmpty()) {
+                val msg = "Все ${normalizedCandidates.size} проверенных сайтов уже идут через ByeDPI"
+                CoreState.appendLog("INFO", "SmartRules", msg)
+                return SmartRulesOptResult(0, emptyList(), emptyList(), summary = msg)
+            }
+
+            val mixedPort = extractMixedPort(sourceParts.base)
+            val rulesProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort))
+            val dpiProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LOCAL_PORT))
+
+            var workingRules = sourceParts.rules
+            val changedDomains = mutableListOf<String>()
+            val changedDetails = mutableListOf<String>()
+
+            for ((idx, domain) in domainsToCheck.withIndex()) {
+                onProgress?.invoke("✨ Умное обновление Rules [${idx + 1}/${domainsToCheck.size}]: $domain...")
+                val curM = probeDomainRouteMetrics(domain, rulesProxy, timeoutMs = 2800)
+                val dpiM = probeDomainRouteMetrics(domain, dpiProxy, timeoutMs = 2800)
+                val (dpiWins, reason) = shouldDpiWinOverCurrentRule(curM, dpiM)
+                CoreState.appendLog(
+                    "INFO",
+                    "SmartRules",
+                    "$domain: rules=${if (curM.ok) "${curM.pingMs}мс/${String.format(java.util.Locale.US, "%.1f", curM.speedMbps)}Mbps" else "FAIL"} vs DPI=${if (dpiM.ok) "${dpiM.pingMs}мс/${String.format(java.util.Locale.US, "%.1f", dpiM.speedMbps)}Mbps" else "FAIL"} → ${if (dpiWins) "обновить → ByeDPI" else "оставить"} ($reason)"
+                )
+                if (dpiWins) {
+                    val res = ru.mwar.extendedroutes.data.ProxyLinkParser.applyTopologyRerouteRule(
+                        rulesYaml = workingRules,
+                        targetValue = domain,
+                        isProcess = false,
+                        newProxyTarget = "ByeDPI"
+                    )
+                    if (res.changed) {
+                        workingRules = res.rulesYaml
+                        changedDomains.add(domain)
+                        changedDetails.add("$domain → ByeDPI ($reason)")
+                    }
+                }
+            }
+
+            if (changedDomains.isNotEmpty() && workingRules != sourceParts.rules) {
+                val updatedParts = sourceParts.copy(rules = workingRules)
+                val namedTitle = buildNamedSnapshotTitle(appCtx, sourceParts)
+                ru.mwar.extendedroutes.data.ConfigHistoryManager.saveParts(
+                    filesDir = appCtx.filesDir,
+                    parts = updatedParts,
+                    note = namedTitle,
+                    isNamed = true
+                )
+                ru.mwar.extendedroutes.data.ProfileStore.snapshotCurrentIntoActiveProfile(appCtx, updatedParts)
+
+                val baseline = CoreState.getSessionBaseline()
+                val beforeSnap = baseline?.parts ?: sourceParts
+                val syncCfg = ru.mwar.extendedroutes.data.ProfileStore.loadSyncConfig(appCtx)
+                val activeProf = ru.mwar.extendedroutes.data.ProfileStore.loadCollection(appCtx)?.profiles
+                    ?.firstOrNull { it.id == syncCfg.activeProfileId }
+                CoreState.recordPendingChange(
+                    context = appCtx,
+                    requiresRestart = false,
+                    beforeParts = beforeSnap,
+                    profileId = activeProf?.id ?: syncCfg.activeProfileId,
+                    profileName = activeProf?.name ?: "Основной",
+                    summary = namedTitle,
+                    beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
+                    beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
+                    beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
+                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                )
+                CoreState.refreshHotReloadState(updatedParts, "Умное обновление Rules (${changedDomains.size})")
+                runCatching {
+                    appCtx.startService(
+                        android.content.Intent(appCtx, MwVpnService::class.java)
+                            .setAction(MwVpnService.ACTION_RELOAD)
+                    )
+                }
+                changedDomains.forEach { d ->
+                    runCatching { ru.mwar.extendedroutes.data.MihomoMonitor.closeAndClearConnectionsForTarget(d, false) }
+                }
+                val notice = "Конфиг обновлён по результатам умного тестирования Rules (оптимизировано доменов: ${changedDomains.size}). В Истории версий создана именованная версия: «$namedTitle»"
+                CoreState.setSmartRulesUpdateNotice(notice, changedDetails)
+                CoreState.bumpConfigExternalRevision()
+                CoreState.appendLog("WARN", "SmartRules", notice)
+                SmartRulesOptResult(domainsToCheck.size, changedDomains, changedDetails, namedTitle, notice)
+            } else {
+                val msg = "Проверка Rules завершена: текущие правила уже оптимальны (${domainsToCheck.size} доменов)"
+                CoreState.appendLog("INFO", "SmartRules", msg)
+                SmartRulesOptResult(domainsToCheck.size, emptyList(), emptyList(), summary = msg)
+            }
+        } finally {
+            runningGuard.set(false)
+        }
     }
 }
 

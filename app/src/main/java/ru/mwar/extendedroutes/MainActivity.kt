@@ -3781,6 +3781,23 @@ private fun MwAppRoot(
                         }
                     },
                     onAcceptHotChanges = {
+                        val pc = CoreState.state.value.pendingChange
+                        val base = CoreState.getSessionBaseline()
+                        val beforeYaml = pc?.beforeCombinedYaml()?.takeIf { it.isNotBlank() }
+                            ?: base?.parts?.combineToConfigYaml()
+                        var updatedManualName: String? = null
+                        if (!beforeYaml.isNullOrBlank()) {
+                            val normBefore = normYaml(beforeYaml)
+                            val matchedManual = ConfigHistoryManager.listVersions(context.filesDir).firstOrNull { v ->
+                                v.isNamed &&
+                                    !v.note.startsWith("Автоматическое улучшение:") &&
+                                    normYaml(ConfigHistoryManager.readVersionParts(v).combineToConfigYaml()) == normBefore
+                            }
+                            if (matchedManual != null) {
+                                configVersions = ConfigHistoryManager.overwriteVersion(context.filesDir, matchedManual, savedParts)
+                                updatedManualName = matchedManual.note
+                            }
+                        }
                         appliedParts = savedParts
                         appliedMultiProxyMode = CoreState.state.value.multiProxyMode
                         CoreState.captureSessionBaseline(savedParts, clearPendingNotice = true)
@@ -3788,7 +3805,21 @@ private fun MwAppRoot(
                         CoreState.setSmartRulesUpdateNotice("")
                         CoreState.refreshHotReloadState(savedParts, "")
                         ProfileStore.snapshotCurrentIntoActiveProfile(context, savedParts, bumpTimestamp = false)
-                        CoreState.appendLog("INFO", "UI", "Горячие изменения приняты без перезапуска")
+                        if (updatedManualName != null) {
+                            CoreState.appendLog("INFO", "UI", "Горячие изменения приняты и сохранены в ручной именованный конфиг «$updatedManualName» (без перезапуска)")
+                        } else {
+                            CoreState.appendLog("INFO", "UI", "Горячие изменения приняты без перезапуска")
+                        }
+                    },
+                    onDismissHotChanges = {
+                        appliedParts = savedParts
+                        appliedMultiProxyMode = CoreState.state.value.multiProxyMode
+                        CoreState.captureSessionBaseline(savedParts, clearPendingNotice = true)
+                        CoreState.clearPendingChangeFromHome(context)
+                        CoreState.setSmartRulesUpdateNotice("")
+                        CoreState.refreshHotReloadState(savedParts, "")
+                        ProfileStore.snapshotCurrentIntoActiveProfile(context, savedParts, bumpTimestamp = false)
+                        CoreState.appendLog("INFO", "UI", "Уведомление о горячих изменениях скрыто (без сохранения в ручной конфиг)")
                     },
                     onSelectRoutingMode = { mode ->
                         val prevMode = CoreState.state.value.routingMode
@@ -5565,6 +5596,7 @@ private fun DashboardTab(
     onFlushDnsAndFakeIp: () -> Unit,
     onRollbackHotChanges: () -> Unit,
     onAcceptHotChanges: () -> Unit,
+    onDismissHotChanges: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onToggleGlobalSelectedAppsOnly: (Boolean) -> Unit,
@@ -6536,6 +6568,7 @@ private fun DashboardTab(
             onFlushDnsAndFakeIp = onFlushDnsAndFakeIp,
             onRollbackHotChanges = onRollbackHotChanges,
             onAcceptHotChanges = onAcceptHotChanges,
+            onDismissHotChanges = onDismissHotChanges,
             onSelectRoutingMode = onSelectRoutingMode,
             onSelectGlobalProxyGroup = onSelectGlobalProxyGroup,
             onSetGlobalProxyChain = onSetGlobalProxyChain,
@@ -8055,6 +8088,7 @@ private fun DashboardVpnRoutingCard(
     onFlushDnsAndFakeIp: () -> Unit,
     onRollbackHotChanges: () -> Unit,
     onAcceptHotChanges: () -> Unit,
+    onDismissHotChanges: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onSetGlobalProxyChain: (List<String>) -> Unit,
@@ -8290,6 +8324,16 @@ private fun DashboardVpnRoutingCard(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .background(palette.surface)
+                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            .clickable { onDismissHotChanges() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("✕ Скрыть", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.surface)
                             .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
                             .clickable { showHomeHotDiff = true }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -8323,6 +8367,10 @@ private fun DashboardVpnRoutingCard(
                             showHomeHotDiff = false
                             onAcceptHotChanges()
                         }) { Text("✓ Принять", color = palette.success) }
+                        TextButton(onClick = {
+                            showHomeHotDiff = false
+                            onDismissHotChanges()
+                        }) { Text("✕ Скрыть", color = palette.textSecondary) }
                         TextButton(onClick = {
                             showHomeHotDiff = false
                             onRollbackHotChanges()

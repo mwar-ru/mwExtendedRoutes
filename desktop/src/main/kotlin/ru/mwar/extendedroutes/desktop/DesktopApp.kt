@@ -2015,8 +2015,23 @@ class DesktopAppController {
         addLog("INFO", "Router", "Изменения откачены к исходной конфигурации (незакреплённые авто-версии удалены)")
     }
 
-    /** Принимает горячие изменения без перезапуска ядра: фиксирует текущее состояние и скрывает плашки (включая Smart Rules). */
+    /** Принимает горячие изменения без перезапуска ядра: если до правок был активен ручной именованный конфиг — обновляет и его (сохраняя также автоконфиг), и скрывает плашки. */
     fun acceptHotChanges() {
+        val pc = pendingChange
+        val beforeYaml = pc?.beforeCombinedYaml()?.takeIf { it.isNotBlank() } ?: sessionBaselineConfigYaml
+        var updatedManualLabel: String? = null
+        if (!beforeYaml.isNullOrBlank()) {
+            val normBefore = DesktopYamlHelper.normalizeYaml(beforeYaml)
+            val matchedManual = DesktopStoreManager.loadYamlHistory().firstOrNull {
+                it.isNamed &&
+                    !it.label.startsWith(smartRulesVersionPrefix) &&
+                    DesktopYamlHelper.normalizeYaml(it.yaml) == normBefore
+            }
+            if (matchedManual != null) {
+                DesktopStoreManager.overwriteYamlSnapshot(matchedManual.id, configYaml)
+                updatedManualLabel = matchedManual.label
+            }
+        }
         sessionBaselineConfigYaml = configYaml
         sessionBaselineSettings = settings
         appliedConfigYaml = configYaml
@@ -2032,7 +2047,31 @@ class DesktopAppController {
                 runCatching { maybeWriteAutoSyncFile(settings, configYaml) }
             }
         }
-        addLog("INFO", "Router", "Горячие изменения приняты без перезапуска")
+        if (updatedManualLabel != null) {
+            addLog("INFO", "Router", "Горячие изменения приняты и сохранены в ручной именованный конфиг «$updatedManualLabel» (без перезапуска)")
+        } else {
+            addLog("INFO", "Router", "Горячие изменения приняты без перезапуска")
+        }
+    }
+
+    /** Просто скрывает уведомление о горячих изменениях (и сводку Smart Rules) без перезагрузки и без сохранения в ручной именованный конфиг. */
+    fun dismissHotChangesNotice() {
+        sessionBaselineConfigYaml = configYaml
+        sessionBaselineSettings = settings
+        appliedConfigYaml = configYaml
+        appliedSettings = settings
+        sessionHotVersionIds = emptyList()
+        hasHotReloadChanges = false
+        hotReloadNotice = ""
+        smartRulesUpdateNotice = ""
+        smartRulesUpdateDetails = emptyList()
+        clearPendingChangeFromHome()
+        if (settings.autoSyncEnabled && settings.autoSyncFilePath.isNotBlank()) {
+            controllerScope.launch(Dispatchers.IO) {
+                runCatching { maybeWriteAutoSyncFile(settings, configYaml) }
+            }
+        }
+        addLog("INFO", "Router", "Уведомление о горячих изменениях скрыто (без сохранения в ручной конфиг)")
     }
 
     fun flushDnsAndFakeIp() {
@@ -4323,6 +4362,13 @@ private fun DesktopDashboardRoutingCard(
                             Text("✓ Принять изменения", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
                         }
                         OutlinedButton(
+                            onClick = { controller.dismissHotChangesNotice() },
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(27.dp)
+                        ) {
+                            Text("✕ Скрыть", fontSize = 10.5.sp, color = palette.textSecondary)
+                        }
+                        OutlinedButton(
                             onClick = { showHomeHotDiffDialog = true },
                             contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                             modifier = Modifier.height(27.dp)
@@ -4356,6 +4402,12 @@ private fun DesktopDashboardRoutingCard(
                         confirmButton = {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 TextButton(onClick = { showHomeHotDiffDialog = false }) { Text("Закрыть") }
+                                OutlinedButton(
+                                    onClick = {
+                                        showHomeHotDiffDialog = false
+                                        controller.dismissHotChangesNotice()
+                                    }
+                                ) { Text("✕ Скрыть", color = palette.textSecondary) }
                                 OutlinedButton(
                                     onClick = {
                                         showHomeHotDiffDialog = false

@@ -3769,6 +3769,7 @@ private fun MwAppRoot(
                             topologyRerouteNotice = ""
                             ProfileStore.snapshotCurrentIntoActiveProfile(context, restoreParts)
                             CoreState.clearPendingChangeFromHome(context)
+                            CoreState.setSmartRulesUpdateNotice("")
                             if (CoreState.state.value.running) {
                                 context.startService(
                                     Intent(context, MwVpnService::class.java)
@@ -3778,6 +3779,16 @@ private fun MwAppRoot(
                             CoreState.refreshHotReloadState(restoreParts, "")
                             CoreState.appendLog("INFO", "UI", "Изменения откачены к исходной конфигурации (незакреплённые авто-версии удалены)")
                         }
+                    },
+                    onAcceptHotChanges = {
+                        appliedParts = savedParts
+                        appliedMultiProxyMode = CoreState.state.value.multiProxyMode
+                        CoreState.captureSessionBaseline(savedParts, clearPendingNotice = true)
+                        CoreState.clearPendingChangeFromHome(context)
+                        CoreState.setSmartRulesUpdateNotice("")
+                        CoreState.refreshHotReloadState(savedParts, "")
+                        ProfileStore.snapshotCurrentIntoActiveProfile(context, savedParts, bumpTimestamp = false)
+                        CoreState.appendLog("INFO", "UI", "Горячие изменения приняты без перезапуска")
                     },
                     onSelectRoutingMode = { mode ->
                         val prevMode = CoreState.state.value.routingMode
@@ -5553,6 +5564,7 @@ private fun DashboardTab(
     onRestartVpn: () -> Unit,
     onFlushDnsAndFakeIp: () -> Unit,
     onRollbackHotChanges: () -> Unit,
+    onAcceptHotChanges: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onToggleGlobalSelectedAppsOnly: (Boolean) -> Unit,
@@ -6523,6 +6535,7 @@ private fun DashboardTab(
             onRestartVpn = onRestartVpn,
             onFlushDnsAndFakeIp = onFlushDnsAndFakeIp,
             onRollbackHotChanges = onRollbackHotChanges,
+            onAcceptHotChanges = onAcceptHotChanges,
             onSelectRoutingMode = onSelectRoutingMode,
             onSelectGlobalProxyGroup = onSelectGlobalProxyGroup,
             onSetGlobalProxyChain = onSetGlobalProxyChain,
@@ -8019,6 +8032,7 @@ internal fun DashboardYamlProxyRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DashboardVpnRoutingCard(
     state: CoreUiState,
@@ -8040,6 +8054,7 @@ private fun DashboardVpnRoutingCard(
     onRestartVpn: () -> Unit,
     onFlushDnsAndFakeIp: () -> Unit,
     onRollbackHotChanges: () -> Unit,
+    onAcceptHotChanges: () -> Unit,
     onSelectRoutingMode: (RoutingMode) -> Unit,
     onSelectGlobalProxyGroup: (ProxyGroupEntry) -> Unit,
     onSetGlobalProxyChain: (List<String>) -> Unit,
@@ -8257,10 +8272,20 @@ private fun DashboardVpnRoutingCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.success.copy(alpha = 0.8f), RoundedCornerShape(6.dp))
+                            .clickable { onAcceptHotChanges() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("✓ Принять изменения", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
+                    }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
@@ -8294,6 +8319,10 @@ private fun DashboardVpnRoutingCard(
                     fillHeightFraction = 0.78f,
                     onDismiss = { showHomeHotDiff = false },
                     footer = {
+                        TextButton(onClick = {
+                            showHomeHotDiff = false
+                            onAcceptHotChanges()
+                        }) { Text("✓ Принять", color = palette.success) }
                         TextButton(onClick = {
                             showHomeHotDiff = false
                             onRollbackHotChanges()

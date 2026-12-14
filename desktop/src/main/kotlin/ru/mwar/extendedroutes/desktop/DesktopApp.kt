@@ -2000,6 +2000,8 @@ class DesktopAppController {
         profiles = updatedProfiles
         DesktopStoreManager.saveProfiles(updatedProfiles)
         clearPendingChangeFromHome()
+        smartRulesUpdateNotice = ""
+        smartRulesUpdateDetails = emptyList()
         pendingTopologyReroutes = emptyMap()
         topologyRerouteNotice = ""
         maybeWriteAutoSyncFile(restoredSettings, baseYaml, forceOverwrite = true)
@@ -2011,6 +2013,26 @@ class DesktopAppController {
             configNeedsRestart = false
         }
         addLog("INFO", "Router", "Изменения откачены к исходной конфигурации (незакреплённые авто-версии удалены)")
+    }
+
+    /** Принимает горячие изменения без перезапуска ядра: фиксирует текущее состояние и скрывает плашки (включая Smart Rules). */
+    fun acceptHotChanges() {
+        sessionBaselineConfigYaml = configYaml
+        sessionBaselineSettings = settings
+        appliedConfigYaml = configYaml
+        appliedSettings = settings
+        sessionHotVersionIds = emptyList()
+        hasHotReloadChanges = false
+        hotReloadNotice = ""
+        smartRulesUpdateNotice = ""
+        smartRulesUpdateDetails = emptyList()
+        clearPendingChangeFromHome()
+        if (settings.autoSyncEnabled && settings.autoSyncFilePath.isNotBlank()) {
+            controllerScope.launch(Dispatchers.IO) {
+                runCatching { maybeWriteAutoSyncFile(settings, configYaml) }
+            }
+        }
+        addLog("INFO", "Router", "Горячие изменения приняты без перезапуска")
     }
 
     fun flushDnsAndFakeIp() {
@@ -4293,6 +4315,14 @@ private fun DesktopDashboardRoutingCard(
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         OutlinedButton(
+                            onClick = { controller.acceptHotChanges() },
+                            border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f)),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(27.dp)
+                        ) {
+                            Text("✓ Принять изменения", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
+                        }
+                        OutlinedButton(
                             onClick = { showHomeHotDiffDialog = true },
                             contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                             modifier = Modifier.height(27.dp)
@@ -4326,6 +4356,13 @@ private fun DesktopDashboardRoutingCard(
                         confirmButton = {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 TextButton(onClick = { showHomeHotDiffDialog = false }) { Text("Закрыть") }
+                                OutlinedButton(
+                                    onClick = {
+                                        showHomeHotDiffDialog = false
+                                        controller.acceptHotChanges()
+                                    },
+                                    border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f))
+                                ) { Text("✓ Принять изменения", color = palette.success) }
                                 OutlinedButton(onClick = {
                                     showHomeHotDiffDialog = false
                                     controller.rollbackHotChanges()

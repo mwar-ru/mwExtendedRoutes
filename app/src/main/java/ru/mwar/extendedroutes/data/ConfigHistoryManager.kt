@@ -214,9 +214,29 @@ object ConfigHistoryManager {
         )
     }
 
+    fun savePartsUpsertingNamedByPrefix(
+        filesDir: File,
+        parts: ConfigParts,
+        prefix: String,
+        note: String
+    ): List<ConfigVersion> {
+        File(filesDir, FILE_BASE).writeText(parts.base)
+        File(filesDir, FILE_PROXIES).writeText(parts.proxies)
+        File(filesDir, FILE_RULES).writeText(parts.rules)
+        File(filesDir, MwVpnService.CONFIG_FILE_NAME).writeText(parts.combineToConfigYaml())
+        dismissMigrationNotice(filesDir)
+        listVersions(filesDir)
+            .filter { it.isNamed && it.note.startsWith(prefix) }
+            .forEach { old ->
+                if (old.file.exists()) runCatching { old.file.delete() }
+            }
+        saveVersionSnapshot(filesDir, parts, note, isNamed = true)
+        return listVersions(filesDir)
+    }
+
     fun renameVersion(filesDir: File, version: ConfigVersion, newTitle: String): List<ConfigVersion> {
         if (!version.file.exists()) return listVersions(filesDir)
-        val trimmed = newTitle.replace('\n', ' ').replace('\r', ' ').trim().take(180)
+        val trimmed = newTitle.replace('\n', ' ').replace('\r', ' ').trim().take(240)
         val isNowNamed = trimmed.isNotEmpty()
         val finalTitle = if (isNowNamed) trimmed else "Сохранено"
         val parts = readVersionParts(version)
@@ -297,7 +317,7 @@ object ConfigHistoryManager {
     }
 
     private fun sanitizeTitle(raw: String): String {
-        return raw.replace('\n', ' ').replace('\r', ' ').trim().take(180).ifBlank { "Сохранено" }
+        return raw.replace('\n', ' ').replace('\r', ' ').trim().take(240).ifBlank { "Сохранено" }
     }
 
     private fun serializeSnapshot(parts: ConfigParts, title: String, isNamed: Boolean): String {

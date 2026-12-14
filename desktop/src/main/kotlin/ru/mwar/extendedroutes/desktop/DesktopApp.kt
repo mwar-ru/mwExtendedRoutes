@@ -518,19 +518,60 @@ class DesktopAppController {
     var smartRulesUpdateNotice by mutableStateOf("")
     var smartRulesUpdateDetails by mutableStateOf<List<String>>(emptyList())
 
-    private fun buildSmartRulesNamedSnapshotTitle(sourceYaml: String): String {
+    private val smartRulesVersionPrefix = "Автоматическое улучшение:"
+    private val smartRulesChangesSep = " · Изменения: "
+
+    private fun buildSmartRulesNamedSnapshotTitle(
+        sourceYaml: String,
+        changedDomains: List<String>,
+        targetProxy: String
+    ): Pair<String, Boolean> {
+        val history = DesktopStoreManager.loadYamlHistory()
         val normSource = DesktopYamlHelper.normalizeYaml(sourceYaml)
-        val matchedSnap = DesktopStoreManager.loadYamlHistory().firstOrNull {
-            DesktopYamlHelper.normalizeYaml(it.yaml) == normSource
+        val existingAuto = history.firstOrNull { it.isNamed && it.label.startsWith(smartRulesVersionPrefix) }
+        val sourceMatchesAuto = existingAuto != null && DesktopYamlHelper.normalizeYaml(existingAuto.yaml) == normSource
+
+        val baseOrigin: String
+        val mergedShown: List<String>
+        val totalCount: Int
+
+        if (sourceMatchesAuto && existingAuto != null) {
+            val body = existingAuto.label.removePrefix(smartRulesVersionPrefix).trim()
+            baseOrigin = body.substringBefore(smartRulesChangesSep).trim()
+            val prevChanges = body.substringAfter(smartRulesChangesSep, "")
+            val prevTotal = Regex("\\+(\\d+)").find(prevChanges)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val insideParens = prevChanges.substringAfter("(", "").substringBeforeLast(")", "")
+            val prevDomains = insideParens
+                .split(",")
+                .map { it.trim().replace(Regex("\\s*\\+\\d+$"), "").trim() }
+                .filter { it.isNotEmpty() && it.contains(".") }
+            val newlyAdded = changedDomains.filter { d -> prevDomains.none { it.equals(d, ignoreCase = true) } }
+            mergedShown = (prevDomains + newlyAdded).distinct()
+            totalCount = maxOf(prevTotal + newlyAdded.size, mergedShown.size)
+        } else {
+            val matchedSnap = history.firstOrNull {
+                !(it.isNamed && it.label.startsWith(smartRulesVersionPrefix)) &&
+                    DesktopYamlHelper.normalizeYaml(it.yaml) == normSource
+            }
+            val rawBaseName = matchedSnap?.label?.trim()?.takeIf { it.isNotEmpty() } ?: activeProfileName()
+            val baseName = rawBaseName.removePrefix(smartRulesVersionPrefix).substringBefore(smartRulesChangesSep).trim()
+                .ifEmpty { activeProfileName() }
+            val fallbackTime = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(
+                Date(DesktopDirs.configFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis())
+            )
+            val baseDate = matchedSnap?.timestamp?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackTime
+            val linesCount = if (sourceYaml.isEmpty()) 0 else sourceYaml.lines().size
+            val sizeBytes = sourceYaml.toByteArray(Charsets.UTF_8).size
+            baseOrigin = "$baseName, $baseDate, $linesCount строк, $sizeBytes байт"
+            mergedShown = changedDomains.distinct()
+            totalCount = mergedShown.size
         }
-        val baseName = matchedSnap?.label?.trim()?.takeIf { it.isNotEmpty() } ?: activeProfileName()
-        val fallbackTime = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(
-            Date(DesktopDirs.configFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis())
-        )
-        val baseDate = matchedSnap?.timestamp?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackTime
-        val linesCount = if (sourceYaml.isEmpty()) 0 else sourceYaml.lines().size
-        val sizeBytes = sourceYaml.toByteArray(Charsets.UTF_8).size
-        return "Автоматическое улучшение: $baseName, $baseDate, $linesCount строк, $sizeBytes байт"
+
+        val previewList = mergedShown.take(3)
+        val overflow = (totalCount - previewList.size).coerceAtLeast(0)
+        val overflowSuffix = if (overflow > 0) " +$overflow" else ""
+        val changeSummary = "+$totalCount → $targetProxy (${previewList.joinToString(", ")}$overflowSuffix)"
+        return "$smartRulesVersionPrefix $baseOrigin$smartRulesChangesSep$changeSummary" to (existingAuto != null)
     }
 
     /**
@@ -549,7 +590,10 @@ class DesktopAppController {
             .distinct()
         if (normalizedCandidates.isEmpty()) return
 
-        val dpiTargetProxy = if (s.isZapretActiveStrategy) "DIRECT" else "ByeDPI"
+        // На уровне config.yaml единый блок ByeDPI/Zapret всегда обозначается прокси "ByeDPI":
+        // при активном Zapret runtime-конфиг автоматически подставляет ByeDPI как type: direct (под WinDivert),
+        // а при ByeDPI (на ПК и при синхронизации на Android) — как socks5 (127.0.0.1:byeDpiPort).
+        val dpiTargetProxy = "ByeDPI"
         val sourceYaml = configYaml
         val domainsToCheck = normalizedCandidates.filter { domain ->
             DesktopYamlHelper.applyTopologyRerouteRule(
@@ -626,17 +670,23 @@ class DesktopAppController {
             if (changedDomains.isNotEmpty() &&
                 DesktopYamlHelper.normalizeYaml(workingYaml) != DesktopYamlHelper.normalizeYaml(appliedSourceYaml)
             ) {
-                val namedTitle = buildSmartRulesNamedSnapshotTitle(appliedSourceYaml)
+                val (namedTitle, wasUpdated) = buildSmartRulesNamedSnapshotTitle(
+                    appliedSourceYaml,
+                    changedDomains,
+                    dpiTargetProxy
+                )
                 changedDomains.forEach { d -> pendingCloseRerouteTargets.add(d to false) }
                 saveConfigYaml(
                     newYaml = workingYaml,
                     label = namedTitle,
                     writeSync = true,
-                    isNamedSnapshot = true
+                    isNamedSnapshot = true,
+                    replaceNamedPrefix = smartRulesVersionPrefix
                 )
                 smartRulesUpdateDetails = changedDetails
-                smartRulesUpdateNotice = "Конфиг обновлён по результатам умного тестирования Rules (оптимизировано доменов: ${changedDomains.size}). В Истории версий создана именованная версия: «$namedTitle»"
-                dpiBusyMsg = "✨ Rules обновлены (${changedDomains.size} доменов) · создана именованная версия"
+                val verAction = if (wasUpdated) "обновлена именованная версия" else "создана именованная версия"
+                smartRulesUpdateNotice = "Конфиг обновлён по результатам умного тестирования Rules (оптимизировано доменов: ${changedDomains.size}). В Истории версий $verAction: «$namedTitle»"
+                dpiBusyMsg = "✨ Rules обновлены (${changedDomains.size} доменов) · $verAction"
                 addLog("WARN", "SmartRules", smartRulesUpdateNotice)
             } else {
                 dpiBusyMsg = "✨ Проверка Rules завершена: текущие правила уже оптимальны (${domainsToCheck.size} доменов)"
@@ -2263,7 +2313,8 @@ class DesktopAppController {
         newYaml: String,
         label: String = "Сохранение YAML",
         writeSync: Boolean = true,
-        isNamedSnapshot: Boolean = false
+        isNamedSnapshot: Boolean = false,
+        replaceNamedPrefix: String? = null
     ): Boolean {
         val normalized = DesktopYamlHelper.normalizeYaml(newYaml)
         if (simModeActive) {
@@ -2281,7 +2332,11 @@ class DesktopAppController {
         }
         configYaml = normalized
         DesktopDirs.configFile.writeText(normalized, Charsets.UTF_8)
-        val createdId = DesktopStoreManager.recordYamlSnapshot(normalized, label, isNamed = isNamedSnapshot)
+        val createdId = if (isNamedSnapshot && !replaceNamedPrefix.isNullOrBlank()) {
+            DesktopStoreManager.upsertNamedYamlSnapshotByPrefix(normalized, replaceNamedPrefix, label)
+        } else {
+            DesktopStoreManager.recordYamlSnapshot(normalized, label, isNamed = isNamedSnapshot)
+        }
         if (running && !isNamedSnapshot && !createdId.isNullOrBlank()) {
             sessionHotVersionIds = sessionHotVersionIds + createdId
         }

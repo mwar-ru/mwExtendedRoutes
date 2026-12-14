@@ -2780,30 +2780,69 @@ object SmartRulesOptimizer {
         }
     }
 
+    private const val SMART_RULES_VERSION_PREFIX = "Автоматическое улучшение:"
+    private const val SMART_RULES_CHANGES_SEP = " · Изменения: "
+
     private fun buildNamedSnapshotTitle(
         context: Context,
-        sourceParts: ru.mwar.extendedroutes.data.ConfigParts
-    ): String {
-        val sourceCombined = sourceParts.combineToConfigYaml()
-        val sourceLines = if (sourceCombined.isEmpty()) 0 else sourceCombined.count { it == '\n' } + 1
-        val sourceBytes = sourceCombined.toByteArray(Charsets.UTF_8).size
-        val matchedVer = ru.mwar.extendedroutes.data.ConfigHistoryManager.listVersions(context.filesDir).firstOrNull { v ->
-            ru.mwar.extendedroutes.data.ConfigHistoryManager.readVersionParts(v) == sourceParts
-        }
-        val syncCfg = ru.mwar.extendedroutes.data.ProfileStore.loadSyncConfig(context)
-        val activeProfName = ru.mwar.extendedroutes.data.ProfileStore.loadCollection(context)?.profiles
-            ?.firstOrNull { it.id == syncCfg.activeProfileId }?.name
-            ?.takeIf { it.isNotBlank() } ?: "Основной"
-        val baseName = matchedVer?.note?.trim()?.takeIf { it.isNotEmpty() } ?: activeProfName
-        val fmt = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss", java.util.Locale.getDefault())
-        val fallbackDate = fmt.format(
-            java.util.Date(
-                File(context.filesDir, MwVpnService.CONFIG_FILE_NAME).lastModified().takeIf { it > 0L }
-                    ?: System.currentTimeMillis()
+        sourceParts: ru.mwar.extendedroutes.data.ConfigParts,
+        changedDomains: List<String>
+    ): Pair<String, Boolean> {
+        val versions = ru.mwar.extendedroutes.data.ConfigHistoryManager.listVersions(context.filesDir)
+        val existingAuto = versions.firstOrNull { it.isNamed && it.note.startsWith(SMART_RULES_VERSION_PREFIX) }
+        val sourceMatchesAuto = existingAuto != null &&
+            ru.mwar.extendedroutes.data.ConfigHistoryManager.readVersionParts(existingAuto) == sourceParts
+
+        val baseOrigin: String
+        val mergedShown: List<String>
+        val totalCount: Int
+
+        if (sourceMatchesAuto && existingAuto != null) {
+            val body = existingAuto.note.removePrefix(SMART_RULES_VERSION_PREFIX).trim()
+            baseOrigin = body.substringBefore(SMART_RULES_CHANGES_SEP).trim()
+            val prevChanges = body.substringAfter(SMART_RULES_CHANGES_SEP, "")
+            val prevTotal = Regex("\\+(\\d+)").find(prevChanges)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val insideParens = prevChanges.substringAfter("(", "").substringBeforeLast(")", "")
+            val prevDomains = insideParens
+                .split(",")
+                .map { it.trim().replace(Regex("\\s*\\+\\d+$"), "").trim() }
+                .filter { it.isNotEmpty() && it.contains(".") }
+            val newlyAdded = changedDomains.filter { d -> prevDomains.none { it.equals(d, ignoreCase = true) } }
+            mergedShown = (prevDomains + newlyAdded).distinct()
+            totalCount = maxOf(prevTotal + newlyAdded.size, mergedShown.size)
+        } else {
+            val sourceCombined = sourceParts.combineToConfigYaml()
+            val sourceLines = if (sourceCombined.isEmpty()) 0 else sourceCombined.count { it == '\n' } + 1
+            val sourceBytes = sourceCombined.toByteArray(Charsets.UTF_8).size
+            val matchedVer = versions.firstOrNull { v ->
+                !(v.isNamed && v.note.startsWith(SMART_RULES_VERSION_PREFIX)) &&
+                    ru.mwar.extendedroutes.data.ConfigHistoryManager.readVersionParts(v) == sourceParts
+            }
+            val syncCfg = ru.mwar.extendedroutes.data.ProfileStore.loadSyncConfig(context)
+            val activeProfName = ru.mwar.extendedroutes.data.ProfileStore.loadCollection(context)?.profiles
+                ?.firstOrNull { it.id == syncCfg.activeProfileId }?.name
+                ?.takeIf { it.isNotBlank() } ?: "Основной"
+            val rawBaseName = matchedVer?.note?.trim()?.takeIf { it.isNotEmpty() } ?: activeProfName
+            val baseName = rawBaseName.removePrefix(SMART_RULES_VERSION_PREFIX).substringBefore(SMART_RULES_CHANGES_SEP).trim()
+                .ifEmpty { activeProfName }
+            val fmt = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss", java.util.Locale.getDefault())
+            val fallbackDate = fmt.format(
+                java.util.Date(
+                    File(context.filesDir, MwVpnService.CONFIG_FILE_NAME).lastModified().takeIf { it > 0L }
+                        ?: System.currentTimeMillis()
+                )
             )
-        )
-        val baseDate = matchedVer?.formattedTime?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackDate
-        return "Автоматическое улучшение: $baseName, $baseDate, $sourceLines строк, $sourceBytes байт"
+            val baseDate = matchedVer?.formattedTime?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackDate
+            baseOrigin = "$baseName, $baseDate, $sourceLines строк, $sourceBytes байт"
+            mergedShown = changedDomains.distinct()
+            totalCount = mergedShown.size
+        }
+
+        val previewList = mergedShown.take(3)
+        val overflow = (totalCount - previewList.size).coerceAtLeast(0)
+        val overflowSuffix = if (overflow > 0) " +$overflow" else ""
+        val changeSummary = "+$totalCount → ByeDPI (${previewList.joinToString(", ")}$overflowSuffix)"
+        return "$SMART_RULES_VERSION_PREFIX $baseOrigin$SMART_RULES_CHANGES_SEP$changeSummary" to (existingAuto != null)
     }
 
     /**
@@ -2888,12 +2927,12 @@ object SmartRulesOptimizer {
 
             if (changedDomains.isNotEmpty() && workingRules != sourceParts.rules) {
                 val updatedParts = sourceParts.copy(rules = workingRules)
-                val namedTitle = buildNamedSnapshotTitle(appCtx, sourceParts)
-                ru.mwar.extendedroutes.data.ConfigHistoryManager.saveParts(
+                val (namedTitle, wasUpdated) = buildNamedSnapshotTitle(appCtx, sourceParts, changedDomains)
+                ru.mwar.extendedroutes.data.ConfigHistoryManager.savePartsUpsertingNamedByPrefix(
                     filesDir = appCtx.filesDir,
                     parts = updatedParts,
-                    note = namedTitle,
-                    isNamed = true
+                    prefix = SMART_RULES_VERSION_PREFIX,
+                    note = namedTitle
                 )
                 ru.mwar.extendedroutes.data.ProfileStore.snapshotCurrentIntoActiveProfile(appCtx, updatedParts)
 
@@ -2924,7 +2963,8 @@ object SmartRulesOptimizer {
                 changedDomains.forEach { d ->
                     runCatching { ru.mwar.extendedroutes.data.MihomoMonitor.closeAndClearConnectionsForTarget(d, false) }
                 }
-                val notice = "Конфиг обновлён по результатам умного тестирования Rules (оптимизировано доменов: ${changedDomains.size}). В Истории версий создана именованная версия: «$namedTitle»"
+                val verAction = if (wasUpdated) "обновлена именованная версия" else "создана именованная версия"
+                val notice = "Конфиг обновлён по результатам умного тестирования Rules (оптимизировано доменов: ${changedDomains.size}). В Истории версий $verAction: «$namedTitle»"
                 CoreState.setSmartRulesUpdateNotice(notice, changedDetails)
                 CoreState.bumpConfigExternalRevision()
                 CoreState.appendLog("WARN", "SmartRules", notice)

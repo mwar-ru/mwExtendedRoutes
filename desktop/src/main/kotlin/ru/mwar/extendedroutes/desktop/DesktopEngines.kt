@@ -3425,6 +3425,20 @@ object DesktopStoreManager {
         return newId
     }
 
+    fun upsertNamedYamlSnapshotByPrefix(yaml: String, prefix: String, label: String): String {
+        val current = loadYamlHistory()
+            .filterNot { it.isNamed && it.label.startsWith(prefix) }
+            .toMutableList()
+        val ts = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
+        val newId = UUID.randomUUID().toString()
+        current.add(0, DesktopYamlSnapshot(newId, label, ts, yaml, isNamed = true))
+        val named = current.filter { it.isNamed }
+        val auto = current.filter { !it.isNamed }.take(25)
+        val merged = current.filter { it in named || it in auto }
+        saveYamlHistoryList(merged)
+        return newId
+    }
+
     fun renameYamlSnapshot(id: String, newLabel: String): List<DesktopYamlSnapshot> {
         val clean = newLabel.trim()
         if (clean.isEmpty()) return loadYamlHistory()
@@ -3436,7 +3450,7 @@ object DesktopStoreManager {
     }
 
     fun overwriteYamlSnapshot(id: String, newYaml: String): List<DesktopYamlSnapshot> {
-        val ts = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date())
+        val ts = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
         val updated = loadYamlHistory().map { s ->
             if (s.id == id) s.copy(yaml = newYaml, timestamp = ts) else s
         }

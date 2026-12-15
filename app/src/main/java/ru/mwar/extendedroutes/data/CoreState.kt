@@ -264,7 +264,7 @@ object CoreState {
     val errorBanner: StateFlow<CoreErrorBannerEvent?> = _errorBanner.asStateFlow()
 
     private val errorBannerCounter = AtomicLong(0L)
-    private val protectedSocketsCounter = java.util.concurrent.atomic.AtomicInteger(0)
+    private val protectedSocketsCounter = AtomicLong(0L)
     private val lastProtectedUiPublishMs = AtomicLong(0L)
     private val lastLogUiPublishMs = AtomicLong(0L)
     private val logLock = Any()

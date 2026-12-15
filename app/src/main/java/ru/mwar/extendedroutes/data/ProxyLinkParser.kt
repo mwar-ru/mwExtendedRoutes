@@ -2693,4 +2693,217 @@ object ProxyLinkParser {
             summary = "Добавлено правило: $autoType,$autoVal,$cleanProxy"
         )
     }
+
+    /**
+     * Генерирует стандартную URI-ссылку подключения из YAML-блока прокси Mihomo
+     * (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://, wg://, awg://, socks5://, http://).
+     * Если тип нестандартный — возвращает очищенный YAML-блок.
+     */
+    fun buildShareUri(entry: ProxyYamlEntry): String {
+        val block = entry.uncommentedBlock.trim()
+        val fields = parseFlatYamlProxyFields(block)
+        val type = (fields["type"] ?: entry.type).lowercase()
+        val server = (fields["server"] ?: entry.server).trim()
+        val port = (fields["port"]?.toIntOrNull() ?: entry.port).takeIf { it > 0 } ?: 443
+        val name = (fields["name"] ?: entry.name).trim()
+        if (server.isEmpty()) return block
+
+        fun enc(v: String): String = runCatching {
+            java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20")
+        }.getOrDefault(v)
+        fun hostPart(h: String): String = if (h.contains(":") && !h.startsWith("[")) "[$h]" else h
+        val frag = if (name.isNotEmpty()) "#${enc(name)}" else ""
+
+        return when (type) {
+            "vless" -> {
+                val uuid = fields["uuid"].orEmpty()
+                if (uuid.isEmpty()) return block
+                val q = mutableListOf<String>()
+                val pbk = fields["reality-opts.public-key"] ?: fields["public-key"].orEmpty()
+                val sid = fields["reality-opts.short-id"] ?: fields["short-id"].orEmpty()
+                val tls = isTruthy(fields["tls"]) || pbk.isNotEmpty()
+                val sec = when {
+                    pbk.isNotEmpty() -> "reality"
+                    tls -> "tls"
+                    else -> "none"
+                }
+                q.add("security=$sec")
+                val net = fields["network"].orEmpty().ifEmpty { "tcp" }
+                q.add("type=${enc(net)}")
+                val sni = fields["servername"] ?: fields["sni"].orEmpty()
+                if (sni.isNotEmpty()) q.add("sni=${enc(sni)}")
+                val fp = fields["client-fingerprint"].orEmpty()
+                if (fp.isNotEmpty()) q.add("fp=${enc(fp)}")
+                val flow = fields["flow"].orEmpty()
+                if (flow.isNotEmpty()) q.add("flow=${enc(flow)}")
+                if (pbk.isNotEmpty()) q.add("pbk=${enc(pbk)}")
+                if (sid.isNotEmpty()) q.add("sid=${enc(sid)}")
+                val wsPath = fields["ws-opts.path"] ?: fields["grpc-opts.grpc-service-name"].orEmpty()
+                if (wsPath.isNotEmpty()) {
+                    if (net == "grpc") q.add("serviceName=${enc(wsPath)}") else q.add("path=${enc(wsPath)}")
+                }
+                val wsHost = fields["ws-opts.headers.host"].orEmpty()
+                if (wsHost.isNotEmpty()) q.add("host=${enc(wsHost)}")
+                if (isTruthy(fields["skip-cert-verify"])) q.add("allowInsecure=1")
+                "vless://${enc(uuid)}@${hostPart(server)}:$port?${q.joinToString("&")}$frag"
+            }
+            "vmess" -> {
+                val uuid = fields["uuid"].orEmpty()
+                if (uuid.isEmpty()) return block
+                val obj = org.json.JSONObject().apply {
+                    put("v", "2")
+                    put("ps", name)
+                    put("add", server)
+                    put("port", port.toString())
+                    put("id", uuid)
+                    put("aid", fields["alterid"] ?: "0")
+                    put("scy", fields["cipher"] ?: "auto")
+                    put("net", fields["network"] ?: "tcp")
+                    put("type", "none")
+                    put("host", fields["ws-opts.headers.host"] ?: fields["servername"] ?: "")
+                    put("path", fields["ws-opts.path"] ?: fields["grpc-opts.grpc-service-name"] ?: "")
+                    put("tls", if (isTruthy(fields["tls"])) "tls" else "")
+                    put("sni", fields["servername"] ?: "")
+                }
+                val b64 = android.util.Base64.encodeToString(
+                    obj.toString().toByteArray(Charsets.UTF_8),
+                    android.util.Base64.NO_WRAP
+                )
+                "vmess://$b64"
+            }
+            "trojan" -> {
+                val pass = fields["password"].orEmpty()
+                if (pass.isEmpty()) return block
+                val q = mutableListOf<String>()
+                val sni = fields["sni"] ?: fields["servername"].orEmpty()
+                if (sni.isNotEmpty()) q.add("sni=${enc(sni)}")
+                val fp = fields["client-fingerprint"].orEmpty()
+                if (fp.isNotEmpty()) q.add("fp=${enc(fp)}")
+                if (isTruthy(fields["skip-cert-verify"])) q.add("allowInsecure=1")
+                val qs = if (q.isNotEmpty()) "?" + q.joinToString("&") else ""
+                "trojan://${enc(pass)}@${hostPart(server)}:$port$qs$frag"
+            }
+            "ss", "shadowsocks" -> {
+                val cipher = fields["cipher"].orEmpty()
+                val pass = fields["password"].orEmpty()
+                if (cipher.isEmpty()) return block
+                val userInfo = android.util.Base64.encodeToString(
+                    "$cipher:$pass".toByteArray(Charsets.UTF_8),
+                    android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+                )
+                "ss://$userInfo@${hostPart(server)}:$port$frag"
+            }
+            "hysteria2", "hy2" -> {
+                val pass = fields["password"].orEmpty()
+                if (pass.isEmpty()) return block
+                val q = mutableListOf<String>()
+                val sni = fields["sni"] ?: fields["servername"].orEmpty()
+                if (sni.isNotEmpty()) q.add("sni=${enc(sni)}")
+                val obfs = fields["obfs"].orEmpty()
+                if (obfs.isNotEmpty()) q.add("obfs=${enc(obfs)}")
+                val obfsPass = fields["obfs-password"].orEmpty()
+                if (obfsPass.isNotEmpty()) q.add("obfs-password=${enc(obfsPass)}")
+                if (isTruthy(fields["skip-cert-verify"])) q.add("insecure=1")
+                val qs = if (q.isNotEmpty()) "?" + q.joinToString("&") else ""
+                "hysteria2://${enc(pass)}@${hostPart(server)}:$port$qs$frag"
+            }
+            "tuic" -> {
+                val uuid = fields["uuid"].orEmpty()
+                val pass = fields["password"].orEmpty()
+                if (uuid.isEmpty()) return block
+                val q = mutableListOf<String>()
+                val sni = fields["sni"] ?: fields["servername"].orEmpty()
+                if (sni.isNotEmpty()) q.add("sni=${enc(sni)}")
+                val cc = fields["congestion-controller"].orEmpty()
+                if (cc.isNotEmpty()) q.add("congestion_control=${enc(cc)}")
+                if (isTruthy(fields["skip-cert-verify"])) q.add("allow_insecure=1")
+                val qs = if (q.isNotEmpty()) "?" + q.joinToString("&") else ""
+                val auth = if (pass.isNotEmpty()) "${enc(uuid)}:${enc(pass)}" else enc(uuid)
+                "tuic://$auth@${hostPart(server)}:$port$qs$frag"
+            }
+            "wireguard", "wg", "awg" -> {
+                val priv = fields["private-key"].orEmpty()
+                val pub = fields["public-key"].orEmpty()
+                val isAwg = fields.keys.any { it.startsWith("amnezia-wg-option.") }
+                val scheme = if (isAwg) "awg" else "wg"
+                val q = mutableListOf<String>()
+                if (pub.isNotEmpty()) q.add("publickey=${enc(pub)}")
+                val ip = fields["ip"].orEmpty()
+                if (ip.isNotEmpty()) q.add("address=${enc(ip)}")
+                val mtu = fields["mtu"].orEmpty()
+                if (mtu.isNotEmpty()) q.add("mtu=${enc(mtu)}")
+                val psk = fields["pre-shared-key"].orEmpty()
+                if (psk.isNotEmpty()) q.add("presharedkey=${enc(psk)}")
+                for (k in listOf("jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4")) {
+                    val v = fields["amnezia-wg-option.$k"].orEmpty()
+                    if (v.isNotEmpty()) q.add("$k=${enc(v)}")
+                }
+                val qs = if (q.isNotEmpty()) "?" + q.joinToString("&") else ""
+                val auth = if (priv.isNotEmpty()) "${enc(priv)}@" else ""
+                "$scheme://$auth${hostPart(server)}:$port$qs$frag"
+            }
+            "socks5", "socks" -> {
+                val u = fields["username"].orEmpty()
+                val p = fields["password"].orEmpty()
+                val auth = when {
+                    u.isNotEmpty() && p.isNotEmpty() -> "${enc(u)}:${enc(p)}@"
+                    u.isNotEmpty() -> "${enc(u)}@"
+                    else -> ""
+                }
+                "socks5://$auth${hostPart(server)}:$port$frag"
+            }
+            "http", "https" -> {
+                val u = fields["username"].orEmpty()
+                val p = fields["password"].orEmpty()
+                val auth = when {
+                    u.isNotEmpty() && p.isNotEmpty() -> "${enc(u)}:${enc(p)}@"
+                    u.isNotEmpty() -> "${enc(u)}@"
+                    else -> ""
+                }
+                val sc = if (isTruthy(fields["tls"])) "https" else "http"
+                "$sc://$auth${hostPart(server)}:$port$frag"
+            }
+            else -> block
+        }
+    }
+
+    private fun parseFlatYamlProxyFields(block: String): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        val cleanBlock = block.replace("\r\n", "\n").trim()
+        val firstLine = cleanBlock.lines().firstOrNull()?.trim().orEmpty()
+        if (firstLine.startsWith("-") && firstLine.contains("{") && firstLine.contains("}")) {
+            val inner = firstLine.substringAfter("{").substringBeforeLast("}")
+            inner.split(",").forEach { kv ->
+                val idx = kv.indexOf(':')
+                if (idx > 0) {
+                    val k = kv.substring(0, idx).trim().lowercase()
+                    val v = kv.substring(idx + 1).trim().trim('"', '\'')
+                    if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+                }
+            }
+            return out
+        }
+        val sectionStack = mutableListOf<Pair<Int, String>>()
+        for (rawLine in cleanBlock.lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val lead = rawLine.takeWhile { it == ' ' || it == '\t' }.length
+            val body = if (trimmed.startsWith("- ")) trimmed.removePrefix("- ").trim() else trimmed
+            val effIndent = if (trimmed.startsWith("- ")) lead + 2 else lead
+            val colon = body.indexOf(':')
+            if (colon <= 0) continue
+            val key = body.substring(0, colon).trim().lowercase()
+            val valueRaw = body.substring(colon + 1).substringBefore(" #").trim().trim('"', '\'')
+            while (sectionStack.isNotEmpty() && sectionStack.last().first >= effIndent) {
+                sectionStack.removeAt(sectionStack.lastIndex)
+            }
+            val fullKey = if (sectionStack.isEmpty()) key else sectionStack.joinToString(".") { it.second } + "." + key
+            if (valueRaw.isEmpty()) {
+                sectionStack.add(effIndent to key)
+            } else {
+                out[fullKey] = valueRaw
+            }
+        }
+        return out
+    }
 }

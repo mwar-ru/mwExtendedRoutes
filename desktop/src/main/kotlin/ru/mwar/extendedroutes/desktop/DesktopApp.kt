@@ -42,6 +42,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -1994,6 +1995,17 @@ class DesktopAppController {
         DesktopSettingsStore.save(restoredSettings)
         configYaml = baseYaml
         DesktopDirs.configFile.writeText(baseYaml, Charsets.UTF_8)
+        val normBase = DesktopYamlHelper.normalizeYaml(baseYaml)
+        val lastManualId = DesktopStoreManager.loadLastManualVersionId()
+        val restoredHistory = DesktopStoreManager.loadYamlHistory()
+        val matchedLastManual = lastManualId?.let { id ->
+            restoredHistory.firstOrNull { it.id == id && DesktopYamlHelper.normalizeYaml(it.yaml) == normBase }
+        }
+        when {
+            matchedLastManual != null -> DesktopStoreManager.saveActiveVersionId(matchedLastManual.id)
+            normBase == DesktopYamlHelper.normalizeYaml(DefaultDesktopConfig.defaultYaml) ->
+                DesktopStoreManager.saveActiveVersionId(DesktopStoreManager.REFERENCE_VERSION_ID)
+        }
         val updatedProfiles = profiles.map { p ->
             if (p.id == restoredSettings.activeProfileId) p.copy(configYaml = baseYaml, updatedAt = System.currentTimeMillis()) else p
         }
@@ -2015,20 +2027,29 @@ class DesktopAppController {
         addLog("INFO", "Router", "Изменения откачены к исходной конфигурации (незакреплённые авто-версии удалены)")
     }
 
-    /** Принимает горячие изменения без перезапуска ядра: если до правок был активен ручной именованный конфиг — обновляет и его (сохраняя также автоконфиг), и скрывает плашки. */
+    /** Принимает горячие изменения без перезапуска ядра: если до правок был активен ручной именованный конфиг — обновляет и его (делая его текущей версией, а авто-версию — идентичной), и скрывает плашки. */
     fun acceptHotChanges() {
         val pc = pendingChange
         val beforeYaml = pc?.beforeCombinedYaml()?.takeIf { it.isNotBlank() } ?: sessionBaselineConfigYaml
         var updatedManualLabel: String? = null
         if (!beforeYaml.isNullOrBlank()) {
             val normBefore = DesktopYamlHelper.normalizeYaml(beforeYaml)
-            val matchedManual = DesktopStoreManager.loadYamlHistory().firstOrNull {
+            val history = DesktopStoreManager.loadYamlHistory()
+            val lastManualId = DesktopStoreManager.loadLastManualVersionId()
+            val matchedManual = lastManualId?.let { id ->
+                history.firstOrNull {
+                    it.id == id &&
+                        it.isNamed &&
+                        !it.label.startsWith(smartRulesVersionPrefix) &&
+                        DesktopYamlHelper.normalizeYaml(it.yaml) == normBefore
+                }
+            } ?: history.firstOrNull {
                 it.isNamed &&
                     !it.label.startsWith(smartRulesVersionPrefix) &&
                     DesktopYamlHelper.normalizeYaml(it.yaml) == normBefore
             }
             if (matchedManual != null) {
-                DesktopStoreManager.overwriteYamlSnapshot(matchedManual.id, configYaml)
+                DesktopStoreManager.overwriteYamlSnapshot(matchedManual.id, configYaml, markActive = true)
                 updatedManualLabel = matchedManual.label
             }
         }
@@ -2048,7 +2069,7 @@ class DesktopAppController {
             }
         }
         if (updatedManualLabel != null) {
-            addLog("INFO", "Router", "Горячие изменения приняты и сохранены в ручной именованный конфиг «$updatedManualLabel» (без перезапуска)")
+            addLog("INFO", "Router", "Горячие изменения приняты и сохранены в ручной именованный конфиг «$updatedManualLabel» (стал текущей версией, без перезапуска)")
         } else {
             addLog("INFO", "Router", "Горячие изменения приняты без перезапуска")
         }
@@ -2311,6 +2332,7 @@ class DesktopAppController {
         val f = DesktopDirs.configFile
         if (!f.exists()) {
             f.writeText(DesktopYamlHelper.normalizeYaml(DefaultDesktopConfig.defaultYaml), Charsets.UTF_8)
+            DesktopStoreManager.saveActiveVersionId(DesktopStoreManager.REFERENCE_VERSION_ID)
         }
         return DesktopYamlHelper.normalizeYaml(f.readText(Charsets.UTF_8))
     }
@@ -2375,7 +2397,8 @@ class DesktopAppController {
         label: String = "Сохранение YAML",
         writeSync: Boolean = true,
         isNamedSnapshot: Boolean = false,
-        replaceNamedPrefix: String? = null
+        replaceNamedPrefix: String? = null,
+        selectedVersionId: String? = null
     ): Boolean {
         val normalized = DesktopYamlHelper.normalizeYaml(newYaml)
         if (simModeActive) {
@@ -2387,16 +2410,21 @@ class DesktopAppController {
             revalidateSimulation()
             return true
         }
+        if (!selectedVersionId.isNullOrBlank()) {
+            DesktopStoreManager.saveActiveVersionId(selectedVersionId)
+        }
         if (normalized == DesktopYamlHelper.normalizeYaml(configYaml)) {
             refreshConfigNeedsRestart()
             return false
         }
         configYaml = normalized
         DesktopDirs.configFile.writeText(normalized, Charsets.UTF_8)
-        val createdId = if (isNamedSnapshot && !replaceNamedPrefix.isNullOrBlank()) {
-            DesktopStoreManager.upsertNamedYamlSnapshotByPrefix(normalized, replaceNamedPrefix, label)
-        } else {
-            DesktopStoreManager.recordYamlSnapshot(normalized, label, isNamed = isNamedSnapshot)
+        val createdId = when {
+            !selectedVersionId.isNullOrBlank() -> null
+            isNamedSnapshot && !replaceNamedPrefix.isNullOrBlank() ->
+                DesktopStoreManager.upsertNamedYamlSnapshotByPrefix(normalized, replaceNamedPrefix, label)
+            else ->
+                DesktopStoreManager.recordYamlSnapshot(normalized, label, isNamed = isNamedSnapshot)
         }
         if (running && !isNamedSnapshot && !createdId.isNullOrBlank()) {
             sessionHotVersionIds = sessionHotVersionIds + createdId
@@ -2987,7 +3015,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
     LaunchedEffect(Unit) {
         while (true) {
             controller.refreshEngineStates()
-            delay(2000)
+            delay(4000)
         }
     }
 
@@ -2999,13 +3027,14 @@ fun DesktopAppRoot(controller: DesktopAppController) {
         delay(350)
         while (true) {
             withContext(Dispatchers.IO) { controller.checkExternalSyncFile() }
-            delay(4000)
+            delay(10_000)
         }
     }
 
     LaunchedEffect(controller.running, controller.simModeActive) {
         var tick = 0
         while (controller.running) {
+            val pollMs = if (tab == 0 || tab == 3) 1200L else 3500L
             if (controller.simModeActive) {
                 val baseDown = controller.snapshot.downSpeed.coerceAtLeast(12_000L)
                 val baseUp = controller.snapshot.upSpeed.coerceAtLeast(3_000L)
@@ -3014,7 +3043,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                     controller.speedHistory = (controller.speedHistory + ((baseDown + jitter).coerceAtLeast(1024L) to baseUp)).takeLast(60)
                 }
                 tick++
-                delay(1000)
+                delay(pollMs)
                 continue
             }
             val snap = withContext(Dispatchers.IO) { controller.coreClient.getConnectionsSnapshot() }
@@ -3033,7 +3062,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                 controller.liveProxyGroups = withContext(Dispatchers.IO) { controller.coreClient.getProxyGroupsLive() }
             }
             tick++
-            delay(1000)
+            delay(pollMs)
         }
     }
 
@@ -4300,8 +4329,10 @@ private fun DesktopDashboardRoutingCard(
                                 controller.smartRulesUpdateNotice = ""
                                 controller.smartRulesUpdateDetails = emptyList()
                             },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) { Text("✕ Скрыть", fontSize = 10.sp) }
+                            border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.75f)),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) { Text("✕ Скрыть", fontSize = 10.5.sp, color = palette.warning) }
                     }
                     Text(
                         text = controller.smartRulesUpdateNotice,
@@ -4357,21 +4388,22 @@ private fun DesktopDashboardRoutingCard(
                             onClick = { controller.acceptHotChanges() },
                             border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f)),
                             contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                            modifier = Modifier.height(27.dp)
+                            modifier = Modifier.height(28.dp)
                         ) {
                             Text("✓ Принять изменения", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
                         }
                         OutlinedButton(
                             onClick = { controller.dismissHotChangesNotice() },
                             contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                            modifier = Modifier.height(27.dp)
+                            modifier = Modifier.height(28.dp)
                         ) {
                             Text("✕ Скрыть", fontSize = 10.5.sp, color = palette.textSecondary)
                         }
                         OutlinedButton(
                             onClick = { showHomeHotDiffDialog = true },
+                            border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.65f)),
                             contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                            modifier = Modifier.height(27.dp)
+                            modifier = Modifier.height(28.dp)
                         ) {
                             Text("± Посмотреть изменения", fontSize = 10.5.sp, color = palette.primary)
                         }
@@ -4380,7 +4412,7 @@ private fun DesktopDashboardRoutingCard(
                             onClick = { controller.rollbackHotChanges() },
                             border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.8f)),
                             contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                            modifier = Modifier.height(27.dp)
+                            modifier = Modifier.height(28.dp)
                         ) {
                             Text("↩ Откатить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.warning)
                         }
@@ -4401,24 +4433,37 @@ private fun DesktopDashboardRoutingCard(
                         text = { DesktopConfigDiffView(hotDiff, palette) },
                         confirmButton = {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                TextButton(onClick = { showHomeHotDiffDialog = false }) { Text("Закрыть") }
+                                TextButton(
+                                    onClick = { showHomeHotDiffDialog = false },
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("Закрыть", fontSize = 11.sp) }
                                 OutlinedButton(
                                     onClick = {
                                         showHomeHotDiffDialog = false
                                         controller.dismissHotChangesNotice()
-                                    }
-                                ) { Text("✕ Скрыть", color = palette.textSecondary) }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("✕ Скрыть", fontSize = 11.sp, color = palette.textSecondary) }
                                 OutlinedButton(
                                     onClick = {
                                         showHomeHotDiffDialog = false
                                         controller.acceptHotChanges()
                                     },
-                                    border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f))
-                                ) { Text("✓ Принять изменения", color = palette.success) }
-                                OutlinedButton(onClick = {
-                                    showHomeHotDiffDialog = false
-                                    controller.rollbackHotChanges()
-                                }) { Text("↩ Откатить", color = palette.warning) }
+                                    border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f)),
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("✓ Принять изменения", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.success) }
+                                OutlinedButton(
+                                    onClick = {
+                                        showHomeHotDiffDialog = false
+                                        controller.rollbackHotChanges()
+                                    },
+                                    border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.8f)),
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("↩ Откатить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.warning) }
                             }
                         }
                     )
@@ -5118,9 +5163,10 @@ private fun DesktopDashboardProxiesCard(
     var newRuleValue by remember { mutableStateOf("") }
     var pingingAll by remember { mutableStateOf(false) }
 
-    // Модальные окна редактирования YAML-блоков и перенаправления правил
+    // Модальные окна редактирования YAML-блоков, QR-шаринга и перенаправления правил
     var editingProxyEntry by remember { mutableStateOf<DesktopProxyEntry?>(null) }
     var editingProxyYamlText by remember { mutableStateOf("") }
+    var qrShareProxyPayload by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showAddRawProxyDialog by remember { mutableStateOf(false) }
     var rawProxyBlockInput by remember {
         mutableStateOf("  - name: \"My-Proxy\"\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n    udp: true")
@@ -5993,6 +6039,22 @@ private fun DesktopDashboardProxiesCard(
                                         }
                                         OutlinedButton(
                                             onClick = {
+                                                val uri = DesktopYamlHelper.buildProxyShareUri(p)
+                                                runCatching {
+                                                    val sel = java.awt.datatransfer.StringSelection(uri)
+                                                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                                                }
+                                                proxyImportFeedback = "Ссылка скопирована: ${p.name}"
+                                            }
+                                        ) { Text("📋 Ссылка", fontSize = 10.sp) }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val uri = DesktopYamlHelper.buildProxyShareUri(p)
+                                                qrShareProxyPayload = p.name to uri
+                                            }
+                                        ) { Text("📱 QR", fontSize = 10.sp) }
+                                        OutlinedButton(
+                                            onClick = {
                                                 editingProxyEntry = p
                                                 editingProxyYamlText = p.rawBlock
                                             }
@@ -6030,6 +6092,22 @@ private fun DesktopDashboardProxiesCard(
                                                 }
                                             ) { Text("⚡ ms", fontSize = 10.sp) }
                                         }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val uri = DesktopYamlHelper.buildProxyShareUri(p)
+                                                runCatching {
+                                                    val sel = java.awt.datatransfer.StringSelection(uri)
+                                                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                                                }
+                                                proxyImportFeedback = "Ссылка скопирована: ${p.name}"
+                                            }
+                                        ) { Text("📋 Ссылка", fontSize = 10.sp) }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val uri = DesktopYamlHelper.buildProxyShareUri(p)
+                                                qrShareProxyPayload = p.name to uri
+                                            }
+                                        ) { Text("📱 QR", fontSize = 10.sp) }
                                         OutlinedButton(
                                             onClick = {
                                                 editingProxyEntry = p
@@ -6083,6 +6161,22 @@ private fun DesktopDashboardProxiesCard(
                 }
             }
         }
+    }
+
+    qrShareProxyPayload?.let { (shareName, shareLink) ->
+        DesktopShareProxyQrDialog(
+            title = shareName,
+            shareLink = shareLink,
+            palette = palette,
+            onCopy = {
+                runCatching {
+                    val sel = java.awt.datatransfer.StringSelection(shareLink)
+                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                }
+                proxyImportFeedback = "Ссылка скопирована: $shareName"
+            },
+            onDismiss = { qrShareProxyPayload = null }
+        )
     }
 
     // Модальное окно редактирования YAML-блока прокси (с автопереименованием во всех proxy-groups и rules)
@@ -9448,6 +9542,8 @@ private fun DesktopDashboardPwdttCard(
     var workersInput by remember(s.pwdttWorkers) { mutableStateOf(s.pwdttWorkers.toString()) }
     var newPwdttRuleType by remember { mutableStateOf("DOMAIN-SUFFIX") }
     var newPwdttRuleValue by remember { mutableStateOf("") }
+    var showPwdttQrDialog by remember { mutableStateOf(false) }
+    var pwdttShareHint by remember { mutableStateOf("") }
 
     val pwdttRules = remember(controller.configYaml) {
         DesktopYamlHelper.extractRulesForTarget(controller.configYaml, DesktopPwdttManager.PROXY_NAME)
@@ -9479,6 +9575,18 @@ private fun DesktopDashboardPwdttCard(
                 )
             }
             if (!isCompact) {
+                if (s.pwdttLink.isNotBlank()) {
+                    OutlinedButton(onClick = {
+                        runCatching {
+                            val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
+                            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                        }
+                        pwdttShareHint = "Ссылка PWDTT скопирована"
+                    }) { Text("📋 Ссылка", fontSize = 10.sp) }
+                    OutlinedButton(onClick = { showPwdttQrDialog = true }) {
+                        Text("📱 QR", fontSize = 10.sp)
+                    }
+                }
                 OutlinedButton(onClick = { pwdttExpanded = !pwdttExpanded }) {
                     Text(if (pwdttExpanded) "Скрыть ▴" else "Настройки (${pwdttRules.size}) ▾", fontSize = 11.sp)
                 }
@@ -9493,9 +9601,29 @@ private fun DesktopDashboardPwdttCard(
             )
         }
         if (isCompact) {
-            OutlinedButton(onClick = { pwdttExpanded = !pwdttExpanded }, modifier = Modifier.fillMaxWidth()) {
-                Text(if (pwdttExpanded) "Скрыть настройки PWDTT ▴" else "Настройки PWDTT (${pwdttRules.size}) ▾", fontSize = 11.sp)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (s.pwdttLink.isNotBlank()) {
+                    OutlinedButton(onClick = {
+                        runCatching {
+                            val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
+                            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                        }
+                        pwdttShareHint = "Ссылка PWDTT скопирована"
+                    }) { Text("📋 Ссылка", fontSize = 10.sp) }
+                    OutlinedButton(onClick = { showPwdttQrDialog = true }) {
+                        Text("📱 QR", fontSize = 10.sp)
+                    }
+                }
+                OutlinedButton(onClick = { pwdttExpanded = !pwdttExpanded }) {
+                    Text(if (pwdttExpanded) "Скрыть настройки PWDTT ▴" else "Настройки PWDTT (${pwdttRules.size}) ▾", fontSize = 11.sp)
+                }
             }
+        }
+        if (pwdttShareHint.isNotBlank()) {
+            Text(pwdttShareHint, fontSize = 10.sp, color = palette.success)
         }
 
         if (pwdttExpanded) {
@@ -9636,6 +9764,131 @@ private fun DesktopDashboardPwdttCard(
             }
         }
     }
+
+    if (showPwdttQrDialog && s.pwdttLink.isNotBlank()) {
+        DesktopShareProxyQrDialog(
+            title = "PWDTT (VK Calls TURN)",
+            shareLink = s.pwdttLink.trim(),
+            palette = palette,
+            onCopy = {
+                runCatching {
+                    val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
+                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                }
+                pwdttShareHint = "Ссылка PWDTT скопирована"
+            },
+            onDismiss = { showPwdttQrDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun DesktopQrCodeCanvas(
+    content: String,
+    modifier: Modifier = Modifier
+) {
+    val matrix = remember(content) {
+        runCatching {
+            val hints = mapOf(
+                com.google.zxing.EncodeHintType.CHARACTER_SET to "UTF-8",
+                com.google.zxing.EncodeHintType.MARGIN to 1
+            )
+            com.google.zxing.qrcode.QRCodeWriter().encode(
+                content,
+                com.google.zxing.BarcodeFormat.QR_CODE,
+                0,
+                0,
+                hints
+            )
+        }.getOrNull()
+    }
+    Box(
+        modifier = modifier
+            .background(Color.White, RoundedCornerShape(10.dp))
+            .border(1.dp, Color(0xFFD1D5DB), RoundedCornerShape(10.dp))
+            .padding(12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (matrix != null) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cols = matrix.width.coerceAtLeast(1)
+                val rows = matrix.height.coerceAtLeast(1)
+                val cellW = size.width / cols
+                val cellH = size.height / rows
+                for (y in 0 until rows) {
+                    for (x in 0 until cols) {
+                        if (matrix.get(x, y)) {
+                            drawRect(
+                                color = Color.Black,
+                                topLeft = Offset(x * cellW, y * cellH),
+                                size = androidx.compose.ui.geometry.Size(cellW + 0.4f, cellH + 0.4f)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Text("Слишком длинный текст для QR", fontSize = 11.sp, color = Color(0xFF475569))
+        }
+    }
+}
+
+@Composable
+private fun DesktopShareProxyQrDialog(
+    title: String,
+    shareLink: String,
+    palette: DesktopPalette,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var copiedBanner by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text("QR и ссылка · $title", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+        },
+        text = {
+            Column(
+                modifier = Modifier.widthIn(min = 320.dp, max = 460.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                DesktopQrCodeCanvas(
+                    content = shareLink,
+                    modifier = Modifier.size(220.dp)
+                )
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(
+                        text = shareLink,
+                        fontSize = 10.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textPrimary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 110.dp)
+                            .verticalScroll(rememberScrollState())
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                    )
+                }
+                if (copiedBanner) {
+                    Text("✓ Ссылка скопирована в буфер обмена", fontSize = 11.sp, color = palette.success)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onCopy()
+                    copiedBanner = true
+                }
+            ) { Text("📋 Копировать ссылку", fontSize = 11.sp) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Закрыть", fontSize = 11.sp) }
+        }
+    )
 }
 
 private fun parseDesktopInlineMarkdown(text: String, palette: DesktopPalette): AnnotatedString {
@@ -10395,7 +10648,7 @@ private fun DesktopRestartNeededBanner(
         )
         OutlinedButton(
             onClick = { showDiffDialog = true },
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
             modifier = Modifier.height(28.dp)
         ) {
             Text("± Изменения", fontSize = 11.sp, color = palette.primary)
@@ -10404,7 +10657,7 @@ private fun DesktopRestartNeededBanner(
             enabled = !controller.restarting,
             onClick = { controller.revertPendingChanges() },
             border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.65f)),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
             modifier = Modifier.height(28.dp)
         ) {
             Text("↺ Откатить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
@@ -10416,7 +10669,7 @@ private fun DesktopRestartNeededBanner(
                 containerColor = palette.warning,
                 contentColor = Color.White
             ),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
             modifier = Modifier.height(28.dp)
         ) {
             Text(
@@ -10443,15 +10696,32 @@ private fun DesktopRestartNeededBanner(
             text = { DesktopConfigDiffView(diff, palette) },
             confirmButton = {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = { showDiffDialog = false }) { Text("Закрыть") }
-                    OutlinedButton(onClick = {
-                        showDiffDialog = false
-                        controller.revertPendingChanges()
-                    }) { Text("↺ Откатить", color = palette.danger) }
-                    Button(onClick = {
-                        showDiffDialog = false
-                        scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) }
-                    }) { Text("↻ Перезагрузить") }
+                    TextButton(
+                        onClick = { showDiffDialog = false },
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) { Text("Закрыть", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            showDiffDialog = false
+                            controller.revertPendingChanges()
+                        },
+                        border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.65f)),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) { Text("↺ Откатить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.danger) }
+                    Button(
+                        onClick = {
+                            showDiffDialog = false
+                            scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.warning,
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) { Text("↻ Перезагрузить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White) }
                 }
             }
         )
@@ -12755,24 +13025,27 @@ private fun DesktopYamlTab(
     }
 
     if (showHistoryDialog) {
-        val referenceSnapId = "__reference_default__"
+        val referenceSnapId = DesktopStoreManager.REFERENCE_VERSION_ID
         val referenceSnap = remember {
             DesktopYamlSnapshot(
                 id = referenceSnapId,
                 timestamp = "Встроенный",
-                label = "Эталон (стандартный config.yaml)",
+                label = "Стандартная (эталонный config.yaml)",
                 yaml = DefaultDesktopConfig.defaultYaml,
                 isNamed = true
             )
         }
         var historyList by remember(showSaveNamedDialog) { mutableStateOf(DesktopStoreManager.loadYamlHistory()) }
+        var activeVersionId by remember(showSaveNamedDialog, showHistoryDialog) {
+            mutableStateOf(DesktopStoreManager.loadActiveVersionId())
+        }
         var historyFilter by remember { mutableIntStateOf(0) } // 0: Все, 1: 📌 Именованные, 2: Авто
         var renamingSnapId by remember { mutableStateOf<String?>(null) }
         var renameSnapInput by remember { mutableStateOf("") }
         var overwritingSnap by remember { mutableStateOf<DesktopYamlSnapshot?>(null) }
         var previewState by remember { mutableStateOf<Pair<String, Int>?>(null) } // snap.id to mode (1 = vs Current, 2 = vs Previous version)
         var fullDiffModal by remember { mutableStateOf<Triple<String, String, DesktopConfigDiffResult>?>(null) }
-        val allHistoryList = remember(historyList, referenceSnap) { listOf(referenceSnap) + historyList }
+        val allHistoryList = remember(historyList, referenceSnap) { historyList + referenceSnap }
         val namedCount = allHistoryList.count { it.isNamed }
         val autoCount = historyList.count { !it.isNamed }
         val visibleHistory = remember(allHistoryList, historyList, historyFilter) {
@@ -12785,6 +13058,7 @@ private fun DesktopYamlTab(
         val currentEditorYaml = remember(splitBlocks, yamlState.part1, yamlState.part2, yamlState.part3, yamlState.unifiedText) {
             yamlState.composeFullYaml(splitBlocks)
         }
+        val identicalOrange = if (palette.isDark) Color(0xFFFB923C) else Color(0xFFEA580C)
 
         Dialog(
             onDismissRequest = { showHistoryDialog = false },
@@ -12842,7 +13116,7 @@ private fun DesktopYamlTab(
                             }
                         }
                         Text(
-                            text = "📄 Эталон закреплён первым (неудаляемый) · 📌 Именованные — без лимита · Авто — последние изменения",
+                            text = "📌 Именованные — без лимита · Авто — последние изменения · Стандартная закреплена снизу · Зелёная рамка: текущая · Оранжевая: идентичная · Красная: стандартная",
                             fontSize = 11.sp,
                             color = palette.textMuted,
                             lineHeight = 14.sp,
@@ -12895,16 +13169,35 @@ private fun DesktopYamlTab(
                                 val snapLineCount = remember(snap.yaml) {
                                     if (snap.yaml.isEmpty()) 0 else snap.yaml.count { it == '\n' } + 1
                                 }
+                                val isIdenticalToCurrent = !diffVsCurrent.hasChanges
+                                val isActiveCurrent = activeVersionId != null && snap.id == activeVersionId && isIdenticalToCurrent
+                                val isIdenticalOnly = !isActiveCurrent && isIdenticalToCurrent
+                                val cardBorderColor = when {
+                                    isActiveCurrent -> palette.success
+                                    isReference -> palette.danger.copy(alpha = 0.85f)
+                                    isIdenticalOnly -> identicalOrange
+                                    snap.isNamed -> palette.primary.copy(alpha = 0.55f)
+                                    else -> palette.border
+                                }
+                                val cardBorderWidth = when {
+                                    isActiveCurrent -> 2.dp
+                                    isReference || isIdenticalOnly -> 1.5.dp
+                                    else -> 1.dp
+                                }
 
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                        .border(
-                                            1.dp,
-                                            if (isReference) palette.success.copy(alpha = 0.65f) else if (snap.isNamed) palette.primary.copy(alpha = 0.55f) else palette.border,
-                                            RoundedCornerShape(8.dp)
+                                        .then(
+                                            when {
+                                                isActiveCurrent -> Modifier.background(palette.success.copy(alpha = 0.08f), RoundedCornerShape(8.dp))
+                                                isReference -> Modifier.background(palette.danger.copy(alpha = 0.06f), RoundedCornerShape(8.dp))
+                                                isIdenticalOnly -> Modifier.background(identicalOrange.copy(alpha = 0.07f), RoundedCornerShape(8.dp))
+                                                else -> Modifier
+                                            }
                                         )
+                                        .border(cardBorderWidth, cardBorderColor, RoundedCornerShape(8.dp))
                                         .padding(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
@@ -12918,7 +13211,12 @@ private fun DesktopYamlTab(
                                                 text = (if (isReference) "📄 " else if (snap.isNamed) "📌 " else "") + snap.label,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = if (isReference) palette.success else if (snap.isNamed) palette.primary else palette.textPrimary
+                                                color = when {
+                                                    isReference -> palette.danger
+                                                    isActiveCurrent -> palette.success
+                                                    snap.isNamed -> palette.primary
+                                                    else -> palette.textPrimary
+                                                }
                                             )
                                             Text(
                                                 text = (if (isReference) "Встроенный · неудаляемый" else snap.timestamp) +
@@ -12928,20 +13226,33 @@ private fun DesktopYamlTab(
                                                 color = palette.textMuted
                                             )
                                         }
-                                        if (diffVsCurrent.hasChanges) {
-                                            Text(
-                                                text = "±тек: +${diffVsCurrent.addedCount}/-${diffVsCurrent.removedCount}",
-                                                fontSize = 10.sp,
-                                                fontFamily = DesktopMonoFont,
-                                                color = palette.warning
-                                            )
-                                        } else {
-                                            Text(
-                                                text = "= текущая",
-                                                fontSize = 10.sp,
-                                                fontFamily = DesktopMonoFont,
-                                                color = palette.success
-                                            )
+                                        when {
+                                            isActiveCurrent -> {
+                                                Text(
+                                                    text = "● текущая",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = palette.success
+                                                )
+                                            }
+                                            isIdenticalOnly -> {
+                                                Text(
+                                                    text = "= идентичная",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = identicalOrange
+                                                )
+                                            }
+                                            else -> {
+                                                Text(
+                                                    text = "±тек: +${diffVsCurrent.addedCount}/-${diffVsCurrent.removedCount}",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = palette.warning
+                                                )
+                                            }
                                         }
                                     }
 
@@ -13046,7 +13357,12 @@ private fun DesktopYamlTab(
                                                     pushUndo()
                                                     yamlState.setFromFullYaml(snap.yaml)
                                                     yamlState.markSaved(snap.yaml)
-                                                    controller.saveConfigYaml(snap.yaml, "Восстановлено: ${snap.label}")
+                                                    controller.saveConfigYaml(
+                                                        newYaml = snap.yaml,
+                                                        label = "Применена версия: ${snap.label}",
+                                                        selectedVersionId = snap.id
+                                                    )
+                                                    activeVersionId = DesktopStoreManager.loadActiveVersionId()
                                                     showHistoryDialog = false
                                                 }
                                                 .padding(horizontal = 10.dp, vertical = 5.dp)
@@ -13063,6 +13379,7 @@ private fun DesktopYamlTab(
                                                     .clickable {
                                                         DesktopStoreManager.deleteYamlSnapshot(snap.id)
                                                         historyList = DesktopStoreManager.loadYamlHistory()
+                                                        activeVersionId = DesktopStoreManager.loadActiveVersionId()
                                                     }
                                                     .padding(horizontal = 8.dp, vertical = 5.dp)
                                             ) {
@@ -13150,6 +13467,141 @@ private fun DesktopYamlTab(
             }
         }
 
+        val targetOverwriteSnap = overwritingSnap
+        if (targetOverwriteSnap != null) {
+            val overwriteDiff = remember(targetOverwriteSnap.yaml, currentEditorYaml) {
+                computeDesktopConfigDiff(targetOverwriteSnap.yaml, currentEditorYaml)
+            }
+            var showOverwriteDiff by remember(targetOverwriteSnap.id) { mutableStateOf(false) }
+            val overwriteDiffTitle = "Сравнение с текущим конфигом перед перезаписью «${targetOverwriteSnap.label}» (− сохранённая, + текущая)"
+            Dialog(
+                onDismissRequest = { overwritingSnap = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth(if (showOverwriteDiff) 0.86f else 0.48f)
+                        .widthIn(min = 420.dp, max = if (showOverwriteDiff) 980.dp else 560.dp)
+                        .padding(vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.border)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "Перезаписать версию?",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            "Содержимое версии «${targetOverwriteSnap.label}» будет заменено текущими настройками из редактора. Название и статус закрепления сохранятся.",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                        Text(
+                            text = if (overwriteDiff.hasChanges) {
+                                "Отличия от сохранённой версии: +${overwriteDiff.addedCount} / -${overwriteDiff.removedCount} строк"
+                            } else {
+                                "Содержимое уже совпадает с текущими настройками (обновится только дата)."
+                            },
+                            fontSize = 11.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = if (overwriteDiff.hasChanges) palette.warning else palette.success
+                        )
+                        if (showOverwriteDiff) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.editorBg, RoundedCornerShape(7.dp))
+                                    .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = overwriteDiffTitle,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textSecondary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "На всё окно ↗",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                fullDiffModal = Triple(targetOverwriteSnap.label, overwriteDiffTitle, overwriteDiff)
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                DesktopConfigDiffView(
+                                    diff = overwriteDiff,
+                                    palette = palette,
+                                    maxHeightDp = 280
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = palette.divider)
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            TextButton(
+                                onClick = { overwritingSnap = null },
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) { Text("Отмена", fontSize = 11.sp) }
+                            OutlinedButton(
+                                onClick = { showOverwriteDiff = !showOverwriteDiff },
+                                border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text(
+                                    text = if (showOverwriteDiff) {
+                                        "Скрыть сравнение"
+                                    } else {
+                                        "± Сравнить с текущей (+${overwriteDiff.addedCount}/-${overwriteDiff.removedCount})"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = palette.primary
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    historyList = DesktopStoreManager.overwriteYamlSnapshot(
+                                        targetOverwriteSnap.id,
+                                        currentEditorYaml,
+                                        markActive = true
+                                    )
+                                    activeVersionId = DesktopStoreManager.loadActiveVersionId()
+                                    yamlFeedbackMsg = "Версия «${targetOverwriteSnap.label}» перезаписана текущими настройками"
+                                    overwritingSnap = null
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) { Text("↻ Перезаписать", fontSize = 11.sp) }
+                        }
+                    }
+                }
+            }
+        }
+
         val activeFullDiff = fullDiffModal
         if (activeFullDiff != null) {
             Dialog(
@@ -13214,58 +13666,6 @@ private fun DesktopYamlTab(
                     }
                 }
             }
-        }
-
-        val targetOverwriteSnap = overwritingSnap
-        if (targetOverwriteSnap != null) {
-            val overwriteDiff = remember(targetOverwriteSnap.yaml, currentEditorYaml) {
-                computeDesktopConfigDiff(targetOverwriteSnap.yaml, currentEditorYaml)
-            }
-            AlertDialog(
-                onDismissRequest = { overwritingSnap = null },
-                title = {
-                    Text(
-                        "Перезаписать версию?",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.textPrimary
-                    )
-                },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            "Содержимое версии «${targetOverwriteSnap.label}» будет заменено текущими настройками из редактора. Название и статус закрепления сохранятся.",
-                            fontSize = 12.sp,
-                            color = palette.textSecondary
-                        )
-                        Text(
-                            text = if (overwriteDiff.hasChanges) {
-                                "Отличия от сохранённой версии: +${overwriteDiff.addedCount} / -${overwriteDiff.removedCount} строк"
-                            } else {
-                                "Содержимое уже совпадает с текущими настройками (обновится только дата)."
-                            },
-                            fontSize = 11.sp,
-                            fontFamily = DesktopMonoFont,
-                            color = if (overwriteDiff.hasChanges) palette.warning else palette.success
-                        )
-                    }
-                },
-                confirmButton = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(onClick = { overwritingSnap = null }) { Text("Отмена") }
-                        Button(
-                            onClick = {
-                                historyList = DesktopStoreManager.overwriteYamlSnapshot(
-                                    targetOverwriteSnap.id,
-                                    currentEditorYaml
-                                )
-                                yamlFeedbackMsg = "Версия «${targetOverwriteSnap.label}» перезаписана текущими настройками"
-                                overwritingSnap = null
-                            }
-                        ) { Text("↻ Перезаписать") }
-                    }
-                }
-            )
         }
     }
 

@@ -232,6 +232,7 @@ import ru.mwar.extendedroutes.service.ByeDpiTestPlanItem
 import ru.mwar.extendedroutes.service.ByeDpiTestScope
 import ru.mwar.extendedroutes.service.ByeDpiTestSniMode
 import ru.mwar.extendedroutes.service.ByeDpiTester
+import ru.mwar.extendedroutes.service.LocalSmartRuleOverrides
 import ru.mwar.extendedroutes.service.MwVpnService
 import ru.mwar.extendedroutes.service.ParsedWdttLink
 import ru.mwar.extendedroutes.service.PwdttPrefs
@@ -1491,6 +1492,7 @@ class MainActivity : ComponentActivity() {
 
     private var shouldAutoStartOnResume = false
     private var awaitingVpnConsent = false
+    private var isActivityForeground by mutableStateOf(true)
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -1634,6 +1636,7 @@ class MainActivity : ComponentActivity() {
                     initialParts = loaded.parts,
                     initialMigrationWarning = loaded.migrationWarningPending,
                     initialVersions = ConfigHistoryManager.listVersions(filesDir),
+                    isAppInForeground = isActivityForeground,
                     onToggleVpn = { running ->
                         if (running) stopVpnService() else requestAndStartVpn()
                     },
@@ -1642,6 +1645,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onSaveParts = { parts, markRestartIfRunning, note, isNamed ->
                         val prevDiskParts = ConfigHistoryManager.loadOrMigrate(filesDir).parts
+                        ru.mwar.extendedroutes.service.LocalSmartRuleOverrides.clearOverridesForUserManualEdit(this, prevDiskParts.rules, parts.rules)
                         val prevIds = ConfigHistoryManager.listVersions(filesDir).map { it.id }.toSet()
                         val versions = ConfigHistoryManager.saveParts(filesDir, parts, note, isNamed)
                         val newlyCreated = versions.firstOrNull { it.id !in prevIds && !it.isNamed }
@@ -1708,15 +1712,83 @@ class MainActivity : ComponentActivity() {
                         }
                         versions
                     },
+                    onApplyExistingVersion = { parts, selectedVersionId, note ->
+                        val prevDiskParts = ConfigHistoryManager.loadOrMigrate(filesDir).parts
+                        val prevNorm = prevDiskParts.combineToConfigYaml().replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+                        val nextNorm = parts.combineToConfigYaml().replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+                        val contentChanged = prevNorm != nextNorm
+                        ConfigHistoryManager.writeActivePartsWithoutSnapshot(filesDir, parts)
+                        ConfigHistoryManager.setActiveVersionId(filesDir, selectedVersionId)
+                        val versions = ConfigHistoryManager.listVersions(filesDir)
+                        ProfileStore.snapshotCurrentIntoActiveProfile(this, parts)
+                        val combinedLen = parts.combineToConfigYaml().length
+                        if (contentChanged && CoreState.state.value.running) {
+                            val baseline = CoreState.getSessionBaseline()
+                            val beforeSnap = baseline?.parts ?: prevDiskParts
+                            val structuralChanged = YamlValidatorAndSimulator.extractStructuralCoreFingerprint(beforeSnap.base) !=
+                                YamlValidatorAndSimulator.extractStructuralCoreFingerprint(parts.base)
+                            val beforeDirectApps = extractAppRuleStatuses(beforeSnap.rules)
+                                .filterValues { it.enabled && it.target.equals("DIRECT", ignoreCase = true) }.keys
+                            val afterDirectApps = extractAppRuleStatuses(parts.rules)
+                                .filterValues { it.enabled && it.target.equals("DIRECT", ignoreCase = true) }.keys
+                            val directAppsChanged = beforeDirectApps != afterDirectApps
+                            val syncCfg = ProfileStore.loadSyncConfig(this)
+                            val activeProf = ProfileStore.loadCollection(this)?.profiles
+                                ?.firstOrNull { it.id == syncCfg.activeProfileId }
+                            val profId = activeProf?.id ?: syncCfg.activeProfileId
+                            val profName = activeProf?.name ?: "Основной"
+                            if (structuralChanged || directAppsChanged) {
+                                CoreState.setConfigNeedsRestart(true)
+                                val reasonNote = if (directAppsChanged && !structuralChanged) {
+                                    "$note (изменён список DIRECT-приложений ОС)"
+                                } else note
+                                CoreState.recordPendingChange(
+                                    context = this,
+                                    requiresRestart = true,
+                                    beforeParts = beforeSnap,
+                                    profileId = profId,
+                                    profileName = profName,
+                                    summary = reasonNote,
+                                    beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
+                                    beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
+                                    beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                )
+                                CoreState.appendLog("INFO", "UI", "config.yaml применён ($combinedLen байт, $reasonNote) — требуется перезапуск службы")
+                            } else {
+                                CoreState.recordPendingChange(
+                                    context = this,
+                                    requiresRestart = false,
+                                    beforeParts = beforeSnap,
+                                    profileId = profId,
+                                    profileName = profName,
+                                    summary = note,
+                                    beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
+                                    beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
+                                    beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                )
+                                startService(
+                                    Intent(this, MwVpnService::class.java)
+                                        .setAction(MwVpnService.ACTION_RELOAD)
+                                )
+                                CoreState.refreshHotReloadState(parts, "На горячую: $note")
+                                CoreState.appendLog("INFO", "UI", "config.yaml применён на горячую ($combinedLen байт, $note)")
+                            }
+                        } else {
+                            CoreState.appendLog("INFO", "UI", "Выбрана версия конфига ($combinedLen байт, $note)")
+                        }
+                        versions
+                    },
                     onBackupBeforeReset = { currentSaved ->
-                        ConfigHistoryManager.saveVersionSnapshot(filesDir, currentSaved, "До сброса", isNamed = false)
+                        ConfigHistoryManager.saveVersionSnapshot(filesDir, currentSaved, "До сброса", isNamed = false, markActive = false)
                         ConfigHistoryManager.listVersions(filesDir)
                     },
                     onRenameVersion = { version, newTitle ->
                         ConfigHistoryManager.renameVersion(filesDir, version, newTitle)
                     },
                     onOverwriteVersion = { version, parts ->
-                        ConfigHistoryManager.overwriteVersion(filesDir, version, parts)
+                        ConfigHistoryManager.overwriteVersion(filesDir, version, parts, markActive = true)
                     },
                     onDeleteVersion = { version ->
                         ConfigHistoryManager.deleteVersion(filesDir, version)
@@ -1735,6 +1807,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        isActivityForeground = true
         if (shouldAutoStartOnResume) {
             shouldAutoStartOnResume = false
             val st = CoreState.state.value
@@ -1747,6 +1820,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        isActivityForeground = false
         if (!isChangingConfigurations && !awaitingVpnConsent) {
             shouldAutoStartOnResume = true
         }
@@ -2476,15 +2550,30 @@ private fun AndroidRestartNeededBanner(
             fillHeightFraction = 0.78f,
             onDismiss = { showDiffModal = false },
             footer = {
-                TextButton(onClick = {
-                    showDiffModal = false
-                    onRevertChanges()
-                }) { Text("↺ Откатить", color = palette.danger) }
-                TextButton(onClick = {
-                    showDiffModal = false
-                    onRestartVpn()
-                }) { Text("↻ Перезагрузить", color = palette.primary) }
-                TextButton(onClick = { showDiffModal = false }) { Text("Закрыть") }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    TextButton(
+                        onClick = {
+                            showDiffModal = false
+                            onRevertChanges()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("↺ Откатить", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.danger) }
+                    TextButton(
+                        onClick = {
+                            showDiffModal = false
+                            onRestartVpn()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("↻ Перезагрузить", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary) }
+                    TextButton(
+                        onClick = { showDiffModal = false },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("Закрыть", fontSize = 11.5.sp, fontWeight = FontWeight.Medium) }
+                }
             }
         ) {
             Column(
@@ -2545,9 +2634,11 @@ private fun MwAppRoot(
     initialParts: ConfigParts,
     initialMigrationWarning: Boolean,
     initialVersions: List<ConfigVersion>,
+    isAppInForeground: Boolean = true,
     onToggleVpn: (Boolean) -> Unit,
     onRestartVpn: () -> Unit,
     onSaveParts: (ConfigParts, Boolean, String, Boolean) -> List<ConfigVersion>,
+    onApplyExistingVersion: (ConfigParts, String, String) -> List<ConfigVersion>,
     onBackupBeforeReset: (ConfigParts) -> List<ConfigVersion>,
     onRenameVersion: (ConfigVersion, String) -> List<ConfigVersion>,
     onOverwriteVersion: (ConfigVersion, ConfigParts) -> List<ConfigVersion>,
@@ -3203,10 +3294,11 @@ private fun MwAppRoot(
         }
     }
 
-    // Живой опрос внешнего файла синхронизации (JSON) на лету без автоперезапуска VPN
-    LaunchedEffect(syncConfig.syncUri, syncConfig.autoSyncOnSave) {
-        if (!syncConfig.autoSyncOnSave || syncConfig.syncUri.isBlank()) return@LaunchedEffect
-        while (true) {
+    // Живой опрос внешнего файла синхронизации (JSON) — только на переднем плане для экономии батареи
+    LaunchedEffect(syncConfig.syncUri, syncConfig.autoSyncOnSave, isAppInForeground) {
+        if (!syncConfig.autoSyncOnSave || syncConfig.syncUri.isBlank() || !isAppInForeground) return@LaunchedEffect
+        val pollDelayMs = if (syncConfig.syncUri.startsWith("content://")) 30_000L else 15_000L
+        while (isAppInForeground) {
             if (pendingSyncConflict == null) {
                 val res = withContext(Dispatchers.IO) {
                     ProfileStore.checkExternalSync(context, savedParts)
@@ -3227,6 +3319,7 @@ private fun MwAppRoot(
                         }
                     }
                     is ExternalSyncCheckResult.PullClean -> {
+                        val prevSavedRules = savedParts.rules
                         val prevSavedYaml = normYaml(savedParts.combineToConfigYaml())
                         val appliedYaml = normYaml(appliedParts.combineToConfigYaml())
                         val imported = withContext(Dispatchers.IO) {
@@ -3234,6 +3327,28 @@ private fun MwAppRoot(
                         }
                         imported.onSuccess { imp ->
                             val loadedParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+                            val queuedSmartDomains = withContext(Dispatchers.IO) {
+                                ru.mwar.extendedroutes.service.LocalSmartRuleOverrides.onIncomingSyncedRules(
+                                    context,
+                                    prevSavedRules,
+                                    loadedParts.rules
+                                )
+                            }
+                            if (queuedSmartDomains.isNotEmpty()) {
+                                CoreState.appendLog(
+                                    "INFO",
+                                    "SmartRules-Local",
+                                    "В синхронизации обнаружены ByeDPI-правила (${queuedSmartDomains.joinToString(", ")}) — запланирована локальная проверка для телефона"
+                                )
+                                if (CoreState.state.value.running) {
+                                    runCatching {
+                                        context.startService(
+                                            Intent(context, MwVpnService::class.java)
+                                                .setAction(MwVpnService.ACTION_VALIDATE_SYNCED_SMART_RULES)
+                                        )
+                                    }
+                                }
+                            }
                             val nextLoadedYaml = normYaml(loadedParts.combineToConfigYaml())
                             val changedFromSaved = nextLoadedYaml != prevSavedYaml
                             val changedFromApplied = nextLoadedYaml != appliedYaml ||
@@ -3285,7 +3400,7 @@ private fun MwAppRoot(
                     }
                 }
             }
-            delay(5000)
+            delay(pollDelayMs)
         }
     }
 
@@ -3744,6 +3859,23 @@ private fun MwAppRoot(
                             val dropIds = CoreState.takeSessionHotVersionIds()
                             ConfigHistoryManager.writeActivePartsWithoutSnapshot(context.filesDir, restoreParts)
                             configVersions = ConfigHistoryManager.deleteUnnamedVersionsByIds(context.filesDir, dropIds)
+                            val normRestored = normYaml(restoreParts.combineToConfigYaml())
+                            val lastManualId = ConfigHistoryManager.getLastManualVersionId(context.filesDir)
+                            val matchedLastManual = lastManualId?.let { id ->
+                                configVersions.firstOrNull {
+                                    it.id == id && normYaml(ConfigHistoryManager.readVersionParts(it).combineToConfigYaml()) == normRestored
+                                }
+                            }
+                            val defaultComb = ConfigParts(
+                                CoreState.defaultBaseConfigYaml,
+                                CoreState.defaultProxiesConfigYaml,
+                                CoreState.defaultRulesConfigYaml
+                            ).combineToConfigYaml()
+                            when {
+                                matchedLastManual != null -> ConfigHistoryManager.setActiveVersionId(context.filesDir, matchedLastManual.id)
+                                normRestored == normYaml(defaultComb) ->
+                                    ConfigHistoryManager.setActiveVersionId(context.filesDir, ConfigHistoryManager.REFERENCE_VERSION_ID)
+                            }
                             if (pc != null) {
                                 CoreState.setRoutingMode(context, RoutingMode.fromKey(pc.beforeRoutingMode))
                                 CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(pc.beforeMultiProxyMode))
@@ -3788,13 +3920,22 @@ private fun MwAppRoot(
                         var updatedManualName: String? = null
                         if (!beforeYaml.isNullOrBlank()) {
                             val normBefore = normYaml(beforeYaml)
-                            val matchedManual = ConfigHistoryManager.listVersions(context.filesDir).firstOrNull { v ->
+                            val allList = ConfigHistoryManager.listVersions(context.filesDir)
+                            val lastManualId = ConfigHistoryManager.getLastManualVersionId(context.filesDir)
+                            val matchedManual = lastManualId?.let { id ->
+                                allList.firstOrNull { v ->
+                                    v.id == id &&
+                                        v.isNamed &&
+                                        !v.note.startsWith(ConfigHistoryManager.SMART_RULES_VERSION_PREFIX) &&
+                                        normYaml(ConfigHistoryManager.readVersionParts(v).combineToConfigYaml()) == normBefore
+                                }
+                            } ?: allList.firstOrNull { v ->
                                 v.isNamed &&
-                                    !v.note.startsWith("Автоматическое улучшение:") &&
+                                    !v.note.startsWith(ConfigHistoryManager.SMART_RULES_VERSION_PREFIX) &&
                                     normYaml(ConfigHistoryManager.readVersionParts(v).combineToConfigYaml()) == normBefore
                             }
                             if (matchedManual != null) {
-                                configVersions = ConfigHistoryManager.overwriteVersion(context.filesDir, matchedManual, savedParts)
+                                configVersions = ConfigHistoryManager.overwriteVersion(context.filesDir, matchedManual, savedParts, markActive = true)
                                 updatedManualName = matchedManual.note
                             }
                         }
@@ -3806,7 +3947,7 @@ private fun MwAppRoot(
                         CoreState.refreshHotReloadState(savedParts, "")
                         ProfileStore.snapshotCurrentIntoActiveProfile(context, savedParts, bumpTimestamp = false)
                         if (updatedManualName != null) {
-                            CoreState.appendLog("INFO", "UI", "Горячие изменения приняты и сохранены в ручной именованный конфиг «$updatedManualName» (без перезапуска)")
+                            CoreState.appendLog("INFO", "UI", "Горячие изменения приняты и сохранены в ручной именованный конфиг «$updatedManualName» (стал текущей версией, без перезапуска)")
                         } else {
                             CoreState.appendLog("INFO", "UI", "Горячие изменения приняты без перезапуска")
                         }
@@ -4437,7 +4578,7 @@ private fun MwAppRoot(
                         lastUnifiedSyncedCombined = comb
                         savedParts = parts
                         migrationWarning = false
-                        configVersions = onSaveParts(parts, true, "Откат: ${version.note}", false)
+                        configVersions = onApplyExistingVersion(parts, version.id, "Применена: ${version.note}")
                     },
                     onSaveNamedVersion = { title ->
                         val parts = currentDraftParts()
@@ -4453,13 +4594,15 @@ private fun MwAppRoot(
                         configVersions = onDeleteVersion(version)
                     },
                     onResetAllToDefault = {
-                        configVersions = onBackupBeforeReset(savedParts)
-                        pushUndoSnapshot(currentSnapshot())
                         val def = ConfigParts(
                             base = CoreState.defaultBaseConfigYaml,
                             proxies = CoreState.defaultProxiesConfigYaml,
                             rules = CoreState.defaultRulesConfigYaml
                         )
+                        if (normYaml(savedParts.combineToConfigYaml()) != normYaml(def.combineToConfigYaml())) {
+                            configVersions = onBackupBeforeReset(savedParts)
+                        }
+                        pushUndoSnapshot(currentSnapshot())
                         baseField = TextFieldValue(def.base)
                         proxiesField = TextFieldValue(def.proxies)
                         rulesField = TextFieldValue(def.rules)
@@ -4468,7 +4611,7 @@ private fun MwAppRoot(
                         lastUnifiedSyncedCombined = comb
                         savedParts = def
                         migrationWarning = false
-                        configVersions = onSaveParts(def, true, "Сброс всех", false)
+                        configVersions = onApplyExistingVersion(def, ConfigHistoryManager.REFERENCE_VERSION_ID, "Стандартный конфиг")
                     },
                     onResetSectionToDefault = { section ->
                         configVersions = onBackupBeforeReset(savedParts)
@@ -4504,6 +4647,7 @@ private fun MwAppRoot(
                     LogsTab(
                         palette = palette,
                         logsSubTab = logsSubTab,
+                        isAppInForeground = isAppInForeground,
                         onLogsSubTabChange = { next ->
                             logsSubTab = next
                             UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_LOGS_SUB_TAB, next)
@@ -4764,10 +4908,9 @@ private fun MwAppRoot(
                         withContext(Dispatchers.IO) {
                             val json = ProfileStore.exportSharedBundleJson(context, includeFullBackup = true)
                             ProfileStore.writeToTarget(context, c.syncUri, json).onSuccess {
-                                val onDiskHash = ProfileStore.readFromTarget(context, c.syncUri).getOrNull()?.let { ProfileStore.sha256Hex(it) } ?: ProfileStore.sha256Hex(json)
-                                ProfileStore.markSyncedState(
+                                ProfileStore.markLocalWriteCompleted(
                                     context,
-                                    onDiskHash,
+                                    json,
                                     ProfileStore.computeLocalFingerprint(context, savedParts)
                                 )
                             }
@@ -5978,9 +6121,58 @@ private fun DashboardTab(
     }
 
     var tgWsSettings by remember { mutableStateOf(TgWsPrefs.load(context)) }
-    var tgWsExpanded by remember { mutableStateOf(false) }
+    var tgWsExpanded by remember(minimalMode) { mutableStateOf(false) }
     var tgWsCheckingUpdate by remember { mutableStateOf(false) }
     var tgWsUpdateCheck by remember { mutableStateOf<TgWsReleaseCheck?>(null) }
+
+    var showQrScanChoiceDialog by remember { mutableStateOf(false) }
+    var qrSharePayload by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val qrCameraLauncher = rememberLauncherForActivityResult(
+        contract = com.journeyapps.barcodescanner.ScanContract()
+    ) { res ->
+        val scanned = res.contents?.trim().orEmpty()
+        if (scanned.isNotEmpty()) {
+            unifiedLinkInput = scanned
+            handleUnifiedLinkSubmit(scanned)
+        }
+    }
+
+    val qrGalleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val decoded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bmp = context.contentResolver.openInputStream(uri)?.use { inp ->
+                            android.graphics.BitmapFactory.decodeStream(inp)
+                        } ?: return@runCatching null
+                        val w = bmp.width
+                        val h = bmp.height
+                        val pixels = IntArray(w * h)
+                        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                        val source = com.google.zxing.RGBLuminanceSource(w, h, pixels)
+                        val binary = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+                        val hints = mapOf(com.google.zxing.DecodeHintType.TRY_HARDER to true)
+                        com.google.zxing.MultiFormatReader().decode(binary, hints).text?.trim()
+                    }.getOrNull()
+                }
+                if (!decoded.isNullOrBlank()) {
+                    unifiedLinkInput = decoded
+                    handleUnifiedLinkSubmit(decoded)
+                } else {
+                    unifiedProxyHint = "Не удалось распознать QR-код на выбранном изображении"
+                }
+            }
+        }
+    }
+
+    fun copyShareLinkToClipboard(label: String, link: String) {
+        (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+            ?.setPrimaryClip(ClipData.newPlainText(label, link))
+        unifiedProxyHint = "Ссылка скопирована: $label"
+    }
 
     LaunchedEffect(Unit) {
         if (tgWsSettings.enabled && !CoreState.state.value.tgWsRunning) {
@@ -6222,7 +6414,7 @@ private fun DashboardTab(
                 }
 
                 Button(
-                    onClick = { onToggleVpn(!state.running) },
+                    onClick = { onToggleVpn(state.running) },
                     modifier = Modifier.fillMaxWidth().height(46.dp),
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -6385,6 +6577,7 @@ private fun DashboardTab(
                                 unifiedProxyHint = "Буфер обмена пуст"
                             }
                         },
+                        onScanQr = { showQrScanChoiceDialog = true },
                         onSubmitLink = { handleUnifiedLinkSubmit(unifiedLinkInput) },
                         onAddManualProxy = {
                             proxyEditorOldName = null
@@ -6415,6 +6608,12 @@ private fun DashboardTab(
                                 delayMs = proxyDelays[profile.proxyName],
                                 isTestingDelay = profile.proxyName in pingingProxies,
                                 onPing = { pingSingleProxy(profile.proxyName) },
+                                onCopyLink = {
+                                    copyShareLinkToClipboard(profile.proxyName, PwdttPrefs.buildShareLink(profile))
+                                },
+                                onShowQr = {
+                                    qrSharePayload = profile.proxyName to PwdttPrefs.buildShareLink(profile)
+                                },
                                 onEdit = {
                                     editingPwdttProfile = profile
                                     editPwdttHashes = profile.hashes.joinToString(", ")
@@ -6456,6 +6655,12 @@ private fun DashboardTab(
                                 pingingProxies = pingingProxies,
                                 onToggleExpanded = {},
                                 onPingProxy = { pingSingleProxy(it) },
+                                onCopyLink = { entry ->
+                                    copyShareLinkToClipboard(entry.name, ProxyLinkParser.buildShareUri(entry))
+                                },
+                                onShowQr = { entry ->
+                                    qrSharePayload = entry.name to ProxyLinkParser.buildShareUri(entry)
+                                },
                                 onEditProxy = { entry ->
                                     proxyEditorOldName = entry.name
                                     proxyEditorQuickName = entry.name
@@ -6502,7 +6707,19 @@ private fun DashboardTab(
                     .border(1.dp, palette.border, RoundedCornerShape(8.dp))
                     .clickable {
                         minimalMode = true
+                        tgWsExpanded = false
+                        minimalExtraExpanded = false
                         UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, true)
+                        if (!byeDpiEnabled) {
+                            val curBye = ByeDpiPrefs.load(context)
+                            ByeDpiPrefs.save(context, curBye.copy(enabled = true))
+                            ByeDpiPrefs.saveSmartModeEnabled(context, true)
+                            byeDpiEnabled = true
+                            CoreState.bumpByeDpiStrategyRevision()
+                        }
+                        if (!tgWsSettings.enabled) {
+                            applyTgWsSettings(tgWsSettings.copy(enabled = true), syncYamlToggle = true)
+                        }
                     }
                     .padding(horizontal = 9.dp, vertical = 4.dp)
             ) {
@@ -6771,6 +6988,7 @@ private fun DashboardTab(
                             unifiedProxyHint = "Буфер обмена пуст"
                         }
                     },
+                    onScanQr = { showQrScanChoiceDialog = true },
                     onSubmitLink = { handleUnifiedLinkSubmit(unifiedLinkInput) },
                     onAddManualProxy = {
                         proxyEditorOldName = null
@@ -6892,6 +7110,12 @@ private fun DashboardTab(
                         delayMs = proxyDelays[profile.proxyName],
                         isTestingDelay = profile.proxyName in pingingProxies,
                         onPing = { pingSingleProxy(profile.proxyName) },
+                        onCopyLink = {
+                            copyShareLinkToClipboard(profile.proxyName, PwdttPrefs.buildShareLink(profile))
+                        },
+                        onShowQr = {
+                            qrSharePayload = profile.proxyName to PwdttPrefs.buildShareLink(profile)
+                        },
                         onEdit = {
                             editingPwdttProfile = profile
                             editPwdttHashes = profile.hashes.joinToString(", ")
@@ -6938,6 +7162,12 @@ private fun DashboardTab(
                             UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_STANDALONE_EXPANDED, next)
                         },
                         onPingProxy = { pingSingleProxy(it) },
+                        onCopyLink = { entry ->
+                            copyShareLinkToClipboard(entry.name, ProxyLinkParser.buildShareUri(entry))
+                        },
+                        onShowQr = { entry ->
+                            qrSharePayload = entry.name to ProxyLinkParser.buildShareUri(entry)
+                        },
                         onEditProxy = { entry ->
                             proxyEditorOldName = entry.name
                             proxyEditorQuickName = entry.name
@@ -6971,6 +7201,60 @@ private fun DashboardTab(
         }
         Spacer(modifier = Modifier.height(6.dp))
         }
+    }
+
+    if (showQrScanChoiceDialog) {
+        CompactModalDialog(
+            title = "Сканировать QR-код прокси",
+            palette = palette,
+            onDismiss = { showQrScanChoiceDialog = false },
+            footer = {
+                TextButton(onClick = { showQrScanChoiceDialog = false }) { Text("Отмена") }
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Поддерживаются QR-коды Mihomo (vless://, vmess://, hy2://, trojan://, ss://, tuic://, wg://, awg://, socks5://) и PWDTT (wdtt://, qwdtt://).",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Button(
+                    onClick = {
+                        showQrScanChoiceDialog = false
+                        val opts = com.journeyapps.barcodescanner.ScanOptions().apply {
+                            setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
+                            setPrompt("Наведите камеру на QR-код прокси (Mihomo / PWDTT)")
+                            setBeepEnabled(false)
+                            setOrientationLocked(false)
+                        }
+                        qrCameraLauncher.launch(opts)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth().height(40.dp)
+                ) {
+                    Text("📷 Сканировать камерой", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                }
+                OutlinedButton(
+                    onClick = {
+                        showQrScanChoiceDialog = false
+                        qrGalleryLauncher.launch("image/*")
+                    },
+                    modifier = Modifier.fillMaxWidth().height(38.dp)
+                ) {
+                    Text("🖼 Выбрать изображение из галереи", fontSize = 12.sp, color = palette.textPrimary)
+                }
+            }
+        }
+    }
+
+    qrSharePayload?.let { (shareTitle, shareLink) ->
+        AndroidShareProxyQrDialog(
+            title = shareTitle,
+            shareLink = shareLink,
+            palette = palette,
+            onCopy = { copyShareLinkToClipboard(shareTitle, shareLink) },
+            onDismiss = { qrSharePayload = null }
+        )
     }
 
     val wdttDialogState = pendingWdttLink
@@ -7836,6 +8120,8 @@ private fun DashboardPwdttProfileRow(
     delayMs: Int?,
     isTestingDelay: Boolean,
     onPing: () -> Unit,
+    onCopyLink: () -> Unit = {},
+    onShowQr: () -> Unit = {},
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit
@@ -7848,7 +8134,7 @@ private fun DashboardPwdttProfileRow(
             .border(1.dp, if (profile.enabled) pwdttColor.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
             .padding(horizontal = 9.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Row(
@@ -7914,26 +8200,48 @@ private fun DashboardPwdttProfileRow(
         }
         Box(
             modifier = Modifier
-                .size(28.dp)
+                .size(26.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                .clickable(onClick = onCopyLink),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("📋", fontSize = 11.sp, color = palette.textPrimary)
+        }
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                .clickable(onClick = onShowQr),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("QR", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+        }
+        Box(
+            modifier = Modifier
+                .size(26.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(palette.surface)
                 .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                 .clickable(onClick = onEdit),
             contentAlignment = Alignment.Center
         ) {
-            Text("⚙", fontSize = 13.sp, color = palette.primary)
+            Text("⚙", fontSize = 12.sp, color = palette.primary)
         }
         if (proxiesBlockExpanded) {
             Box(
                 modifier = Modifier
-                    .size(28.dp)
+                    .size(26.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(palette.surface)
                     .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                     .clickable(onClick = onDelete),
                 contentAlignment = Alignment.Center
             ) {
-                Text("✕", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                Text("✕", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.danger)
             }
         }
         Switch(
@@ -7951,6 +8259,8 @@ internal fun DashboardYamlProxyRow(
     delayMs: Int?,
     isTestingDelay: Boolean,
     onPing: () -> Unit,
+    onCopyLink: () -> Unit = {},
+    onShowQr: () -> Unit = {},
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit
@@ -7963,7 +8273,7 @@ internal fun DashboardYamlProxyRow(
             .border(1.dp, if (entry.enabled) proxyColor.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
             .padding(horizontal = 9.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Row(
@@ -8036,32 +8346,162 @@ internal fun DashboardYamlProxyRow(
         }
         Box(
             modifier = Modifier
-                .size(28.dp)
+                .size(26.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                .clickable(onClick = onCopyLink),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("📋", fontSize = 11.sp, color = palette.textPrimary)
+        }
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                .clickable(onClick = onShowQr),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("QR", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+        }
+        Box(
+            modifier = Modifier
+                .size(26.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(palette.surface)
                 .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                 .clickable(onClick = onEdit),
             contentAlignment = Alignment.Center
         ) {
-            Text("⚙", fontSize = 13.sp, color = palette.primary)
+            Text("⚙", fontSize = 12.sp, color = palette.primary)
         }
         if (proxiesBlockExpanded) {
             Box(
                 modifier = Modifier
-                    .size(28.dp)
+                    .size(26.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(palette.surface)
                     .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                     .clickable(onClick = onDelete),
                 contentAlignment = Alignment.Center
             ) {
-                Text("✕", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                Text("✕", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.danger)
             }
         }
         Switch(
             checked = entry.enabled,
             onCheckedChange = onToggleEnabled
         )
+    }
+}
+
+@Composable
+private fun AndroidQrCodeCanvas(
+    content: String,
+    modifier: Modifier = Modifier
+) {
+    val matrix = remember(content) {
+        runCatching {
+            val hints = mapOf(
+                com.google.zxing.EncodeHintType.CHARACTER_SET to "UTF-8",
+                com.google.zxing.EncodeHintType.MARGIN to 1
+            )
+            com.google.zxing.qrcode.QRCodeWriter().encode(
+                content,
+                com.google.zxing.BarcodeFormat.QR_CODE,
+                0,
+                0,
+                hints
+            )
+        }.getOrNull()
+    }
+    Box(
+        modifier = modifier
+            .background(Color.White, RoundedCornerShape(10.dp))
+            .border(1.dp, Color(0xFFD1D5DB), RoundedCornerShape(10.dp))
+            .padding(12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (matrix != null) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cols = matrix.width.coerceAtLeast(1)
+                val rows = matrix.height.coerceAtLeast(1)
+                val cellW = size.width / cols
+                val cellH = size.height / rows
+                for (y in 0 until rows) {
+                    for (x in 0 until cols) {
+                        if (matrix.get(x, y)) {
+                            drawRect(
+                                color = Color.Black,
+                                topLeft = Offset(x * cellW, y * cellH),
+                                size = androidx.compose.ui.geometry.Size(cellW + 0.4f, cellH + 0.4f)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Text("Слишком длинный текст для QR", fontSize = 11.sp, color = Color(0xFF475569))
+        }
+    }
+}
+
+@Composable
+private fun AndroidShareProxyQrDialog(
+    title: String,
+    shareLink: String,
+    palette: MwPalette,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var copied by remember { mutableStateOf(false) }
+    CompactModalDialog(
+        title = "QR и ссылка · $title",
+        palette = palette,
+        onDismiss = onDismiss,
+        footer = {
+            TextButton(onClick = onDismiss) { Text("Закрыть") }
+            Button(
+                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                onClick = {
+                    onCopy()
+                    copied = true
+                }
+            ) {
+                Text("📋 Копировать ссылку", color = Color.White, fontSize = 12.sp)
+            }
+        }
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            AndroidQrCodeCanvas(
+                content = shareLink,
+                modifier = Modifier.size(210.dp)
+            )
+            SelectionContainer {
+                Text(
+                    text = shareLink,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textPrimary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 110.dp)
+                        .verticalScroll(rememberScrollState())
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .padding(8.dp)
+                )
+            }
+            if (copied) {
+                Text("✓ Ссылка скопирована в буфер обмена", fontSize = 11.sp, color = palette.success)
+            }
+        }
     }
 }
 
@@ -8363,19 +8803,37 @@ private fun DashboardVpnRoutingCard(
                     fillHeightFraction = 0.78f,
                     onDismiss = { showHomeHotDiff = false },
                     footer = {
-                        TextButton(onClick = {
-                            showHomeHotDiff = false
-                            onAcceptHotChanges()
-                        }) { Text("✓ Принять", color = palette.success) }
-                        TextButton(onClick = {
-                            showHomeHotDiff = false
-                            onDismissHotChanges()
-                        }) { Text("✕ Скрыть", color = palette.textSecondary) }
-                        TextButton(onClick = {
-                            showHomeHotDiff = false
-                            onRollbackHotChanges()
-                        }) { Text("↩ Откатить", color = palette.warning) }
-                        TextButton(onClick = { showHomeHotDiff = false }) { Text("Закрыть") }
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    showHomeHotDiff = false
+                                    onAcceptHotChanges()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("✓ Принять", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.success) }
+                            TextButton(
+                                onClick = {
+                                    showHomeHotDiff = false
+                                    onDismissHotChanges()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("✕ Скрыть", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary) }
+                            TextButton(
+                                onClick = {
+                                    showHomeHotDiff = false
+                                    onRollbackHotChanges()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("↩ Откатить", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.warning) }
+                            TextButton(
+                                onClick = { showHomeHotDiff = false },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("Закрыть", fontSize = 11.5.sp, fontWeight = FontWeight.Medium) }
+                        }
                     }
                 ) {
                     Column(
@@ -13569,6 +14027,7 @@ private fun ConfigTab(
     var renameDraft by remember { mutableStateOf("") }
     var overwritingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var deletingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
+    var fullDiffModal by remember { mutableStateOf<Triple<String, String, ConfigDiffResult>?>(null) }
     var showConfigChainDialog by remember { mutableStateOf(false) }
     var configChainRuleLineIdx by remember { mutableStateOf<Int?>(null) }
     var configChainInitialTarget by remember { mutableStateOf("") }
@@ -15963,9 +16422,10 @@ private fun ConfigTab(
         )
     }
 
-    // Обновлённый полноразмерный диалог «История версий» с закреплённым первым неудаляемым эталоном и git-diff
+    // Обновлённый полноразмерный диалог «История версий» со стандартной версией снизу и рамками статуса
     if (showHistoryDialog) {
-        val referenceVersionId = "__reference_default__"
+        val ctxForHistory = LocalContext.current
+        val referenceVersionId = ConfigHistoryManager.REFERENCE_VERSION_ID
         val defaultYaml = remember {
             ConfigParts(
                 CoreState.defaultBaseConfigYaml,
@@ -15976,19 +16436,21 @@ private fun ConfigTab(
         val referenceVersion = remember(defaultYaml) {
             ConfigVersion(
                 id = referenceVersionId,
-                timestampMs = Long.MAX_VALUE,
+                timestampMs = 0L,
                 formattedTime = "Встроенный",
                 sizeBytes = defaultYaml.toByteArray(Charsets.UTF_8).size,
                 lineCount = if (defaultYaml.isEmpty()) 0 else defaultYaml.count { it == '\n' } + 1,
-                note = "Эталон (стандартный config.yaml)",
+                note = "Стандартная (эталонный config.yaml)",
                 isNamed = true,
                 file = java.io.File("")
             )
         }
         var historyFilter by remember { mutableIntStateOf(0) } // 0: Все, 1: ★ Именованные, 2: Авто
         var previewState by remember { mutableStateOf<Pair<String, Int>?>(null) } // version.id to mode (1 = vs Current, 2 = vs Previous version)
-        var fullDiffModal by remember { mutableStateOf<Triple<String, String, ConfigDiffResult>?>(null) }
-        val allVersions = remember(versions, referenceVersion) { listOf(referenceVersion) + versions }
+        val activeVersionId = remember(versions, showHistoryDialog, showSaveNamedDialog, overwritingVersion, deletingVersion) {
+            ConfigHistoryManager.getActiveVersionId(ctxForHistory.filesDir)
+        }
+        val allVersions = remember(versions, referenceVersion) { versions + referenceVersion }
         val namedCount = allVersions.count { it.isNamed }
         val unnamedCount = versions.count { !it.isNamed }
         val shownVersions = when (historyFilter) {
@@ -16011,6 +16473,7 @@ private fun ConfigTab(
                 }
             }
         }
+        val identicalOrange = if (palette.isDark) Color(0xFFFB923C) else Color(0xFFEA580C)
 
         CompactModalDialog(
             title = "Версии config.yaml (${shownVersions.size}/${allVersions.size})",
@@ -16050,7 +16513,7 @@ private fun ConfigTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "📄 Эталон закреплён первым (неудаляемый) · ★ Именованные — без лимита · Авто — последние ${ConfigHistoryManager.MAX_UNNAMED_VERSIONS}",
+                    text = "★ Именованные — без лимита · Авто — последние ${ConfigHistoryManager.MAX_UNNAMED_VERSIONS} · Стандартная снизу · Зелёная: текущая · Оранжевая: идентичная · Красная: стандартная",
                     fontSize = 10.5.sp,
                     color = palette.textMuted,
                     lineHeight = 14.sp,
@@ -16117,16 +16580,35 @@ private fun ConfigTab(
                                 computeConfigLineDiff(prevYaml, snapYaml)
                             }
                             val activePreviewMode = if (previewState?.first == version.id) previewState?.second else null
+                            val isIdenticalToCurrent = !diffVsCurrent.hasChanges
+                            val isActiveCurrent = activeVersionId != null && version.id == activeVersionId && isIdenticalToCurrent
+                            val isIdenticalOnly = !isActiveCurrent && isIdenticalToCurrent
+                            val cardBorderColor = when {
+                                isActiveCurrent -> palette.success
+                                isReference -> palette.danger.copy(alpha = 0.85f)
+                                isIdenticalOnly -> identicalOrange
+                                version.isNamed -> palette.primary.copy(alpha = 0.6f)
+                                else -> palette.border
+                            }
+                            val cardBorderWidth = when {
+                                isActiveCurrent -> 2.dp
+                                isReference || isIdenticalOnly -> 1.5.dp
+                                else -> 1.dp
+                            }
 
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                    .border(
-                                        1.dp,
-                                        if (isReference) palette.success.copy(alpha = 0.65f) else if (version.isNamed) palette.primary.copy(alpha = 0.6f) else palette.border,
-                                        RoundedCornerShape(8.dp)
+                                    .then(
+                                        when {
+                                            isActiveCurrent -> Modifier.background(palette.success.copy(alpha = 0.08f), RoundedCornerShape(8.dp))
+                                            isReference -> Modifier.background(palette.danger.copy(alpha = 0.06f), RoundedCornerShape(8.dp))
+                                            isIdenticalOnly -> Modifier.background(identicalOrange.copy(alpha = 0.07f), RoundedCornerShape(8.dp))
+                                            else -> Modifier
+                                        }
                                     )
+                                    .border(cardBorderWidth, cardBorderColor, RoundedCornerShape(8.dp))
                                     .padding(9.dp),
                                 verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
@@ -16145,7 +16627,8 @@ private fun ConfigTab(
                                             fontSize = 12.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = when {
-                                                isReference -> palette.success
+                                                isReference -> palette.danger
+                                                isActiveCurrent -> palette.success
                                                 version.isNamed -> palette.primary
                                                 else -> palette.textPrimary
                                             },
@@ -16166,20 +16649,33 @@ private fun ConfigTab(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        if (diffVsCurrent.hasChanges) {
-                                            Text(
-                                                text = "±тек: +${diffVsCurrent.addedCount}/-${diffVsCurrent.removedCount}",
-                                                fontSize = 9.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = palette.warning
-                                            )
-                                        } else {
-                                            Text(
-                                                text = "= текущая",
-                                                fontSize = 9.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = palette.success
-                                            )
+                                        when {
+                                            isActiveCurrent -> {
+                                                Text(
+                                                    text = "● текущая",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = palette.success
+                                                )
+                                            }
+                                            isIdenticalOnly -> {
+                                                Text(
+                                                    text = "= идентичная",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = identicalOrange
+                                                )
+                                            }
+                                            else -> {
+                                                Text(
+                                                    text = "±тек: +${diffVsCurrent.addedCount}/-${diffVsCurrent.removedCount}",
+                                                    fontSize = 9.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = palette.warning
+                                                )
+                                            }
                                         }
                                         if (!isReference) {
                                             Text(
@@ -16302,7 +16798,7 @@ private fun ConfigTab(
                                             .clickable {
                                                 if (isReference) {
                                                     onResetAllToDefault()
-                                                    showStatusBanner("Применён эталонный config.yaml")
+                                                    showStatusBanner("Применена стандартная версия config.yaml")
                                                 } else {
                                                     onApplyVersionNow(version)
                                                     showStatusBanner("Применена версия: ${version.note}")
@@ -16377,33 +16873,6 @@ private fun ConfigTab(
                             }
                         }
                     }
-                }
-            }
-        }
-
-        val activeFullDiff = fullDiffModal
-        if (activeFullDiff != null) {
-            CompactModalDialog(
-                title = "Сравнение: ${activeFullDiff.first}",
-                palette = palette,
-                fillHeightFraction = 0.94f,
-                onDismiss = { fullDiffModal = null },
-                footer = {
-                    TextButton(onClick = { fullDiffModal = null }) { Text("Закрыть") }
-                }
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = activeFullDiff.second,
-                        fontSize = 11.sp,
-                        color = palette.textSecondary
-                    )
-                    AndroidConfigDiffView(diff = activeFullDiff.third, palette = palette)
                 }
             }
         }
@@ -16511,7 +16980,7 @@ private fun ConfigTab(
         )
     }
 
-    // Подтверждение перезаписи существующей версии текущими настройками редактора
+    // Подтверждение перезаписи существующей версии текущими настройками редактора (с возможностью открыть сравнение прямо здесь)
     val targetOverwrite = overwritingVersion
     if (targetOverwrite != null) {
         val currentEditorYamlForOverwrite = remember(splitBlocks, baseField.text, proxiesField.text, rulesField.text, unifiedField.text) {
@@ -16525,41 +16994,143 @@ private fun ConfigTab(
             val savedYaml = ConfigHistoryManager.readVersionParts(targetOverwrite).combineToConfigYaml()
             computeConfigLineDiff(savedYaml, currentEditorYamlForOverwrite)
         }
-        AlertDialog(
-            onDismissRequest = { overwritingVersion = null },
-            title = { Text("Перезаписать версию?") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        "Содержимое версии «${targetOverwrite.note}» будет заменено текущими настройками из редактора. Название и статус закрепления сохранятся.",
-                        fontSize = 12.sp,
-                        color = palette.textSecondary
-                    )
-                    Text(
-                        text = if (overwriteDiff.hasChanges) {
-                            "Отличия от сохранённой версии: +${overwriteDiff.addedCount} / -${overwriteDiff.removedCount} строк"
-                        } else {
-                            "Содержимое уже совпадает с текущими настройками (обновится только дата)."
-                        },
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (overwriteDiff.hasChanges) palette.warning else palette.success
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onOverwriteVersion(targetOverwrite)
-                        showStatusBanner("Версия «${targetOverwrite.note}» перезаписана текущими настройками")
-                        overwritingVersion = null
+        var showOverwriteDiff by remember(targetOverwrite.id) { mutableStateOf(false) }
+        val overwriteDiffTitle = "Сравнение с текущим конфигом перед перезаписью «${targetOverwrite.note}» (− сохранённая, + текущая)"
+        CompactModalDialog(
+            title = "Перезаписать версию?",
+            palette = palette,
+            fillHeightFraction = if (showOverwriteDiff) 0.84f else null,
+            onDismiss = { overwritingVersion = null },
+            footer = {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    TextButton(
+                        onClick = { overwritingVersion = null },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("Отмена", fontSize = 11.5.sp) }
+                    TextButton(
+                        onClick = { showOverwriteDiff = !showOverwriteDiff },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (showOverwriteDiff) {
+                                "Скрыть сравнение"
+                            } else {
+                                "± Сравнить (+${overwriteDiff.addedCount}/-${overwriteDiff.removedCount})"
+                            },
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.primary
+                        )
                     }
-                ) { Text("↻ Перезаписать", color = Color.White) }
-            },
-            dismissButton = {
-                TextButton(onClick = { overwritingVersion = null }) { Text("Отмена") }
+                    Button(
+                        onClick = {
+                            onOverwriteVersion(targetOverwrite)
+                            showStatusBanner("Версия «${targetOverwrite.note}» перезаписана текущими настройками")
+                            overwritingVersion = null
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) { Text("↻ Перезаписать", fontSize = 11.5.sp, color = Color.White) }
+                }
             }
-        )
+        ) {
+            Column(
+                modifier = if (showOverwriteDiff) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    "Содержимое версии «${targetOverwrite.note}» будет заменено текущими настройками из редактора. Название и статус закрепления сохранятся.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Text(
+                    text = if (overwriteDiff.hasChanges) {
+                        "Отличия от сохранённой версии: +${overwriteDiff.addedCount} / -${overwriteDiff.removedCount} строк"
+                    } else {
+                        "Содержимое уже совпадает с текущими настройками (обновится только дата)."
+                    },
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (overwriteDiff.hasChanges) palette.warning else palette.success
+                )
+                if (showOverwriteDiff) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(7.dp))
+                            .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                            .padding(7.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = overwriteDiffTitle,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textSecondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "На весь экран ↗",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable {
+                                        fullDiffModal = Triple(targetOverwrite.note, overwriteDiffTitle, overwriteDiff)
+                                    }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            AndroidConfigDiffView(diff = overwriteDiff, palette = palette)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val activeFullDiff = fullDiffModal
+    if (activeFullDiff != null) {
+        CompactModalDialog(
+            title = "Сравнение: ${activeFullDiff.first}",
+            palette = palette,
+            fillHeightFraction = 0.94f,
+            onDismiss = { fullDiffModal = null },
+            footer = {
+                TextButton(onClick = { fullDiffModal = null }) { Text("Закрыть") }
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = activeFullDiff.second,
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
+                )
+                AndroidConfigDiffView(diff = activeFullDiff.third, palette = palette)
+            }
+        }
     }
 
     // Подтверждение сброса к шаблону
@@ -16991,6 +17562,7 @@ private fun AccordionConfigBlock(
 private fun LogsTab(
     palette: MwPalette,
     logsSubTab: Int,
+    isAppInForeground: Boolean = true,
     onLogsSubTabChange: (Int) -> Unit,
     listState: LazyListState,
     topologyListState: LazyListState,
@@ -17020,16 +17592,16 @@ private fun LogsTab(
     var limitInput by remember { mutableStateOf(state.maxLogs.toString()) }
     var banner by remember { mutableStateOf("") }
 
-    // Живой опрос mihomo (1с) работает только когда открыты «Топология» или «Использование» и VPN запущен
-    LaunchedEffect(state.running, logsSubTab, monitorPaused) {
-        if (logsSubTab == 0) return@LaunchedEffect
+    // Живой опрос mihomo работает только когда приложение на переднем плане, открыты «Топология» или «Использование» и VPN запущен
+    LaunchedEffect(state.running, logsSubTab, monitorPaused, isAppInForeground) {
+        if (logsSubTab == 0 || !isAppInForeground) return@LaunchedEffect
         if (!state.running) {
             MihomoMonitor.onVpnStopped()
             return@LaunchedEffect
         }
         withContext(Dispatchers.IO) { MihomoMonitor.pollOnce() }
-        while (!monitorPaused && state.running) {
-            delay(1_000L)
+        while (!monitorPaused && state.running && isAppInForeground) {
+            delay(1_500L)
             withContext(Dispatchers.IO) { MihomoMonitor.pollOnce() }
         }
     }

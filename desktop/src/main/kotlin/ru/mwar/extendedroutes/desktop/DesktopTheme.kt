@@ -1,5 +1,6 @@
 package ru.mwar.extendedroutes.desktop
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
@@ -518,19 +520,38 @@ fun Button(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     shape: Shape = RoundedCornerShape(7.dp),
+    colors: ButtonColors? = null,
+    border: BorderStroke? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = 11.dp, vertical = 5.dp),
     content: @Composable RowScope.() -> Unit
 ) {
     val palette = LocalDesktopPalette.current
-    val bgBrush = if (enabled) palette.primaryActionBrush else SolidColor(palette.surfaceElevated)
-    val fg = if (enabled) palette.primaryContent else palette.textMuted
-    val borderBrush = if (enabled) palette.primaryActionBorderBrush else SolidColor(palette.border)
+    val bgBrush = when {
+        !enabled -> SolidColor(colors?.disabledContainerColor?.takeIf { it != Color.Unspecified } ?: palette.surfaceElevated)
+        colors != null && colors.containerColor != Color.Unspecified -> SolidColor(colors.containerColor)
+        else -> palette.primaryActionBrush
+    }
+    val fg = if (enabled) {
+        colors?.contentColor?.takeIf { it != Color.Unspecified } ?: palette.primaryContent
+    } else {
+        colors?.disabledContentColor?.takeIf { it != Color.Unspecified } ?: palette.textMuted
+    }
+    val borderMod = if (border != null && enabled) {
+        Modifier.border(border, shape)
+    } else {
+        val borderBrush = when {
+            !enabled -> SolidColor(palette.border)
+            colors != null && colors.containerColor != Color.Unspecified -> SolidColor(colors.containerColor.copy(alpha = 0.85f))
+            else -> palette.primaryActionBorderBrush
+        }
+        Modifier.border(1.dp, borderBrush, shape)
+    }
     Box(
         modifier = modifier
             .heightIn(min = 28.dp)
             .clip(shape)
             .background(bgBrush, shape)
-            .border(1.dp, borderBrush, shape)
+            .then(borderMod)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
         contentAlignment = Alignment.Center
     ) {
@@ -557,31 +578,39 @@ fun OutlinedButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     shape: Shape = RoundedCornerShape(7.dp),
+    colors: ButtonColors? = null,
+    border: BorderStroke? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
     content: @Composable RowScope.() -> Unit
 ) {
     val palette = LocalDesktopPalette.current
-    val bgBrush = if (enabled) {
-        if (palette.gradientEnabled) {
-            Brush.linearGradient(
-                colors = listOf(palette.surfaceElevatedSecondary, palette.surfaceElevated),
-                start = Offset.Zero,
-                end = Offset.Infinite
-            )
-        } else {
-            SolidColor(palette.surfaceElevated)
-        }
-    } else {
-        SolidColor(palette.surface.copy(alpha = 0.6f))
+    val bgBrush = when {
+        !enabled -> SolidColor(colors?.disabledContainerColor?.takeIf { it != Color.Unspecified && it != Color.Transparent } ?: palette.surface.copy(alpha = 0.6f))
+        colors != null && colors.containerColor != Color.Unspecified && colors.containerColor != Color.Transparent -> SolidColor(colors.containerColor)
+        palette.gradientEnabled -> Brush.linearGradient(
+            colors = listOf(palette.surfaceElevatedSecondary, palette.surfaceElevated),
+            start = Offset.Zero,
+            end = Offset.Infinite
+        )
+        else -> SolidColor(palette.surfaceElevated)
     }
-    val fg = if (enabled) palette.textPrimary else palette.textMuted
-    val borderBrush = if (enabled) palette.cardBorderBrush else SolidColor(palette.divider)
+    val fg = if (enabled) {
+        colors?.contentColor?.takeIf { it != Color.Unspecified } ?: palette.textPrimary
+    } else {
+        colors?.disabledContentColor?.takeIf { it != Color.Unspecified } ?: palette.textMuted
+    }
+    val borderMod = if (border != null && enabled) {
+        Modifier.border(border, shape)
+    } else {
+        val borderBrush = if (enabled) palette.cardBorderBrush else SolidColor(palette.divider)
+        Modifier.border(1.dp, borderBrush, shape)
+    }
     Box(
         modifier = modifier
             .heightIn(min = 28.dp)
             .clip(shape)
             .background(bgBrush, shape)
-            .border(1.dp, borderBrush, shape)
+            .then(borderMod)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
         contentAlignment = Alignment.Center
     ) {

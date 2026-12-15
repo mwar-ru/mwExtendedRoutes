@@ -14,6 +14,7 @@ import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.service.quicksettings.TileService
 import android.system.OsConstants
 import ru.mwar.extendedroutes.MainActivity
@@ -156,6 +157,14 @@ class MwVpnService : VpnService() {
             ACTION_SMART_WATCHDOG_CHECK -> {
                 if (CoreState.state.value.running) {
                     syncSmartWatchdogForState(forceImmediate = true)
+                }
+                return START_STICKY
+            }
+            ACTION_VALIDATE_SYNCED_SMART_RULES -> {
+                if (CoreState.state.value.running) {
+                    smartWatchdogExecutor.execute {
+                        runCatching { SmartRulesOptimizer.validatePendingSyncedRules(this) }
+                    }
                 }
                 return START_STICKY
             }
@@ -329,6 +338,14 @@ class MwVpnService : VpnService() {
             updateNotification(buildActiveNotificationText(modeLabel, byeDpiOk, pwdttCount > 0, tgWsOk))
             requestTileSync()
             syncSmartWatchdogForState(forceImmediate = true)
+            if (LocalSmartRuleOverrides.getPendingValidation(this).isNotEmpty()) {
+                smartWatchdogExecutor.execute {
+                    runCatching {
+                        Thread.sleep(2_200L)
+                        SmartRulesOptimizer.validatePendingSyncedRules(this)
+                    }
+                }
+            }
         } catch (t: Throwable) {
             val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
             CoreState.appendLog("ERROR", "VpnService", "Сбой запуска: $errText")
@@ -720,7 +737,13 @@ class MwVpnService : VpnService() {
         val dnsAdjustedYaml = applyDnsEnhancedModeToYaml(rawYaml, CoreState.state.value.dnsEnhancedMode)
         val preparedYaml = TgWsManager.ensureInjectedInRuntimeYaml(dnsAdjustedYaml, TgWsPrefs.load(this))
         val (candidateYaml, label) = when (mode) {
-            RoutingMode.RULE -> replaceOrPrependTopLevelMode(preparedYaml, "rule") to "Rules"
+            RoutingMode.RULE -> {
+                val (localOverriddenYaml, localOverrideCount) = LocalSmartRuleOverrides.applyLocalOverridesToYaml(this, preparedYaml)
+                if (localOverrideCount > 0) {
+                    CoreState.appendLog("INFO", "SmartRules-Local", "Применены локальные подмены умных доменов: $localOverrideCount")
+                }
+                replaceOrPrependTopLevelMode(localOverriddenYaml, "rule") to "Rules"
+            }
             RoutingMode.DIRECT -> return replaceOrPrependTopLevelMode(preparedYaml, "direct") to "Direct"
             RoutingMode.APPS_ONLY -> {
                 val baseRuleYaml = replaceOrPrependTopLevelMode(preparedYaml, "rule")
@@ -989,9 +1012,18 @@ class MwVpnService : VpnService() {
         if (!ui.running) return false
         if (ui.routingMode == RoutingMode.DIRECT) return false
         if (!ByeDpiPrefs.load(this).enabled) return false
-        if (!ByeDpiPrefs.loadSmartModeEnabled(this)) return false
+        val needsFirstRunAutoScan = !ByeDpiPrefs.loadSmartAutoTested(this) &&
+            ByeDpiPrefs.loadStrategyHistory(this).stats.isEmpty()
+        if (!ByeDpiPrefs.loadSmartModeEnabled(this) && !needsFirstRunAutoScan) return false
         val rawYaml = runCatching { ensureConfigFile().readText() }.getOrDefault("")
-        return isByeDpiReferencedInYaml(rawYaml, ui)
+        return needsFirstRunAutoScan || isByeDpiReferencedInYaml(rawYaml, ui)
+    }
+
+    private fun isDeviceScreenInteractive(): Boolean {
+        return runCatching {
+            val pm = getSystemService(PowerManager::class.java)
+            pm?.isInteractive ?: true
+        }.getOrDefault(true)
     }
 
     private fun hasPhysicalInternet(): Boolean {
@@ -1023,7 +1055,7 @@ class MwVpnService : VpnService() {
             while (smartWatchdogGen.get() == gen && !smartWatchdogCancel.get() && !smartForceImmediateCheck) {
                 val rem = deadline - System.currentTimeMillis()
                 if (rem <= 0L) break
-                runCatching { smartWatchdogWake.wait(rem.coerceAtMost(2000L)) }
+                runCatching { smartWatchdogWake.wait(rem.coerceAtMost(60_000L)) }
             }
         }
     }
@@ -1165,6 +1197,13 @@ class MwVpnService : VpnService() {
                     allowFallbackSniPass = true
                 )
                 smartForceImmediateCheck = false
+                if (!ByeDpiPrefs.loadSmartModeEnabled(this)) return
+                sleepSmartWatchdog(gen, SMART_HEALTH_CHECK_INTERVAL_MS)
+                continue
+            }
+
+            // Энергосбережение: при погашенном экране пропускаем плановые сетевые проверки, если не было смены сети
+            if (!isDeviceScreenInteractive() && !networkChanged && !smartForceImmediateCheck) {
                 sleepSmartWatchdog(gen, SMART_HEALTH_CHECK_INTERVAL_MS)
                 continue
             }
@@ -1669,7 +1708,10 @@ class MwVpnService : VpnService() {
                 autoRunning = false,
                 status = "✓ Подобрано: ${bestGroup.title} (${formatTierProgress(bestRun, priorityGroups)}$spdDisp · $latDisp)"
             )
+            val isMinimalMode = getSharedPreferences("mw_ui_prefs", android.content.Context.MODE_PRIVATE)
+                .getBoolean("android_minimal_mode", false)
             if (ByeDpiPrefs.loadSmartAutoUpdateRules(this) &&
+                !isMinimalMode &&
                 CoreState.state.value.routingMode == RoutingMode.RULE &&
                 !smartWatchdogCancel.get()
             ) {
@@ -1760,11 +1802,12 @@ class MwVpnService : VpnService() {
         const val ACTION_RESTART_TGWS = "ru.mwar.extendedroutes.RESTART_TGWS"
         const val ACTION_RESTART_PWDTT = "ru.mwar.extendedroutes.RESTART_PWDTT"
         const val ACTION_SMART_WATCHDOG_CHECK = "ru.mwar.extendedroutes.SMART_WATCHDOG_CHECK"
+        const val ACTION_VALIDATE_SYNCED_SMART_RULES = "ru.mwar.extendedroutes.VALIDATE_SYNCED_SMART_RULES"
         const val EXTRA_FROM_HOME_UI = "from_home_ui"
         const val CONFIG_FILE_NAME = "config.yaml"
         private const val CHANNEL_ID = "mw_vpn_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val SMART_HEALTH_CHECK_INTERVAL_MS = 60_000L
+        private const val SMART_HEALTH_CHECK_INTERVAL_MS = 180_000L
         private const val SMART_MINI_SCAN_INTERVAL_MS = 30L * 60L * 1000L
         private const val SMART_FULL_RESCAN_COOLDOWN_MS = 8L * 60L * 60L * 1000L
         private const val SMART_NETWORK_RESCAN_COOLDOWN_MS = 60L * 60L * 1000L

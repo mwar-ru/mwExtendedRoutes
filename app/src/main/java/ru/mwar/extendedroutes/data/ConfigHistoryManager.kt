@@ -80,6 +80,11 @@ object ConfigHistoryManager {
     private const val FILE_PROXIES = "config_proxies.yaml"
     private const val FILE_RULES = "config_rules.yaml"
     private const val FILE_MIGRATION_FLAG = "config_migration_notice.flag"
+    private const val FILE_ACTIVE_VERSION_ID = "config_active_version_id.txt"
+    private const val FILE_LAST_MANUAL_VERSION_ID = "config_last_manual_version_id.txt"
+
+    const val REFERENCE_VERSION_ID = "__reference_default__"
+    const val SMART_RULES_VERSION_PREFIX = "Автоматическое улучшение:"
 
     private const val MARKER_TITLE_PREFIX = "### === MW_VERSION_TITLE:"
     private const val MARKER_NAMED_PREFIX = "### === MW_VERSION_NAMED:"
@@ -89,6 +94,41 @@ object ConfigHistoryManager {
     private const val MARKER_RULES = "### === MW_PART_3_RULES ==="
 
     const val MAX_UNNAMED_VERSIONS = 20
+
+    fun getActiveVersionId(filesDir: File): String? {
+        val f = File(filesDir, FILE_ACTIVE_VERSION_ID)
+        if (!f.exists()) return null
+        return runCatching { f.readText(Charsets.UTF_8).trim().ifBlank { null } }.getOrNull()
+    }
+
+    fun getLastManualVersionId(filesDir: File): String? {
+        val f = File(filesDir, FILE_LAST_MANUAL_VERSION_ID)
+        if (!f.exists()) return null
+        return runCatching { f.readText(Charsets.UTF_8).trim().ifBlank { null } }.getOrNull()
+    }
+
+    fun setActiveVersionId(filesDir: File, id: String?, preserveLastManual: Boolean = false) {
+        val clean = id?.trim().orEmpty()
+        val f = File(filesDir, FILE_ACTIVE_VERSION_ID)
+        runCatching {
+            if (clean.isEmpty()) {
+                if (f.exists()) f.delete()
+            } else {
+                f.writeText(clean, Charsets.UTF_8)
+            }
+        }
+        if (!preserveLastManual) {
+            val mf = File(filesDir, FILE_LAST_MANUAL_VERSION_ID)
+            if (clean.isEmpty() || clean == REFERENCE_VERSION_ID) {
+                runCatching { if (mf.exists()) mf.delete() }
+            } else {
+                val matched = listVersions(filesDir).firstOrNull { it.id == clean }
+                if (matched != null && matched.isNamed && !matched.note.startsWith(SMART_RULES_VERSION_PREFIX)) {
+                    runCatching { mf.writeText(clean, Charsets.UTF_8) }
+                }
+            }
+        }
+    }
 
     private val displayFmt = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault())
 
@@ -148,7 +188,8 @@ object ConfigHistoryManager {
         proxiesFile.writeText(defaults.proxies)
         rulesFile.writeText(defaults.rules)
         mergedFile.writeText(defaults.combineToConfigYaml())
-        saveVersionSnapshot(filesDir, defaults, note = "Исходная", isNamed = false)
+        saveVersionSnapshot(filesDir, defaults, note = "Исходная", isNamed = false, markActive = false)
+        setActiveVersionId(filesDir, REFERENCE_VERSION_ID)
         return ConfigLoadResult(defaults, migrationWarningPending = false)
     }
 
@@ -178,7 +219,8 @@ object ConfigHistoryManager {
         filesDir: File,
         parts: ConfigParts,
         note: String = "Сохранено",
-        isNamed: Boolean = false
+        isNamed: Boolean = false,
+        markActive: Boolean = true
     ): ConfigVersion {
         val dir = getHistoryDir(filesDir)
         val cleanTitle = sanitizeTitle(note)
@@ -188,6 +230,7 @@ object ConfigHistoryManager {
         if (latest != null && !isNamed && !latest.isNamed) {
             val latestParts = readVersionParts(latest)
             if (latestParts == parts) {
+                if (markActive) setActiveVersionId(filesDir, latest.id, preserveLastManual = true)
                 return latest
             }
         }
@@ -202,7 +245,7 @@ object ConfigHistoryManager {
 
         val combined = parts.combineToConfigYaml()
         val lines = if (combined.isEmpty()) 0 else combined.count { it == '\n' } + 1
-        return ConfigVersion(
+        val created = ConfigVersion(
             id = fileName,
             timestampMs = now,
             formattedTime = displayFmt.format(Date(now)),
@@ -212,6 +255,11 @@ object ConfigHistoryManager {
             isNamed = isNamed,
             file = outFile
         )
+        if (markActive) {
+            val isManualNamed = isNamed && !cleanTitle.startsWith(SMART_RULES_VERSION_PREFIX)
+            setActiveVersionId(filesDir, created.id, preserveLastManual = !isManualNamed)
+        }
+        return created
     }
 
     fun savePartsUpsertingNamedByPrefix(
@@ -230,7 +278,8 @@ object ConfigHistoryManager {
             .forEach { old ->
                 if (old.file.exists()) runCatching { old.file.delete() }
             }
-        saveVersionSnapshot(filesDir, parts, note, isNamed = true)
+        val created = saveVersionSnapshot(filesDir, parts, note, isNamed = true, markActive = false)
+        setActiveVersionId(filesDir, created.id, preserveLastManual = true)
         return listVersions(filesDir)
     }
 
@@ -242,10 +291,18 @@ object ConfigHistoryManager {
         val parts = readVersionParts(version)
         version.file.writeText(serializeSnapshot(parts, finalTitle, isNowNamed))
         pruneOldUnnamedVersions(getHistoryDir(filesDir))
+        if (getActiveVersionId(filesDir) == version.id && isNowNamed && !finalTitle.startsWith(SMART_RULES_VERSION_PREFIX)) {
+            runCatching { File(filesDir, FILE_LAST_MANUAL_VERSION_ID).writeText(version.id, Charsets.UTF_8) }
+        }
         return listVersions(filesDir)
     }
 
-    fun overwriteVersion(filesDir: File, version: ConfigVersion, parts: ConfigParts): List<ConfigVersion> {
+    fun overwriteVersion(
+        filesDir: File,
+        version: ConfigVersion,
+        parts: ConfigParts,
+        markActive: Boolean = true
+    ): List<ConfigVersion> {
         val dir = getHistoryDir(filesDir)
         val cleanTitle = sanitizeTitle(version.note)
         val serialized = serializeSnapshot(parts, cleanTitle, version.isNamed)
@@ -258,6 +315,12 @@ object ConfigHistoryManager {
             runCatching { version.file.delete() }
         }
         pruneOldUnnamedVersions(dir)
+        if (markActive || getActiveVersionId(filesDir) == version.id) {
+            val isManualNamed = version.isNamed && !cleanTitle.startsWith(SMART_RULES_VERSION_PREFIX)
+            setActiveVersionId(filesDir, fileName, preserveLastManual = !isManualNamed)
+        } else if (getLastManualVersionId(filesDir) == version.id) {
+            runCatching { File(filesDir, FILE_LAST_MANUAL_VERSION_ID).writeText(fileName, Charsets.UTF_8) }
+        }
         return listVersions(filesDir)
     }
 
@@ -273,6 +336,15 @@ object ConfigHistoryManager {
         if (version.file.exists()) {
             runCatching { version.file.delete() }
         }
+        if (getActiveVersionId(filesDir) == version.id) {
+            setActiveVersionId(filesDir, null, preserveLastManual = true)
+        }
+        if (getLastManualVersionId(filesDir) == version.id) {
+            runCatching {
+                val mf = File(filesDir, FILE_LAST_MANUAL_VERSION_ID)
+                if (mf.exists()) mf.delete()
+            }
+        }
         return listVersions(filesDir)
     }
 
@@ -283,6 +355,9 @@ object ConfigHistoryManager {
             if (v.id in ids && !v.isNamed && v.file.exists()) {
                 runCatching { v.file.delete() }
             }
+        }
+        if (getActiveVersionId(filesDir) in ids) {
+            setActiveVersionId(filesDir, null, preserveLastManual = true)
         }
         return listVersions(filesDir)
     }

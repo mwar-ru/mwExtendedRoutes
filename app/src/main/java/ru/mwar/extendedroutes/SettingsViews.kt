@@ -560,21 +560,45 @@ internal fun SettingsTab(
         }
     }
 
-    // SAF-лаунчеры для общего файла синхронизации и бэкапов
+    // SAF-лаунчеры для общего файла синхронизации и бэкапов (с явным запросом прав записи для OneDrive/облака)
     val pickSyncFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = object : ActivityResultContracts.OpenDocument() {
+            override fun createIntent(context: Context, input: Array<String>): Intent {
+                return super.createIntent(context, input).apply {
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                    )
+                    putExtra(Intent.EXTRA_LOCAL_ONLY, false)
+                }
+            }
+        }
     ) { uri ->
         if (uri != null) {
-            runCatching {
+            val rwGranted = runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
+            }.isSuccess
+            if (!rwGranted) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
             }
+            val writable = ProfileStore.canWriteToUri(context, uri)
             val name = ProfileStore.resolveDisplayName(context, uri)
             val updatedSync = ProfileStore.setSyncTarget(context, uri.toString(), name)
             onCollectionChanged(collection, updatedSync)
-            syncMessage = "Общий файл привязан: $name"
+            syncMessage = if (writable) {
+                "Общий файл привязан (чтение + запись): $name"
+            } else {
+                "Файл «$name» привязан, но облачный провайдер не выдал права на запись (только чтение). Для двусторонней синхронизации создайте новый файл кнопкой «Создать» в OneDrive."
+            }
         }
     }
 
@@ -596,8 +620,7 @@ internal fun SettingsTab(
                 val res = withContext(Dispatchers.IO) {
                     val json = ProfileStore.exportSharedBundleJson(context, includeFullBackup = true)
                     ProfileStore.writeToTarget(context, uri.toString(), json).map {
-                        val onDiskHash = ProfileStore.readFromTarget(context, uri.toString()).getOrNull()?.let { ProfileStore.sha256Hex(it) } ?: ProfileStore.sha256Hex(json)
-                        ProfileStore.markSyncedState(context, onDiskHash, ProfileStore.computeLocalFingerprint(context, parts))
+                        ProfileStore.markLocalWriteCompleted(context, json, ProfileStore.computeLocalFingerprint(context, parts))
                         json
                     }
                 }
@@ -1260,8 +1283,7 @@ internal fun SettingsTab(
                                             val res = withContext(Dispatchers.IO) {
                                                 val json = ProfileStore.exportSharedBundleJson(context, includeFullBackup = true)
                                                 ProfileStore.writeToTarget(context, syncConfig.syncUri, json).map {
-                                                    val onDiskHash = ProfileStore.readFromTarget(context, syncConfig.syncUri).getOrNull()?.let { ProfileStore.sha256Hex(it) } ?: ProfileStore.sha256Hex(json)
-                                                    ProfileStore.markSyncedState(context, onDiskHash, ProfileStore.computeLocalFingerprint(context, parts))
+                                                    ProfileStore.markLocalWriteCompleted(context, json, ProfileStore.computeLocalFingerprint(context, parts))
                                                     json
                                                 }
                                             }

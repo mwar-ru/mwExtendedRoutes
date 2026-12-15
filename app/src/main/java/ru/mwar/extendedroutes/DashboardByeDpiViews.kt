@@ -1025,15 +1025,6 @@ internal fun DashboardByeDpiConnectionCard(
             )
         }
 
-        if (ui.minimalMode && ui.byeDpiEnabled) {
-            ByeDpiSmartModeSection(
-                palette = palette,
-                ui = ui,
-                actions = actions,
-                compact = true
-            )
-        }
-
         if (ui.byeDpiBlockExpanded) {
             HorizontalDivider(color = palette.divider)
 
@@ -1041,14 +1032,12 @@ internal fun DashboardByeDpiConnectionCard(
                 Text(ui.byeDpiHint, fontSize = 11.sp, color = palette.primarySoftText)
             }
 
-            if (!ui.minimalMode) {
-                ByeDpiSmartModeSection(
-                    palette = palette,
-                    ui = ui,
-                    actions = actions,
-                    compact = false
-                )
-            }
+            ByeDpiSmartModeSection(
+                palette = palette,
+                ui = ui,
+                actions = actions,
+                compact = ui.minimalMode
+            )
 
             ByeDpiStrategiesSection(
                 palette = palette,
@@ -1247,39 +1236,41 @@ private fun ByeDpiSmartModeSection(
             )
         }
 
-        // Отдельная функция «Умное обновление Rules»
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .background(palette.surface.copy(alpha = 0.72f))
-                .border(
-                    1.dp,
-                    if (ui.smartAutoUpdateRules) palette.primary.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.6f),
-                    RoundedCornerShape(6.dp)
-                )
-                .padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(
-                    text = "✨ Умное обновление Rules",
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (ui.smartAutoUpdateRules) palette.primary else palette.textPrimary
-                )
-                Text(
-                    text = "В режиме Правила после умного теста сравнивает доступ через текущие rules и ByeDPI (скорость >35%, иначе пинг), обновляет конфиг и создаёт именованную версию.",
-                    fontSize = 9.sp,
-                    color = palette.textSecondary,
-                    lineHeight = 12.sp
+        // Отдельная функция «Умное обновление Rules» (скрыта в Минимальном режиме)
+        if (!ui.minimalMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.surface.copy(alpha = 0.72f))
+                    .border(
+                        1.dp,
+                        if (ui.smartAutoUpdateRules) palette.primary.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.6f),
+                        RoundedCornerShape(6.dp)
+                    )
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = "✨ Умное обновление Rules",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (ui.smartAutoUpdateRules) palette.primary else palette.textPrimary
+                    )
+                    Text(
+                        text = "В режиме Правила после умного теста сравнивает доступ через текущие rules и ByeDPI (скорость >35%, иначе пинг), обновляет конфиг и создаёт именованную версию.",
+                        fontSize = 9.sp,
+                        color = palette.textSecondary,
+                        lineHeight = 12.sp
+                    )
+                }
+                Switch(
+                    checked = ui.smartAutoUpdateRules,
+                    onCheckedChange = actions.onToggleSmartAutoUpdateRules
                 )
             }
-            Switch(
-                checked = ui.smartAutoUpdateRules,
-                onCheckedChange = actions.onToggleSmartAutoUpdateRules
-            )
         }
 
         FlowRow(
@@ -1306,17 +1297,19 @@ private fun ByeDpiSmartModeSection(
                     Text("🧠 Умный подбор", fontSize = 11.sp)
                 }
             }
-            OutlinedButton(
-                onClick = actions.onRunSmartRulesCheckNow,
-                enabled = ui.canRunSmartRulesCheck,
-                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
-                modifier = Modifier.height(30.dp)
-            ) {
-                Text(
-                    text = if (ui.smartRulesChecking) "✨ Проверка…" else "✨ Проверить Rules",
-                    fontSize = 11.sp,
-                    color = if (ui.canRunSmartRulesCheck) palette.primary else palette.textMuted
-                )
+            if (!ui.minimalMode) {
+                OutlinedButton(
+                    onClick = actions.onRunSmartRulesCheckNow,
+                    enabled = ui.canRunSmartRulesCheck,
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text(
+                        text = if (ui.smartRulesChecking) "✨ Проверка…" else "✨ Проверить Rules",
+                        fontSize = 11.sp,
+                        color = if (ui.canRunSmartRulesCheck) palette.primary else palette.textMuted
+                    )
+                }
             }
             OutlinedButton(
                 onClick = { targetsEditorExpanded = !targetsEditorExpanded },
@@ -3471,8 +3464,8 @@ internal fun DashboardByeDpiSection(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var byeDpiBlockExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, false))
+    var byeDpiBlockExpanded by remember(minimalMode) {
+        mutableStateOf(if (minimalMode) false else UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, false))
     }
     var byeDpiStrategiesExpanded by remember {
         mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_STRATEGIES_EXPANDED, false))
@@ -3758,9 +3751,10 @@ internal fun DashboardByeDpiSection(
         }
     }
 
-    LaunchedEffect(byeDpiEnabled, testerState.smartModeEnabled, testerState.smartAutoTested, state.running) {
-        // Когда VPN запущен, универсальный сторож MwVpnService работает во всех режимах (Rule, Global, Apps-Only, Minimal)
-        val handledByServiceWatchdog = state.running
+    LaunchedEffect(byeDpiEnabled, testerState.smartModeEnabled, testerState.smartAutoTested, state.running, minimalMode) {
+        // В Минимальном режиме первичный автоподбор стратегий запускается автоматически при старте VPN (MwVpnService).
+        // Когда VPN уже запущен, универсальный сторож MwVpnService работает во всех режимах.
+        val handledByServiceWatchdog = state.running || minimalMode
         if (!handledByServiceWatchdog &&
             byeDpiEnabled &&
             testerState.smartModeEnabled &&
@@ -4159,6 +4153,7 @@ internal fun DashboardAddProxyPanel(
     groupsCount: Int,
     onLinkInputChange: (String) -> Unit,
     onPasteFromClipboard: () -> Unit,
+    onScanQr: () -> Unit = {},
     onSubmitLink: () -> Unit,
     onAddManualProxy: () -> Unit,
     onOpenGroupsManager: () -> Unit
@@ -4184,12 +4179,21 @@ internal fun DashboardAddProxyPanel(
     ) {
         OutlinedButton(
             onClick = onPasteFromClipboard,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
             modifier = Modifier
                 .weight(1f)
                 .height(34.dp)
         ) {
             Text("Из буфера", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+        }
+        OutlinedButton(
+            onClick = onScanQr,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+            modifier = Modifier
+                .weight(0.95f)
+                .height(34.dp)
+        ) {
+            Text("📷 QR", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1)
         }
         Button(
             enabled = unifiedLinkInput.isNotBlank(),
@@ -4198,9 +4202,9 @@ internal fun DashboardAddProxyPanel(
                 containerColor = palette.primary,
                 contentColor = Color.White
             ),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
             modifier = Modifier
-                .weight(1f)
+                .weight(1.05f)
                 .height(34.dp)
         ) {
             Text("+ По ссылке", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
@@ -4506,6 +4510,8 @@ internal fun DashboardStandaloneProxiesSection(
     pingingProxies: Set<String>,
     onToggleExpanded: (Boolean) -> Unit,
     onPingProxy: (String) -> Unit,
+    onCopyLink: (ProxyYamlEntry) -> Unit = {},
+    onShowQr: (ProxyYamlEntry) -> Unit = {},
     onEditProxy: (ProxyYamlEntry) -> Unit,
     onDeleteProxy: (ProxyYamlEntry) -> Unit,
     onToggleProxy: (ProxyYamlEntry, Boolean) -> Unit
@@ -4571,6 +4577,8 @@ internal fun DashboardStandaloneProxiesSection(
                     delayMs = proxyDelays[entry.name],
                     isTestingDelay = entry.name in pingingProxies,
                     onPing = { onPingProxy(entry.name) },
+                    onCopyLink = { onCopyLink(entry) },
+                    onShowQr = { onShowQr(entry) },
                     onEdit = { onEditProxy(entry) },
                     onDelete = { onDeleteProxy(entry) },
                     onToggleEnabled = { checked -> onToggleProxy(entry, checked) }

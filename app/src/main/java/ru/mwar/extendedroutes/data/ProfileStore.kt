@@ -159,8 +159,41 @@ object ProfileStore {
     private val timeFmt = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault())
 
     private val syncIoLock = Any()
+    private val syncWriteExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "mw-sync-writer").apply { isDaemon = true }
+    }
     @Volatile private var lastKnownFileHash: String? = null
     @Volatile private var lastKnownLocalFp: String? = null
+    @Volatile private var lastLocalWriteMs: Long = 0L
+    @Volatile private var lastPreWriteFileHash: String? = null
+
+    fun markLocalWriteCompleted(context: Context, writtenContent: String, localFp: String) {
+        val sp = prefs(context)
+        lastPreWriteFileHash = lastKnownFileHash ?: sp.getString(KEY_LAST_SYNCED_FILE_HASH, null)
+        lastLocalWriteMs = System.currentTimeMillis()
+        markSyncedState(context, sha256Hex(writtenContent), localFp)
+    }
+
+    fun canWriteToUri(context: Context, uri: Uri): Boolean {
+        val hasPersistedWrite = runCatching {
+            context.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
+        }.getOrDefault(false)
+        val docSupportsWrite = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(android.provider.DocumentsContract.Document.COLUMN_FLAGS),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val flags = c.getInt(0)
+                    (flags and android.provider.DocumentsContract.Document.FLAG_SUPPORTS_WRITE) != 0
+                } else true
+            } ?: true
+        }.getOrDefault(true)
+        return hasPersistedWrite && docSupportsWrite
+    }
 
     private fun normYaml(text: String): String =
         text.replace("\r\n", "\n").replace("\r", "\n").trim()
@@ -364,6 +397,14 @@ object ProfileStore {
         val prevFileHash = lastKnownFileHash ?: sp.getString(KEY_LAST_SYNCED_FILE_HASH, null)
         val currentLocalFp = computeLocalFingerprint(context, currentParts)
         if (prevFileHash != null && extHash == prevFileHash) {
+            return ExternalSyncCheckResult.NoChange
+        }
+        // Облачные провайдеры (OneDrive / Google Drive) после записи через SAF могут отдавать старый кэш ещё 10-30 секунд.
+        if (sync.syncUri.startsWith("content://") &&
+            (System.currentTimeMillis() - lastLocalWriteMs) < 30_000L &&
+            lastPreWriteFileHash != null &&
+            extHash == lastPreWriteFileHash
+        ) {
             return ExternalSyncCheckResult.NoChange
         }
 
@@ -607,20 +648,7 @@ object ProfileStore {
         )
         saveCollection(context, next)
         if (triggerAutoSync && sync.autoSyncOnSave && sync.syncUri.isNotBlank()) {
-            runCatching {
-                val payload = exportSharedBundleJson(context, includeFullBackup = true, bumpTimestamp = false)
-                writeToTarget(context, sync.syncUri, payload).onSuccess {
-                    val onDiskHash = readFromTarget(context, sync.syncUri).getOrNull()?.let { sha256Hex(it) } ?: sha256Hex(payload)
-                    markSyncedState(context, onDiskHash, computeLocalFingerprint(context, parts))
-                    recordSyncStatus(context, "Автосохранено", now, errorMsg = "")
-                }.onFailure { err ->
-                    val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
-                    recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
-                }
-            }.onFailure { err ->
-                val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
-                recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
-            }
+            scheduleAutoWriteSharedFile(context, parts)
         }
         return next
     }
@@ -1247,22 +1275,72 @@ object ProfileStore {
 
     fun writeToTarget(context: Context, uriOrPath: String, content: String): Result<Unit> = synchronized(syncIoLock) {
         runCatching {
+            val bytes = content.toByteArray(Charsets.UTF_8)
             if (uriOrPath.startsWith("/")) {
                 val f = File(uriOrPath)
                 f.parentFile?.mkdirs()
-                f.writeText(content, Charsets.UTF_8)
+                f.writeBytes(bytes)
             } else {
                 val uri = Uri.parse(uriOrPath)
                 val resolver = context.contentResolver
-                val stream = runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull()
-                    ?: runCatching { resolver.openOutputStream(uri, "rwt") }.getOrNull()
-                    ?: runCatching { resolver.openOutputStream(uri, "w") }.getOrNull()
-                    ?: resolver.openOutputStream(uri)
-                    ?: error("Нет доступа на запись к выбранному файлу")
-                stream.use { out ->
-                    runCatching { (out as? java.io.FileOutputStream)?.channel?.truncate(0L) }
-                    out.write(content.toByteArray(Charsets.UTF_8))
-                    out.flush()
+                val errors = mutableListOf<String>()
+
+                fun tryStreamMode(mode: String?, truncateBeforeWrite: Boolean): Boolean {
+                    return try {
+                        val stream = if (mode != null) resolver.openOutputStream(uri, mode) else resolver.openOutputStream(uri)
+                        if (stream == null) {
+                            errors.add("${mode ?: "default"}=null")
+                            false
+                        } else {
+                            stream.use { out ->
+                                if (truncateBeforeWrite && out is java.io.FileOutputStream) {
+                                    runCatching { out.channel.truncate(0L) }
+                                }
+                                out.write(bytes)
+                                out.flush()
+                                if (out is java.io.FileOutputStream) {
+                                    runCatching { out.fd.sync() }
+                                }
+                            }
+                            true
+                        }
+                    } catch (t: Throwable) {
+                        errors.add("${mode ?: "default"}:${t.javaClass.simpleName}:${t.message ?: ""}")
+                        false
+                    }
+                }
+
+                fun tryPfdMode(mode: String): Boolean {
+                    return try {
+                        val pfd = resolver.openFileDescriptor(uri, mode)
+                        if (pfd == null) {
+                            errors.add("pfd($mode)=null")
+                            false
+                        } else {
+                            android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { out ->
+                                out.write(bytes)
+                                out.flush()
+                            }
+                            true
+                        }
+                    } catch (t: Throwable) {
+                        errors.add("pfd($mode):${t.javaClass.simpleName}:${t.message ?: ""}")
+                        false
+                    }
+                }
+
+                // Облачные провайдеры (OneDrive / Google Drive) чувствительны к режиму открытия SAF:
+                // пробуем "wt" (без ручного truncate, чтобы не ломать pipe-потоки), затем "w", "rwt", default и ParcelFileDescriptor.
+                val ok = tryStreamMode("wt", truncateBeforeWrite = false) ||
+                    tryStreamMode("w", truncateBeforeWrite = true) ||
+                    tryStreamMode("rwt", truncateBeforeWrite = false) ||
+                    tryStreamMode(null, truncateBeforeWrite = false) ||
+                    tryPfdMode("wt") ||
+                    tryPfdMode("w")
+
+                if (!ok) {
+                    val detail = errors.firstOrNull()?.take(140) ?: "нет прав на запись"
+                    error("Нет доступа на запись в файл синхронизации ($detail). Перевыберите файл в Настройках или создайте новый JSON.")
                 }
             }
         }
@@ -1283,26 +1361,45 @@ object ProfileStore {
         }
     }
 
-    private fun maybeAutoWriteSharedFile(context: Context): Unit = synchronized(syncIoLock) {
+    private fun scheduleAutoWriteSharedFile(context: Context, partsOverride: ConfigParts? = null) {
+        val appCtx = context.applicationContext
+        val task = Runnable {
+            performAutoWriteSharedFile(appCtx, partsOverride)
+        }
+        // Облачные SAF-провайдеры (OneDrive) выполняют сетевой I/O и падают/блокируются на Main Thread!
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            syncWriteExecutor.execute(task)
+        } else {
+            task.run()
+        }
+    }
+
+    private fun performAutoWriteSharedFile(context: Context, partsOverride: ConfigParts? = null) = synchronized(syncIoLock) {
         val sync = loadSyncConfig(context)
         if (!sync.autoSyncOnSave || sync.syncUri.isBlank()) return
         val now = System.currentTimeMillis()
         runCatching {
-            val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+            val currentParts = partsOverride ?: ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
             val payload = exportSharedBundleJson(context, includeFullBackup = true, bumpTimestamp = false)
             writeToTarget(context, sync.syncUri, payload).onSuccess {
-                val onDiskHash = readFromTarget(context, sync.syncUri).getOrNull()?.let { sha256Hex(it) } ?: sha256Hex(payload)
-                markSyncedState(context, onDiskHash, computeLocalFingerprint(context, currentParts))
+                markLocalWriteCompleted(context, payload, computeLocalFingerprint(context, currentParts))
                 recordSyncStatus(context, "Автосохранено", now, errorMsg = "")
+                CoreState.appendLog("INFO", "Sync", "Изменения записаны во внешний файл (${sync.syncDisplayName.ifBlank { "JSON" }}, ${payload.length} байт)")
             }.onFailure { err ->
                 val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
                 recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
+                CoreState.appendLog("WARN", "Sync", "Не удалось записать изменения во внешний файл: $errText")
             }
         }.onFailure { err ->
             val errText = err.message?.takeIf { it.isNotBlank() } ?: "IO"
             recordSyncStatus(context, "Ошибка автозаписи: $errText", now, errorMsg = "ошибка записи: $errText")
+            CoreState.appendLog("WARN", "Sync", "Ошибка автозаписи синхронизации: $errText")
         }
         Unit
+    }
+
+    private fun maybeAutoWriteSharedFile(context: Context) {
+        scheduleAutoWriteSharedFile(context, partsOverride = null)
     }
 
     fun serializeSyncHistoryArray(entries: List<SyncHistoryEntry>): JSONArray {

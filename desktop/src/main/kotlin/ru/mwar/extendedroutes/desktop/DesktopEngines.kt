@@ -2948,9 +2948,13 @@ data class DesktopSyncHistoryEntry(
 
 object DesktopStoreManager {
     const val MAX_SYNC_HISTORY = 50
+    const val REFERENCE_VERSION_ID = "__reference_default__"
+    const val SMART_RULES_VERSION_PREFIX = "Автоматическое улучшение:"
     private val profilesFile: File get() = File(DesktopDirs.dataDir, "profiles.json")
     private val subsFile: File get() = File(DesktopDirs.dataDir, "subscriptions.json")
     private val historyFile: File get() = File(DesktopDirs.dataDir, "yaml_history.json")
+    private val activeVersionFile: File get() = File(DesktopDirs.dataDir, "yaml_active_version.txt")
+    private val lastManualVersionFile: File get() = File(DesktopDirs.dataDir, "yaml_last_manual_version.txt")
     private val proxyPatchesFile: File get() = File(DesktopDirs.dataDir, "proxy_patches.json")
     private val syncHistoryFile: File get() = File(DesktopDirs.dataDir, "sync_history.json")
 
@@ -3411,9 +3415,49 @@ object DesktopStoreManager {
         runCatching { historyFile.writeText(arr.toString(2), Charsets.UTF_8) }
     }
 
-    fun recordYamlSnapshot(yaml: String, label: String = "Изменение конфига", isNamed: Boolean = false): String? {
+    fun loadActiveVersionId(): String? {
+        if (!activeVersionFile.exists()) return null
+        return runCatching { activeVersionFile.readText(Charsets.UTF_8).trim().ifBlank { null } }.getOrNull()
+    }
+
+    fun loadLastManualVersionId(): String? {
+        if (!lastManualVersionFile.exists()) return null
+        return runCatching { lastManualVersionFile.readText(Charsets.UTF_8).trim().ifBlank { null } }.getOrNull()
+    }
+
+    fun saveActiveVersionId(id: String?, preserveLastManual: Boolean = false) {
+        val clean = id?.trim().orEmpty()
+        runCatching {
+            if (clean.isEmpty()) {
+                if (activeVersionFile.exists()) activeVersionFile.delete()
+            } else {
+                activeVersionFile.writeText(clean, Charsets.UTF_8)
+            }
+        }
+        if (!preserveLastManual) {
+            if (clean.isEmpty() || clean == REFERENCE_VERSION_ID) {
+                runCatching { if (lastManualVersionFile.exists()) lastManualVersionFile.delete() }
+            } else {
+                val snap = loadYamlHistory().firstOrNull { it.id == clean }
+                if (snap != null && snap.isNamed && !snap.label.startsWith(SMART_RULES_VERSION_PREFIX)) {
+                    runCatching { lastManualVersionFile.writeText(clean, Charsets.UTF_8) }
+                }
+            }
+        }
+    }
+
+    fun recordYamlSnapshot(
+        yaml: String,
+        label: String = "Изменение конфига",
+        isNamed: Boolean = false,
+        markActive: Boolean = true
+    ): String? {
         val current = loadYamlHistory().toMutableList()
-        if (!isNamed && current.firstOrNull { !it.isNamed }?.yaml == yaml) return null
+        val latestAuto = current.firstOrNull { !it.isNamed }
+        if (!isNamed && latestAuto?.yaml == yaml) {
+            if (markActive) saveActiveVersionId(latestAuto.id, preserveLastManual = true)
+            return null
+        }
         val ts = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
         val newId = UUID.randomUUID().toString()
         current.add(0, DesktopYamlSnapshot(newId, label, ts, yaml, isNamed = isNamed))
@@ -3422,6 +3466,10 @@ object DesktopStoreManager {
         val auto = current.filter { !it.isNamed }.take(25)
         val merged = current.filter { it in named || it in auto }
         saveYamlHistoryList(merged)
+        if (markActive) {
+            val isManualNamed = isNamed && !label.startsWith(SMART_RULES_VERSION_PREFIX)
+            saveActiveVersionId(newId, preserveLastManual = !isManualNamed)
+        }
         return newId
     }
 
@@ -3436,6 +3484,7 @@ object DesktopStoreManager {
         val auto = current.filter { !it.isNamed }.take(25)
         val merged = current.filter { it in named || it in auto }
         saveYamlHistoryList(merged)
+        saveActiveVersionId(newId, preserveLastManual = true)
         return newId
     }
 
@@ -3446,21 +3495,33 @@ object DesktopStoreManager {
             if (s.id == id) s.copy(label = clean, isNamed = true) else s
         }
         saveYamlHistoryList(updated)
+        if (loadActiveVersionId() == id && !clean.startsWith(SMART_RULES_VERSION_PREFIX)) {
+            runCatching { lastManualVersionFile.writeText(id, Charsets.UTF_8) }
+        }
         return updated
     }
 
-    fun overwriteYamlSnapshot(id: String, newYaml: String): List<DesktopYamlSnapshot> {
+    fun overwriteYamlSnapshot(id: String, newYaml: String, markActive: Boolean = true): List<DesktopYamlSnapshot> {
         val ts = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
         val updated = loadYamlHistory().map { s ->
             if (s.id == id) s.copy(yaml = newYaml, timestamp = ts) else s
         }
         saveYamlHistoryList(updated)
+        if (markActive) {
+            saveActiveVersionId(id, preserveLastManual = false)
+        }
         return updated
     }
 
     fun deleteYamlSnapshot(id: String): List<DesktopYamlSnapshot> {
         val updated = loadYamlHistory().filterNot { it.id == id }
         saveYamlHistoryList(updated)
+        if (loadActiveVersionId() == id) {
+            saveActiveVersionId(null, preserveLastManual = true)
+        }
+        if (loadLastManualVersionId() == id) {
+            runCatching { if (lastManualVersionFile.exists()) lastManualVersionFile.delete() }
+        }
         return updated
     }
 
@@ -3469,6 +3530,9 @@ object DesktopStoreManager {
         if (ids.isEmpty()) return loadYamlHistory()
         val updated = loadYamlHistory().filterNot { it.id in ids && !it.isNamed }
         saveYamlHistoryList(updated)
+        if (loadActiveVersionId() in ids) {
+            saveActiveVersionId(null, preserveLastManual = true)
+        }
         return updated
     }
 }
@@ -4012,6 +4076,210 @@ object DesktopYamlHelper {
                 else -> null
             }
         }.getOrNull()
+    }
+
+    /**
+     * Генерирует URI-ссылку подключения из YAML-блока прокси Mihomo
+     * (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://, wg://, awg://, socks5://, http://).
+     */
+    fun buildProxyShareUri(entry: DesktopProxyEntry): String {
+        val uncommented = entry.rawBlock.replace("\r\n", "\n").lines().joinToString("\n") { line ->
+            val t = line.trimStart()
+            if (t.startsWith("#")) {
+                val lead = line.takeWhile { it == ' ' || it == '\t' }
+                val after = t.removePrefix("#")
+                lead + if (after.startsWith(" ")) after.substring(1) else after
+            } else line
+        }.trim()
+        val fields = linkedMapOf<String, String>()
+        val firstLine = uncommented.lines().firstOrNull()?.trim().orEmpty()
+        if (firstLine.startsWith("-") && firstLine.contains("{") && firstLine.contains("}")) {
+            val inner = firstLine.substringAfter("{").substringBeforeLast("}")
+            inner.split(",").forEach { kv ->
+                val idx = kv.indexOf(':')
+                if (idx > 0) {
+                    val k = kv.substring(0, idx).trim().lowercase()
+                    val v = kv.substring(idx + 1).trim().trim('"', '\'')
+                    if (k.isNotEmpty() && v.isNotEmpty()) fields[k] = v
+                }
+            }
+        } else {
+            val stack = mutableListOf<Pair<Int, String>>()
+            for (rawLine in uncommented.lines()) {
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                val lead = rawLine.takeWhile { it == ' ' || it == '\t' }.length
+                val body = if (trimmed.startsWith("- ")) trimmed.removePrefix("- ").trim() else trimmed
+                val effIndent = if (trimmed.startsWith("- ")) lead + 2 else lead
+                val colon = body.indexOf(':')
+                if (colon <= 0) continue
+                val key = body.substring(0, colon).trim().lowercase()
+                val valueRaw = body.substring(colon + 1).substringBefore(" #").trim().trim('"', '\'')
+                while (stack.isNotEmpty() && stack.last().first >= effIndent) {
+                    stack.removeAt(stack.lastIndex)
+                }
+                val fullKey = if (stack.isEmpty()) key else stack.joinToString(".") { it.second } + "." + key
+                if (valueRaw.isEmpty()) stack.add(effIndent to key) else fields[fullKey] = valueRaw
+            }
+        }
+        val type = (fields["type"] ?: entry.type).lowercase()
+        val server = (fields["server"] ?: entry.server).trim()
+        val port = (fields["port"]?.toIntOrNull() ?: entry.port).takeIf { it > 0 } ?: 443
+        val name = (fields["name"] ?: entry.name).trim()
+        if (server.isEmpty()) return uncommented
+
+        fun enc(v: String): String = runCatching {
+            java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20")
+        }.getOrDefault(v)
+        fun truthy(v: String?): Boolean = v?.lowercase() in setOf("true", "1", "yes")
+        fun hostPart(h: String): String = if (h.contains(":") && !h.startsWith("[")) "[$h]" else h
+        val frag = if (name.isNotEmpty()) "#${enc(name)}" else ""
+
+        return when (type) {
+            "vless" -> {
+                val uuid = fields["uuid"].orEmpty()
+                if (uuid.isEmpty()) return uncommented
+                val q = mutableListOf<String>()
+                val pbk = fields["reality-opts.public-key"] ?: fields["public-key"].orEmpty()
+                val sid = fields["reality-opts.short-id"] ?: fields["short-id"].orEmpty()
+                val sec = when {
+                    pbk.isNotEmpty() -> "reality"
+                    truthy(fields["tls"]) -> "tls"
+                    else -> "none"
+                }
+                q.add("security=$sec")
+                val net = fields["network"].orEmpty().ifEmpty { "tcp" }
+                q.add("type=${enc(net)}")
+                val sni = fields["servername"] ?: fields["sni"].orEmpty()
+                if (sni.isNotEmpty()) q.add("sni=${enc(sni)}")
+                val fp = fields["client-fingerprint"].orEmpty()
+                if (fp.isNotEmpty()) q.add("fp=${enc(fp)}")
+                val flow = fields["flow"].orEmpty()
+                if (flow.isNotEmpty()) q.add("flow=${enc(flow)}")
+                if (pbk.isNotEmpty()) q.add("pbk=${enc(pbk)}")
+                if (sid.isNotEmpty()) q.add("sid=${enc(sid)}")
+                val wsPath = fields["ws-opts.path"] ?: fields["grpc-opts.grpc-service-name"].orEmpty()
+                if (wsPath.isNotEmpty()) {
+                    if (net == "grpc") q.add("serviceName=${enc(wsPath)}") else q.add("path=${enc(wsPath)}")
+                }
+                val wsHost = fields["ws-opts.headers.host"].orEmpty()
+                if (wsHost.isNotEmpty()) q.add("host=${enc(wsHost)}")
+                if (truthy(fields["skip-cert-verify"])) q.add("allowInsecure=1")
+                "vless://${enc(uuid)}@${hostPart(server)}:$port?${q.joinToString("&")}$frag"
+            }
+            "vmess" -> {
+                val uuid = fields["uuid"].orEmpty()
+                if (uuid.isEmpty()) return uncommented
+                val obj = org.json.JSONObject().apply {
+                    put("v", "2")
+                    put("ps", name)
+                    put("add", server)
+                    put("port", port.toString())
+                    put("id", uuid)
+                    put("aid", fields["alterid"] ?: "0")
+                    put("scy", fields["cipher"] ?: "auto")
+                    put("net", fields["network"] ?: "tcp")
+                    put("type", "none")
+                    put("host", fields["ws-opts.headers.host"] ?: fields["servername"] ?: "")
+                    put("path", fields["ws-opts.path"] ?: fields["grpc-opts.grpc-service-name"] ?: "")
+                    put("tls", if (truthy(fields["tls"])) "tls" else "")
+                    put("sni", fields["servername"] ?: "")
+                }
+                val b64 = Base64.getEncoder().encodeToString(obj.toString().toByteArray(Charsets.UTF_8))
+                "vmess://$b64"
+            }
+            "trojan" -> {
+                val pass = fields["password"].orEmpty()
+                if (pass.isEmpty()) return uncommented
+                val q = mutableListOf<String>()
+                val sni = fields["sni"] ?: fields["servername"].orEmpty()
+                if (sni.isNotEmpty()) q.add("sni=${enc(sni)}")
+                val fp = fields["client-fingerprint"].orEmpty()
+                if (fp.isNotEmpty()) q.add("fp=${enc(fp)}")
+                if (truthy(fields["skip-cert-verify"])) q.add("allowInsecure=1")
+                val qs = if (q.isNotEmpty()) "?" + q.joinToString("&") else ""
+                "trojan://${enc(pass)}@${hostPart(server)}:$port$qs$frag"
+            }
+            "ss", "shadowsocks" -> {
+                val cipher = fields["cipher"].orEmpty()
+                val pass = fields["password"].orEmpty()
+                if (cipher.isEmpty()) return uncommented
+                val userInfo = Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString("$cipher:$pass".toByteArray(Charsets.UTF_8))
+                "ss://$userInfo@${hostPart(server)}:$port$frag"
+            }
+            "hysteria2", "hy2" -> {
+                val pass = fields["password"].orEmpty()
+                if (pass.isEmpty()) return uncommented
+                val q = mutableListOf<String>()
+                val sni = fields["sni"] ?: fields["servername"].orEmpty()
+                if (sni.isNotEmpty()) q.add("sni=${enc(sni)}")
+                val obfs = fields["obfs"].orEmpty()
+                if (obfs.isNotEmpty()) q.add("obfs=${enc(obfs)}")
+                val obfsPass = fields["obfs-password"].orEmpty()
+                if (obfsPass.isNotEmpty()) q.add("obfs-password=${enc(obfsPass)}")
+                if (truthy(fields["skip-cert-verify"])) q.add("insecure=1")
+                val qs = if (q.isNotEmpty()) "?" + q.joinToString("&") else ""
+                "hysteria2://${enc(pass)}@${hostPart(server)}:$port$qs$frag"
+            }
+            "tuic" -> {
+                val uuid = fields["uuid"].orEmpty()
+                val pass = fields["password"].orEmpty()
+                if (uuid.isEmpty()) return uncommented
+                val q = mutableListOf<String>()
+                val sni = fields["sni"] ?: fields["servername"].orEmpty()
+                if (sni.isNotEmpty()) q.add("sni=${enc(sni)}")
+                val cc = fields["congestion-controller"].orEmpty()
+                if (cc.isNotEmpty()) q.add("congestion_control=${enc(cc)}")
+                if (truthy(fields["skip-cert-verify"])) q.add("allow_insecure=1")
+                val qs = if (q.isNotEmpty()) "?" + q.joinToString("&") else ""
+                val auth = if (pass.isNotEmpty()) "${enc(uuid)}:${enc(pass)}" else enc(uuid)
+                "tuic://$auth@${hostPart(server)}:$port$qs$frag"
+            }
+            "wireguard", "wg", "awg" -> {
+                val priv = fields["private-key"].orEmpty()
+                val pub = fields["public-key"].orEmpty()
+                val isAwg = fields.keys.any { it.startsWith("amnezia-wg-option.") }
+                val scheme = if (isAwg) "awg" else "wg"
+                val q = mutableListOf<String>()
+                if (pub.isNotEmpty()) q.add("publickey=${enc(pub)}")
+                val ip = fields["ip"].orEmpty()
+                if (ip.isNotEmpty()) q.add("address=${enc(ip)}")
+                val mtu = fields["mtu"].orEmpty()
+                if (mtu.isNotEmpty()) q.add("mtu=${enc(mtu)}")
+                val psk = fields["pre-shared-key"].orEmpty()
+                if (psk.isNotEmpty()) q.add("presharedkey=${enc(psk)}")
+                for (k in listOf("jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4")) {
+                    val v = fields["amnezia-wg-option.$k"].orEmpty()
+                    if (v.isNotEmpty()) q.add("$k=${enc(v)}")
+                }
+                val qs = if (q.isNotEmpty()) "?" + q.joinToString("&") else ""
+                val auth = if (priv.isNotEmpty()) "${enc(priv)}@" else ""
+                "$scheme://$auth${hostPart(server)}:$port$qs$frag"
+            }
+            "socks5", "socks" -> {
+                val u = fields["username"].orEmpty()
+                val p = fields["password"].orEmpty()
+                val auth = when {
+                    u.isNotEmpty() && p.isNotEmpty() -> "${enc(u)}:${enc(p)}@"
+                    u.isNotEmpty() -> "${enc(u)}@"
+                    else -> ""
+                }
+                "socks5://$auth${hostPart(server)}:$port$frag"
+            }
+            "http", "https" -> {
+                val u = fields["username"].orEmpty()
+                val p = fields["password"].orEmpty()
+                val auth = when {
+                    u.isNotEmpty() && p.isNotEmpty() -> "${enc(u)}:${enc(p)}@"
+                    u.isNotEmpty() -> "${enc(u)}@"
+                    else -> ""
+                }
+                val sc = if (truthy(fields["tls"])) "https" else "http"
+                "$sc://$auth${hostPart(server)}:$port$frag"
+            }
+            else -> uncommented
+        }
     }
 
     private data class YamlSectionItemSpan(

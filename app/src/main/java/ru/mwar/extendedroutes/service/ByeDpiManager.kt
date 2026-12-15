@@ -4,6 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.jni.CoreBridge
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -2977,6 +2978,312 @@ object SmartRulesOptimizer {
         } finally {
             runningGuard.set(false)
         }
+    }
+
+    /**
+     * Локальная валидация умных правил, пришедших через синхронизацию (например, с ПК):
+     * проверяет на ЭТОМ устройстве, действительно ли ByeDPI оптимален для доменов,
+     * которые раньше шли через другой прокси/группу. Если на телефоне ByeDPI хуже или не работает —
+     * сохраняет локальную подмену ТОЛЬКО для этих строк (не затрагивая общий файл синхронизации).
+     */
+    fun validatePendingSyncedRules(context: Context): Int {
+        val appCtx = context.applicationContext
+        val ui = CoreState.state.value
+        if (!ui.running || ui.routingMode != ru.mwar.extendedroutes.data.RoutingMode.RULE) return 0
+        val pending = LocalSmartRuleOverrides.getPendingValidation(appCtx)
+        if (pending.isEmpty()) return 0
+        if (!runningGuard.compareAndSet(false, true)) return 0
+        return try {
+            val fallbacks = LocalSmartRuleOverrides.getFallbackTargets(appCtx)
+            val byeEnabled = ByeDpiPrefs.load(appCtx).enabled
+            val dpiProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(ByeDpiSettings.LISTEN_HOST, ByeDpiSettings.LISTEN_PORT))
+            val overrides = LocalSmartRuleOverrides.getOverrides(appCtx).toMutableMap()
+            var changedOverrides = 0
+            val logItems = mutableListOf<String>()
+
+            for (rawDomain in pending) {
+                val domain = normalizeRuleDomain(rawDomain)
+                val fallback = fallbacks[domain]?.trim().orEmpty()
+                if (domain.isEmpty() || fallback.isEmpty()) {
+                    LocalSmartRuleOverrides.clearPending(appCtx, domain)
+                    continue
+                }
+                val testUrl = when (domain) {
+                    "googlevideo.com" -> "https://redirector.googlevideo.com/generate_204"
+                    "i.ytimg.com" -> "https://i.ytimg.com/generate_204"
+                    else -> "https://$domain/"
+                }
+                val dpiM = if (byeEnabled) {
+                    probeDomainRouteMetrics(domain, dpiProxy, timeoutMs = 2600)
+                } else {
+                    ByeDpiRouteProbeMetrics(domain, false, 9999, 0.0)
+                }
+
+                val fallbackPingMs: Int = if (fallback.equals("DIRECT", ignoreCase = true)) {
+                    val directM = probeDomainRouteMetrics(domain, Proxy.NO_PROXY, timeoutMs = 2600)
+                    if (directM.ok) directM.pingMs else -1
+                } else {
+                    ru.mwar.extendedroutes.jni.CoreBridge.testProxyDelay(fallback, testUrl, 2800)
+                }
+
+                val dpiIsOptimal = when {
+                    !dpiM.ok -> false
+                    fallbackPingMs <= 0 -> true
+                    else -> dpiM.pingMs <= fallbackPingMs + 45
+                }
+
+                if (dpiIsOptimal) {
+                    if (overrides.remove(domain) != null) changedOverrides++
+                    logItems.add("$domain: ByeDPI OK (${dpiM.pingMs}мс vs $fallback ${if (fallbackPingMs > 0) "${fallbackPingMs}мс" else "FAIL"})")
+                } else {
+                    if (overrides[domain] != fallback) {
+                        overrides[domain] = fallback
+                        changedOverrides++
+                    }
+                    logItems.add("$domain → локально $fallback (ByeDPI ${if (dpiM.ok) "${dpiM.pingMs}мс" else "FAIL"} vs ${if (fallbackPingMs > 0) "${fallbackPingMs}мс" else "—"})")
+                }
+                LocalSmartRuleOverrides.clearPending(appCtx, domain)
+            }
+
+            LocalSmartRuleOverrides.saveOverrides(appCtx, overrides)
+            if (logItems.isNotEmpty()) {
+                CoreState.appendLog("INFO", "SmartRules-Local", "Локальная проверка синхронизированных правил: ${logItems.joinToString("; ")}")
+            }
+            if (changedOverrides > 0) {
+                runCatching {
+                    appCtx.startService(
+                        android.content.Intent(appCtx, MwVpnService::class.java)
+                            .setAction(MwVpnService.ACTION_RELOAD)
+                    )
+                }
+            }
+            changedOverrides
+        } finally {
+            runningGuard.set(false)
+        }
+    }
+}
+
+/**
+ * Локальные подмены строк rules для умных доменов (хранятся только на этом устройстве,
+ * НЕ попадают в JSON синхронизации — исключают конфликт стратегий между ПК и телефоном).
+ */
+object LocalSmartRuleOverrides {
+    private const val PREF_NAME = "mw_local_smart_rule_overrides"
+    private const val KEY_OVERRIDES = "overrides_json"
+    private const val KEY_FALLBACKS = "fallbacks_json"
+    private const val KEY_PENDING = "pending_json"
+
+    private fun isByeDpiTarget(target: String): Boolean {
+        val t = target.trim()
+        return t.equals("ByeDPI", ignoreCase = true) || t.equals("Proxy-ByeDPI", ignoreCase = true)
+    }
+
+    fun getSmartManagedDomains(context: Context): Set<String> {
+        val out = LinkedHashSet<String>()
+        ByeDpiSettings.DEFAULT_SMART_TARGETS.forEach { d ->
+            SmartRulesOptimizer.normalizeRuleDomain(d).takeIf { it.isNotEmpty() }?.let { out.add(it) }
+        }
+        ByeDpiPrefs.loadSmartTargets(context).forEach { d ->
+            SmartRulesOptimizer.normalizeRuleDomain(d).takeIf { it.isNotEmpty() }?.let { out.add(it) }
+        }
+        ByeDpiPrefs.loadSmartPriorityGroups(context).flatten().forEach { d ->
+            SmartRulesOptimizer.normalizeRuleDomain(d).takeIf { it.isNotEmpty() }?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun getOverrides(context: Context): Map<String, String> = readMap(context, KEY_OVERRIDES)
+    fun getFallbackTargets(context: Context): Map<String, String> = readMap(context, KEY_FALLBACKS)
+    fun getPendingValidation(context: Context): Set<String> = readSet(context, KEY_PENDING)
+
+    fun saveOverrides(context: Context, map: Map<String, String>) = writeMap(context, KEY_OVERRIDES, map)
+
+    fun clearPending(context: Context, domain: String) {
+        val key = SmartRulesOptimizer.normalizeRuleDomain(domain)
+        if (key.isEmpty()) return
+        val next = readSet(context, KEY_PENDING).toMutableSet()
+        if (next.remove(key)) writeSet(context, KEY_PENDING, next)
+    }
+
+    fun clearOverridesForUserManualEdit(context: Context, prevRulesYaml: String, nextRulesYaml: String) {
+        val smartDomains = getSmartManagedDomains(context)
+        val prevMap = extractSmartRuleTargets(prevRulesYaml, smartDomains)
+        val nextMap = extractSmartRuleTargets(nextRulesYaml, smartDomains)
+        val curOverrides = readMap(context, KEY_OVERRIDES).toMutableMap()
+        val curPending = readSet(context, KEY_PENDING).toMutableSet()
+        var ovChanged = false
+        var pendChanged = false
+        for (d in smartDomains) {
+            if (prevMap[d] != nextMap[d]) {
+                if (curOverrides.remove(d) != null) ovChanged = true
+                if (curPending.remove(d)) pendChanged = true
+            }
+        }
+        if (ovChanged) writeMap(context, KEY_OVERRIDES, curOverrides)
+        if (pendChanged) writeSet(context, KEY_PENDING, curPending)
+    }
+
+    /**
+     * Вызывается при получении rules из внешнего файла синхронизации:
+     * если для умного домена пришёл ByeDPI вместо прежнего прокси — запоминаем прежний таргет
+     * и ставим домен в очередь локальной проверки (на этом телефоне).
+     */
+    fun onIncomingSyncedRules(context: Context, prevRulesYaml: String, incomingRulesYaml: String): List<String> {
+        val smartDomains = getSmartManagedDomains(context)
+        if (smartDomains.isEmpty()) return emptyList()
+        val prevMap = extractSmartRuleTargets(prevRulesYaml, smartDomains)
+        val nextMap = extractSmartRuleTargets(incomingRulesYaml, smartDomains)
+        val fallbacks = readMap(context, KEY_FALLBACKS).toMutableMap()
+        val overrides = readMap(context, KEY_OVERRIDES).toMutableMap()
+        val pending = readSet(context, KEY_PENDING).toMutableSet()
+        val newlyQueued = mutableListOf<String>()
+
+        for (d in smartDomains) {
+            val prevTarget = prevMap[d]?.trim().orEmpty()
+            val nextTarget = nextMap[d]?.trim().orEmpty()
+            if (nextTarget.isEmpty()) continue
+            if (isByeDpiTarget(nextTarget)) {
+                val effectivePrev = when {
+                    prevTarget.isNotEmpty() && !isByeDpiTarget(prevTarget) -> prevTarget
+                    else -> fallbacks[d].orEmpty()
+                }
+                if (effectivePrev.isNotEmpty() && !isByeDpiTarget(effectivePrev)) {
+                    fallbacks[d] = effectivePrev
+                    pending.add(d)
+                    newlyQueued.add(d)
+                }
+            } else {
+                overrides.remove(d)
+                pending.remove(d)
+                fallbacks[d] = nextTarget
+            }
+        }
+        writeMap(context, KEY_FALLBACKS, fallbacks)
+        writeMap(context, KEY_OVERRIDES, overrides)
+        writeSet(context, KEY_PENDING, pending)
+        return newlyQueued
+    }
+
+    /**
+     * Подменяет ТОЛЬКО строки умных доменов (у которых в конфиге ByeDPI) в runtime YAML для mihomo.
+     * Исходный config.yaml и JSON синхронизации при этом остаются нетронутыми.
+     */
+    fun applyLocalOverridesToYaml(context: Context, fullYaml: String): Pair<String, Int> {
+        val overrides = readMap(context, KEY_OVERRIDES)
+        if (overrides.isEmpty()) return fullYaml to 0
+        val smartDomains = getSmartManagedDomains(context)
+        val validTargets = LinkedHashSet<String>().apply {
+            add("DIRECT")
+            add("REJECT")
+            ru.mwar.extendedroutes.data.ProxyLinkParser.extractProxiesFromYaml(fullYaml)
+                .filter { it.enabled }.forEach { add(it.name) }
+            ru.mwar.extendedroutes.data.ProxyLinkParser.extractProxyGroupsDetailed(fullYaml)
+                .filter { it.enabled }.forEach { add(it.name) }
+        }
+        val lines = fullYaml.replace("\r\n", "\n").lines()
+        var inRules = false
+        var replaced = 0
+        val out = ArrayList<String>(lines.size)
+        for (line in lines) {
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                inRules = t.startsWith("rules:")
+                out.add(line)
+                continue
+            }
+            if (!inRules || t.isEmpty() || t.startsWith("#") || !t.startsWith("-")) {
+                out.add(line)
+                continue
+            }
+            val codePart = line.substringBefore("#")
+            val commentPart = if (line.contains("#")) "#" + line.substringAfter("#") else ""
+            val dashIdx = codePart.indexOf('-')
+            if (dashIdx < 0) {
+                out.add(line)
+                continue
+            }
+            val prefix = codePart.substring(0, dashIdx + 1) + " "
+            val ruleBody = codePart.substring(dashIdx + 1).trim()
+            val parts = ruleBody.split(",").map { it.trim() }
+            if (parts.size >= 3) {
+                val rType = parts[0].uppercase(java.util.Locale.US)
+                val rVal = SmartRulesOptimizer.normalizeRuleDomain(parts[1])
+                val rTarget = parts[2]
+                val overrideTarget = if (rType in setOf("DOMAIN-SUFFIX", "DOMAIN") && rVal in smartDomains && isByeDpiTarget(rTarget)) {
+                    overrides[rVal]
+                } else null
+                if (!overrideTarget.isNullOrBlank() && validTargets.any { it.equals(overrideTarget, ignoreCase = true) }) {
+                    val rebuilt = (listOf(parts[0], parts[1], overrideTarget) + parts.drop(3)).joinToString(",")
+                    val suffix = if (commentPart.isNotEmpty()) " $commentPart" else ""
+                    out.add("$prefix$rebuilt$suffix")
+                    replaced++
+                    continue
+                }
+            }
+            out.add(line)
+        }
+        return if (replaced > 0) out.joinToString("\n") to replaced else fullYaml to 0
+    }
+
+    private fun extractSmartRuleTargets(rulesYaml: String, smartDomains: Set<String>): Map<String, String> {
+        val result = linkedMapOf<String, String>()
+        for (line in rulesYaml.replace("\r\n", "\n").lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#") || !t.startsWith("-")) continue
+            val body = t.removePrefix("-").substringBefore("#").trim()
+            val parts = body.split(",").map { it.trim() }
+            if (parts.size < 3) continue
+            val rType = parts[0].uppercase(java.util.Locale.US)
+            if (rType != "DOMAIN-SUFFIX" && rType != "DOMAIN") continue
+            val d = SmartRulesOptimizer.normalizeRuleDomain(parts[1])
+            if (d in smartDomains && d !in result) {
+                result[d] = parts[2]
+            }
+        }
+        return result
+    }
+
+    private fun readMap(context: Context, key: String): Map<String, String> {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(key, null).orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val out = linkedMapOf<String, String>()
+            val it = obj.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val v = obj.optString(k, "").trim()
+                if (k.isNotBlank() && v.isNotEmpty()) out[k] = v
+            }
+            out
+        }.getOrElse { emptyMap() }
+    }
+
+    private fun writeMap(context: Context, key: String, map: Map<String, String>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) obj.put(k, v) }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(key, obj.toString()).apply()
+    }
+
+    private fun readSet(context: Context, key: String): Set<String> {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(key, null).orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotEmpty()) out.add(s)
+            }
+            out
+        }.getOrElse { emptySet() }
+    }
+
+    private fun writeSet(context: Context, key: String, set: Set<String>) {
+        val arr = JSONArray()
+        set.forEach { if (it.isNotBlank()) arr.put(it) }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(key, arr.toString()).apply()
     }
 }
 

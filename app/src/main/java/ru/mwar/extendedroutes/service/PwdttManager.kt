@@ -235,6 +235,30 @@ object PwdttPrefs {
 
     private fun decodeUrlPart(s: String): String =
         runCatching { URLDecoder.decode(s, "UTF-8") }.getOrElse { s }
+
+    fun buildShareLink(profile: PwdttProfile): String {
+        val raw = profile.rawLink.trim()
+        val parsedRaw = if (raw.isNotEmpty()) parseWdttLink(raw) else null
+        if (parsedRaw != null &&
+            parsedRaw.peerAddr == profile.peerAddr &&
+            parsedRaw.password == profile.password &&
+            parsedRaw.hashes == profile.hashes &&
+            parsedRaw.workers == profile.workers
+        ) {
+            return raw
+        }
+        fun enc(v: String): String = runCatching {
+            java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20")
+        }.getOrDefault(v)
+        val params = mutableListOf<String>()
+        if (profile.proxyName.isNotBlank()) params.add("name=${enc(profile.proxyName)}")
+        params.add("peer=${enc(profile.peerAddr)}")
+        if (profile.hashes.isNotEmpty()) params.add("hashes=${enc(profile.hashes.joinToString(","))}")
+        params.add("workers=${profile.workers}")
+        params.add("port=${profile.localPort}")
+        params.add("pass=${enc(profile.password)}")
+        return "qwdtt://config?" + params.joinToString("&")
+    }
 }
 
 class PwdttManager(private val context: Context) {

@@ -1013,7 +1013,7 @@ class MwVpnService : VpnService() {
         if (ui.routingMode == RoutingMode.DIRECT) return false
         if (!ByeDpiPrefs.load(this).enabled) return false
         val needsFirstRunAutoScan = !ByeDpiPrefs.loadSmartAutoTested(this) &&
-            ByeDpiPrefs.loadStrategyHistory(this).stats.isEmpty()
+            ByeDpiPrefs.loadStrategyHistory(this).records.isEmpty()
         if (!ByeDpiPrefs.loadSmartModeEnabled(this) && !needsFirstRunAutoScan) return false
         val rawYaml = runCatching { ensureConfigFile().readText() }.getOrDefault("")
         return needsFirstRunAutoScan || isByeDpiReferencedInYaml(rawYaml, ui)

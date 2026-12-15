@@ -323,10 +323,23 @@ internal fun NetworkTopologyView(
                             color = palette.textPrimary
                         )
                         Text(
-                            text = "Прокси: ${monitor.topologyExits.size} · Активных соед.: ${monitor.activeConnections.size}" +
-                                if (paused) " · ПАУЗА" else " · Live 1с",
+                            text = "Прокси: ${monitor.topologyExits.size} · Активных: ${monitor.activeConnections.size} · Закр.: ${monitor.closedConnections.size}" +
+                                if (paused) " · ПАУЗА" else " · Live",
                             fontSize = 10.sp,
                             color = if (paused) palette.warning else palette.textMuted
+                        )
+                        val windowSinceMs = when {
+                            monitor.oldestConnMs > 0L -> monitor.oldestConnMs
+                            monitor.sessionStartedMs > 0L -> monitor.sessionStartedMs
+                            else -> 0L
+                        }
+                        Text(
+                            text = "⏱ Окно: ${MihomoMonitor.formatTimeWindow(windowSinceMs, nowMs)} (активные сейчас + до 250 закрытых)",
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Row(
@@ -381,7 +394,7 @@ internal fun NetworkTopologyView(
                     }
                 }
 
-                // Панель симуляции соединений: кнопка управления списком + переключатель Вкл/Выкл прямо рядом
+                // Панель симуляции соединений + быстрый фильтр схемы и списка по адресу/приложению
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -426,6 +439,51 @@ internal fun NetworkTopologyView(
                             fontWeight = FontWeight.Bold,
                             color = if (simEnabled) palette.success else palette.textMuted
                         )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(28.dp)
+                            .background(palette.editorBg, RoundedCornerShape(6.dp))
+                            .border(
+                                1.dp,
+                                if (search.isNotBlank()) palette.primary else palette.border,
+                                RoundedCornerShape(6.dp)
+                            )
+                            .padding(horizontal = 7.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (search.isEmpty()) {
+                            Text(
+                                "🔍 Фильтр схемы: хост, приложение...",
+                                fontSize = 10.sp,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = search,
+                            onValueChange = { search = it },
+                            singleLine = true,
+                            textStyle = TextStyle(fontSize = 11.sp, color = palette.textPrimary),
+                            cursorBrush = SolidColor(palette.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = if (search.isNotEmpty()) 18.dp else 0.dp)
+                        )
+                        if (search.isNotEmpty()) {
+                            Text(
+                                text = "✕",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textMuted,
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .clickable { search = "" }
+                                    .padding(horizontal = 2.dp)
+                            )
+                        }
                     }
                 }
 
@@ -1153,8 +1211,19 @@ private fun LiveTopologyCanvasCard(
     var dragCurPos by remember { mutableStateOf(Offset.Zero) }
     var dragHoverOppositeKey by remember { mutableStateOf<String?>(null) }
 
+    val searchQuery = currentSearch.trim().lowercase(Locale.US)
+
     // Объединяем активные маршруты, цели симуляций, цели перенаправлений и настроенные в конфиге прокси/группы
-    val displayExits = remember(exits, configuredTargets, simulatedRoutes, pendingReroutes, dragFromSide, draggedLeftChain) {
+    val displayExits = remember(
+        exits,
+        activeConnections,
+        configuredTargets,
+        simulatedRoutes,
+        pendingReroutes,
+        dragFromSide,
+        draggedLeftChain,
+        searchQuery
+    ) {
         val existingChains = exits.map { it.chainPath }.toSet()
         val existingEntries = exits.map { it.chainPath.substringBefore(" → ").trim().lowercase(Locale.US) }.toSet()
         val simNeeded = simulatedRoutes.map { sim ->
@@ -1183,7 +1252,31 @@ private fun LiveTopologyCanvasCard(
                     topProcesses = emptyList()
                 )
             }
-        val base = exits + idle
+        val baseAll = exits + idle
+        val base = if (searchQuery.isEmpty() || dragFromSide != -1) {
+            baseAll
+        } else {
+            val matchingConnChains = activeConnections.filter { c ->
+                c.displayTarget.lowercase(Locale.US).contains(searchQuery) ||
+                    c.destinationIP.lowercase(Locale.US).contains(searchQuery) ||
+                    c.process.lowercase(Locale.US).contains(searchQuery) ||
+                    c.chainPath.lowercase(Locale.US).contains(searchQuery) ||
+                    c.ruleDisplay.lowercase(Locale.US).contains(searchQuery)
+            }.map { it.chainPath }.toSet()
+            val matchingSimTargets = simulatedRoutes.filter { sim ->
+                sim.address.lowercase(Locale.US).contains(searchQuery) ||
+                    sim.ruleText.lowercase(Locale.US).contains(searchQuery) ||
+                    sim.targetProxy.lowercase(Locale.US).contains(searchQuery) ||
+                    sim.resolvedChain.any { it.lowercase(Locale.US).contains(searchQuery) }
+            }.flatMap { listOf(it.resolvedChain.joinToString(" → "), it.targetProxy) }.map { it.lowercase(Locale.US) }.toSet()
+            val narrowed = baseAll.filter { ex ->
+                ex.chainPath in matchingConnChains ||
+                    ex.chainPath.lowercase(Locale.US).contains(searchQuery) ||
+                    ex.chainPath.lowercase(Locale.US) in matchingSimTargets ||
+                    ex.chainPath.substringBefore(" → ").trim().lowercase(Locale.US) in matchingSimTargets
+            }
+            narrowed.ifEmpty { baseAll }
+        }
         val pinnedLeft = if (dragFromSide == 0 && !draggedLeftChain.isNullOrBlank() && base.none { it.chainPath == draggedLeftChain }) {
             val ch = draggedLeftChain!!
             listOf(
@@ -1218,6 +1311,7 @@ private fun LiveTopologyCanvasCard(
         rightMode,
         showAllTargets,
         selectedChain,
+        searchQuery,
         dragFromSide,
         dragFromKey,
         draggedRightTitle,
@@ -1243,7 +1337,7 @@ private fun LiveTopologyCanvasCard(
                 }?.chainPath
         }
 
-        val filteredSims = if (selectedChain != null) {
+        val filteredSimsByChain = if (selectedChain != null) {
             val selHead = selectedChain.substringBefore(" → ").trim()
             simulatedRoutes.filter { sim ->
                 val full = sim.resolvedChain.joinToString(" → ")
@@ -1253,6 +1347,16 @@ private fun LiveTopologyCanvasCard(
             }
         } else {
             simulatedRoutes
+        }
+        val filteredSims = if (searchQuery.isEmpty()) {
+            filteredSimsByChain
+        } else {
+            filteredSimsByChain.filter { sim ->
+                sim.address.lowercase(Locale.US).contains(searchQuery) ||
+                    sim.ruleText.lowercase(Locale.US).contains(searchQuery) ||
+                    sim.targetProxy.lowercase(Locale.US).contains(searchQuery) ||
+                    sim.resolvedChain.any { it.lowercase(Locale.US).contains(searchQuery) }
+            }
         }
         val simItems = filteredSims.map { sim ->
             val chainLabel = sim.resolvedChain.joinToString(" → ")
@@ -1270,10 +1374,22 @@ private fun LiveTopologyCanvasCard(
             )
         }
 
-        val connsForGraph = if (selectedChain != null) {
+        val connsForGraphByChain = if (selectedChain != null) {
             activeConnections.filter { it.chainPath == selectedChain }
         } else {
             activeConnections
+        }
+        val connsForGraph = if (searchQuery.isEmpty()) {
+            connsForGraphByChain
+        } else {
+            connsForGraphByChain.filter { c ->
+                c.displayTarget.lowercase(Locale.US).contains(searchQuery) ||
+                    c.destinationIP.lowercase(Locale.US).contains(searchQuery) ||
+                    c.process.lowercase(Locale.US).contains(searchQuery) ||
+                    c.chainPath.lowercase(Locale.US).contains(searchQuery) ||
+                    c.ruleDisplay.lowercase(Locale.US).contains(searchQuery) ||
+                    c.network.lowercase(Locale.US).contains(searchQuery)
+            }
         }
         val grouped = if (rightMode == 0) {
             connsForGraph.groupBy { it.displayHost }.map { (host, list) ->
@@ -2363,19 +2479,69 @@ internal fun NetworkUsageView(
     onResetHistory: () -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
-    // 0: Прокси/Цепочки, 1: Приложения, 2: Домены, 3: Правила
+    // 0: Прокси/Цепочки, 1: Приложения, 2: Домены, 3: Правила, 4: Все соединения
     var breakdownTab by remember { mutableIntStateOf(0) }
+    var usageSearch by remember { mutableStateOf("") }
     var copyHint by remember { mutableStateOf("") }
     val usageProxyColors = LocalProxyColors.current
+    val nowMs = if (monitor.lastUpdatedMs > 0L) monitor.lastUpdatedMs else System.currentTimeMillis()
+    val windowSinceMs = when {
+        monitor.oldestConnMs > 0L -> monitor.oldestConnMs
+        monitor.sessionStartedMs > 0L -> monitor.sessionStartedMs
+        else -> 0L
+    }
 
-    val activeBuckets = when (breakdownTab) {
-        0 -> monitor.byChainUsage
-        1 -> monitor.byAppUsage
-        2 -> monitor.byHostUsage
-        else -> monitor.byRuleUsage
+    val allConnections = remember(monitor.activeConnections, monitor.closedConnections) {
+        monitor.activeConnections + monitor.closedConnections
+    }
+    val filteredConnections = remember(allConnections, usageSearch) {
+        val q = usageSearch.trim().lowercase(Locale.US)
+        val narrowed = if (q.isEmpty()) {
+            allConnections
+        } else {
+            allConnections.filter { c ->
+                c.displayTarget.lowercase(Locale.US).contains(q) ||
+                    c.destinationIP.lowercase(Locale.US).contains(q) ||
+                    c.process.lowercase(Locale.US).contains(q) ||
+                    c.chainPath.lowercase(Locale.US).contains(q) ||
+                    c.ruleDisplay.lowercase(Locale.US).contains(q) ||
+                    c.network.lowercase(Locale.US).contains(q)
+            }
+        }
+        narrowed.sortedWith(
+            compareByDescending<MihomoConnection> { it.totalBytes }
+                .thenByDescending { it.totalSpeed }
+                .thenByDescending { if (it.active) 1 else 0 }
+        )
+    }
+
+    val activeBuckets = remember(
+        breakdownTab,
+        usageSearch,
+        filteredConnections,
+        monitor.byChainUsage,
+        monitor.byAppUsage,
+        monitor.byHostUsage,
+        monitor.byRuleUsage
+    ) {
+        if (breakdownTab !in 0..3) {
+            emptyList()
+        } else if (usageSearch.isBlank()) {
+            when (breakdownTab) {
+                0 -> monitor.byChainUsage
+                1 -> monitor.byAppUsage
+                2 -> monitor.byHostUsage
+                else -> monitor.byRuleUsage
+            }
+        } else {
+            MihomoMonitor.buildUsageBucketsForTab(filteredConnections, breakdownTab)
+        }
     }
     val totalBucketBytes = remember(activeBuckets) {
         activeBuckets.sumOf { it.totalBytes }.coerceAtLeast(1L)
+    }
+    val totalConnBytes = remember(filteredConnections) {
+        filteredConnections.sumOf { it.totalBytes }.coerceAtLeast(1L)
     }
 
     Column(
@@ -2440,6 +2606,14 @@ internal fun NetworkUsageView(
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = palette.primary
+                    )
+                    Text(
+                        text = "⏱ Сессия: ${MihomoMonitor.formatTimeWindow(windowSinceMs, nowMs)}",
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -2543,7 +2717,7 @@ internal fun NetworkUsageView(
             )
         }
 
-        // Разбивка использования трафика по категориям
+        // Разбивка использования трафика по категориям + Все соединения
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2552,12 +2726,22 @@ internal fun NetworkUsageView(
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "Распределение трафика",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Распределение трафика",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "⏱ Период: ${MihomoMonitor.formatTimeWindow(windowSinceMs, nowMs)} · ${monitor.activeConnections.size} акт. + ${monitor.closedConnections.size} закр. (до 250)",
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             Row(
                 modifier = Modifier
@@ -2567,7 +2751,7 @@ internal fun NetworkUsageView(
                     .padding(2.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                listOf("Прокси", "Приложения", "Домены", "Правила").forEachIndexed { idx, title ->
+                listOf("Прокси", "Прилож.", "Домены", "Правила", "Все соед.").forEachIndexed { idx, title ->
                     val sel = breakdownTab == idx
                     Box(
                         modifier = Modifier
@@ -2580,12 +2764,60 @@ internal fun NetworkUsageView(
                     ) {
                         Text(
                             text = title,
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                             fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
                             color = if (sel) palette.primaryContent else palette.textPrimary,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+            }
+
+            // Быстрый фильтр по хосту, приложению, правилу или цепочке
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(32.dp)
+                    .background(palette.editorBg, RoundedCornerShape(8.dp))
+                    .border(
+                        1.dp,
+                        if (usageSearch.isNotBlank()) palette.primary else palette.border,
+                        RoundedCornerShape(8.dp)
+                    )
+                    .padding(horizontal = 9.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (usageSearch.isEmpty()) {
+                    Text(
+                        "🔍 Фильтр: хост, IP, приложение, правило, цепочка...",
+                        fontSize = 10.5.sp,
+                        color = palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = usageSearch,
+                    onValueChange = { usageSearch = it },
+                    singleLine = true,
+                    textStyle = TextStyle(fontSize = 11.5.sp, color = palette.textPrimary),
+                    cursorBrush = SolidColor(palette.primary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = if (usageSearch.isNotEmpty()) 20.dp else 0.dp)
+                )
+                if (usageSearch.isNotEmpty()) {
+                    Text(
+                        text = "✕",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textMuted,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .clickable { usageSearch = "" }
+                            .padding(horizontal = 3.dp)
+                    )
                 }
             }
 
@@ -2593,99 +2825,204 @@ internal fun NetworkUsageView(
                 Text(copyHint, fontSize = 10.sp, color = palette.success)
             }
 
-            if (activeBuckets.isEmpty()) {
-                Text(
-                    text = "Данных по трафику пока нет. Как только пойдут соединения через VPN, статистика появится автоматически.",
-                    fontSize = 11.sp,
-                    color = palette.textMuted,
-                    modifier = Modifier.padding(vertical = 8.dp)
-                )
-            } else {
-                activeBuckets.take(30).forEach { bucket ->
-                    val share = (bucket.totalBytes.toFloat() / totalBucketBytes.toFloat()).coerceIn(0f, 1f)
-                    val pct = (share * 100f)
-                    val accent = if (breakdownTab == 0) {
-                        nodeAccentColor(bucket.key.substringAfterLast("→").trim(), palette, usageProxyColors)
-                    } else {
-                        palette.primary
-                    }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(palette.editorBg)
-                            .border(1.dp, palette.divider, RoundedCornerShape(7.dp))
-                            .clickable {
-                                onCopyText("Значение", bucket.key)
-                                copyHint = "Скопировано: ${bucket.key}"
-                            }
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = bucket.key,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = FontFamily.Monospace,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = String.format(Locale.US, "%s (%.0f%%)", MihomoMonitor.formatBytes(bucket.totalBytes), pct),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = FontFamily.Monospace,
-                                color = accent
-                            )
+            if (breakdownTab in 0..3) {
+                if (activeBuckets.isEmpty()) {
+                    Text(
+                        text = if (usageSearch.isNotBlank()) {
+                            "По фильтру «${usageSearch.trim()}» совпадений нет."
+                        } else {
+                            "Данных по трафику пока нет. Как только пойдут соединения через VPN, статистика появится автоматически."
+                        },
+                        fontSize = 11.sp,
+                        color = palette.textMuted,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    activeBuckets.take(35).forEach { bucket ->
+                        val share = (bucket.totalBytes.toFloat() / totalBucketBytes.toFloat()).coerceIn(0f, 1f)
+                        val pct = (share * 100f)
+                        val accent = if (breakdownTab == 0) {
+                            nodeAccentColor(bucket.key.substringAfterLast("→").trim(), palette, usageProxyColors)
+                        } else {
+                            palette.primary
                         }
-                        Box(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(palette.surface)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, palette.divider, RoundedCornerShape(7.dp))
+                                .clickable {
+                                    onCopyText("Значение", bucket.key)
+                                    copyHint = "Скопировано: ${bucket.key}"
+                                }
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = bucket.key,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = String.format(Locale.US, "%s (%.0f%%)", MihomoMonitor.formatBytes(bucket.totalBytes), pct),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = accent
+                                )
+                            }
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(share.coerceAtLeast(0.02f))
-                                    .fillMaxHeight()
+                                    .fillMaxWidth()
+                                    .height(5.dp)
                                     .clip(RoundedCornerShape(3.dp))
-                                    .background(accent)
-                            )
+                                    .background(palette.surface)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(share.coerceAtLeast(0.02f))
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(accent)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${bucket.subtitle} · соед: ${bucket.activeCount}/${bucket.totalCount}",
+                                    fontSize = 10.sp,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                val liveSpd = bucket.downSpeed + bucket.upSpeed
+                                Text(
+                                    text = if (liveSpd > 0L) {
+                                        "⚡ ${MihomoMonitor.formatSpeed(liveSpd)}"
+                                    } else {
+                                        "↓${MihomoMonitor.formatBytes(bucket.download)} ↑${MihomoMonitor.formatBytes(bucket.upload)}"
+                                    },
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (liveSpd > 0L) palette.success else palette.textSecondary
+                                )
+                            }
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    }
+                }
+            } else {
+                // Вкладка «Все соединения» с наглядными шкалами доли трафика
+                if (filteredConnections.isEmpty()) {
+                    Text(
+                        text = if (usageSearch.isNotBlank()) {
+                            "По фильтру «${usageSearch.trim()}» соединений не найдено."
+                        } else {
+                            "Соединений пока нет."
+                        },
+                        fontSize = 11.sp,
+                        color = palette.textMuted,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    filteredConnections.take(60).forEach { conn ->
+                        val share = (conn.totalBytes.toFloat() / totalConnBytes.toFloat()).coerceIn(0f, 1f)
+                        val pct = share * 100f
+                        val accent = nodeAccentColor(conn.finalNode, palette, usageProxyColors)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.editorBg)
+                                .border(
+                                    1.dp,
+                                    if (conn.active) accent.copy(alpha = 0.55f) else palette.divider,
+                                    RoundedCornerShape(7.dp)
+                                )
+                                .clickable {
+                                    onCopyText("Хост", conn.displayHost)
+                                    copyHint = "Скопировано: ${conn.displayHost}"
+                                }
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            Text(
-                                text = "${bucket.subtitle} · соед: ${bucket.activeCount}/${bucket.totalCount}",
-                                fontSize = 10.sp,
-                                color = palette.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            val liveSpd = bucket.downSpeed + bucket.upSpeed
-                            Text(
-                                text = if (liveSpd > 0L) {
-                                    "⚡ ${MihomoMonitor.formatSpeed(liveSpd)}"
-                                } else {
-                                    "↓${MihomoMonitor.formatBytes(bucket.download)} ↑${MihomoMonitor.formatBytes(bucket.upload)}"
-                                },
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = if (liveSpd > 0L) palette.success else palette.textSecondary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = (if (conn.active) "● " else "○ ") + conn.displayTarget,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (conn.active) palette.textPrimary else palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = String.format(Locale.US, "%s (%.0f%%)", MihomoMonitor.formatBytes(conn.totalBytes), pct),
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = accent
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(palette.surface)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(share.coerceAtLeast(0.02f))
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(accent)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${conn.process.ifBlank { "Система" }} · ${conn.chainPath} · ${conn.ruleDisplay}",
+                                    fontSize = 9.5.sp,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "↓${MihomoMonitor.formatBytes(conn.download)} ↑${MihomoMonitor.formatBytes(conn.upload)} · ${MihomoMonitor.formatDuration(conn.startMs, if (conn.active) nowMs else conn.closedAtMs)}",
+                                    fontSize = 9.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textSecondary,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }

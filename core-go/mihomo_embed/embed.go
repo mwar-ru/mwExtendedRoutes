@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,13 @@ var (
 	logCallback    atomic.Value
 	logSubStarted  sync.Once
 )
+
+func init() {
+	if runtime.GOOS == "android" {
+		debug.SetGCPercent(50)
+		debug.SetMemoryLimit(96 * 1024 * 1024)
+	}
+}
 
 func SetLogger(fn LogFunc) {
 	logCallback.Store(fn)
@@ -74,12 +82,14 @@ func stopLocked() {
 			executor.ApplyConfig(stopCfg, true)
 		}
 		time.Sleep(200 * time.Millisecond)
+		debug.FreeOSMemory()
 		return
 	}
 	// ВАЖНО: на Android executor.Shutdown() сам закрывает tunFd внутри sing-tun.
 	// Повторный syscall.Close(oldFd) на Android 10+ вызывает краш fdsan (SIGABRT) при переиспользовании fd!
 	executor.Shutdown()
 	time.Sleep(250 * time.Millisecond)
+	debug.FreeOSMemory()
 }
 
 func Start(tunFd int, homeDir string, configYaml string) error {

@@ -7,6 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import ru.mwar.extendedroutes.jni.CoreBridge
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
@@ -127,6 +128,8 @@ data class MihomoMonitorState(
     val topologySources: List<TopologySourceNode> = emptyList(),
     val topologyExits: List<TopologyExitNode> = emptyList(),
     val topologyLinks: List<TopologyFlowLink> = emptyList(),
+    val sessionStartedMs: Long = 0L,
+    val oldestConnMs: Long = 0L,
     val lastUpdatedMs: Long = 0L,
     val error: String = ""
 )
@@ -145,6 +148,8 @@ object MihomoMonitor {
     private var lastPollMs: Long = 0L
     private var lastTotalUp: Long = 0L
     private var lastTotalDown: Long = 0L
+    private var sessionStartedMs: Long = 0L
+    private var stoppedSinceLastSession: Boolean = false
 
     fun pollOnce() {
         val raw = CoreBridge.getConnectionsSnapshotJson()
@@ -166,6 +171,10 @@ object MihomoMonitor {
             val connArr = snap.optJSONArray("connections") ?: JSONArray()
 
             synchronized(lock) {
+                if (sessionStartedMs == 0L || stoppedSinceLastSession) {
+                    sessionStartedMs = nowMs
+                    stoppedSinceLastSession = false
+                }
                 val dtSec = if (lastPollMs > 0L) {
                     ((nowMs - lastPollMs).coerceAtLeast(250L)) / 1000.0
                 } else {
@@ -334,6 +343,8 @@ object MihomoMonitor {
                 })
 
                 val (topoSources, topoExits, topoLinks) = buildTopology(activeList)
+                val oldestConnMs = allTracked.mapNotNull { it.startMs.takeIf { ts -> ts > 0L } }.minOrNull()
+                    ?: sessionStartedMs
 
                 _state.value = MihomoMonitorState(
                     upSpeed = effectiveUpSpeed,
@@ -351,6 +362,8 @@ object MihomoMonitor {
                     topologySources = topoSources,
                     topologyExits = topoExits,
                     topologyLinks = topoLinks,
+                    sessionStartedMs = sessionStartedMs,
+                    oldestConnMs = oldestConnMs,
                     lastUpdatedMs = nowMs,
                     error = ""
                 )
@@ -408,13 +421,18 @@ object MihomoMonitor {
 
     fun resetHistory() {
         synchronized(lock) {
+            val nowMs = System.currentTimeMillis()
             val activeOnly = trackedById.filterValues { it.active }
             trackedById.clear()
             trackedById.putAll(activeOnly)
             speedSamples.clear()
+            sessionStartedMs = nowMs
+            val oldest = activeOnly.values.mapNotNull { it.startMs.takeIf { ts -> ts > 0L } }.minOrNull() ?: nowMs
             _state.value = _state.value.copy(
                 closedConnections = emptyList(),
-                speedHistory = emptyList()
+                speedHistory = emptyList(),
+                sessionStartedMs = nowMs,
+                oldestConnMs = oldest
             )
         }
         if (CoreState.state.value.running) {
@@ -425,6 +443,7 @@ object MihomoMonitor {
     fun onVpnStopped() {
         synchronized(lock) {
             val nowMs = System.currentTimeMillis()
+            stoppedSinceLastSession = true
             val updated = LinkedHashMap<String, MihomoConnection>()
             for ((k, v) in trackedById) {
                 updated[k] = if (v.active) {
@@ -446,6 +465,27 @@ object MihomoMonitor {
                 topologyExits = emptyList(),
                 topologyLinks = emptyList()
             )
+        }
+    }
+
+    fun buildUsageBucketsForTab(items: List<MihomoConnection>, tabIndex: Int): List<UsageBucket> {
+        return when (tabIndex) {
+            0 -> buildUsageBuckets(items, keyOf = { it.chainPath }, subOf = { list ->
+                val hosts = list.map { it.displayHost }.distinct().take(2).joinToString(", ")
+                hosts.ifBlank { "Маршрут" }
+            })
+            1 -> buildUsageBuckets(items, keyOf = { it.process.ifBlank { "Система / без пакета" } }, subOf = { list ->
+                val chains = list.map { it.finalNode }.distinct().take(2).joinToString(", ")
+                chains.ifBlank { "DIRECT" }
+            })
+            2 -> buildUsageBuckets(items, keyOf = { it.displayHost }, subOf = { list ->
+                val chain = list.firstOrNull()?.chainPath ?: "DIRECT"
+                val proc = list.firstOrNull { it.process.isNotBlank() }?.process
+                if (!proc.isNullOrBlank()) "$chain · $proc" else chain
+            })
+            else -> buildUsageBuckets(items, keyOf = { it.ruleDisplay }, subOf = { list ->
+                list.map { it.chainPath }.distinct().take(2).joinToString(", ")
+            })
         }
     }
 
@@ -621,5 +661,12 @@ object MihomoMonitor {
             sec < 3600L -> "${sec / 60}м ${sec % 60}с"
             else -> "${sec / 3600}ч ${(sec % 3600) / 60}м"
         }
+    }
+
+    fun formatTimeWindow(sinceMs: Long, nowMs: Long): String {
+        if (sinceMs <= 0L) return "ожидание данных"
+        val safeEnd = nowMs.coerceAtLeast(sinceMs)
+        val clock = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(sinceMs))
+        return "за ${formatDuration(sinceMs, safeEnd)} (с $clock)"
     }
 }

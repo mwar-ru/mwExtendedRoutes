@@ -264,6 +264,13 @@ object CoreState {
     val errorBanner: StateFlow<CoreErrorBannerEvent?> = _errorBanner.asStateFlow()
 
     private val errorBannerCounter = AtomicLong(0L)
+    private val protectedSocketsCounter = java.util.concurrent.atomic.AtomicInteger(0)
+    private val lastProtectedUiPublishMs = AtomicLong(0L)
+    private val lastLogUiPublishMs = AtomicLong(0L)
+    private val logLock = Any()
+    private val logRingBuffer = ArrayDeque<CoreLogItem>()
+    @Volatile
+    private var uiInForeground: Boolean = true
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     fun initPrefs(context: Context) {
@@ -836,8 +843,37 @@ object CoreState {
         _state.update { it.copy(coreInfo = info) }
     }
 
+    fun setUiForeground(inForeground: Boolean) {
+        uiInForeground = inForeground
+        if (inForeground) {
+            flushPendingUiCounters()
+        }
+    }
+
+    fun flushPendingUiCounters() {
+        val snapshotLogs = synchronized(logLock) { logRingBuffer.toList() }
+        val sockCount = protectedSocketsCounter.get()
+        val now = android.os.SystemClock.elapsedRealtime()
+        lastLogUiPublishMs.set(now)
+        lastProtectedUiPublishMs.set(now)
+        _state.update { current ->
+            val trimmed = snapshotLogs.take(current.maxLogs)
+            if (current.protectedSockets == sockCount && current.logs.size == trimmed.size && current.logs.firstOrNull() == trimmed.firstOrNull()) {
+                current
+            } else {
+                current.copy(protectedSockets = sockCount, logs = trimmed)
+            }
+        }
+    }
+
     fun incProtectedSockets() {
-        _state.update { it.copy(protectedSockets = it.protectedSockets + 1) }
+        val count = protectedSocketsCounter.incrementAndGet()
+        if (!uiInForeground) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val prev = lastProtectedUiPublishMs.get()
+        if (now - prev >= 1_500L && lastProtectedUiPublishMs.compareAndSet(prev, now)) {
+            _state.update { it.copy(protectedSockets = count) }
+        }
     }
 
     fun setCachedPackages(count: Int) {
@@ -845,14 +881,42 @@ object CoreState {
     }
 
     fun appendLog(level: String, tag: String, message: String) {
-        val entry = CoreLogItem(
-            time = timeFmt.format(Date()),
-            level = level.uppercase(Locale.US),
-            tag = tag,
-            message = message
-        )
-        _state.update { current ->
-            current.copy(logs = (listOf(entry) + current.logs).take(current.maxLogs))
+        val normLevel = level.uppercase(Locale.US)
+        val maxKeep = _state.value.maxLogs.coerceIn(50, 20000)
+        val publishSnapshot: List<CoreLogItem>?
+        synchronized(logLock) {
+            val entry = CoreLogItem(
+                time = timeFmt.format(Date()),
+                level = normLevel,
+                tag = tag,
+                message = message
+            )
+            logRingBuffer.addFirst(entry)
+            while (logRingBuffer.size > maxKeep) {
+                logRingBuffer.removeLast()
+            }
+            if (!uiInForeground) {
+                publishSnapshot = null
+            } else {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val urgent = normLevel == "ERROR" || normLevel == "WARN"
+                val prev = lastLogUiPublishMs.get()
+                if (urgent || (now - prev >= 300L && lastLogUiPublishMs.compareAndSet(prev, now))) {
+                    lastLogUiPublishMs.set(now)
+                    publishSnapshot = logRingBuffer.toList()
+                } else {
+                    publishSnapshot = null
+                }
+            }
+        }
+        if (publishSnapshot != null) {
+            val sockCount = protectedSocketsCounter.get()
+            _state.update { current ->
+                current.copy(
+                    logs = publishSnapshot.take(current.maxLogs),
+                    protectedSockets = sockCount
+                )
+            }
         }
     }
 
@@ -891,6 +955,9 @@ object CoreState {
     }
 
     fun clearLogs() {
+        synchronized(logLock) {
+            logRingBuffer.clear()
+        }
         _state.update { it.copy(logs = emptyList()) }
     }
 

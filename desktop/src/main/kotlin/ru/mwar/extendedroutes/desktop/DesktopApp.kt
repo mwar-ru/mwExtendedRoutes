@@ -13945,11 +13945,39 @@ private fun DesktopLogAndTopologyTab(
     var selectedChain by remember { mutableStateOf<String?>(null) }
     var logFilterText by remember { mutableStateOf("") }
     var logLevelFilter by remember { mutableStateOf("ALL") }
+    var topoFilterText by remember { mutableStateOf("") }
     var connSearchText by remember { mutableStateOf("") }
-    var usageSlice by remember { mutableIntStateOf(0) } // 0: Цепочки, 1: Приложения, 2: Хосты, 3: Правила
+    var usageSlice by remember { mutableIntStateOf(0) } // 0: Цепочки, 1: Приложения, 2: Хосты, 3: Правила, 4: Все соединения
     val snap = controller.snapshot
     val combinedConns = remember(snap.connections, snap.closedConnections, includeRecentClosed) {
         if (includeRecentClosed) (snap.connections + snap.closedConnections) else snap.connections
+    }
+    val snapNowMs = if (snap.lastUpdatedMs > 0L) snap.lastUpdatedMs else System.currentTimeMillis()
+    val windowSinceMs = remember(snap.oldestConnMs, snap.sessionStartedMs, combinedConns, includeRecentClosed) {
+        if (!includeRecentClosed) {
+            snap.connections.mapNotNull { it.startMs.takeIf { ts -> ts > 0L } }.minOrNull()
+                ?: snap.sessionStartedMs
+        } else {
+            when {
+                snap.oldestConnMs > 0L -> snap.oldestConnMs
+                snap.sessionStartedMs > 0L -> snap.sessionStartedMs
+                else -> 0L
+            }
+        }
+    }
+    val timeWindowLabel = remember(windowSinceMs, snapNowMs) {
+        if (windowSinceMs <= 0L) {
+            "ожидание данных"
+        } else {
+            val sec = ((snapNowMs - windowSinceMs) / 1000L).coerceAtLeast(0L)
+            val dur = when {
+                sec < 60L -> "${sec}с"
+                sec < 3600L -> "${sec / 60}м ${sec % 60}с"
+                else -> "${sec / 3600}ч ${(sec % 3600) / 60}м"
+            }
+            val clock = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(windowSinceMs))
+            "за $dur (с $clock)"
+        }
     }
 
     val logMaxLimit = controller.settings.logMaxLines.coerceIn(50, 20000)
@@ -14316,9 +14344,24 @@ private fun DesktopLogAndTopologyTab(
                     val fromPending = pendingReroutes.values.map { it.newLeftChainHint.ifBlank { it.newTargetProxy } }
                     (fromLive + fromYaml + fromSim + fromPending + listOf("DIRECT")).filter { it.isNotBlank() }.distinct()
                 }
+                val topoQuery = topoFilterText.trim()
+                val matchesTopoConn: (DesktopConnectionItem) -> Boolean = { c ->
+                    topoQuery.isEmpty() ||
+                        c.displayHost.contains(topoQuery, true) ||
+                        c.dstIp.contains(topoQuery, true) ||
+                        c.process.contains(topoQuery, true) ||
+                        c.chainPath.contains(topoQuery, true) ||
+                        c.rule.contains(topoQuery, true)
+                }
+
                 // Левая колонка: все активные/недавние маршруты + все настроенные в конфиге прокси/группы + цели симуляций + удерживаемый при перетаскивании узел
-                val exits = remember(combinedConns, configuredTargets, activeSimRoutes, dragFromSide, draggedLeftChain) {
-                    val byChain = combinedConns.groupBy { it.chainPath }
+                val exits = remember(combinedConns, configuredTargets, activeSimRoutes, dragFromSide, draggedLeftChain, topoQuery) {
+                    val filteredSourceConns = if (topoQuery.isEmpty() || dragFromSide != -1) {
+                        combinedConns
+                    } else {
+                        combinedConns.filter(matchesTopoConn)
+                    }
+                    val byChain = filteredSourceConns.groupBy { it.chainPath }
                     val activeEntries = byChain.entries.map { (chain, list) ->
                         val activeCnt = list.count { it.isActive }
                         val totalBytes = list.sumOf { it.download + it.upload }
@@ -14326,10 +14369,25 @@ private fun DesktopLogAndTopologyTab(
                     }.sortedWith(compareByDescending<Triple<String, Int, Pair<Int, Long>>> { it.third.first }.thenByDescending { it.second })
 
                     val existingNames = activeEntries.map { it.first }.toSet()
-                    val simNeeded = activeSimRoutes.map { sim ->
+                    val matchingSims = if (topoQuery.isEmpty() || dragFromSide != -1) {
+                        activeSimRoutes
+                    } else {
+                        activeSimRoutes.filter { sim ->
+                            sim.address.contains(topoQuery, true) ||
+                                sim.ruleText.contains(topoQuery, true) ||
+                                sim.targetProxy.contains(topoQuery, true) ||
+                                sim.resolvedChain.any { it.contains(topoQuery, true) }
+                        }
+                    }
+                    val simNeeded = matchingSims.map { sim ->
                         if (sim.resolvedChain.size > 1) sim.resolvedChain.joinToString(" → ") else sim.targetProxy
                     }.distinct()
-                    val idleEntries = (simNeeded + configuredTargets)
+                    val idleCandidates = if (topoQuery.isEmpty() || dragFromSide != -1) {
+                        simNeeded + configuredTargets
+                    } else {
+                        simNeeded + configuredTargets.filter { it.contains(topoQuery, true) }
+                    }
+                    val idleEntries = idleCandidates
                         .distinct()
                         .filterNot { t ->
                             val head = t.substringBefore(" → ").trim()
@@ -14370,12 +14428,13 @@ private fun DesktopLogAndTopologyTab(
                         }?.first
                 }
 
-                val realRightItems = remember(combinedConns, rightMode, selectedChain) {
-                    val src = if (selectedChain != null) {
+                val realRightItems = remember(combinedConns, rightMode, selectedChain, topoQuery) {
+                    val srcByChain = if (selectedChain != null) {
                         combinedConns.filter { it.chainPath == selectedChain || it.chains.contains(selectedChain!!.substringBefore(" → ")) }
                     } else {
                         combinedConns
                     }
+                    val src = if (topoQuery.isEmpty()) srcByChain else srcByChain.filter(matchesTopoConn)
                     if (rightMode == 0) {
                         src.groupBy { it.displayHost }.entries.map { (h, list) ->
                             Triple(h, list.firstOrNull()?.process.orEmpty().ifBlank { "Система" }, list)
@@ -14420,6 +14479,7 @@ private fun DesktopLogAndTopologyTab(
                     activeSimRoutes,
                     realRightItems,
                     selectedChain,
+                    topoQuery,
                     rightMode,
                     pendingReroutes,
                     dragFromSide,
@@ -14433,7 +14493,7 @@ private fun DesktopLogAndTopologyTab(
                     controller.settings.globalProxyChain,
                     controller.liveProxyGroups
                 ) {
-                    val filteredSims = if (selectedChain != null) {
+                    val filteredSimsByChain = if (selectedChain != null) {
                         val selHead = selectedChain!!.substringBefore(" → ").trim()
                         activeSimRoutes.filter { sim ->
                             val full = sim.resolvedChain.joinToString(" → ")
@@ -14443,6 +14503,16 @@ private fun DesktopLogAndTopologyTab(
                         }
                     } else {
                         activeSimRoutes
+                    }
+                    val filteredSims = if (topoQuery.isEmpty()) {
+                        filteredSimsByChain
+                    } else {
+                        filteredSimsByChain.filter { sim ->
+                            sim.address.contains(topoQuery, true) ||
+                                sim.ruleText.contains(topoQuery, true) ||
+                                sim.targetProxy.contains(topoQuery, true) ||
+                                sim.resolvedChain.any { it.contains(topoQuery, true) }
+                        }
                     }
                     val simEntries = filteredSims.map { sim ->
                         Triple(
@@ -14760,6 +14830,68 @@ private fun DesktopLogAndTopologyTab(
                                     .padding(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Text("Сбросить соед.", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.danger)
+                            }
+                        }
+
+                        // Период данных + быстрый фильтр топологии по адресу, приложению, правилу или цепочке
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "⏱ Окно: $timeWindowLabel" +
+                                    if (includeRecentClosed) " (акт. + до 200 недавних)" else " (только активные)",
+                                fontSize = 10.sp,
+                                fontFamily = DesktopMonoFont,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(28.dp)
+                                    .background(palette.editorBg, RoundedCornerShape(6.dp))
+                                    .border(
+                                        1.dp,
+                                        if (topoFilterText.isNotBlank()) palette.primary else palette.border,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .padding(horizontal = 8.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (topoFilterText.isEmpty()) {
+                                    Text(
+                                        "🔍 Фильтр топологии: хост, IP, приложение, правило, цепочка...",
+                                        fontSize = 10.sp,
+                                        color = palette.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                BasicTextField(
+                                    value = topoFilterText,
+                                    onValueChange = { topoFilterText = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(fontSize = 11.sp, color = palette.textPrimary),
+                                    cursorBrush = SolidColor(palette.primary),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = if (topoFilterText.isNotEmpty()) 18.dp else 0.dp)
+                                )
+                                if (topoFilterText.isNotEmpty()) {
+                                    Text(
+                                        text = "✕",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.textMuted,
+                                        modifier = Modifier
+                                            .align(Alignment.CenterEnd)
+                                            .clickable { topoFilterText = "" }
+                                            .padding(horizontal = 2.dp)
+                                    )
+                                }
                             }
                         }
 
@@ -15612,8 +15744,23 @@ private fun DesktopLogAndTopologyTab(
                 }
             }
             2 -> {
-                // Аналитика использования трафика в 4 разрезах (Цепочки / Приложения / Хосты / Правила) + список соединений
+                // Аналитика использования трафика в 4 разрезах (Цепочки / Приложения / Хосты / Правила) + Все соединения со шкалами
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "⏱ Период: $timeWindowLabel · акт: ${snap.connections.size}, недавних: ${snap.closedConnections.size} (до 200)",
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -15632,36 +15779,90 @@ private fun DesktopLogAndTopologyTab(
                             }
                         }
                     }
-                    OutlinedTextField(
-                        value = connSearchText,
-                        onValueChange = { connSearchText = it },
-                        label = { Text("Фильтр по хосту, приложению или цепочке", fontSize = 10.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp)
+                                .background(palette.surface, RoundedCornerShape(7.dp))
+                                .border(
+                                    1.dp,
+                                    if (connSearchText.isNotBlank()) palette.primary else palette.border,
+                                    RoundedCornerShape(7.dp)
+                                )
+                                .padding(horizontal = 9.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (connSearchText.isEmpty()) {
+                                Text(
+                                    "🔍 Фильтр по хосту, IP, приложению, правилу или цепочке...",
+                                    fontSize = 10.5.sp,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            BasicTextField(
+                                value = connSearchText,
+                                onValueChange = { connSearchText = it },
+                                singleLine = true,
+                                textStyle = TextStyle(fontSize = 11.5.sp, color = palette.textPrimary),
+                                cursorBrush = SolidColor(palette.primary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = if (connSearchText.isNotEmpty()) 20.dp else 0.dp)
+                            )
+                            if (connSearchText.isNotEmpty()) {
+                                Text(
+                                    text = "✕",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textMuted,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .clickable { connSearchText = "" }
+                                        .padding(horizontal = 3.dp)
+                                )
+                            }
+                        }
+                    }
                 }
 
+                val usageQuery = connSearchText.trim()
+                val usageFilteredConns = remember(combinedConns, usageQuery) {
+                    if (usageQuery.isEmpty()) combinedConns
+                    else combinedConns.filter {
+                        it.displayHost.contains(usageQuery, true) ||
+                            it.dstIp.contains(usageQuery, true) ||
+                            it.process.contains(usageQuery, true) ||
+                            it.chainPath.contains(usageQuery, true) ||
+                            it.rule.contains(usageQuery, true)
+                    }
+                }
+                val usageProxyColors = LocalDesktopProxyColors.current
+
                 if (usageSlice in 0..3) {
-                    val groupedStats = remember(combinedConns, usageSlice, connSearchText) {
+                    val groupedStats = remember(usageFilteredConns, usageSlice) {
                         val map = linkedMapOf<String, Triple<Long, Long, Int>>()
-                        combinedConns.forEach { c ->
+                        usageFilteredConns.forEach { c ->
                             val key = when (usageSlice) {
                                 0 -> c.chainPath
                                 1 -> c.process.ifBlank { "Система" }
                                 2 -> c.displayHost
                                 else -> c.rule.ifBlank { "MATCH" }
                             }
-                            if (connSearchText.isBlank() || key.contains(connSearchText, true)) {
-                                val prev = map[key] ?: Triple(0L, 0L, 0)
-                                map[key] = Triple(prev.first + c.download, prev.second + c.upload, prev.third + 1)
-                            }
+                            val prev = map[key] ?: Triple(0L, 0L, 0)
+                            map[key] = Triple(prev.first + c.download, prev.second + c.upload, prev.third + 1)
                         }
                         map.entries.sortedByDescending { it.value.first + it.value.second }
                     }
                     val totalTraffic = remember(groupedStats) {
                         groupedStats.sumOf { it.value.first + it.value.second }.coerceAtLeast(1L)
                     }
-                    val usageProxyColors = LocalDesktopProxyColors.current
                     LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         items(groupedStats, key = { it.key }) { (title, stats) ->
                             val (dl, ul, count) = stats
@@ -15715,34 +15916,73 @@ private fun DesktopLogAndTopologyTab(
                         }
                     }
                 } else {
-                    val filteredConns = remember(combinedConns, connSearchText) {
-                        if (connSearchText.isBlank()) combinedConns
-                        else combinedConns.filter {
-                            it.displayHost.contains(connSearchText, true) ||
-                                it.process.contains(connSearchText, true) ||
-                                it.chainPath.contains(connSearchText, true)
-                        }
+                    val sortedConns = remember(usageFilteredConns) {
+                        usageFilteredConns.sortedWith(
+                            compareByDescending<DesktopConnectionItem> { it.download + it.upload }
+                                .thenByDescending { it.downSpeed + it.upSpeed }
+                                .thenByDescending { if (it.isActive) 1 else 0 }
+                        )
+                    }
+                    val totalAllConnBytes = remember(sortedConns) {
+                        sortedConns.sumOf { it.download + it.upload }.coerceAtLeast(1L)
                     }
                     LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        items(filteredConns, key = { it.id + "_" + it.isActive }) { conn ->
-                            if (isCompact) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(palette.surface, RoundedCornerShape(8.dp))
-                                        .border(1.dp, if (conn.isActive) palette.primary.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(8.dp))
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Text(
-                                        text = (if (conn.isActive) "● " else "○ ") + "${conn.displayHost}:${conn.dstPort}",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFamily = DesktopMonoFont,
-                                        color = if (conn.isActive) palette.textPrimary else palette.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                        items(sortedConns, key = { it.id + "_" + it.isActive }) { conn ->
+                            val connTotal = conn.download + conn.upload
+                            val share = (connTotal.toDouble() / totalAllConnBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+                            val pct = (share * 100f).toInt()
+                            val barColor = DesktopProxyColorPalette.colorFor(
+                                conn.finalNode.ifBlank { conn.chainPath },
+                                usageProxyColors,
+                                palette.isDark
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.surface, RoundedCornerShape(8.dp))
+                                    .border(1.dp, if (conn.isActive) barColor.copy(alpha = 0.50f) else palette.border, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (isCompact) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = (if (conn.isActive) "● " else "○ ") + "${conn.displayHost}:${conn.dstPort}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = DesktopMonoFont,
+                                            color = if (conn.isActive) palette.textPrimary else palette.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "${formatBytesDesktop(connTotal)} ($pct%)",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = DesktopMonoFont,
+                                            color = barColor
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(5.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(palette.editorBg)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(share.coerceAtLeast(0.02f))
+                                                .fillMaxHeight()
+                                                .background(barColor)
+                                        )
+                                    }
                                     Text("${conn.process.ifBlank { "Система" }} · ${conn.chainPath} · ${conn.rule}", fontSize = 10.sp, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -15756,34 +15996,65 @@ private fun DesktopLogAndTopologyTab(
                                             }
                                         }
                                     }
-                                }
-                            } else {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(palette.surface, RoundedCornerShape(8.dp))
-                                        .border(1.dp, if (conn.isActive) palette.primary.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(8.dp))
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = (if (conn.isActive) "● " else "○ ") + "${conn.displayHost}:${conn.dstPort}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontFamily = DesktopMonoFont,
+                                                color = if (conn.isActive) palette.textPrimary else palette.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                "${conn.process.ifBlank { "Система" }} · ${conn.chainPath} · ${conn.rule}",
+                                                fontSize = 10.sp,
+                                                color = palette.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                         Text(
-                                            text = (if (conn.isActive) "● " else "○ ") + "${conn.displayHost}:${conn.dstPort}",
-                                            fontSize = 11.sp,
+                                            text = "↓${formatBytesDesktop(conn.download)} · ↑${formatBytesDesktop(conn.upload)} (${formatBytesDesktop(connTotal)}, $pct%)",
+                                            fontSize = 10.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             fontFamily = DesktopMonoFont,
-                                            color = if (conn.isActive) palette.textPrimary else palette.textSecondary
+                                            color = barColor
                                         )
-                                        Text("${conn.process.ifBlank { "Система" }} · ${conn.chainPath} · ${conn.rule}", fontSize = 10.sp, color = palette.textMuted)
-                                    }
-                                    Text("↓${formatBytesDesktop(conn.download)} ↑${formatBytesDesktop(conn.upload)}", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textSecondary)
-                                    if (conn.isActive) {
-                                        TextButton(onClick = { controller.coreClient.closeConnection(conn.id) }) {
-                                            Text("✕", fontSize = 11.sp, color = palette.danger)
+                                        if (conn.isActive) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(palette.danger.copy(alpha = 0.12f))
+                                                    .border(1.dp, palette.danger.copy(alpha = 0.45f), RoundedCornerShape(5.dp))
+                                                    .clickable { controller.coreClient.closeConnection(conn.id) }
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("✕", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                                            }
+                                        } else {
+                                            Text("завершено", fontSize = 9.5.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
                                         }
-                                    } else {
-                                        Text("завершено", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, modifier = Modifier.padding(horizontal = 6.dp))
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(5.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(palette.editorBg)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(share.coerceAtLeast(0.02f))
+                                                .fillMaxHeight()
+                                                .background(barColor)
+                                        )
                                     }
                                 }
                             }

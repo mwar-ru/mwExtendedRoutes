@@ -1808,6 +1808,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         isActivityForeground = true
+        CoreState.setUiForeground(true)
         if (shouldAutoStartOnResume) {
             shouldAutoStartOnResume = false
             val st = CoreState.state.value
@@ -1821,6 +1822,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         isActivityForeground = false
+        CoreState.setUiForeground(false)
         if (!isChangingConfigurations && !awaitingVpnConsent) {
             shouldAutoStartOnResume = true
         }

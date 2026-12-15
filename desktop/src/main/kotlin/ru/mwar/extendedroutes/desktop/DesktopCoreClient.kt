@@ -48,6 +48,7 @@ data class DesktopConnectionItem(
     val upSpeed: Long = 0L,
     val downSpeed: Long = 0L,
     val isActive: Boolean = true,
+    val startMs: Long = 0L,
     val closedAtMs: Long = 0L
 ) {
     val displayHost: String get() = host.ifBlank { dstIp }.ifBlank { "unknown" }
@@ -62,7 +63,10 @@ data class DesktopConnectionsSnapshot(
     val uploadTotal: Long = 0L,
     val memoryBytes: Long = 0L,
     val connections: List<DesktopConnectionItem> = emptyList(),
-    val closedConnections: List<DesktopConnectionItem> = emptyList()
+    val closedConnections: List<DesktopConnectionItem> = emptyList(),
+    val sessionStartedMs: Long = 0L,
+    val oldestConnMs: Long = 0L,
+    val lastUpdatedMs: Long = 0L
 )
 
 class DesktopCoreClient {
@@ -70,6 +74,7 @@ class DesktopCoreClient {
     private var apiPort: Int = 19099
     private val token: String = UUID.randomUUID().toString().replace("-", "")
     private var prevConnSampleMs: Long = 0L
+    private var sessionStartedMs: Long = 0L
     private var prevTotalUp: Long = 0L
     private var prevTotalDown: Long = 0L
     private var prevConnMap: Map<String, DesktopConnectionItem> = emptyMap()
@@ -324,6 +329,7 @@ class DesktopCoreClient {
             if (!resp.optBoolean("ok", false)) {
                 error(resp.optString("error", "Неизвестная ошибка запуска mihomo"))
             }
+            sessionStartedMs = System.currentTimeMillis()
             resp.optString("coreInfo", "mihomo desktop")
         }
     }
@@ -342,6 +348,7 @@ class DesktopCoreClient {
     fun stopCore() {
         runCatching { request("POST", "/api/stop", "{}") }
         prevConnSampleMs = 0L
+        sessionStartedMs = 0L
         prevTotalUp = 0L
         prevTotalDown = 0L
         prevConnMap = emptyMap()
@@ -431,6 +438,10 @@ class DesktopCoreClient {
                 val procName = rawProc.ifBlank {
                     rawProcPath.substringAfterLast('/').substringAfterLast('\\').trim()
                 }
+                val startRaw = c.optString("start", "").trim()
+                val parsedStartMs = prev?.startMs?.takeIf { it > 0L } ?: runCatching {
+                    if (startRaw.isNotEmpty()) java.time.OffsetDateTime.parse(startRaw).toInstant().toEpochMilli() else nowMs
+                }.getOrDefault(nowMs)
                 val item = DesktopConnectionItem(
                     id = id,
                     host = meta.optString("host", "").trim(),
@@ -444,6 +455,7 @@ class DesktopCoreClient {
                     upSpeed = itemUpSpeed,
                     downSpeed = itemDownSpeed,
                     isActive = true,
+                    startMs = parsedStartMs,
                     closedAtMs = 0L
                 )
                 list.add(item)
@@ -471,6 +483,11 @@ class DesktopCoreClient {
                 }
                 closedSnap = recentClosedBuffer.toList()
             }
+            if (sessionStartedMs == 0L) {
+                sessionStartedMs = nowMs
+            }
+            val oldestConnMs = (list + closedSnap).mapNotNull { it.startMs.takeIf { ts -> ts > 0L } }.minOrNull()
+                ?: sessionStartedMs
             val downloadTotal = snapObj.optLong("downloadTotal", j.optLong("downloadTotal", 0L)).coerceAtLeast(0L)
             val uploadTotal = snapObj.optLong("uploadTotal", j.optLong("uploadTotal", 0L)).coerceAtLeast(0L)
             val snapMem = snapObj.optLong("memory", 0L).coerceAtLeast(0L)
@@ -501,7 +518,10 @@ class DesktopCoreClient {
                 uploadTotal = uploadTotal,
                 memoryBytes = memoryBytes,
                 connections = list,
-                closedConnections = closedSnap
+                closedConnections = closedSnap,
+                sessionStartedMs = sessionStartedMs,
+                oldestConnMs = oldestConnMs,
+                lastUpdatedMs = nowMs
             )
         }.getOrDefault(DesktopConnectionsSnapshot())
     }

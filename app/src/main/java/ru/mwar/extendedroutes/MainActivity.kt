@@ -4666,7 +4666,7 @@ private fun MwAppRoot(
                         topologyRerouteNotice = topologyRerouteNotice,
                         onClearTopologyRerouteNotice = { topologyRerouteNotice = "" },
                         onDismissAppliedReroute = { k -> pendingTopologyReroutes = pendingTopologyReroutes - k },
-                        onTopologyReroute = { rightKey, targetValue, isProcess, oldChainPaths, newLeftChain ->
+                        onTopologyReroute = { rightKey, targetValue, isProcess, oldChainPaths, newLeftChain, editExistingRule ->
                             fun extractRuleTarget(leftChain: String): String {
                                 val head = leftChain.substringBefore(" → ").trim()
                                 return when {
@@ -4682,12 +4682,22 @@ private fun MwAppRoot(
                                 }.ifBlank { "DIRECT" }
                             }
                             val newTargetProxy = extractRuleTarget(newLeftChain)
-                            val res = ProxyLinkParser.applyTopologyRerouteRule(
-                                rulesYaml = rulesField.text,
-                                targetValue = targetValue,
-                                isProcess = isProcess,
-                                newProxyTarget = newTargetProxy
-                            )
+                            val res = if (editExistingRule != null) {
+                                ProxyLinkParser.applyTopologyEditExistingRule(
+                                    rulesYaml = rulesField.text,
+                                    ruleType = editExistingRule.ruleType,
+                                    ruleValue = editExistingRule.ruleValue,
+                                    expectedCurrentTarget = editExistingRule.currentTarget,
+                                    newProxyTarget = newTargetProxy
+                                )
+                            } else {
+                                ProxyLinkParser.applyTopologyRerouteRule(
+                                    rulesYaml = rulesField.text,
+                                    targetValue = targetValue,
+                                    isProcess = isProcess,
+                                    newProxyTarget = newTargetProxy
+                                )
+                            }
                             if (res.changed) {
                                 pushUndoSnapshot(currentSnapshot())
                                 val updatedParts = ConfigParts(baseField.text, proxiesField.text, res.rulesYaml)
@@ -17576,7 +17586,7 @@ private fun LogsTab(
     topologyRerouteNotice: String = "",
     onClearTopologyRerouteNotice: () -> Unit = {},
     onDismissAppliedReroute: (String) -> Unit = {},
-    onTopologyReroute: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String) -> Unit = { _, _, _, _, _ -> },
+    onTopologyReroute: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String, editExistingRule: ProxyLinkParser.MatchedTopologyRule?) -> Unit = { _, _, _, _, _, _ -> },
     onToggleTopologyGraphExpanded: () -> Unit,
     monitorPaused: Boolean,
     onToggleMonitorPaused: () -> Unit,

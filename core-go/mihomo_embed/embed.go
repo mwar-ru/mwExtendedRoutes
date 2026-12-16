@@ -66,6 +66,43 @@ func VersionString() string {
 
 const desktopStopConfigYaml = "mode: direct\nmixed-port: 0\nport: 0\nsocks-port: 0\nredir-port: 0\ntproxy-port: 0\ndns:\n  enable: false\ntun:\n  enable: false\nsniffer:\n  enable: false\n"
 
+func sanitizeDesktopTunYaml(configYaml string) string {
+	if runtime.GOOS != "linux" {
+		return configYaml
+	}
+	normalized := strings.ReplaceAll(configYaml, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	inTun := false
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		isTop := len(line) > 0 && line[0] != ' ' && line[0] != '\t' && !strings.HasPrefix(trimmed, "#") && strings.Contains(trimmed, ":")
+		if isTop {
+			inTun = strings.HasPrefix(trimmed, "tun:")
+			continue
+		}
+		if !inTun || trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "device:") {
+			rawVal := strings.TrimSpace(strings.TrimPrefix(trimmed, "device:"))
+			rawVal = strings.Trim(rawVal, "\"'")
+			if rawVal == "" || len(rawVal) > 15 {
+				indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+				lines[i] = line[:indentLen] + "device: mwar0"
+				changed = true
+			}
+		}
+	}
+	if changed {
+		if cb, ok := logCallback.Load().(LogFunc); ok && cb != nil {
+			cb("INFO", "Linux TUN: имя интерфейса автоматически сокращено до mwar0 (лимит IFNAMSIZ 15 символов)")
+		}
+		return strings.Join(lines, "\n")
+	}
+	return configYaml
+}
+
 func stopLocked() {
 	wasDesktop := desktopActive
 	wasAndroid := activeTunFd > 0
@@ -75,13 +112,14 @@ func stopLocked() {
 	lastProxyOrder = nil
 	if wasDesktop && !wasAndroid {
 		// На Desktop применяем минимальный конфиг отключения через executor.ApplyConfig:
-		// это штатно закрывает Mixed/HTTP/SOCKS, DNS (TCP+UDP) и WinTUN, а также сбрасывает lastTunConf.
+		// это штатно закрывает Mixed/HTTP/SOCKS, DNS (TCP+UDP) и WinTUN/TUN, а также сбрасывает lastTunConf.
 		// Прямой вызов executor.Shutdown() на Desktop оставлял порты 7897/1053 открытыми и блокировал повторный старт WinTUN.
 		CloseAllConnections()
+		resolver.ClearCache()
 		if stopCfg, err := executor.ParseWithBytes([]byte(desktopStopConfigYaml)); err == nil {
 			executor.ApplyConfig(stopCfg, true)
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(350 * time.Millisecond)
 		debug.FreeOSMemory()
 		return
 	}
@@ -127,13 +165,14 @@ func StartDesktop(homeDir string, configYaml string) error {
 
 	constant.SetHomeDir(homeDir)
 
-	cfg, err := executor.ParseWithBytes([]byte(configYaml))
+	safeYaml := sanitizeDesktopTunYaml(configYaml)
+	cfg, err := executor.ParseWithBytes([]byte(safeYaml))
 	if err != nil {
 		return fmt.Errorf("parse config.yaml: %w", err)
 	}
 	desktopActive = true
 	executor.ApplyConfig(cfg, true)
-	recordYamlOrderLocked(configYaml)
+	recordYamlOrderLocked(safeYaml)
 	return nil
 }
 
@@ -146,7 +185,9 @@ func Reload(configYaml string) error {
 	if err != nil {
 		return fmt.Errorf("reload parse config.yaml: %w", err)
 	}
-	executor.ApplyConfig(cfg, true)
+	// force=false: обновляем правила, прокси, группы и DNS на лету БЕЗ пересоздания живого Android TUN FD
+	executor.ApplyConfig(cfg, false)
+	resolver.ClearCache()
 	recordYamlOrderLocked(configYaml)
 	return nil
 }
@@ -155,12 +196,16 @@ func ReloadDesktop(configYaml string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	cfg, err := executor.ParseWithBytes([]byte(configYaml))
+	safeYaml := sanitizeDesktopTunYaml(configYaml)
+	cfg, err := executor.ParseWithBytes([]byte(safeYaml))
 	if err != nil {
 		return fmt.Errorf("reload parse config.yaml: %w", err)
 	}
-	executor.ApplyConfig(cfg, true)
-	recordYamlOrderLocked(configYaml)
+	// force=false: обновляем правила, прокси, группы и DNS на лету БЕЗ пересоздания WinTUN / Linux TUN
+	// (исключает гонки драйвера WinTun / netlink и обрывы соединений при обновлении конфига)
+	executor.ApplyConfig(cfg, false)
+	resolver.ClearCache()
+	recordYamlOrderLocked(safeYaml)
 	return nil
 }
 

@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -594,6 +595,13 @@ fun main(args: Array<String>) {
                 }
                 val s = controller.settings
                 if (s.autoStartRouter && !controller.running) {
+                    if (launchedMinimized) {
+                        // При автозапуске вместе с ОС ждём готовности сетевых интерфейсов (Wi-Fi/Ethernet/DHCP),
+                        // чтобы auto-detect-interface и TUN не падали на старте системы.
+                        controller.addLog("INFO", "Router", "Автозапуск с ОС: ожидание готовности сетевого интерфейса...")
+                        DesktopPlatform.waitForNetworkReady(15_000L)
+                        delay(1_500L)
+                    }
                     controller.startAll()
                 } else {
                     // Убираем возможные осиротевшие ciadpi.exe с прошлого запуска, если маршрутизатор не запущен

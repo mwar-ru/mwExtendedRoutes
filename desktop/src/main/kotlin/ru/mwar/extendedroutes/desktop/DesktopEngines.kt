@@ -545,16 +545,34 @@ object DesktopUpdateManager {
         } else {
             val shScript = File(updatesDir, "apply-update.sh")
             val binCandidate = File(targetAppDir, "bin/mwExtendedRoutes")
+            val coreCandidate = File(targetAppDir, "bin/mwcore-desktop")
             val desktopFile = DesktopLinuxMenuIntegration.desktopEntryFile()
+            val desktopFileName = desktopFile.name
             val iconFile = DesktopLinuxMenuIntegration.ensureIconsExtracted()
             val iconVal = iconFile?.absolutePath ?: File(targetAppDir, "mwextendedroutes.png").absolutePath
+            val hadTunCaps = DesktopPlatform.hasLinuxTunCapabilities() && !DesktopPlatform.isAdmin
             shScript.writeText(
                 """
                 #!/usr/bin/env sh
                 sleep 2
                 cp -rf "${unpackedRoot.absolutePath}/." "${targetAppDir.absolutePath}/"
                 chmod +x "${binCandidate.absolutePath}" "${targetAppDir.absolutePath}/bin/"* 2>/dev/null || true
-                mkdir -p "${desktopFile.parentFile.absolutePath}" 2>/dev/null || true
+                if [ "${if (hadTunCaps) "1" else "0"}" = "1" ] && [ -f "${coreCandidate.absolutePath}" ]; then
+                    SETCAP_BIN="$(command -v setcap 2>/dev/null || ([ -x /usr/sbin/setcap ] && echo /usr/sbin/setcap) || ([ -x /sbin/setcap ] && echo /sbin/setcap) || true)"
+                    if [ -n "${'$'}SETCAP_BIN" ]; then
+                        pkexec "${'$'}SETCAP_BIN" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "${coreCandidate.absolutePath}" 2>/dev/null || true
+                    fi
+                fi
+                DESK_DIR="${desktopFile.parentFile.absolutePath}"
+                mkdir -p "${'$'}DESK_DIR" 2>/dev/null || true
+                for f in "${'$'}DESK_DIR"/*.desktop; do
+                    [ -f "${'$'}f" ] || continue
+                    bn="$(basename "${'$'}f")"
+                    [ "${'$'}bn" = "$desktopFileName" ] && continue
+                    if grep -qiE '^(Name|StartupWMClass)=mwExtendedRoutes|mwExtendedRoutes' "${'$'}f" 2>/dev/null; then
+                        rm -f "${'$'}f" 2>/dev/null || true
+                    fi
+                done
                 cat > "${desktopFile.absolutePath}" << 'EOF_DESKTOP'
                 [Desktop Entry]
                 Type=Application
@@ -573,7 +591,9 @@ object DesktopUpdateManager {
                 StartupWMClass=${DesktopLinuxMenuIntegration.resolvedWmClass}
                 EOF_DESKTOP
                 chmod +x "${desktopFile.absolutePath}" 2>/dev/null || true
-                update-desktop-database "${desktopFile.parentFile.absolutePath}" 2>/dev/null || true
+                update-desktop-database "${'$'}DESK_DIR" 2>/dev/null || true
+                xdg-desktop-menu forceupdate 2>/dev/null || true
+                kbuildsycoca6 --noincremental 2>/dev/null || kbuildsycoca5 --noincremental 2>/dev/null || true
                 if [ -x "${binCandidate.absolutePath}" ]; then
                     nohup "${binCandidate.absolutePath}" --replace-instance >/dev/null 2>&1 &
                 fi
@@ -4703,6 +4723,275 @@ object DesktopYamlHelper {
         val summary: String
     )
 
+    data class DesktopMatchedTopologyRule(
+        val lineIndex: Int,
+        val rawLine: String,
+        val ruleType: String,
+        val ruleValue: String,
+        val currentTarget: String,
+        val isExactSingleTarget: Boolean
+    )
+
+    private fun parseObservedRuleToken(raw: String): Pair<String, String>? {
+        val clean = raw.trim().removePrefix("-").trim().trim('"', '\'')
+        if (clean.isEmpty() || clean == "—") return null
+        val parenIdx = clean.indexOf('(')
+        if (parenIdx > 0 && clean.endsWith(")")) {
+            val t = clean.substring(0, parenIdx).trim().uppercase(Locale.US)
+            val v = clean.substring(parenIdx + 1, clean.length - 1).trim().trim('"', '\'')
+            if (t.isNotEmpty() && t != "MATCH" && t != "FINAL" && v.isNotEmpty()) return t to v
+        }
+        val parts = clean.split(",").map { it.trim() }
+        if (parts.size >= 2) {
+            val t = parts[0].uppercase(Locale.US)
+            val v = parts[1].trim('"', '\'')
+            if (t.isNotEmpty() && t != "MATCH" && t != "FINAL" && v.isNotEmpty() && !t.contains(" ")) return t to v
+        }
+        return null
+    }
+
+    fun findMatchingRulesForTopologyTarget(
+        yaml: String,
+        targetValue: String,
+        isProcess: Boolean,
+        observedRules: List<String> = emptyList()
+    ): List<DesktopMatchedTopologyRule> {
+        val cleanVal = targetValue.trim()
+        if (cleanVal.isEmpty()) return emptyList()
+        val hostNorm = cleanVal.lowercase(Locale.US).removeSuffix(".")
+        val ipv4Regex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        val isIpv4 = !isProcess && ipv4Regex.matches(hostNorm)
+        val isIpv6 = !isProcess && !isIpv4 && hostNorm.contains(":")
+
+        val observedParsed = observedRules.mapNotNull { parseObservedRuleToken(it) }
+        val lines = yaml.replace("\r\n", "\n").lines()
+        val trailingModSet = setOf("no-resolve", "src")
+
+        var inRules = false
+        val byObserved = mutableListOf<DesktopMatchedTopologyRule>()
+        val byStatic = mutableListOf<DesktopMatchedTopologyRule>()
+        val seenLines = HashSet<Int>()
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                inRules = trimmed.startsWith("rules:")
+                continue
+            }
+            if (!inRules) continue
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || !trimmed.startsWith("-")) continue
+
+            val hashPos = line.indexOf('#')
+            val codePart = if (hashPos >= 0) line.substring(0, hashPos) else line
+            val rawRule = codePart.trim().removePrefix("-").trim().trim('"', '\'')
+            if (rawRule.isEmpty()) continue
+            val parts = rawRule.split(",").map { it.trim() }
+            if (parts.size < 2) continue
+            val rType = parts[0].uppercase(Locale.US)
+            if (rType == "MATCH" || rType == "FINAL") continue
+
+            val isLogicRule = rType in setOf("AND", "OR", "NOT", "SUB-RULE")
+            val targets = if (isLogicRule) {
+                val afterParen = rawRule.substringAfterLast(')', "")
+                if (afterParen.isNotBlank()) {
+                    afterParen.split(",").map { it.trim() }.filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+                } else emptyList()
+            } else if (parts.size >= 3) {
+                parts.drop(2).filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+            } else emptyList()
+            if (targets.isEmpty()) continue
+
+            val rValRaw = if (isLogicRule) {
+                val lp = rawRule.indexOf('(')
+                val rp = rawRule.lastIndexOf(')')
+                if (lp >= 0 && rp > lp) rawRule.substring(lp, rp + 1).trim() else parts.getOrNull(1).orEmpty()
+            } else {
+                parts.getOrNull(1).orEmpty().trim().trim('"', '\'')
+            }
+            val rValNorm = rValRaw.lowercase(Locale.US).removeSuffix(".")
+            val targetJoined = targets.joinToString(",")
+
+            val isExact = if (!isLogicRule && parts.size >= 3) {
+                when {
+                    isProcess -> rType == "PROCESS-NAME" && rValRaw.equals(cleanVal, ignoreCase = true)
+                    isIpv4 -> rType == "IP-CIDR" && (rValNorm.equals(hostNorm, ignoreCase = true) || rValNorm.equals("$hostNorm/32", ignoreCase = true))
+                    isIpv6 -> rType == "IP-CIDR6" && (rValNorm.equals(hostNorm, ignoreCase = true) || rValNorm.equals("$hostNorm/128", ignoreCase = true))
+                    else -> (rType == "DOMAIN" || rType == "DOMAIN-SUFFIX" || rType == "DOMAIN-KEYWORD") &&
+                        rValNorm.equals(hostNorm, ignoreCase = true)
+                }
+            } else false
+
+            val matchesObserved = observedParsed.any { (ot, ov) ->
+                val ovNorm = ov.lowercase(Locale.US).removeSuffix(".")
+                ot == rType && (
+                    rValNorm == ovNorm ||
+                        (ot == "IP-CIDR" && (rValNorm == "$ovNorm/32" || "$rValNorm/32" == ovNorm)) ||
+                        (ot == "IP-CIDR6" && (rValNorm == "$ovNorm/128" || "$rValNorm/128" == ovNorm))
+                    )
+            }
+            if (matchesObserved && seenLines.add(i)) {
+                byObserved.add(
+                    DesktopMatchedTopologyRule(
+                        lineIndex = i,
+                        rawLine = rawRule,
+                        ruleType = rType,
+                        ruleValue = rValRaw,
+                        currentTarget = targetJoined,
+                        isExactSingleTarget = isExact
+                    )
+                )
+                continue
+            }
+
+            val matchesStatic = when {
+                isProcess -> (rType == "PROCESS-NAME" && rValRaw.equals(cleanVal, ignoreCase = true)) ||
+                    (rType == "PROCESS-PATH" && rValRaw.contains(cleanVal, ignoreCase = true))
+                isIpv4 -> rType == "IP-CIDR" && (rValNorm == hostNorm || rValNorm == "$hostNorm/32")
+                isIpv6 -> rType == "IP-CIDR6" && (rValNorm == hostNorm || rValNorm == "$hostNorm/128")
+                else -> when (rType) {
+                    "DOMAIN" -> rValNorm == hostNorm
+                    "DOMAIN-SUFFIX" -> rValNorm.isNotEmpty() && (hostNorm == rValNorm || hostNorm.endsWith(".$rValNorm"))
+                    "DOMAIN-KEYWORD" -> rValNorm.isNotEmpty() && hostNorm.contains(rValNorm)
+                    else -> false
+                }
+            }
+            if (matchesStatic && seenLines.add(i)) {
+                byStatic.add(
+                    DesktopMatchedTopologyRule(
+                        lineIndex = i,
+                        rawLine = rawRule,
+                        ruleType = rType,
+                        ruleValue = rValRaw,
+                        currentTarget = targetJoined,
+                        isExactSingleTarget = isExact
+                    )
+                )
+            }
+        }
+        return (byObserved + byStatic).take(8)
+    }
+
+    fun applyTopologyEditExistingRule(
+        yaml: String,
+        ruleType: String,
+        ruleValue: String,
+        expectedCurrentTarget: String,
+        newProxyTarget: String
+    ): DesktopTopologyRerouteResult {
+        val cleanProxy = newProxyTarget.trim()
+        val wantType = ruleType.trim().uppercase(Locale.US)
+        val wantValNorm = ruleValue.trim().lowercase(Locale.US).removeSuffix(".")
+        if (cleanProxy.isEmpty() || wantType.isEmpty() || wantValNorm.isEmpty()) {
+            return DesktopTopologyRerouteResult(yaml, false, false, wantType, ruleValue, cleanProxy, "")
+        }
+
+        val normalized = yaml.replace("\r\n", "\n")
+        val lines = normalized.lines().toMutableList()
+        val trailingModSet = setOf("no-resolve", "src")
+        var inRules = false
+        var bestIdx = -1
+        var fallbackIdx = -1
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            val isTopLevel = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !trimmed.startsWith("#") && trimmed.contains(":")
+            if (isTopLevel) {
+                inRules = trimmed.startsWith("rules:")
+                continue
+            }
+            if (!inRules) continue
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || !trimmed.startsWith("-")) continue
+
+            val hashPos = line.indexOf('#')
+            val codePart = if (hashPos >= 0) line.substring(0, hashPos) else line
+            val rawRule = codePart.trim().removePrefix("-").trim().trim('"', '\'')
+            val parts = rawRule.split(",").map { it.trim() }
+            if (parts.size < 2) continue
+            val rType = parts[0].uppercase(Locale.US)
+            if (rType != wantType) continue
+            val isLogicRule = rType in setOf("AND", "OR", "NOT", "SUB-RULE")
+            val rValRaw = if (isLogicRule) {
+                val lp = rawRule.indexOf('(')
+                val rp = rawRule.lastIndexOf(')')
+                if (lp >= 0 && rp > lp) rawRule.substring(lp, rp + 1).trim() else parts.getOrNull(1).orEmpty()
+            } else {
+                parts.getOrNull(1).orEmpty().trim().trim('"', '\'')
+            }
+            if (rValRaw.lowercase(Locale.US).removeSuffix(".") != wantValNorm) continue
+
+            val curTargets = if (isLogicRule) {
+                rawRule.substringAfterLast(')', "").split(",").map { it.trim() }
+                    .filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+            } else {
+                parts.drop(2).filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+            }
+            val curJoined = curTargets.joinToString(",")
+            if (expectedCurrentTarget.isNotBlank() && curJoined.equals(expectedCurrentTarget.trim(), ignoreCase = true)) {
+                bestIdx = i
+                break
+            }
+            if (fallbackIdx < 0) fallbackIdx = i
+        }
+
+        val idx = if (bestIdx >= 0) bestIdx else fallbackIdx
+        if (idx < 0) {
+            return DesktopTopologyRerouteResult(yaml, false, false, wantType, ruleValue, cleanProxy, "Правило $wantType,$ruleValue не найдено")
+        }
+
+        val line = lines[idx]
+        val hashPos = line.indexOf('#')
+        val codePart = if (hashPos >= 0) line.substring(0, hashPos) else line
+        val inlineComment = if (hashPos >= 0) line.substring(hashPos).trimEnd() else ""
+        val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+        val rawRule = codePart.trim().removePrefix("-").trim().trim('"', '\'')
+        val isLogicRule = wantType in setOf("AND", "OR", "NOT", "SUB-RULE")
+        val commentStr = if (inlineComment.isNotEmpty()) " $inlineComment" else ""
+
+        val updatedLine: String
+        val curJoined: String
+        if (isLogicRule) {
+            val rp = rawRule.lastIndexOf(')')
+            val headExpr = if (rp > 0) rawRule.substring(0, rp + 1) else rawRule
+            val afterTokens = rawRule.substringAfterLast(')', "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            val mods = afterTokens.filter { it.lowercase(Locale.US) in trailingModSet }
+            curJoined = afterTokens.filter { it.lowercase(Locale.US) !in trailingModSet }.joinToString(",")
+            val modsStr = if (mods.isNotEmpty()) "," + mods.joinToString(",") else ""
+            updatedLine = "$indent- $headExpr,$cleanProxy$modsStr$commentStr"
+        } else {
+            val parts = rawRule.split(",").map { it.trim() }
+            val rValRaw = parts.getOrNull(1).orEmpty().trim().trim('"', '\'')
+            val mods = parts.drop(2).filter { it.lowercase(Locale.US) in trailingModSet }
+            curJoined = parts.drop(2).filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }.joinToString(",")
+            val modsStr = if (mods.isNotEmpty()) "," + mods.joinToString(",") else ""
+            updatedLine = "$indent- $wantType,$rValRaw,$cleanProxy$modsStr$commentStr"
+        }
+
+        if (curJoined.equals(cleanProxy, ignoreCase = true)) {
+            return DesktopTopologyRerouteResult(
+                yaml = yaml,
+                changed = false,
+                modifiedExisting = true,
+                ruleType = wantType,
+                ruleValue = ruleValue,
+                targetProxy = cleanProxy,
+                summary = "Уже настроено: $wantType,$ruleValue → $cleanProxy"
+            )
+        }
+        lines[idx] = updatedLine
+        return DesktopTopologyRerouteResult(
+            yaml = lines.joinToString("\n"),
+            changed = true,
+            modifiedExisting = true,
+            ruleType = wantType,
+            ruleValue = ruleValue,
+            targetProxy = cleanProxy,
+            summary = "Изменено правило: $wantType,$ruleValue → $cleanProxy"
+        )
+    }
+
     /**
      * Обновляет или добавляет правило маршрутизации для перетащенной в Топологии связи:
      * 1) Если уже есть активное конкретное правило, затрагивающее ТОЛЬКО этот адрес/процесс — меняет в нём прокси
@@ -5761,7 +6050,10 @@ object DesktopYamlHelper {
             } else {
                 ""
             }
-            "\ntun:\n  enable: true\n  device: mwExtendedRoutes\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n$excl"
+            // На Linux ядро ограничивает имя сетевого интерфейса (IFNAMSIZ - 1) 15 символами:
+            // имя "mwExtendedRoutes" (16 символов) вызывает ioctl(TUNSETIFF) ERANGE ("numerical result out of range").
+            val tunDevice = if (DesktopPlatform.isLinux) "mwar0" else "mwExtendedRoutes"
+            "\ntun:\n  enable: true\n  device: $tunDevice\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n$excl"
         } else {
             "\ntun:\n  enable: false\n"
         }

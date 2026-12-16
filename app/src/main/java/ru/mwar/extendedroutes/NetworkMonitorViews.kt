@@ -43,6 +43,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,6 +80,7 @@ import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.MihomoConnection
 import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.MihomoMonitorState
+import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.data.SpeedSample
 import ru.mwar.extendedroutes.data.TopologyExitNode
@@ -143,7 +145,7 @@ internal fun NetworkTopologyView(
     rerouteNotice: String = "",
     onClearRerouteNotice: () -> Unit = {},
     onDismissAppliedReroute: (String) -> Unit = {},
-    onRerouteConnection: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String) -> Unit = { _, _, _, _, _ -> },
+    onRerouteConnection: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String, editExistingRule: ProxyLinkParser.MatchedTopologyRule?) -> Unit = { _, _, _, _, _, _ -> },
     onTogglePaused: () -> Unit,
     onToggleGraphExpanded: () -> Unit,
     onStartVpn: () -> Unit,
@@ -1161,7 +1163,18 @@ private data class TopologyRightItem(
     val chainPaths: Set<String>,
     val simRoute: SimulatedRouteResult? = null,
     val isPinnedDragSim: Boolean = false,
-    val appliedReroute: AndroidTopologyPendingReroute? = null
+    val appliedReroute: AndroidTopologyPendingReroute? = null,
+    val observedRules: List<String> = emptyList()
+)
+
+private data class AndroidTopologyRuleChoiceState(
+    val rightKey: String,
+    val targetValue: String,
+    val isProcess: Boolean,
+    val oldChainPaths: Set<String>,
+    val newLeftChain: String,
+    val newTargetProxy: String,
+    val matchedRules: List<ProxyLinkParser.MatchedTopologyRule>
 )
 
 private data class TopologyDirectLink(
@@ -1188,7 +1201,7 @@ private fun LiveTopologyCanvasCard(
     rerouteNotice: String,
     onClearRerouteNotice: () -> Unit,
     onDismissAppliedReroute: (String) -> Unit = {},
-    onRerouteConnection: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String) -> Unit,
+    onRerouteConnection: (rightKey: String, targetValue: String, isProcess: Boolean, oldChainPaths: Set<String>, newLeftChain: String, editExistingRule: ProxyLinkParser.MatchedTopologyRule?) -> Unit,
     selectedChain: String?,
     currentSearch: String,
     palette: MwPalette,
@@ -1198,6 +1211,8 @@ private fun LiveTopologyCanvasCard(
     // 0: Адреса (хост + приложение), 1: Приложения (пакет + домены)
     var rightMode by remember { mutableIntStateOf(0) }
     var showAllTargets by remember { mutableStateOf(false) }
+    var pendingRuleChoice by remember { mutableStateOf<AndroidTopologyRuleChoiceState?>(null) }
+    var selectedChoiceRuleIdx by remember { mutableIntStateOf(0) }
 
     // Состояние перетаскивания по стабильному ключу (не по индексу!)
     var dragFromSide by remember { mutableIntStateOf(-1) } // -1 none, 0 left, 1 right
@@ -1370,7 +1385,8 @@ private fun LiveTopologyCanvasCard(
                 speedBps = 0L,
                 totalBytes = 0L,
                 chainPaths = setOf(chainLabel),
-                simRoute = sim
+                simRoute = sim,
+                observedRules = listOf(sim.ruleText)
             )
         }
 
@@ -1409,7 +1425,8 @@ private fun LiveTopologyCanvasCard(
                     activeCount = list.size,
                     speedBps = speed,
                     totalBytes = list.sumOf { it.totalBytes },
-                    chainPaths = list.map { it.chainPath }.toSet()
+                    chainPaths = list.map { it.chainPath }.toSet(),
+                    observedRules = list.map { it.ruleDisplay }.filter { it.isNotBlank() && it != "—" }.distinct()
                 ) to list
             }
         } else {
@@ -1433,7 +1450,8 @@ private fun LiveTopologyCanvasCard(
                     activeCount = list.size,
                     speedBps = speed,
                     totalBytes = list.sumOf { it.totalBytes },
-                    chainPaths = list.map { it.chainPath }.toSet()
+                    chainPaths = list.map { it.chainPath }.toSet(),
+                    observedRules = list.map { it.ruleDisplay }.filter { it.isNotBlank() && it != "—" }.distinct()
                 ) to list
             }
         }.sortedWith(
@@ -1645,6 +1663,8 @@ private fun LiveTopologyCanvasCard(
         return bestKey
     }
 
+    val latestCombinedYaml by rememberUpdatedState(combinedYaml)
+
     fun commitTopologyDropByKey(
         fromSide: Int,
         fromKey: String,
@@ -1661,6 +1681,7 @@ private fun LiveTopologyCanvasCard(
         val isProc: Boolean
         val rawVal: String
         val oldChains: Set<String>
+        val observedRules: List<String>
         if (rightNode != null) {
             isProc = when {
                 rightNode.isPinnedDragSim -> fallbackIsProc
@@ -1672,20 +1693,157 @@ private fun LiveTopologyCanvasCard(
             }
             rawVal = rightNode.rawValue.trim()
             oldChains = if (rightNode.isPinnedDragSim) fallbackOldChains else rightNode.chainPaths
+            observedRules = if (rightNode.isPinnedDragSim) emptyList() else rightNode.observedRules
         } else if (fallbackRawVal.isNotBlank()) {
             isProc = fallbackIsProc
             rawVal = fallbackRawVal.trim()
             oldChains = fallbackOldChains
+            observedRules = emptyList()
         } else {
             return
         }
         if (rawVal.isEmpty()) return
-        latestOnReroute(
-            rightKey,
-            rawVal,
-            isProc,
-            oldChains,
-            leftChain
+        val head = leftChain.substringBefore(" → ").trim()
+        val previewTarget = when {
+            head.startsWith("Цепочка ·") || head.startsWith("Цепочка:") -> head
+                .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
+                .replace(Regex("\\s+#\\d+$"), "")
+                .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+            head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> head
+                .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
+                .replace(Regex("\\s+#\\d+$"), "")
+                .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+            else -> head
+        }.ifBlank { "DIRECT" }
+
+        val matchedRules = ProxyLinkParser.findMatchingRulesForTopologyTarget(
+            yamlOrRules = latestCombinedYaml,
+            targetValue = rawVal,
+            isProcess = isProc,
+            observedRules = observedRules
+        )
+        if (matchedRules.isNotEmpty() && !matchedRules.first().isExactSingleTarget) {
+            selectedChoiceRuleIdx = 0
+            pendingRuleChoice = AndroidTopologyRuleChoiceState(
+                rightKey = rightKey,
+                targetValue = rawVal,
+                isProcess = isProc,
+                oldChainPaths = oldChains,
+                newLeftChain = leftChain,
+                newTargetProxy = previewTarget,
+                matchedRules = matchedRules
+            )
+        } else {
+            latestOnReroute(
+                rightKey,
+                rawVal,
+                isProc,
+                oldChains,
+                leftChain,
+                matchedRules.firstOrNull()
+            )
+        }
+    }
+
+    pendingRuleChoice?.let { choice ->
+        val safeIdx = selectedChoiceRuleIdx.coerceIn(0, choice.matchedRules.lastIndex)
+        val chosenRule = choice.matchedRules[safeIdx]
+        AlertDialog(
+            onDismissRequest = { pendingRuleChoice = null },
+            containerColor = palette.surface,
+            title = {
+                Text(
+                    text = "Изменить правило маршрута",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Маршрут для «${choice.targetValue}» сейчас идёт по существующему правилу. Изменить его или добавить новое правило поверх?",
+                        fontSize = 11.5.sp,
+                        color = palette.textSecondary
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        choice.matchedRules.forEachIndexed { idx, mr ->
+                            val isSel = idx == safeIdx
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (isSel) palette.primary.copy(alpha = 0.14f) else palette.editorBg)
+                                    .border(
+                                        1.dp,
+                                        if (isSel) palette.primary else palette.border,
+                                        RoundedCornerShape(7.dp)
+                                    )
+                                    .clickable { selectedChoiceRuleIdx = idx }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = (if (isSel) "● " else "○ ") + "${mr.ruleType},${mr.ruleValue},${mr.currentTarget}",
+                                    fontSize = 10.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (isSel) palette.textPrimary else palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "После изменения: ${chosenRule.ruleType},${chosenRule.ruleValue} → ${choice.newTargetProxy}",
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.primary
+                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                pendingRuleChoice = null
+                                latestOnReroute(
+                                    choice.rightKey,
+                                    choice.targetValue,
+                                    choice.isProcess,
+                                    choice.oldChainPaths,
+                                    choice.newLeftChain,
+                                    chosenRule
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
+                        ) {
+                            Text("✏️ Изменить правило (${chosenRule.ruleValue})", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                pendingRuleChoice = null
+                                latestOnReroute(
+                                    choice.rightKey,
+                                    choice.targetValue,
+                                    choice.isProcess,
+                                    choice.oldChainPaths,
+                                    choice.newLeftChain,
+                                    null
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
+                        ) {
+                            Text("➕ Новое правило только для ${choice.targetValue}", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { pendingRuleChoice = null }) {
+                    Text("Отмена", fontSize = 11.sp)
+                }
+            }
         )
     }
 

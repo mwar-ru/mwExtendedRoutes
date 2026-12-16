@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.9"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.10"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -59,6 +59,85 @@ object DesktopPlatform {
             }
             ok
         }.getOrDefault(false)
+    }
+
+    private fun resolveLinuxTool(name: String): String {
+        val candidates = listOf("/usr/sbin/$name", "/sbin/$name", "/usr/bin/$name", "/bin/$name")
+        return candidates.firstOrNull { File(it).let { f -> f.exists() && f.canExecute() } } ?: name
+    }
+
+    fun hasLinuxTunCapabilities(): Boolean {
+        if (!isLinux) return true
+        if (isAdmin) return true
+        return runCatching {
+            val bin = DesktopDirs.resolveBin("mwcore-desktop")
+            if (!bin.exists()) return@runCatching false
+            val getcap = resolveLinuxTool("getcap")
+            val p = ProcessBuilder(getcap, bin.absolutePath).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().lowercase(Locale.US) }
+            val finished = p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+            finished && p.exitValue() == 0 &&
+                out.contains("cap_net_admin") &&
+                out.contains("cap_net_raw") &&
+                out.contains("ep")
+        }.getOrDefault(false)
+    }
+
+    fun grantLinuxTunCapabilities(): Result<String> = runCatching {
+        if (!isLinux) error("Доступно только на Linux")
+        val bin = DesktopDirs.resolveBin("mwcore-desktop")
+        if (!bin.exists()) error("Не найден бинарник ядра: ${bin.absolutePath}")
+        bin.setExecutable(true)
+        val setcap = resolveLinuxTool("setcap")
+        val caps = "cap_net_admin,cap_net_bind_service,cap_net_raw=+ep"
+        val cmd = if (isAdmin) {
+            listOf(setcap, caps, bin.absolutePath)
+        } else {
+            listOf("pkexec", setcap, caps, bin.absolutePath)
+        }
+        val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+        val finished = p.waitFor(35, java.util.concurrent.TimeUnit.SECONDS)
+        if (!finished) {
+            runCatching { p.destroyForcibly() }
+            error("Таймаут ожидания подтверждения pkexec setcap")
+        }
+        if (p.exitValue() == 126 || p.exitValue() == 127) {
+            error("Отменено пользователем либо не установлен setcap (пакет libcap2-bin / libcap)")
+        }
+        if (p.exitValue() != 0) {
+            error(out.ifBlank { "Не удалось выполнить setcap (код ${p.exitValue()})" })
+        }
+        "Права TUN (cap_net_admin, cap_net_raw, cap_net_bind_service) выданы для mwcore-desktop"
+    }
+
+    fun waitForNetworkReady(maxWaitMs: Long = 15_000L): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val ready = runCatching {
+                val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return@runCatching false
+                var found = false
+                while (ifaces.hasMoreElements()) {
+                    val nif = ifaces.nextElement()
+                    if (!nif.isUp || nif.isLoopback) continue
+                    val nLower = nif.name.orEmpty().lowercase(Locale.US)
+                    if (nLower == "mwar0" || nLower.contains("mwextendedroutes") || nLower.startsWith("wintun")) continue
+                    val addrs = nif.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val a = addrs.nextElement()
+                        if (!a.isLoopbackAddress && !a.isLinkLocalAddress && !a.isAnyLocalAddress) {
+                            found = true
+                            break
+                        }
+                    }
+                    if (found) break
+                }
+                found
+            }.getOrDefault(false)
+            if (ready) return true
+            runCatching { Thread.sleep(500L) }
+        }
+        return false
     }
 
     fun resolveLauncherExecutable(): File? {
@@ -213,9 +292,18 @@ object DesktopAutoStartManager {
                         appendLine("X-GNOME-Autostart-enabled=true")
                     }
                     file.writeText(content, Charsets.UTF_8)
+                    // Удаляем возможные дубликаты автозапуска с другим регистром имени
+                    file.parentFile?.listFiles { f ->
+                        f.isFile && f.name.endsWith(".desktop", ignoreCase = true) && f.name != file.name &&
+                            DesktopLinuxMenuIntegration.isOurDesktopFile(f)
+                    }?.forEach { dup -> runCatching { dup.delete() } }
                     if (startMinimized) "Автозапуск Linux (~/.config/autostart) включён (в трей)" else "Автозапуск Linux (~/.config/autostart) включён"
                 } else {
                     if (file.exists()) file.delete()
+                    file.parentFile?.listFiles { f ->
+                        f.isFile && f.name.endsWith(".desktop", ignoreCase = true) &&
+                            DesktopLinuxMenuIntegration.isOurDesktopFile(f)
+                    }?.forEach { dup -> runCatching { dup.delete() } }
                     "Автозапуск Linux отключён"
                 }
             }
@@ -245,7 +333,80 @@ object DesktopLinuxMenuIntegration {
         return if (xdg != null) File(xdg) else File(System.getProperty("user.home") ?: ".", ".local/share")
     }
 
-    fun desktopEntryFile(): File = File(xdgDataHomeDir(), "applications/mwextendedroutes.desktop")
+    fun desktopEntryFile(): File {
+        val userAppsDir = File(xdgDataHomeDir(), "applications")
+        // Если приложение установлено также системно (.deb / /usr/share/applications),
+        // используем ТОЧНО ТАКОЕ ЖЕ имя файла для пользовательского override, чтобы XDG не дублировал ярлык в меню.
+        val systemMatch = findSystemDesktopEntry()
+        val fileName = systemMatch?.name ?: "mwextendedroutes.desktop"
+        return File(userAppsDir, fileName)
+    }
+
+    private fun findSystemDesktopEntry(): File? {
+        val sysDirs = listOf(File("/usr/share/applications"), File("/usr/local/share/applications"))
+        for (dir in sysDirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            val match = dir.listFiles { f -> f.isFile && f.name.endsWith(".desktop", ignoreCase = true) && isOurDesktopFile(f) }
+                ?.firstOrNull()
+            if (match != null) return match
+        }
+        return null
+    }
+
+    fun isOurDesktopFile(file: File): Boolean {
+        val lowerName = file.name.lowercase(Locale.US)
+        if (lowerName == "mwextendedroutes.desktop" ||
+            lowerName == "ru.mwar.extendedroutes.desktop" ||
+            lowerName == "mwextendedroutes-mwextendedroutes.desktop" ||
+            lowerName.startsWith("mwextendedroutes-") && lowerName.endsWith(".desktop")
+        ) {
+            return true
+        }
+        val text = runCatching {
+            if (file.length() > 32_768L) return false
+            file.readText(Charsets.UTF_8)
+        }.getOrDefault("")
+        if (text.isBlank()) return false
+        return text.lineSequence().any { raw ->
+            val t = raw.trim()
+            t.equals("Name=mwExtendedRoutes", ignoreCase = true) ||
+                t.equals("StartupWMClass=mwExtendedRoutes", ignoreCase = true) ||
+                t.equals("StartupWMClass=ru-mwar-extendedroutes-desktop-MainKt", ignoreCase = true) ||
+                (t.startsWith("Exec=", ignoreCase = true) && t.contains("mwExtendedRoutes", ignoreCase = true))
+        }
+    }
+
+    fun cleanupDuplicateDesktopEntries(keepFile: File?): Int {
+        val appsDir = File(xdgDataHomeDir(), "applications")
+        if (!appsDir.exists() || !appsDir.isDirectory) return 0
+        var removed = 0
+        appsDir.listFiles { f -> f.isFile && f.name.endsWith(".desktop", ignoreCase = true) }?.forEach { candidate ->
+            if (keepFile != null && candidate.name == keepFile.name) return@forEach
+            if (isOurDesktopFile(candidate)) {
+                if (runCatching { candidate.delete() }.getOrDefault(false)) {
+                    removed++
+                }
+            }
+        }
+        return removed
+    }
+
+    private fun refreshLinuxDesktopCaches(appsDir: File) {
+        runCatching {
+            ProcessBuilder("update-desktop-database", appsDir.absolutePath)
+                .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        runCatching {
+            ProcessBuilder("xdg-desktop-menu", "forceupdate")
+                .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        for (kdeCmd in listOf("kbuildsycoca6", "kbuildsycoca5")) {
+            runCatching {
+                ProcessBuilder(kdeCmd, "--noincremental")
+                    .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+    }
 
     fun ensureIconsExtracted(): File? {
         if (!DesktopPlatform.isLinux) return null
@@ -300,8 +461,24 @@ object DesktopLinuxMenuIntegration {
             val exe = DesktopPlatform.resolveLauncherExecutable() ?: return false
             exe.setExecutable(true)
             val iconFile = ensureIconsExtracted()
+            val sysEntry = findSystemDesktopEntry()
             val desktopFile = desktopEntryFile()
             desktopFile.parentFile?.mkdirs()
+
+            // Если системный .desktop уже точно указывает на наш текущий бинарник, удаляем лишние пользовательские копии и не плодим дубликат
+            val sysMatchesExactExe = sysEntry != null && runCatching {
+                sysEntry.readText(Charsets.UTF_8).contains(exe.absolutePath)
+            }.getOrDefault(false)
+            if (sysMatchesExactExe) {
+                val removed = cleanupDuplicateDesktopEntries(keepFile = null)
+                if (removed > 0) {
+                    refreshLinuxDesktopCaches(desktopFile.parentFile)
+                    onLog("INFO", "Удалены дублирующиеся ярлыки Linux ($removed шт., используется системный ${sysEntry.absolutePath})")
+                }
+                return@runCatching true
+            }
+
+            val removedDups = cleanupDuplicateDesktopEntries(keepFile = desktopFile)
             val escapedExe = exe.absolutePath.replace("\"", "\\\"")
             val iconValue = iconFile?.absolutePath ?: "mwextendedroutes"
             val content = buildString {
@@ -322,18 +499,12 @@ object DesktopLinuxMenuIntegration {
                 appendLine("StartupWMClass=$resolvedWmClass")
             }
             val changed = !desktopFile.exists() || runCatching { desktopFile.readText(Charsets.UTF_8) }.getOrDefault("") != content
-            if (changed) {
+            if (changed || removedDups > 0) {
                 desktopFile.writeText(content, Charsets.UTF_8)
                 desktopFile.setExecutable(true)
-                runCatching {
-                    ProcessBuilder("update-desktop-database", desktopFile.parentFile.absolutePath)
-                        .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
-                }
-                runCatching {
-                    ProcessBuilder("xdg-desktop-menu", "forceupdate")
-                        .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
-                }
-                onLog("INFO", "Ярлык приложения зарегистрирован в меню Linux (${desktopFile.absolutePath})")
+                refreshLinuxDesktopCaches(desktopFile.parentFile)
+                val dupNote = if (removedDups > 0) ", удалено дубликатов: $removedDups" else ""
+                onLog("INFO", "Ярлык приложения обновлён в меню Linux (${desktopFile.absolutePath}$dupNote)")
             }
             true
         }.getOrDefault(false)

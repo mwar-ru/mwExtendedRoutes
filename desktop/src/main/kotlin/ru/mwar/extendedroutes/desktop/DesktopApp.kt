@@ -729,6 +729,38 @@ class DesktopAppController {
     var activeMixedPort by mutableIntStateOf(settings.mixedPort)
     var activeDnsPort by mutableIntStateOf(1053)
     val isAdmin: Boolean = DesktopPlatform.isAdmin
+    var linuxTunCapsReady by mutableStateOf(!DesktopPlatform.isLinux || DesktopPlatform.hasLinuxTunCapabilities())
+    private val coreLifecycleLock = Any()
+
+    fun refreshLinuxTunCaps() {
+        linuxTunCapsReady = !DesktopPlatform.isLinux || DesktopPlatform.hasLinuxTunCapabilities()
+    }
+
+    fun grantLinuxTunCapabilitiesAndRestart(): Boolean {
+        if (!DesktopPlatform.isLinux) return false
+        val res = DesktopPlatform.grantLinuxTunCapabilities()
+        return res.fold(
+            onSuccess = { msg ->
+                refreshLinuxTunCaps()
+                bannerText = ""
+                addLog("INFO", "Linux", msg)
+                // Capabilities применяются к новому процессу при execve — перезапускаем демон mwcore-desktop
+                val wasRunning = running
+                if (wasRunning) {
+                    stopAll(forRestart = true)
+                }
+                coreClient.restartDaemon()
+                Thread.sleep(350)
+                startAll()
+            },
+            onFailure = { err ->
+                refreshLinuxTunCaps()
+                bannerText = err.message ?: "Не удалось выдать права TUN (setcap)"
+                addLog("ERROR", "Linux", bannerText)
+                false
+            }
+        )
+    }
 
     var moduleVersions by mutableStateOf(
         DesktopModuleVersionChecker.initialModules(
@@ -1763,7 +1795,8 @@ class DesktopAppController {
         targetValue: String,
         isProcess: Boolean,
         oldChainPaths: Set<String>,
-        newLeftChain: String
+        newLeftChain: String,
+        editExistingRule: DesktopYamlHelper.DesktopMatchedTopologyRule? = null
     ): String {
         fun extractRuleTarget(leftChain: String): String {
             val head = leftChain.substringBefore(" → ").trim()
@@ -1780,12 +1813,22 @@ class DesktopAppController {
             }.ifBlank { "DIRECT" }
         }
         val newTargetProxy = extractRuleTarget(newLeftChain)
-        val res = DesktopYamlHelper.applyTopologyRerouteRule(
-            yaml = configYaml,
-            targetValue = targetValue,
-            isProcess = isProcess,
-            newProxyTarget = newTargetProxy
-        )
+        val res = if (editExistingRule != null) {
+            DesktopYamlHelper.applyTopologyEditExistingRule(
+                yaml = configYaml,
+                ruleType = editExistingRule.ruleType,
+                ruleValue = editExistingRule.ruleValue,
+                expectedCurrentTarget = editExistingRule.currentTarget,
+                newProxyTarget = newTargetProxy
+            )
+        } else {
+            DesktopYamlHelper.applyTopologyRerouteRule(
+                yaml = configYaml,
+                targetValue = targetValue,
+                isProcess = isProcess,
+                newProxyTarget = newTargetProxy
+            )
+        }
         if (res.changed) {
             pendingChangesFromExternalSync = false
             val isSimKey = rightKey.startsWith("sim:")
@@ -1901,60 +1944,63 @@ class DesktopAppController {
         val baseBeforeYaml = sessionBaselineConfigYaml ?: prevYaml
         val baseBeforeSet = sessionBaselineSettings ?: prevS
         controllerScope.launch(Dispatchers.IO) {
-            val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
-                rawYaml = targetYaml,
-                settings = targetSettings,
-                effectiveMixedPort = activeMixedPort,
-                effectiveDnsPort = activeDnsPort,
-                extraDirectProcesses = activeDirectTestProcesses()
-            )
-            coreClient.reloadCore(runtimeYaml).fold(
-                onSuccess = {
-                    appliedConfigYaml = targetYaml
-                    appliedSettings = targetSettings
-                    appliedRuntimeFingerprint = targetFp
-                    configNeedsRestart = false
-                    val targetsToClose = pendingCloseRerouteTargets.toList()
-                    pendingCloseRerouteTargets.clear()
-                    if (targetsToClose.isNotEmpty()) {
-                        targetsToClose.distinct().forEach { (tv, isProc) ->
-                            coreClient.closeAndPurgeConnectionsMatching(tv, isProc)
+            synchronized(coreLifecycleLock) {
+                if (!running) return@synchronized
+                val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
+                    rawYaml = targetYaml,
+                    settings = targetSettings,
+                    effectiveMixedPort = activeMixedPort,
+                    effectiveDnsPort = activeDnsPort,
+                    extraDirectProcesses = activeDirectTestProcesses()
+                )
+                coreClient.reloadCore(runtimeYaml).fold(
+                    onSuccess = {
+                        appliedConfigYaml = targetYaml
+                        appliedSettings = targetSettings
+                        appliedRuntimeFingerprint = targetFp
+                        configNeedsRestart = false
+                        val targetsToClose = pendingCloseRerouteTargets.toList()
+                        pendingCloseRerouteTargets.clear()
+                        if (targetsToClose.isNotEmpty()) {
+                            targetsToClose.distinct().forEach { (tv, isProc) ->
+                                coreClient.closeAndPurgeConnectionsMatching(tv, isProc)
+                            }
+                            snapshot = coreClient.getConnectionsSnapshot()
                         }
-                        snapshot = coreClient.getConnectionsSnapshot()
+                        pendingTopologyReroutes = pendingTopologyReroutes
+                            .filterKeys { !it.startsWith("sim:") }
+                            .mapValues { (_, v) -> v.copy(appliedHot = true) }
+                        liveProxyGroups = coreClient.getProxyGroupsLive()
+                        val portNote = if (activeMixedPort != targetSettings.mixedPort) " (порт $activeMixedPort)" else ""
+                        statusText = "Активен · ${targetSettings.routingMode.label} · ${targetSettings.trafficMode.label}$portNote"
+                        refreshHotReloadChangedFlag()
+                        if (recordChange) {
+                            recordPendingChange(
+                                requiresRestart = false,
+                                summary = reason.ifBlank { "Применено на горячую" },
+                                beforeYaml = baseBeforeYaml,
+                                beforeSet = baseBeforeSet
+                            )
+                        }
+                        hotReloadNotice = if (reason.isNotBlank()) "На горячую: $reason" else "Применено на горячую"
+                        addLog("INFO", "Router", "Применено на горячую без перезапуска${if (reason.isNotBlank()) " ($reason)" else ""}")
+                    },
+                    onFailure = { err ->
+                        pendingCloseRerouteTargets.clear()
+                        configNeedsRestart = true
+                        if (recordChange) {
+                            recordPendingChange(
+                                requiresRestart = true,
+                                summary = "Ошибка горячего применения: ${err.message ?: "нужен перезапуск"}",
+                                beforeYaml = baseBeforeYaml,
+                                beforeSet = baseBeforeSet
+                            )
+                        }
+                        bannerText = "Ошибка горячего применения: ${err.message ?: "неизвестная ошибка"}"
+                        addLog("ERROR", "Router", bannerText)
                     }
-                    pendingTopologyReroutes = pendingTopologyReroutes
-                        .filterKeys { !it.startsWith("sim:") }
-                        .mapValues { (_, v) -> v.copy(appliedHot = true) }
-                    liveProxyGroups = coreClient.getProxyGroupsLive()
-                    val portNote = if (activeMixedPort != targetSettings.mixedPort) " (порт $activeMixedPort)" else ""
-                    statusText = "Активен · ${targetSettings.routingMode.label} · ${targetSettings.trafficMode.label}$portNote"
-                    refreshHotReloadChangedFlag()
-                    if (recordChange) {
-                        recordPendingChange(
-                            requiresRestart = false,
-                            summary = reason.ifBlank { "Применено на горячую" },
-                            beforeYaml = baseBeforeYaml,
-                            beforeSet = baseBeforeSet
-                        )
-                    }
-                    hotReloadNotice = if (reason.isNotBlank()) "На горячую: $reason" else "Применено на горячую"
-                    addLog("INFO", "Router", "Применено на горячую без перезапуска${if (reason.isNotBlank()) " ($reason)" else ""}")
-                },
-                onFailure = { err ->
-                    pendingCloseRerouteTargets.clear()
-                    configNeedsRestart = true
-                    if (recordChange) {
-                        recordPendingChange(
-                            requiresRestart = true,
-                            summary = "Ошибка горячего применения: ${err.message ?: "нужен перезапуск"}",
-                            beforeYaml = baseBeforeYaml,
-                            beforeSet = baseBeforeSet
-                        )
-                    }
-                    bannerText = "Ошибка горячего применения: ${err.message ?: "неизвестная ошибка"}"
-                    addLog("ERROR", "Router", bannerText)
-                }
-            )
+                )
+            }
         }
     }
 
@@ -2655,17 +2701,23 @@ class DesktopAppController {
         addLog("INFO", "Sync", "Конфликт решён: файл синхронизации перезаписан локальной версией")
     }
 
-    fun startAll(): Boolean {
+    fun startAll(): Boolean = synchronized(coreLifecycleLock) {
         if (simModeActive) {
             revalidateSimulation()
-            return simReport?.errorCount == 0
+            return@synchronized simReport?.errorCount == 0
         }
         bannerText = ""
         val s = settings
 
         if (s.trafficMode == DesktopTrafficMode.TUN && DesktopPlatform.isWindows && !isAdmin) {
-            bannerText = "Режим TUN (весь трафик) на Windows требует прав администратора — нажмите «🛡 Перезапустить от администратора» либо выберите режим «Системный прокси»."
+            bannerText = "Режим TUN (весь трафик) на Windows требует прав администратора — нажмите «🛡 От администратора» либо выберите режим «Системный прокси»."
             addLog("WARN", "Router", bannerText)
+        } else if (s.trafficMode == DesktopTrafficMode.TUN && DesktopPlatform.isLinux) {
+            refreshLinuxTunCaps()
+            if (!isAdmin && !linuxTunCapsReady) {
+                bannerText = "Режим TUN на Linux требует прав cap_net_admin/cap_net_raw для mwcore-desktop — нажмите «🛡 Выдать права TUN (setcap)» либо выберите режим «Системный прокси»."
+                addLog("WARN", "Router", bannerText)
+            }
         }
 
         // 1. В первую очередь находим и принудительно останавливаем конфликтующие процессы/службы mihomo/clash
@@ -2676,10 +2728,10 @@ class DesktopAppController {
         // мягко сбрасываем ядро и при необходимости перезапускаем mwcore-desktop до смены порта.
         if (coreClient.checkHealth() && (!coreClient.isTcpPortAvailable(s.mixedPort) || !coreClient.isTcpPortAvailable(desiredDnsPort) || !coreClient.isUdpPortAvailable(desiredDnsPort))) {
             coreClient.stopCore()
-            if (!coreClient.waitPortsReleased(s.mixedPort, desiredDnsPort, timeoutMs = 1000L)) {
+            if (!coreClient.waitPortsReleased(s.mixedPort, desiredDnsPort, timeoutMs = 1200L)) {
                 addLog("WARN", "Router", "Перезапуск локального демона mwcore-desktop для гарантированного освобождения портов ${s.mixedPort}/$desiredDnsPort...")
                 coreClient.restartDaemon()
-                coreClient.waitPortsReleased(s.mixedPort, desiredDnsPort, timeoutMs = 1200L)
+                coreClient.waitPortsReleased(s.mixedPort, desiredDnsPort, timeoutMs = 1500L)
             }
         }
 
@@ -2708,8 +2760,82 @@ class DesktopAppController {
         syncDpiEngine(s, forceStartByeDpi = true)
         pwdttManager.startIfActive(s) { lvl, m -> addLog(lvl, "PWDTT", m) }
 
-        val res = coreClient.startCore(runtimeYaml)
-        return res.fold(
+        fun findStartupListenerError(newLogs: List<DesktopLogEntry>): DesktopLogEntry? {
+            return newLogs.firstOrNull {
+                (it.level == "ERROR" || it.level == "WARNING") && (
+                    it.message.contains("Start TUN", true) ||
+                        it.message.contains("configure tun interface", true) ||
+                        it.message.contains("create tun", true) ||
+                        it.message.contains("wintun", true) ||
+                        it.message.contains("Start Mixed", true) ||
+                        it.message.contains("Start DNS", true)
+                    )
+            }
+        }
+
+        fun isPermanentPermissionError(msg: String): Boolean {
+            val lower = msg.lowercase(Locale.US)
+            if (DesktopPlatform.isWindows && !isAdmin && (lower.contains("access is denied") || lower.contains("permission") || lower.contains("wintun"))) {
+                return true
+            }
+            if (DesktopPlatform.isLinux && !isAdmin && !linuxTunCapsReady && (lower.contains("operation not permitted") || lower.contains("permission denied"))) {
+                return true
+            }
+            return false
+        }
+
+        val maxStartAttempts = if (s.trafficMode == DesktopTrafficMode.TUN) 3 else 2
+        var lastStartRes: Result<String> = Result.failure(IllegalStateException("Не удалось запустить ядро"))
+        var lastTunErr: DesktopLogEntry? = null
+
+        for (attempt in 1..maxStartAttempts) {
+            val beforeLogCount = if (coreClient.checkHealth()) coreClient.fetchLogs().size else 0
+            val attemptRes = coreClient.startCore(runtimeYaml)
+            lastStartRes = attemptRes
+            if (attemptRes.isFailure) {
+                val errMsg = attemptRes.exceptionOrNull()?.message.orEmpty()
+                if (attempt < maxStartAttempts) {
+                    addLog("WARN", "Router", "Сбой запуска ядра ($errMsg) — автоповтор $attempt/${maxStartAttempts - 1}...")
+                    coreClient.restartDaemon()
+                    Thread.sleep(if (attempt == 1) 1_100L else 2_200L)
+                    continue
+                }
+                break
+            }
+
+            Thread.sleep(if (s.trafficMode == DesktopTrafficMode.TUN) 420L else 250L)
+            val allCoreLogs = coreClient.fetchLogs()
+            if (allCoreLogs.isNotEmpty()) {
+                logs = (allCoreLogs.reversed() + logs).distinctBy { it.time + it.tag + it.message }.take(s.logMaxLines)
+            }
+            val freshLogs = if (allCoreLogs.size > beforeLogCount) {
+                allCoreLogs.subList(beforeLogCount, allCoreLogs.size)
+            } else {
+                allCoreLogs.takeLast(12)
+            }
+            val tunErr = findStartupListenerError(freshLogs)
+            lastTunErr = tunErr
+            if (tunErr == null) {
+                break
+            }
+            if (isPermanentPermissionError(tunErr.message) || attempt >= maxStartAttempts) {
+                break
+            }
+            // Временная ошибка WinTUN / Linux netlink / неготовности сетевого интерфейса при старте ОС или перезапуске
+            addLog(
+                "WARN",
+                "Router",
+                "Временная ошибка инициализации (${tunErr.message}) — чистый автоповтор $attempt/${maxStartAttempts - 1}..."
+            )
+            coreClient.stopCore()
+            coreClient.waitPortsReleased(effMixedPort, effDnsPort, timeoutMs = 1200L)
+            if (attempt >= 2) {
+                coreClient.restartDaemon()
+            }
+            Thread.sleep(if (attempt == 1) 1_200L else 2_400L)
+        }
+
+        lastStartRes.fold(
             onSuccess = { info ->
                 coreInfo = info
                 syncTgWs(s)
@@ -2718,22 +2844,10 @@ class DesktopAppController {
                 } else if (s.trafficMode == DesktopTrafficMode.TUN) {
                     coreClient.flushWindowsDnsCacheAsync()
                 }
-                Thread.sleep(250)
-                val coreLogs = coreClient.fetchLogs()
-                if (coreLogs.isNotEmpty()) {
-                    logs = (coreLogs.reversed() + logs).distinctBy { it.time + it.tag + it.message }.take(s.logMaxLines)
-                }
-                val tunErr = coreLogs.takeLast(20).firstOrNull {
-                    (it.level == "ERROR" || it.level == "WARNING") && (
-                        it.message.contains("Start TUN", true) ||
-                            it.message.contains("create tun", true) ||
-                            it.message.contains("wintun", true) ||
-                            it.message.contains("Start Mixed", true) ||
-                            it.message.contains("Start DNS", true)
-                        )
-                }
-                if (tunErr != null) {
-                    bannerText = "Ошибка ядра mihomo: ${tunErr.message}"
+                if (lastTunErr != null) {
+                    bannerText = "Ошибка ядра mihomo: ${lastTunErr.message}"
+                } else if (s.trafficMode != DesktopTrafficMode.TUN || (DesktopPlatform.isWindows && isAdmin) || (DesktopPlatform.isLinux && (isAdmin || linuxTunCapsReady))) {
+                    bannerText = ""
                 }
                 liveProxyGroups = coreClient.getProxyGroupsLive()
                 appliedRuntimeFingerprint = appliedFp
@@ -2799,9 +2913,10 @@ class DesktopAppController {
             if (fromHomeUi || pendingChange?.requiresRestart == true) {
                 clearPendingChangeFromHome()
             }
+            val settleMs = if (settings.trafficMode == DesktopTrafficMode.TUN) 520L else 260L
             if (running) {
                 stopAll(forRestart = true, fromHomeUi = fromHomeUi)
-                Thread.sleep(220)
+                Thread.sleep(settleMs)
             }
             startAll()
         } finally {
@@ -3242,6 +3357,14 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         }) {
                                             Text("🛡 От администратора", fontSize = 10.sp)
                                         }
+                                    } else if (DesktopPlatform.isLinux && !controller.isAdmin && !controller.linuxTunCapsReady) {
+                                        OutlinedButton(onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                controller.grantLinuxTunCapabilitiesAndRestart()
+                                            }
+                                        }) {
+                                            Text("🛡 Выдать права TUN (setcap)", fontSize = 10.sp)
+                                        }
                                     }
                                     TextButton(onClick = { controller.bannerText = "" }) {
                                         Text("Скрыть", fontSize = 11.sp, color = palette.danger)
@@ -3269,6 +3392,14 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         }
                                     }) {
                                         Text("🛡 От администратора", fontSize = 10.sp)
+                                    }
+                                } else if (DesktopPlatform.isLinux && !controller.isAdmin && !controller.linuxTunCapsReady) {
+                                    OutlinedButton(onClick = {
+                                        scope.launch(Dispatchers.IO) {
+                                            controller.grantLinuxTunCapabilitiesAndRestart()
+                                        }
+                                    }) {
+                                        Text("🛡 Выдать права TUN (setcap)", fontSize = 10.sp)
                                     }
                                 }
                                 TextButton(onClick = { controller.bannerText = "" }) {
@@ -13933,6 +14064,16 @@ private fun DesktopLiveSpeedChartCard(
     }
 }
 
+private data class DesktopTopologyRuleChoiceState(
+    val rightKey: String,
+    val targetValue: String,
+    val isProcess: Boolean,
+    val oldChainPaths: Set<String>,
+    val newLeftChain: String,
+    val newTargetProxy: String,
+    val matchedRules: List<DesktopYamlHelper.DesktopMatchedTopologyRule>
+)
+
 @Composable
 private fun DesktopLogAndTopologyTab(
     controller: DesktopAppController,
@@ -13947,6 +14088,8 @@ private fun DesktopLogAndTopologyTab(
     var logLevelFilter by remember { mutableStateOf("ALL") }
     var topoFilterText by remember { mutableStateOf("") }
     var connSearchText by remember { mutableStateOf("") }
+    var pendingRuleChoice by remember { mutableStateOf<DesktopTopologyRuleChoiceState?>(null) }
+    var selectedChoiceRuleIdx by remember { mutableIntStateOf(0) }
     var usageSlice by remember { mutableIntStateOf(0) } // 0: Цепочки, 1: Приложения, 2: Хосты, 3: Правила, 4: Все соединения
     val snap = controller.snapshot
     val combinedConns = remember(snap.connections, snap.closedConnections, includeRecentClosed) {
@@ -14663,6 +14806,7 @@ private fun DesktopLogAndTopologyTab(
                     val isProc: Boolean
                     val rawTargetVal: String
                     val oldChains: Set<String>
+                    val observedRules: List<String>
                     if (rightMatch != null) {
                         val rightEntry = rightMatch.first
                         val simRoute = rightMatch.second
@@ -14681,20 +14825,161 @@ private fun DesktopLogAndTopologyTab(
                             simRoute != null -> setOf(simRoute.resolvedChain.joinToString(" → "))
                             else -> rightEntry.third.map { it.chainPath }.toSet()
                         }
+                        observedRules = when {
+                            isDragPinned -> emptyList()
+                            simRoute != null -> listOf(simRoute.ruleText)
+                            else -> rightEntry.third.map { it.rule }.filter { it.isNotBlank() }.distinct()
+                        }
                     } else if (!fallbackRightTarget.isNullOrBlank()) {
                         isProc = fallbackRightIsProc
                         rawTargetVal = fallbackRightTarget.trim()
                         oldChains = fallbackOldChains
+                        observedRules = emptyList()
                     } else {
                         return
                     }
                     if (rawTargetVal.isEmpty() || (isProc && (rawTargetVal == "Система" || rawTargetVal == "Система / DNS"))) return
-                    controller.rerouteFromTopology(
-                        rightKey = rightKey,
+                    val head = leftChain.substringBefore(" → ").trim()
+                    val previewTarget = when {
+                        head.startsWith("Цепочка ·") || head.startsWith("Цепочка:") -> head
+                            .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
+                            .replace(Regex("\\s+#\\d+$"), "")
+                            .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+                        head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> head
+                            .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
+                            .replace(Regex("\\s+#\\d+$"), "")
+                            .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+                        else -> head
+                    }.ifBlank { "DIRECT" }
+
+                    val matchedRules = DesktopYamlHelper.findMatchingRulesForTopologyTarget(
+                        yaml = controller.configYaml,
                         targetValue = rawTargetVal,
                         isProcess = isProc,
-                        oldChainPaths = oldChains,
-                        newLeftChain = leftChain
+                        observedRules = observedRules
+                    )
+                    if (matchedRules.isNotEmpty() && !matchedRules.first().isExactSingleTarget) {
+                        selectedChoiceRuleIdx = 0
+                        pendingRuleChoice = DesktopTopologyRuleChoiceState(
+                            rightKey = rightKey,
+                            targetValue = rawTargetVal,
+                            isProcess = isProc,
+                            oldChainPaths = oldChains,
+                            newLeftChain = leftChain,
+                            newTargetProxy = previewTarget,
+                            matchedRules = matchedRules
+                        )
+                    } else {
+                        controller.rerouteFromTopology(
+                            rightKey = rightKey,
+                            targetValue = rawTargetVal,
+                            isProcess = isProc,
+                            oldChainPaths = oldChains,
+                            newLeftChain = leftChain,
+                            editExistingRule = matchedRules.firstOrNull()
+                        )
+                    }
+                }
+
+                pendingRuleChoice?.let { choice ->
+                    val safeIdx = selectedChoiceRuleIdx.coerceIn(0, choice.matchedRules.lastIndex)
+                    val chosenRule = choice.matchedRules[safeIdx]
+                    AlertDialog(
+                        onDismissRequest = { pendingRuleChoice = null },
+                        containerColor = palette.surface,
+                        title = {
+                            Text(
+                                text = "Изменить правило маршрутизации",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Маршрут для «${choice.targetValue}» сейчас определяется существующим правилом. Изменить это правило или добавить новое точечное правило поверх?",
+                                    fontSize = 11.5.sp,
+                                    color = palette.textSecondary
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    choice.matchedRules.forEachIndexed { idx, mr ->
+                                        val isSel = idx == safeIdx
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(if (isSel) palette.primary.copy(alpha = 0.14f) else palette.editorBg)
+                                                .border(
+                                                    1.dp,
+                                                    if (isSel) palette.primary else palette.border,
+                                                    RoundedCornerShape(7.dp)
+                                                )
+                                                .clickable { selectedChoiceRuleIdx = idx }
+                                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = (if (isSel) "● " else "○ ") + "${mr.ruleType},${mr.ruleValue},${mr.currentTarget}",
+                                                fontSize = 11.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                color = if (isSel) palette.textPrimary else palette.textSecondary,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = "После изменения: ${chosenRule.ruleType},${chosenRule.ruleValue} → ${choice.newTargetProxy}",
+                                    fontSize = 10.5.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.primary
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                TextButton(onClick = { pendingRuleChoice = null }) {
+                                    Text("Отмена", fontSize = 11.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        pendingRuleChoice = null
+                                        controller.rerouteFromTopology(
+                                            rightKey = choice.rightKey,
+                                            targetValue = choice.targetValue,
+                                            isProcess = choice.isProcess,
+                                            oldChainPaths = choice.oldChainPaths,
+                                            newLeftChain = choice.newLeftChain,
+                                            editExistingRule = null
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("➕ Новое для ${choice.targetValue}", fontSize = 11.sp)
+                                }
+                                Button(
+                                    onClick = {
+                                        pendingRuleChoice = null
+                                        controller.rerouteFromTopology(
+                                            rightKey = choice.rightKey,
+                                            targetValue = choice.targetValue,
+                                            isProcess = choice.isProcess,
+                                            oldChainPaths = choice.oldChainPaths,
+                                            newLeftChain = choice.newLeftChain,
+                                            editExistingRule = chosenRule
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text("✏️ Изменить правило", fontSize = 11.sp)
+                                }
+                            }
+                        }
                     )
                 }
 

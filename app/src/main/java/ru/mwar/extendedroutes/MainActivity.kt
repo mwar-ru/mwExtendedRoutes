@@ -6568,7 +6568,7 @@ private fun DashboardTab(
                                 text = when {
                                     downloadingUpdate -> "$downloadProgress%"
                                     downloadedApk != null -> "Устан."
-                                    else -> "↑ v${updateInfo?.cleanVersion ?: ""}"
+                                    else -> "↑ ${updateInfo?.latestTag?.ifBlank { "Обнов." } ?: "Обнов."}"
                                 },
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,

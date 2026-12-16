@@ -294,7 +294,7 @@ internal object ByeDpiLiveTesterState {
         ensureLoaded(appCtx)
         if (running || speedTestingKey != null) return
         val cur = ByeDpiPrefs.load(appCtx)
-        val currentSni = cur.fakeSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        val currentSni = cur.selectedSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
         val plan = ByeDpiTester.buildFilteredManualPlan(
             context = appCtx,
             filter = ByeDpiManualScanFilter(enabled = true, best = true, blacklisted = false),
@@ -321,7 +321,7 @@ internal object ByeDpiLiveTesterState {
                 val nextSettings = fresh.copy(
                     enabled = true,
                     args = resolvedArgs,
-                    fakeSni = targetSni.ifBlank { fresh.fakeSni }
+                    selectedSni = targetSni.ifBlank { fresh.selectedSni }
                 )
                 ByeDpiPrefs.save(appCtx, nextSettings)
                 if (isFinal) {

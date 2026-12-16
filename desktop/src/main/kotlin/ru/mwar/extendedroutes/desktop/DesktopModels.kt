@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.10"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.11"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -700,7 +700,9 @@ data class DesktopSettings(
     val topologySimEnabled: Boolean = true,
     val geoAutoUpdateDays: Int = 0,
     val geoLastUpdatedMs: Long = 0L,
-    val renderApi: String = "AUTO"
+    val renderApi: String = "AUTO",
+    val minimalUiMode: Boolean = false,
+    val minimalModeMigratedV0911: Boolean = false
 ) {
     val isZapretActiveStrategy: Boolean
         get() = dpiActiveEngine.equals("ZAPRET", ignoreCase = true)
@@ -993,7 +995,7 @@ object DesktopSettingsStore {
 
     fun load(): DesktopSettings {
         val f = DesktopDirs.settingsFile
-        if (!f.exists()) return DesktopSettings()
+        if (!f.exists()) return DesktopSettings(minimalUiMode = false, minimalModeMigratedV0911 = true)
         return runCatching {
             val j = JSONObject(f.readText(Charsets.UTF_8))
             val chainArr = j.optJSONArray("globalProxyChain") ?: JSONArray()
@@ -1042,8 +1044,15 @@ object DesktopSettingsStore {
                 else -> "BYEDPI"
             }
             val resolvedDpiEnabled = j.optBoolean("byeDpiEnabled", true) || legacyZapretEnabled
-            DesktopSettings(
-                routingMode = DesktopRoutingMode.fromKey(j.optString("routingMode")),
+            val loadedRoutingMode = DesktopRoutingMode.fromKey(j.optString("routingMode"))
+            val alreadyMigratedV0911 = j.optBoolean("minimalModeMigratedV0911", false)
+            val resolvedMinimalUiMode = if (!alreadyMigratedV0911) {
+                if (loadedRoutingMode != DesktopRoutingMode.RULE) true else j.optBoolean("minimalUiMode", false)
+            } else {
+                j.optBoolean("minimalUiMode", false)
+            }
+            val loadedSettings = DesktopSettings(
+                routingMode = loadedRoutingMode,
                 dnsEnhancedMode = DesktopDnsEnhancedMode.fromKey(j.optString("dnsEnhancedMode", "fake-ip")),
                 multiProxyMode = DesktopMultiProxyMode.fromKey(j.optString("multiProxyMode", "chain")),
                 trafficMode = DesktopTrafficMode.fromKey(j.optString("trafficMode")),
@@ -1120,9 +1129,15 @@ object DesktopSettingsStore {
                 geoLastUpdatedMs = j.optLong("geoLastUpdatedMs", 0L).coerceAtLeast(0L),
                 renderApi = j.optString("renderApi", "AUTO").uppercase(Locale.US).takeIf {
                     it in setOf("AUTO", "DIRECT3D", "OPENGL", "SOFTWARE_FAST")
-                } ?: "AUTO"
+                } ?: "AUTO",
+                minimalUiMode = resolvedMinimalUiMode,
+                minimalModeMigratedV0911 = true
             )
-        }.getOrDefault(DesktopSettings())
+            if (!alreadyMigratedV0911) {
+                runCatching { save(loadedSettings) }
+            }
+            loadedSettings
+        }.getOrDefault(DesktopSettings(minimalUiMode = false, minimalModeMigratedV0911 = true))
     }
 
     fun save(s: DesktopSettings) {
@@ -1203,6 +1218,8 @@ object DesktopSettingsStore {
             put("geoAutoUpdateDays", s.geoAutoUpdateDays)
             put("geoLastUpdatedMs", s.geoLastUpdatedMs)
             put("renderApi", s.renderApi)
+            put("minimalUiMode", s.minimalUiMode)
+            put("minimalModeMigratedV0911", s.minimalModeMigratedV0911)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
     }

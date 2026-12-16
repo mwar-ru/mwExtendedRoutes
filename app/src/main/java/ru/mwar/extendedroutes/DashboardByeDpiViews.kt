@@ -289,6 +289,60 @@ internal object ByeDpiLiveTesterState {
         ByeDpiPrefs.clearLastTestResults(context.applicationContext)
     }
 
+    fun startQuickSmartScan(context: Context) {
+        val appCtx = context.applicationContext
+        ensureLoaded(appCtx)
+        if (running || speedTestingKey != null) return
+        val cur = ByeDpiPrefs.load(appCtx)
+        val currentSni = cur.fakeSni.trim().ifEmpty { ByeDpiSettings.DEFAULT_FAKE_SNI }
+        val plan = ByeDpiTester.buildFilteredManualPlan(
+            context = appCtx,
+            filter = ByeDpiManualScanFilter(enabled = true, best = true, blacklisted = false),
+            snis = listOf(currentSni),
+            fallbackSni = currentSni
+        )
+        if (plan.isEmpty()) return
+        val tiersNow = smartPriorityGroups.filter { it.isNotEmpty() }
+            .ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
+        val targetsNow = tiersNow.flatten().distinct()
+        val testSites = ByeDpiPrefs.loadTestSites(appCtx)
+        startConfiguredTest(
+            context = appCtx,
+            plan = plan,
+            sites = (targetsNow + testSites).distinct(),
+            fallbackSni = currentSni,
+            smartMode = true,
+            smartTargetSites = targetsNow,
+            priorityGroups = tiersNow,
+            scanKind = ByeDpiScanKind.MANUAL,
+            countsForBlacklist = true,
+            onLiveBestStrategy = { title, resolvedArgs, targetSni, hits, total, _, isFinal ->
+                val fresh = ByeDpiPrefs.load(appCtx)
+                val nextSettings = fresh.copy(
+                    enabled = true,
+                    args = resolvedArgs,
+                    fakeSni = targetSni.ifBlank { fresh.fakeSni }
+                )
+                ByeDpiPrefs.save(appCtx, nextSettings)
+                if (isFinal) {
+                    ByeDpiPrefs.recordRecentPreset(appCtx, title, resolvedArgs)
+                    ByeDpiPrefs.saveSmartAutoTested(appCtx, true)
+                }
+                CoreState.bumpByeDpiStrategyRevision()
+                CoreState.appendLog(
+                    "INFO",
+                    "ByeDPI",
+                    if (isFinal) "🧠 Умный выбор: $title (П1 $hits/$total)" else "⚡ На лету: $title (П1 $hits/$total)"
+                )
+                if (CoreState.state.value.running) {
+                    appCtx.startService(
+                        Intent(appCtx, MwVpnService::class.java).setAction(MwVpnService.ACTION_RESTART_BYEDPI)
+                    )
+                }
+            }
+        )
+    }
+
     fun runSingleSpeedTest(
         context: Context,
         group: ByeDpiStrategyGroupResult,

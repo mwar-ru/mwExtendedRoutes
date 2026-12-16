@@ -23,6 +23,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -39,6 +45,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -1523,6 +1530,7 @@ class MainActivity : ComponentActivity() {
         if (isFreshInstall) {
             // Для новых пользователей на Android включаем Минимальный режим + Global (ByeDPI Умный режим + TG-WS)
             UiPersistPrefs.setBool(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, true)
+            UiPersistPrefs.setBool(this, UiPersistPrefs.KEY_MINIMAL_V0911_MIGRATED, true)
             CoreState.setRoutingMode(this, RoutingMode.GLOBAL)
             CoreState.setGlobalProxyGroup(this, "Proxy-ByeDPI")
             val curBye = ByeDpiPrefs.load(this)
@@ -1530,9 +1538,15 @@ class MainActivity : ComponentActivity() {
             ByeDpiPrefs.saveSmartModeEnabled(this, true)
             val curTg = TgWsPrefs.load(this)
             TgWsPrefs.save(this, curTg.copy(enabled = true))
-        } else if (!UiPersistPrefs.hasKey(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE)) {
-            // Существующие пользователи при обновлении сохраняют Полный режим
-            UiPersistPrefs.setBool(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, false)
+        } else if (!UiPersistPrefs.getBool(this, UiPersistPrefs.KEY_MINIMAL_V0911_MIGRATED, false)) {
+            // Однократная миграция v0.9.11: для всех режимов НЕ Rules включаем Минимальный режим по умолчанию,
+            // далее выбор пользователя (Минимальный ↔ Полный) сохраняется навсегда.
+            if (CoreState.state.value.routingMode != RoutingMode.RULE) {
+                UiPersistPrefs.setBool(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, true)
+            } else if (!UiPersistPrefs.hasKey(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE)) {
+                UiPersistPrefs.setBool(this, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, false)
+            }
+            UiPersistPrefs.setBool(this, UiPersistPrefs.KEY_MINIMAL_V0911_MIGRATED, true)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -2114,6 +2128,7 @@ internal object UiPersistPrefs {
     const val KEY_SETTINGS_SUB_TAB = "settings_sub_tab"
     const val KEY_LIVE_GROUPS_EXPANDED = "live_groups_expanded"
     const val KEY_ANDROID_MINIMAL_MODE = "android_minimal_mode"
+    const val KEY_MINIMAL_V0911_MIGRATED = "minimal_mode_v0911_migrated"
 
     private const val KEY_LAST_APP_VERSION_CODE = "last_app_version_code"
     private const val KEY_LAST_AUTO_EXPANDED_TAG = "last_auto_expanded_update_tag"
@@ -3162,6 +3177,14 @@ private fun MwAppRoot(
 
     var editorFontSizeSp by remember { mutableIntStateOf(CoreState.getEditorFontSize(context)) }
     val coreState by CoreState.state.collectAsState()
+    var minimalMode by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, false))
+    }
+    fun updateMinimalMode(enabled: Boolean) {
+        minimalMode = enabled
+        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, enabled)
+        if (enabled) tab = 0
+    }
 
     LaunchedEffect(tab, coreState.routingMode) {
         if ((tab == 1 || coreState.routingMode == RoutingMode.APPS_ONLY) && appsLoading && cachedApps.isEmpty()) {
@@ -3612,36 +3635,44 @@ private fun MwAppRoot(
                 }
             }
     ) {
+        val effectiveBottomPaddingDp = if (minimalMode) {
+            with(density) { imeBottomPx.toDp() }
+        } else {
+            contentBottomPaddingDp + 4.dp
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .let { if (minimalMode) it.navigationBarsPadding() else it }
                 .padding(
                     start = 10.dp,
                     end = 10.dp,
                     top = 6.dp,
-                    bottom = contentBottomPaddingDp + 4.dp
+                    bottom = effectiveBottomPaddingDp
                 ),
             verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            AndroidTopStatusBar(
-                palette = palette,
-                coreState = coreState,
-                profileName = topProfileName,
-                downSpeed = monitorState.downSpeed,
-                upSpeed = monitorState.upSpeed,
-                activeConnNames = topActiveConnNames,
-                checkingUpdate = checkingUpdate,
-                hasUpdate = updateInfo?.isNewer == true || downloadedApk != null,
-                updateStatusText = updateStatus,
-                onCheckUpdateClick = { runUpdateCheck(force = true) },
-                onOpenUpdateSettings = {
-                    settingsSubTab = 2
-                    UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_SETTINGS_SUB_TAB, 2)
-                    tab = 4
-                },
-                onClickTestBadge = { tab = 0 }
-            )
+            if (!minimalMode) {
+                AndroidTopStatusBar(
+                    palette = palette,
+                    coreState = coreState,
+                    profileName = topProfileName,
+                    downSpeed = monitorState.downSpeed,
+                    upSpeed = monitorState.upSpeed,
+                    activeConnNames = topActiveConnNames,
+                    checkingUpdate = checkingUpdate,
+                    hasUpdate = updateInfo?.isNewer == true || downloadedApk != null,
+                    updateStatusText = updateStatus,
+                    onCheckUpdateClick = { runUpdateCheck(force = true) },
+                    onOpenUpdateSettings = {
+                        settingsSubTab = 2
+                        UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_SETTINGS_SUB_TAB, 2)
+                        tab = 4
+                    },
+                    onClickTestBadge = { tab = 0 }
+                )
+            }
             if (externalSyncBanner.isNotBlank()) {
                 Row(
                     modifier = Modifier
@@ -3793,10 +3824,66 @@ private fun MwAppRoot(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                when (tab) {
+                val effectiveTab = if (minimalMode) 0 else tab
+                when (effectiveTab) {
                 0 -> DashboardTab(
                     palette = palette,
                     scroll = dashboardScroll,
+                    minimalMode = minimalMode,
+                    onSetMinimalMode = { updateMinimalMode(it) },
+                    downSpeed = monitorState.downSpeed,
+                    upSpeed = monitorState.upSpeed,
+                    onSelectServerTarget = { targetName ->
+                        val curMode = CoreState.state.value.routingMode
+                        val clean = targetName.trim()
+                        if (clean.isNotEmpty()) {
+                            when (curMode) {
+                                RoutingMode.APPS_ONLY -> {
+                                    CoreState.setAppsOnlyProxyTarget(context, clean)
+                                    if (CoreState.state.value.running) {
+                                        context.startService(
+                                            Intent(context, MwVpnService::class.java).setAction(MwVpnService.ACTION_RELOAD)
+                                        )
+                                        CoreState.refreshHotReloadState(savedParts, "Apps → $clean")
+                                    }
+                                }
+                                RoutingMode.DIRECT -> {
+                                    if (!clean.equals("DIRECT", ignoreCase = true)) {
+                                        CoreState.setRoutingMode(context, RoutingMode.GLOBAL)
+                                        CoreState.setGlobalProxyChain(context, emptyList())
+                                        CoreState.setGlobalProxyGroup(context, clean)
+                                        if (CoreState.state.value.running) {
+                                            context.startService(
+                                                Intent(context, MwVpnService::class.java).setAction(MwVpnService.ACTION_RELOAD)
+                                            )
+                                            CoreState.refreshHotReloadState(savedParts, "Global → $clean")
+                                        }
+                                    }
+                                }
+                                RoutingMode.GLOBAL -> {
+                                    CoreState.setGlobalProxyChain(context, emptyList())
+                                    CoreState.setGlobalProxyGroup(context, clean)
+                                    if (CoreState.state.value.running) {
+                                        context.startService(
+                                            Intent(context, MwVpnService::class.java).setAction(MwVpnService.ACTION_RELOAD)
+                                        )
+                                        CoreState.refreshHotReloadState(savedParts, "Global → $clean")
+                                    }
+                                }
+                                RoutingMode.RULE -> {
+                                    CoreState.setRoutingMode(context, RoutingMode.GLOBAL)
+                                    CoreState.setGlobalProxyChain(context, emptyList())
+                                    CoreState.setGlobalProxyGroup(context, clean)
+                                    if (CoreState.state.value.running) {
+                                        context.startService(
+                                            Intent(context, MwVpnService::class.java).setAction(MwVpnService.ACTION_RELOAD)
+                                        )
+                                        CoreState.refreshHotReloadState(savedParts, "Global → $clean")
+                                    }
+                                }
+                            }
+                        }
+                    },
                     profileCollection = profileCollection,
                     syncConfig = syncConfig,
                     updateInfo = updateInfo,
@@ -4956,7 +5043,8 @@ private fun MwAppRoot(
             }
         }
 
-        // Сбалансированная 5-вкладочная нижняя панель навигации (~56dp), всегда прижата к низу ПОД клавиатурой
+        // Сбалансированная 5-вкладочная нижняя панель навигации (~56dp), скрыта в Минимальном режиме
+        if (!minimalMode) {
         Surface(
             color = Color.Transparent,
             tonalElevation = 0.dp,
@@ -5048,6 +5136,7 @@ private fun MwAppRoot(
                     )
                 }
             }
+        }
         }
     }
     }
@@ -5728,6 +5817,11 @@ internal fun AndroidLongTapIconButton(
 private fun DashboardTab(
     palette: MwPalette,
     scroll: ScrollState,
+    minimalMode: Boolean,
+    onSetMinimalMode: (Boolean) -> Unit,
+    downSpeed: Long,
+    upSpeed: Long,
+    onSelectServerTarget: (String) -> Unit,
     profileCollection: ProfileCollection,
     syncConfig: SyncConfig,
     updateInfo: ReleaseUpdateInfo?,
@@ -5770,10 +5864,12 @@ private fun DashboardTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var minimalMode by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, false))
-    }
-    var minimalExtraExpanded by remember { mutableStateOf(false) }
+    var showMinimalAddProxyModal by remember { mutableStateOf(false) }
+    var showMinimalByeDpiModal by remember { mutableStateOf(false) }
+    var showMinimalTgWsModal by remember { mutableStateOf(false) }
+    var showMinimalAppsModal by remember { mutableStateOf(false) }
+    var showMinimalServerDropdown by remember { mutableStateOf(false) }
+    var showMinimalModeDropdown by remember { mutableStateOf(false) }
 
     // Все состояния сворачиваемых блоков загружаются и сохраняются навсегда в SharedPreferences
     var globalListExpanded by remember {
@@ -6313,400 +6409,964 @@ private fun DashboardTab(
         }
     }
 
+    if (minimalMode) {
+        // Классический одноэкранный Минимальный VPN-режим БЕЗ прокрутки
+        var uptimeSec by remember(state.running, state.connectedSinceMs) { mutableLongStateOf(0L) }
+        LaunchedEffect(state.running, state.connectedSinceMs) {
+            if (!state.running) {
+                uptimeSec = 0L
+            } else {
+                val base = if (state.connectedSinceMs > 0L) state.connectedSinceMs else System.currentTimeMillis()
+                while (true) {
+                    uptimeSec = ((System.currentTimeMillis() - base) / 1000L).coerceAtLeast(0L)
+                    delay(1000L)
+                }
+            }
+        }
+        fun formatUptime(sec: Long): String {
+            val h = sec / 3600L
+            val m = (sec % 3600L) / 60L
+            val s = sec % 60L
+            return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+        }
+
+        val minimalServerOptions = remember(detailedProxyGroups, minimalExtraProxies, pwdttProfiles, byeDpiEnabled) {
+            val list = LinkedHashMap<String, String>()
+            detailedProxyGroups.filter { it.enabled }.forEach { grp ->
+                list.putIfAbsent(grp.name, "группа")
+            }
+            minimalExtraProxies.filter { it.enabled }.forEach { p ->
+                list.putIfAbsent(p.name, p.type.uppercase(Locale.US))
+            }
+            pwdttProfiles.filter { it.enabled }.forEach { p ->
+                list.putIfAbsent(p.proxyName, "PWDTT")
+            }
+            if (byeDpiEnabled) {
+                list.putIfAbsent("ByeDPI", "DPI-обход")
+            }
+            list.putIfAbsent("DIRECT", "напрямую")
+            list.entries.map { it.key to it.value }
+        }
+
+        val activeServerName = when (state.routingMode) {
+            RoutingMode.GLOBAL -> state.globalProxyChain.takeIf { it.isNotEmpty() }?.joinToString(" → ")
+                ?: state.globalProxyGroup.ifBlank { minimalServerOptions.firstOrNull()?.first ?: "DIRECT" }
+            RoutingMode.APPS_ONLY -> state.appsOnlyProxyTarget.ifBlank { minimalServerOptions.firstOrNull()?.first ?: "DIRECT" }
+            RoutingMode.DIRECT -> "DIRECT"
+            RoutingMode.RULE -> "По правилам (Rules)"
+        }
+        val activeServerPing = proxyDelays[activeServerName]
+            ?: (if (activeServerName.contains("ByeDPI", ignoreCase = true)) proxyDelays["ByeDPI"] else null)
+        val activeServerColor = ProxyColorPalette.colorFor(activeServerName, LocalProxyColors.current, palette.isDark)
+
+        val pulseTransition = rememberInfiniteTransition(label = "minimalVpnPulse")
+        val pulseAlpha by pulseTransition.animateFloat(
+            initialValue = 0.22f,
+            targetValue = 0.56f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "pulseAlpha"
+        )
+        val isTestingDpi = ByeDpiLiveTesterState.isBusy || state.byeDpiSmartAutoRunning
+        val heroAccent = when {
+            state.running -> palette.success
+            isTestingDpi -> palette.warning
+            else -> palette.primary
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+        ) {
+            val powerBtnSize = when {
+                maxHeight < 480.dp -> 118.dp
+                maxHeight < 600.dp -> 142.dp
+                else -> 162.dp
+            }
+            val outerRingSize = powerBtnSize + 28.dp
+
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                // 1. Компактная шапка: бренд + переключатель режима + обновление + «Полный ↗»
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surface, RoundedCornerShape(12.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "mwExtendedRoutes",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Box {
+                        val modeShort = when (state.routingMode) {
+                            RoutingMode.GLOBAL -> "Global"
+                            RoutingMode.APPS_ONLY -> "Apps"
+                            RoutingMode.DIRECT -> "Direct"
+                            RoutingMode.RULE -> "Rules"
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                                .clickable { showMinimalModeDropdown = true }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "$modeShort ▾",
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showMinimalModeDropdown,
+                            onDismissRequest = { showMinimalModeDropdown = false }
+                        ) {
+                            RoutingMode.entries.forEach { rm ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = (if (rm == state.routingMode) "● " else "○ ") + rm.label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (rm == state.routingMode) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        showMinimalModeDropdown = false
+                                        onSelectRoutingMode(rm)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (updateInfo?.isNewer == true || downloadedApk != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.warning.copy(alpha = 0.16f))
+                                .border(1.dp, palette.warning.copy(alpha = 0.7f), RoundedCornerShape(7.dp))
+                                .clickable { onDownloadOrInstallUpdate() }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    downloadingUpdate -> "$downloadProgress%"
+                                    downloadedApk != null -> "Устан."
+                                    else -> "↑ v${updateInfo?.cleanVersion ?: ""}"
+                                },
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.warning
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.primarySoftBg)
+                            .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                            .clickable { onSetMinimalMode(false) }
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "Полный ↗",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primary
+                        )
+                    }
+                }
+
+                // 2. Центральная зона: большая круглая кнопка VPN + таймер + телеметрия
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Box(
+                        modifier = Modifier.size(outerRingSize),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val ringAlpha = if (state.running || isTestingDpi) pulseAlpha else 0.14f
+                        Box(
+                            modifier = Modifier
+                                .size(outerRingSize)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.radialGradient(
+                                        colors = listOf(
+                                            heroAccent.copy(alpha = ringAlpha),
+                                            heroAccent.copy(alpha = 0.02f)
+                                        )
+                                    )
+                                )
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(powerBtnSize)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = if (state.running) {
+                                            listOf(palette.success, palette.success.copy(alpha = 0.78f))
+                                        } else {
+                                            listOf(palette.primary, palette.primary.copy(alpha = 0.78f))
+                                        }
+                                    )
+                                )
+                                .border(
+                                    width = 2.dp,
+                                    color = Color.White.copy(alpha = 0.25f),
+                                    shape = CircleShape
+                                )
+                                .clickable { onToggleVpn(state.running) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Canvas(modifier = Modifier.size(44.dp)) {
+                                    val stroke = Stroke(width = 4.2.dp.toPx(), cap = StrokeCap.Round)
+                                    val pad = 5.dp.toPx()
+                                    drawArc(
+                                        color = Color.White,
+                                        startAngle = -55f,
+                                        sweepAngle = 290f,
+                                        useCenter = false,
+                                        topLeft = Offset(pad, pad),
+                                        size = Size(size.width - pad * 2, size.height - pad * 2),
+                                        style = stroke
+                                    )
+                                    drawLine(
+                                        color = Color.White,
+                                        start = Offset(size.width / 2f, pad * 0.45f),
+                                        end = Offset(size.width / 2f, size.height * 0.46f),
+                                        strokeWidth = 4.2.dp.toPx(),
+                                        cap = StrokeCap.Round
+                                    )
+                                }
+                                Text(
+                                    text = if (state.running) "ОТКЛЮЧИТЬ" else "ПОДКЛЮЧИТЬ",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.95f)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (state.running) "● Подключено · ${formatUptime(uptimeSec)}" else "○ Отключено",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (state.running) palette.success else palette.textPrimary
+                        )
+                        if (state.running && state.configNeedsRestart) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(palette.warning.copy(alpha = 0.18f))
+                                    .border(1.dp, palette.warning, RoundedCornerShape(7.dp))
+                                    .clickable { onRestartVpn() }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text("↻ Применить", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.warning)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    val telemetryLine = buildString {
+                        if (state.running) {
+                            append("↓${MihomoMonitor.formatSpeed(downSpeed)}  ↑${MihomoMonitor.formatSpeed(upSpeed)}")
+                            if (activeServerPing != null && activeServerPing > 0) {
+                                append(" · ${activeServerPing} ms")
+                            }
+                            if (state.activeNetworkLabel.isNotBlank()) {
+                                append(" · ${state.activeNetworkLabel}")
+                            }
+                        } else {
+                            append(activeServerName)
+                            if (byeDpiEnabled) append(" · ByeDPI")
+                            if (tgWsSettings.enabled) append(" · TG-WS")
+                            if (state.activeNetworkLabel.isNotBlank()) append(" · ${state.activeNetworkLabel}")
+                        }
+                    }
+                    Text(
+                        text = telemetryLine,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp)
+                    )
+
+                    if (isTestingDpi) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val progText = when {
+                            ByeDpiLiveTesterState.shortStatusBadge.isNotBlank() -> ByeDpiLiveTesterState.shortStatusBadge
+                            state.byeDpiSmartStatus.isNotBlank() -> state.byeDpiSmartStatus
+                            else -> "🧠 Подбор лучшей стратегии ByeDPI…"
+                        }
+                        Text(
+                            text = progText,
+                            fontSize = 10.5.sp,
+                            color = palette.warning,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val total = if (ByeDpiLiveTesterState.progressTotal > 0) ByeDpiLiveTesterState.progressTotal else state.byeDpiLiveTestProgressTotal
+                        val done = if (ByeDpiLiveTesterState.progressTotal > 0) ByeDpiLiveTesterState.progressDone else state.byeDpiLiveTestProgressDone
+                        if (total > 0) {
+                            Spacer(modifier = Modifier.height(3.dp))
+                            LinearProgressIndicator(
+                                progress = { (done.toFloat() / total.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f) },
+                                modifier = Modifier.width(200.dp).height(3.dp).clip(RoundedCornerShape(2.dp)),
+                                color = palette.warning,
+                                trackColor = palette.border
+                            )
+                        }
+                    }
+                }
+
+                // 3. Нижний компактный блок: Выбор сервера (Dropdown) + «+ Добавить» + чипы модулей
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                                    .clickable { showMinimalServerDropdown = true }
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(activeServerColor)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = activeServerName,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = when {
+                                            activeServerPing != null && activeServerPing > 0 -> "Пинг: ${activeServerPing} ms"
+                                            activeServerPing != null && activeServerPing < 0 -> "Нет ответа"
+                                            else -> "Выбрать сервер"
+                                        },
+                                        fontSize = 10.sp,
+                                        color = palette.textMuted,
+                                        maxLines = 1
+                                    )
+                                }
+                                Text("▾", fontSize = 14.sp, color = palette.textSecondary)
+                            }
+                            DropdownMenu(
+                                expanded = showMinimalServerDropdown,
+                                onDismissRequest = { showMinimalServerDropdown = false },
+                                modifier = Modifier.widthIn(min = 240.dp, max = 320.dp)
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (pingingAll) "⏳ Проверка пинга…" else "⚡ Проверить пинг всех",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.primary
+                                        )
+                                    },
+                                    enabled = !pingingAll && state.running,
+                                    onClick = { pingAllActiveProxies() }
+                                )
+                                HorizontalDivider(color = palette.divider)
+                                minimalServerOptions.forEach { (srvName, srvKind) ->
+                                    val isCur = srvName.equals(activeServerName, ignoreCase = true)
+                                    val srvColor = ProxyColorPalette.colorFor(srvName, LocalProxyColors.current, palette.isDark)
+                                    val dMs = proxyDelays[srvName]
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(8.dp)
+                                                            .clip(CircleShape)
+                                                            .background(srvColor)
+                                                    )
+                                                    Column {
+                                                        Text(
+                                                            text = srvName,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium,
+                                                            color = if (isCur) palette.primary else palette.textPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = srvKind,
+                                                            fontSize = 9.5.sp,
+                                                            color = palette.textMuted
+                                                        )
+                                                    }
+                                                }
+                                                if (dMs != null) {
+                                                    Text(
+                                                        text = if (dMs > 0) "${dMs} ms" else "✕",
+                                                        fontSize = 10.5.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = if (dMs > 0) palette.success else palette.danger
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onClick = {
+                                            showMinimalServerDropdown = false
+                                            onSelectServerTarget(srvName)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .height(46.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.primarySoftBg)
+                                .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                                .clickable { showMinimalAddProxyModal = true }
+                                .padding(horizontal = 13.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "+ Добавить",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary
+                            )
+                        }
+                    }
+
+                    // 4. Компактные чипы-индикаторы встроенных модулей (клик → быстрые настройки)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val byeDotColor = when {
+                            isTestingDpi -> palette.warning
+                            byeDpiEnabled && (state.byeDpiRunning || !state.running) -> palette.success
+                            byeDpiEnabled -> palette.warning
+                            else -> palette.textMuted
+                        }
+                        val byeLabel = when {
+                            isTestingDpi -> "ByeDPI · Тест"
+                            byeDpiEnabled && ByeDpiLiveTesterState.smartModeEnabled -> "ByeDPI · Умный"
+                            byeDpiEnabled -> "ByeDPI · Вкл"
+                            else -> "ByeDPI · Выкл"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface)
+                                .border(1.dp, if (byeDpiEnabled) byeDotColor.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(10.dp))
+                                .clickable { showMinimalByeDpiModal = true }
+                                .padding(horizontal = 9.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(byeDotColor))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = byeLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        val tgDotColor = when {
+                            tgWsSettings.enabled && (state.tgWsRunning || !state.running) -> palette.success
+                            tgWsSettings.enabled -> palette.warning
+                            else -> palette.textMuted
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(0.85f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface)
+                                .border(1.dp, if (tgWsSettings.enabled) tgDotColor.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(10.dp))
+                                .clickable { showMinimalTgWsModal = true }
+                                .padding(horizontal = 9.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(tgDotColor))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (tgWsSettings.enabled) "TG-WS · Вкл" else "TG-WS · Выкл",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (state.routingMode == RoutingMode.APPS_ONLY || state.routingMode == RoutingMode.GLOBAL) {
+                            val appsActive = state.routingMode == RoutingMode.APPS_ONLY || state.globalSelectedAppsOnly
+                            val appsDot = if (appsActive) palette.primary else palette.textMuted
+                            val appsCount = if (state.routingMode == RoutingMode.APPS_ONLY && state.appsOnlyBlacklist) {
+                                state.appsOnlyBlacklistPackages.size
+                            } else {
+                                activeNonDirectAppCount
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .weight(0.85f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, if (appsActive) palette.primary.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        onRequestLoadDeviceApps()
+                                        showMinimalAppsModal = true
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(appsDot))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (appsActive && appsCount > 0) "Прилож. ($appsCount)" else "Прилож.",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Модалка «+ Добавить подключение» (ссылка, QR-сканер, ручной ввод, список добавленных)
+        if (showMinimalAddProxyModal) {
+            AlertDialog(
+                onDismissRequest = { showMinimalAddProxyModal = false },
+                containerColor = palette.surface,
+                title = {
+                    Text(
+                        text = "Добавить прокси / сервер",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DashboardAddProxyPanel(
+                            palette = palette,
+                            unifiedLinkInput = unifiedLinkInput,
+                            groupsCount = detailedProxyGroups.size,
+                            onLinkInputChange = { unifiedLinkInput = it },
+                            onPasteFromClipboard = {
+                                val clip = readClipboardText()
+                                if (clip.isNotEmpty()) {
+                                    unifiedLinkInput = clip
+                                    unifiedProxyHint = ""
+                                } else {
+                                    unifiedProxyHint = "Буфер обмена пуст"
+                                }
+                            },
+                            onScanQr = {
+                                showMinimalAddProxyModal = false
+                                showQrScanChoiceDialog = true
+                            },
+                            onSubmitLink = {
+                                handleUnifiedLinkSubmit(unifiedLinkInput)
+                            },
+                            onAddManualProxy = {
+                                showMinimalAddProxyModal = false
+                                proxyEditorOldName = null
+                                proxyEditorQuickName = "MyProxy"
+                                proxyEditorQuickType = "socks5"
+                                proxyEditorQuickServer = "127.0.0.1"
+                                proxyEditorQuickPort = "1080"
+                                proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml("MyProxy", "socks5", "127.0.0.1", 1080)
+                                proxyEditorEnabled = true
+                                proxyEditorAutoGroup = true
+                                showProxyEditorModal = true
+                            },
+                            onOpenGroupsManager = {
+                                showMinimalAddProxyModal = false
+                                showGroupsManagerModal = true
+                            }
+                        )
+                        if (unifiedProxyHint.isNotEmpty()) {
+                            Text(unifiedProxyHint, fontSize = 11.sp, color = palette.primarySoftText)
+                        }
+                        if (minimalExtraProxies.isNotEmpty() || pwdttProfiles.isNotEmpty()) {
+                            HorizontalDivider(color = palette.divider)
+                            Text("Добавленные серверы", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                            pwdttProfiles.forEach { profile ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(palette.editorBg)
+                                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = profile.proxyName,
+                                        fontSize = 11.5.sp,
+                                        color = palette.textPrimary,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            val updated = pwdttProfiles.filterNot { it.id == profile.id }
+                                            pwdttProfiles = updated
+                                            PwdttPrefs.saveProfiles(context, updated)
+                                            notifyServiceRestartPwdtt()
+                                            onDeleteProxyAndGroup(profile.proxyName, profile.groupName, "Удалён PWDTT: ${profile.proxyName}")
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Удалить", fontSize = 10.5.sp, color = palette.danger)
+                                    }
+                                }
+                            }
+                            minimalExtraProxies.forEach { entry ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(palette.editorBg)
+                                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.name,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${entry.type.uppercase(Locale.US)} · ${entry.server}:${entry.port}",
+                                            fontSize = 9.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = palette.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            onDeleteProxyAndGroup(entry.name, "Proxy-${entry.name}", "Удалён прокси: ${entry.name}")
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Удалить", fontSize = 10.5.sp, color = palette.danger)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showMinimalAddProxyModal = false }) { Text("Закрыть") }
+                }
+            )
+        }
+
+        // Быстрые настройки ByeDPI
+        if (showMinimalByeDpiModal) {
+            var localSmart by remember(showMinimalByeDpiModal) { mutableStateOf(ByeDpiPrefs.loadSmartModeEnabled(context)) }
+            AlertDialog(
+                onDismissRequest = { showMinimalByeDpiModal = false },
+                containerColor = palette.surface,
+                title = { Text("ByeDPI · Быстрые настройки", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Встроенный ByeDPI", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                Text(state.byeDpiStatus.ifBlank { if (byeDpiEnabled) "Включён" else "Отключён" }, fontSize = 10.5.sp, color = palette.textSecondary)
+                            }
+                            Switch(
+                                checked = byeDpiEnabled,
+                                onCheckedChange = { checked ->
+                                    val cur = ByeDpiPrefs.load(context)
+                                    ByeDpiPrefs.save(context, cur.copy(enabled = checked))
+                                    byeDpiEnabled = checked
+                                    CoreState.bumpByeDpiStrategyRevision()
+                                    if (state.running) {
+                                        context.startService(
+                                            Intent(context, MwVpnService::class.java).setAction(MwVpnService.ACTION_RESTART_BYEDPI)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Умный подбор стратегии", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                                Text("Автоматически находит рабочую стратегию для текущей сети", fontSize = 10.sp, color = palette.textMuted)
+                            }
+                            Switch(
+                                checked = localSmart,
+                                onCheckedChange = { checked ->
+                                    localSmart = checked
+                                    ByeDpiPrefs.saveSmartModeEnabled(context, checked)
+                                    ByeDpiLiveTesterState.smartModeEnabled = checked
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (!byeDpiEnabled) {
+                                        val cur = ByeDpiPrefs.load(context)
+                                        ByeDpiPrefs.save(context, cur.copy(enabled = true))
+                                        byeDpiEnabled = true
+                                        CoreState.bumpByeDpiStrategyRevision()
+                                    }
+                                    ByeDpiLiveTesterState.startQuickSmartScan(context)
+                                    showMinimalByeDpiModal = false
+                                },
+                                enabled = !ByeDpiLiveTesterState.isBusy,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    if (ByeDpiLiveTesterState.isBusy) "⏳ Идёт тест…" else "🧠 Подобрать",
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { pingSingleProxy("ByeDPI") },
+                                enabled = state.running && "ByeDPI" !in pingingProxies,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                val pMs = proxyDelays["ByeDPI"]
+                                Text(
+                                    if (pMs != null && pMs > 0) "⚡ ${pMs}ms" else "⚡ Пинг",
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showMinimalByeDpiModal = false }) { Text("Готово") }
+                }
+            )
+        }
+
+        // Быстрые настройки TG-WS
+        if (showMinimalTgWsModal) {
+            AlertDialog(
+                onDismissRequest = { showMinimalTgWsModal = false },
+                containerColor = palette.surface,
+                title = { Text("TG-WS-Proxy · Telegram", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Локальный прокси Telegram", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                Text("127.0.0.1:${tgWsSettings.port} · ${state.tgWsStatus}", fontSize = 10.5.sp, color = palette.textSecondary)
+                            }
+                            Switch(
+                                checked = tgWsSettings.enabled,
+                                onCheckedChange = { checked ->
+                                    applyTgWsSettings(
+                                        next = tgWsSettings.copy(enabled = checked),
+                                        syncYamlToggle = true,
+                                        note = if (checked) "TG-WS-Proxy включён (127.0.0.1:${tgWsSettings.port})" else "TG-WS-Proxy выключен"
+                                    )
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { openTelegramSocksProxy(tgWsSettings.port) },
+                                enabled = tgWsSettings.enabled,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp)
+                            ) {
+                                Text("✈ В Telegram", fontSize = 11.5.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                                        ?.setPrimaryClip(ClipData.newPlainText("tg-ws-proxy", tgWsSettings.tgSocksLink))
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Text("📋 Ссылка", fontSize = 11.5.sp)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showMinimalTgWsModal = false }) { Text("Готово") }
+                }
+            )
+        }
+
+        // Быстрые настройки приложений (для Global и Apps Only)
+        if (showMinimalAppsModal) {
+            AlertDialog(
+                onDismissRequest = { showMinimalAppsModal = false },
+                containerColor = palette.surface,
+                title = { Text("Приложения", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (state.routingMode == RoutingMode.GLOBAL) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Только выбранные приложения", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                    Text("Если включено, через VPN идут только приложения из списка ($activeNonDirectAppCount шт.)", fontSize = 10.5.sp, color = palette.textSecondary)
+                                }
+                                Switch(
+                                    checked = state.globalSelectedAppsOnly,
+                                    onCheckedChange = { onToggleGlobalSelectedAppsOnly(it) }
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = if (state.appsOnlyBlacklist) {
+                                    "Режим Apps Only (чёрный список): исключено приложений — ${state.appsOnlyBlacklistPackages.size}."
+                                } else {
+                                    "Режим Apps Only (белый список): через прокси идёт приложений — $activeNonDirectAppCount."
+                                },
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showMinimalAppsModal = false
+                                onSetMinimalMode(false)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Открыть полный список приложений ↗", fontSize = 11.5.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showMinimalAppsModal = false }) { Text("Готово") }
+                }
+            )
+        }
+    } else {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(scroll),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        if (minimalMode) {
-            // Компактная шапка Минимального режима с переключением в Полный режим в 1 нажатие
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.surface, RoundedCornerShape(12.dp))
-                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(
-                        text = "Минимальный режим",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.textPrimary
-                    )
-                    Text(
-                        text = "Global · ByeDPI + TG-WS" + if (state.activeNetworkLabel.isNotBlank()) " · ${state.activeNetworkLabel}" else "",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(palette.primarySoftBg)
-                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                        .clickable {
-                            minimalMode = false
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, false)
-                        }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "Полный режим ↗",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.primary
-                    )
-                }
-            }
-
-            DashboardQuickUpdateBanner(
-                palette = palette,
-                updateInfo = updateInfo,
-                downloadingUpdate = downloadingUpdate,
-                downloadProgress = downloadProgress,
-                downloadProgressText = downloadProgressText,
-                downloadedApk = downloadedApk,
-                onDownloadOrInstallUpdate = onDownloadOrInstallUpdate,
-                onOpenSettingsUpdate = onOpenSettingsUpdate
-            )
-
-            // Лаконичная главная карточка запуска VPN в Минимальном режиме
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.surface, RoundedCornerShape(14.dp))
-                    .border(
-                        1.dp,
-                        if (state.running) palette.success.copy(alpha = 0.65f) else palette.border,
-                        RoundedCornerShape(14.dp)
-                    )
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = if (state.running) "● VPN подключён" else "○ VPN отключён",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (state.running) palette.success else palette.textPrimary
-                        )
-                        Text(
-                            text = if (state.running) {
-                                state.statusText.ifBlank { "Global: ByeDPI + TG-WS" }
-                            } else {
-                                "Включите VPN — ByeDPI и TG-WS запустятся автоматически"
-                            },
-                            fontSize = 11.sp,
-                            color = palette.textSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (state.running) {
-                        OutlinedButton(
-                            onClick = onRestartVpn,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.height(34.dp)
-                        ) {
-                            Text("↻", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.primary)
-                        }
-                    }
-                }
-
-                Button(
-                    onClick = { onToggleVpn(state.running) },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (state.running) palette.danger else palette.primary
-                    )
-                ) {
-                    Text(
-                        text = if (state.running) "⏹ Остановить VPN" else "▶ Включить VPN",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                if (state.running && state.configNeedsRestart) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Есть изменения конфига — примените перезапуском",
-                            fontSize = 10.sp,
-                            color = palette.warning,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = onRestartVpn) {
-                            Text("Применить ↻", fontSize = 11.sp, color = palette.warning)
-                        }
-                    }
-                }
-            }
-
-            // 1. Встроенный ByeDPI (Умный режим включён по умолчанию)
-            DashboardByeDpiSection(
-                state = state,
-                palette = palette,
-                byeDpiDelayMs = proxyDelays["ByeDPI"],
-                isPingingByeDpi = "ByeDPI" in pingingProxies,
-                detailedProxyGroups = detailedProxyGroups,
-                rulesYaml = rulesYaml,
-                onByeDpiSummaryChange = { enabled, sni ->
-                    byeDpiEnabled = enabled
-                    byeDpiSni = sni
-                },
-                onPingByeDpi = { pingSingleProxy("ByeDPI") },
-                onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
-                onEditGroup = { grp -> openGroupEditorFor(grp) },
-                onCreateGroupForByeDpi = { openNewGroupEditorForProxy("ByeDPI") },
-                onMutateRulesYaml = onMutateRulesYaml,
-                minimalMode = true
-            )
-
-            // 2. Встроенный TG-WS-Proxy (включён по умолчанию)
-            DashboardTgWsRow(
-                settings = tgWsSettings,
-                coreState = state,
-                palette = palette,
-                expanded = tgWsExpanded,
-                delayMs = proxyDelays[TgWsSettings.PROXY_NAME],
-                isTestingDelay = TgWsSettings.PROXY_NAME in pingingProxies,
-                checkingUpdate = tgWsCheckingUpdate,
-                updateCheck = tgWsUpdateCheck,
-                detailedProxyGroups = detailedProxyGroups,
-                rulesYaml = rulesYaml,
-                onToggleExpanded = { tgWsExpanded = !tgWsExpanded },
-                onToggleEnabled = { checked ->
-                    applyTgWsSettings(
-                        next = tgWsSettings.copy(enabled = checked),
-                        syncYamlToggle = true,
-                        note = if (checked) {
-                            "TG-WS-Proxy v${TgWsSettings.RECOMMENDED_VERSION} включён (127.0.0.1:${tgWsSettings.port})"
-                        } else {
-                            "TG-WS-Proxy выключен (ресурсы освобождены)"
-                        }
-                    )
-                },
-                onSaveSettings = { updated ->
-                    applyTgWsSettings(
-                        next = updated,
-                        syncYamlToggle = false,
-                        note = "Настройки TG-WS-Proxy сохранены (127.0.0.1:${updated.port})"
-                    )
-                },
-                onOpenInTelegram = { openTelegramSocksProxy(tgWsSettings.port) },
-                onCopyTelegramLink = {
-                    (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
-                        ?.setPrimaryClip(ClipData.newPlainText("tg-ws-proxy", tgWsSettings.tgSocksLink))
-                    unifiedProxyHint = "Ссылка скопирована: ${tgWsSettings.tgSocksLink}"
-                },
-                onPing = { pingSingleProxy(TgWsSettings.PROXY_NAME) },
-                onCheckUpdates = {
-                    if (!tgWsCheckingUpdate) {
-                        scope.launch {
-                            tgWsCheckingUpdate = true
-                            val res = withContext(Dispatchers.IO) { TgWsManager.checkLatestRelease() }
-                            tgWsUpdateCheck = res
-                            tgWsCheckingUpdate = false
-                        }
-                    }
-                },
-                onMutateRulesYaml = onMutateRulesYaml
-            )
-
-            // 3. Отдельная свёрнутая строка «➕ Дополнительные подключения» (пустая по умолчанию)
-            val extraCount = minimalExtraProxies.size + pwdttProfiles.size
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.surface, RoundedCornerShape(12.dp))
-                    .border(
-                        1.dp,
-                        if (minimalExtraExpanded) palette.primary.copy(alpha = 0.6f) else palette.border,
-                        RoundedCornerShape(12.dp)
-                    )
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { minimalExtraExpanded = !minimalExtraExpanded }
-                        .padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text(
-                            text = "➕ Дополнительные подключения",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary
-                        )
-                        Text(
-                            text = if (extraCount == 0) "Пусто · нажмите, чтобы добавить свой прокси" else "Добавлено: $extraCount",
-                            fontSize = 10.sp,
-                            color = palette.textMuted
-                        )
-                    }
-                    Text(
-                        text = if (minimalExtraExpanded) "▴" else "▾",
-                        fontSize = 13.sp,
-                        color = palette.textSecondary
-                    )
-                }
-
-                if (minimalExtraExpanded) {
-                    HorizontalDivider(color = palette.divider)
-                    DashboardAddProxyPanel(
-                        palette = palette,
-                        unifiedLinkInput = unifiedLinkInput,
-                        groupsCount = detailedProxyGroups.size,
-                        onLinkInputChange = { unifiedLinkInput = it },
-                        onPasteFromClipboard = {
-                            val clip = readClipboardText()
-                            if (clip.isNotEmpty()) {
-                                unifiedLinkInput = clip
-                                unifiedProxyHint = ""
-                            } else {
-                                unifiedProxyHint = "Буфер обмена пуст"
-                            }
-                        },
-                        onScanQr = { showQrScanChoiceDialog = true },
-                        onSubmitLink = { handleUnifiedLinkSubmit(unifiedLinkInput) },
-                        onAddManualProxy = {
-                            proxyEditorOldName = null
-                            proxyEditorQuickName = "MyProxy"
-                            proxyEditorQuickType = "socks5"
-                            proxyEditorQuickServer = "127.0.0.1"
-                            proxyEditorQuickPort = "1080"
-                            proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml("MyProxy", "socks5", "127.0.0.1", 1080)
-                            proxyEditorEnabled = true
-                            proxyEditorAutoGroup = true
-                            showProxyEditorModal = true
-                        },
-                        onOpenGroupsManager = { showGroupsManagerModal = true }
-                    )
-
-                    if (extraCount == 0) {
-                        Text(
-                            text = "Дополнительных подключений пока нет.",
-                            fontSize = 11.sp,
-                            color = palette.textMuted
-                        )
-                    } else {
-                        pwdttProfiles.forEach { profile ->
-                            DashboardPwdttProfileRow(
-                                profile = profile,
-                                palette = palette,
-                                proxiesBlockExpanded = true,
-                                delayMs = proxyDelays[profile.proxyName],
-                                isTestingDelay = profile.proxyName in pingingProxies,
-                                onPing = { pingSingleProxy(profile.proxyName) },
-                                onCopyLink = {
-                                    copyShareLinkToClipboard(profile.proxyName, PwdttPrefs.buildShareLink(profile))
-                                },
-                                onShowQr = {
-                                    qrSharePayload = profile.proxyName to PwdttPrefs.buildShareLink(profile)
-                                },
-                                onEdit = {
-                                    editingPwdttProfile = profile
-                                    editPwdttHashes = profile.hashes.joinToString(", ")
-                                    editPwdttObfs = profile.obfsMode
-                                    editPwdttTurnTcp = profile.turnTcp
-                                    editPwdttWorkers = profile.workers.toString()
-                                },
-                                onDelete = {
-                                    val updated = pwdttProfiles.filterNot { it.id == profile.id }
-                                    pwdttProfiles = updated
-                                    PwdttPrefs.saveProfiles(context, updated)
-                                    notifyServiceRestartPwdtt()
-                                    onDeleteProxyAndGroup(
-                                        profile.proxyName,
-                                        profile.groupName,
-                                        "Удалён PWDTT: ${profile.proxyName}"
-                                    )
-                                    unifiedProxyHint = "Профиль ${profile.proxyName} удалён"
-                                },
-                                onToggleEnabled = { checked ->
-                                    requestToggleProxy(profile.proxyName, checked) {
-                                        val updated = pwdttProfiles.map {
-                                            if (it.id == profile.id) it.copy(enabled = checked) else it
-                                        }
-                                        pwdttProfiles = updated
-                                        PwdttPrefs.saveProfiles(context, updated)
-                                        notifyServiceRestartPwdtt()
-                                    }
-                                }
-                            )
-                        }
-                        if (minimalExtraProxies.isNotEmpty()) {
-                            DashboardStandaloneProxiesSection(
-                                palette = palette,
-                                expanded = true,
-                                proxiesBlockExpanded = true,
-                                nonPwdttYamlProxies = minimalExtraProxies,
-                                proxyDelays = proxyDelays,
-                                pingingProxies = pingingProxies,
-                                onToggleExpanded = {},
-                                onPingProxy = { pingSingleProxy(it) },
-                                onCopyLink = { entry ->
-                                    copyShareLinkToClipboard(entry.name, ProxyLinkParser.buildShareUri(entry))
-                                },
-                                onShowQr = { entry ->
-                                    qrSharePayload = entry.name to ProxyLinkParser.buildShareUri(entry)
-                                },
-                                onEditProxy = { entry ->
-                                    proxyEditorOldName = entry.name
-                                    proxyEditorQuickName = entry.name
-                                    proxyEditorQuickType = entry.type
-                                    proxyEditorQuickServer = entry.server
-                                    proxyEditorQuickPort = if (entry.port > 0) entry.port.toString() else ""
-                                    proxyEditorYaml = entry.uncommentedBlock
-                                    proxyEditorEnabled = entry.enabled
-                                    proxyEditorAutoGroup = false
-                                    showProxyEditorModal = true
-                                },
-                                onDeleteProxy = { entry ->
-                                    onDeleteProxyAndGroup(
-                                        entry.name,
-                                        "Proxy-${entry.name}",
-                                        "Удалён прокси: ${entry.name}"
-                                    )
-                                    unifiedProxyHint = "Прокси ${entry.name} удалён из конфига"
-                                },
-                                onToggleProxy = { entry, checked ->
-                                    requestToggleProxy(entry.name, checked)
-                                }
-                            )
-                        }
-                    }
-
-                    if (unifiedProxyHint.isNotEmpty()) {
-                        Text(unifiedProxyHint, fontSize = 11.sp, color = palette.primarySoftText)
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-        } else {
-        // Быстрый переключатель в Минимальный режим (только Android)
+        // Быстрый переключатель в Минимальный режим
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
@@ -6718,20 +7378,8 @@ private fun DashboardTab(
                     .background(palette.surface)
                     .border(1.dp, palette.border, RoundedCornerShape(8.dp))
                     .clickable {
-                        minimalMode = true
                         tgWsExpanded = false
-                        minimalExtraExpanded = false
-                        UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_ANDROID_MINIMAL_MODE, true)
-                        if (!byeDpiEnabled) {
-                            val curBye = ByeDpiPrefs.load(context)
-                            ByeDpiPrefs.save(context, curBye.copy(enabled = true))
-                            ByeDpiPrefs.saveSmartModeEnabled(context, true)
-                            byeDpiEnabled = true
-                            CoreState.bumpByeDpiStrategyRevision()
-                        }
-                        if (!tgWsSettings.enabled) {
-                            applyTgWsSettings(tgWsSettings.copy(enabled = true), syncYamlToggle = true)
-                        }
+                        onSetMinimalMode(true)
                     }
                     .padding(horizontal = 9.dp, vertical = 4.dp)
             ) {

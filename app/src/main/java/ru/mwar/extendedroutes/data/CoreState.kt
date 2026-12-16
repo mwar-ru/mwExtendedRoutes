@@ -153,6 +153,7 @@ enum class AppThemeMode(val key: String, val label: String) {
 
 data class CoreUiState(
     val running: Boolean = false,
+    val connectedSinceMs: Long = 0L,
     val statusText: String = "Остановлен",
     val coreInfo: String = "libmwcore.so (MetaCubeX/mihomo)",
     val protectedSockets: Long = 0,
@@ -801,7 +802,14 @@ object CoreState {
     }
 
     fun setRunning(running: Boolean, status: String) {
-        _state.update { it.copy(running = running, statusText = status) }
+        _state.update { cur ->
+            val nextSince = when {
+                !running -> 0L
+                cur.connectedSinceMs > 0L -> cur.connectedSinceMs
+                else -> System.currentTimeMillis()
+            }
+            cur.copy(running = running, statusText = status, connectedSinceMs = nextSince)
+        }
     }
 
     @Volatile

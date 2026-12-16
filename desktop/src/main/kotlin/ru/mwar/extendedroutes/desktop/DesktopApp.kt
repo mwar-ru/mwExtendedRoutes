@@ -402,6 +402,7 @@ class DesktopAppController {
     var settingsSubTab by mutableIntStateOf(0) // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
     var logsSubTab by mutableIntStateOf(1) // 0: Журнал, 1: Топология, 2: Использование
     var running by mutableStateOf(false)
+    var connectedSinceMs by mutableLongStateOf(0L)
     var restarting by mutableStateOf(false)
     var configNeedsRestart by mutableStateOf(false)
     var appliedConfigYaml by mutableStateOf<String?>(null)
@@ -1238,11 +1239,27 @@ class DesktopAppController {
         }
     }
 
+    fun triggerQuickSmartDpiScan() {
+        if (dpiTesting || dpiSpeedTestingKey != null || simModeActive) return
+        controllerScope.launch(Dispatchers.IO) {
+            runSmartWatchdogFullScan(DesktopDpiScanKind.SMART_FULL)
+        }
+    }
+
     private fun startSmartWatchdogLoop() {
         smartWatchdogJob?.cancel()
         lastKnownNetworkSig = DesktopNetworkSignatureHelper.currentSignature()
         smartWatchdogJob = controllerScope.launch(Dispatchers.IO) {
             var lastHealthCheckMs = 0L
+            // Первичный автоподбор сразу при первом запуске (если стратегия ещё ни разу не подбиралась)
+            delay(1_500L)
+            if (running && !simModeActive) {
+                val initS = settings
+                if (!initS.dpiSmartAutoTested && isSmartDpiWatchdogEligible(initS, configYaml) && !dpiTesting && dpiSpeedTestingKey == null) {
+                    addLog("INFO", "DpiSmart", "Первичный автоподбор DPI-стратегии при запуске...")
+                    runSmartWatchdogFullScan(DesktopDpiScanKind.SMART_FULL)
+                }
+            }
             while (running && !simModeActive) {
                 delay(10_000L)
                 if (!running || simModeActive) break
@@ -2864,6 +2881,7 @@ class DesktopAppController {
                 topologyRerouteNotice = ""
                 syncBannerMsg = ""
                 running = true
+                connectedSinceMs = System.currentTimeMillis()
                 startSmartWatchdogLoop()
                 val portNote = if (effMixedPort != s.mixedPort) " (порт $effMixedPort)" else ""
                 val dpiSummary = when {
@@ -2884,6 +2902,7 @@ class DesktopAppController {
                 appliedRuntimeFingerprint = null
                 configNeedsRestart = false
                 running = false
+                connectedSinceMs = 0L
                 statusText = "Ошибка запуска"
                 bannerText = err.message ?: "Не удалось запустить ядро"
                 addLog("ERROR", "Router", bannerText)
@@ -2974,6 +2993,7 @@ class DesktopAppController {
         topologyRerouteNotice = ""
         if (!forRestart) syncBannerMsg = ""
         running = false
+        connectedSinceMs = 0L
         if (!forRestart) {
             statusText = "Остановлен"
             addLog("INFO", "Router", "Остановлен")
@@ -3451,7 +3471,19 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                     }
                 }
 
-                if (isCompact) {
+                if (s.minimalUiMode) {
+                    DesktopMinimalVpnScreen(
+                        controller = controller,
+                        palette = palette,
+                        onExitMinimal = {
+                            controller.updateSettings(controller.settings.copy(minimalUiMode = false))
+                        },
+                        onOpenFullTab = { targetTab ->
+                            tab = targetTab
+                            controller.updateSettings(controller.settings.copy(minimalUiMode = false))
+                        }
+                    )
+                } else if (isCompact) {
                     // Мобильный вертикальный макет: компактный TopBar + контент на всю ширину + нижняя панель 5 вкладок как на Android
                     Column(modifier = Modifier.fillMaxSize()) {
                         Row(
@@ -3574,6 +3606,19 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     )
                                 }
                             }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        controller.updateSettings(controller.settings.copy(minimalUiMode = true))
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 4.dp)
+                            ) {
+                                Text("✨ Мин.", fontSize = 10.sp, fontWeight = FontWeight.Medium, color = palette.primary)
+                            }
                         }
                         HorizontalDivider(color = palette.divider)
 
@@ -3648,6 +3693,18 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     fontWeight = FontWeight.Bold,
                                     color = palette.textPrimary
                                 )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            controller.updateSettings(controller.settings.copy(minimalUiMode = true))
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("✨ Мин.", fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+                                }
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -4144,6 +4201,1202 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DesktopMinimalVpnScreen(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    onExitMinimal: () -> Unit,
+    onOpenFullTab: (Int) -> Unit
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    val proxyColors = LocalDesktopProxyColors.current
+
+    var showModeMenu by remember { mutableStateOf(false) }
+    var showServerMenu by remember { mutableStateOf(false) }
+    var showAddProxyModal by remember { mutableStateOf(false) }
+    var showTrafficModal by remember { mutableStateOf(false) }
+    var showDpiModal by remember { mutableStateOf(false) }
+    var showTgWsModal by remember { mutableStateOf(false) }
+    var showAppsModal by remember { mutableStateOf(false) }
+    var showPwdttModal by remember { mutableStateOf(false) }
+    var pingingAll by remember { mutableStateOf(false) }
+    var linkInput by remember { mutableStateOf("") }
+    var linkFeedback by remember { mutableStateOf("") }
+    var tgFeedback by remember { mutableStateOf("") }
+
+    var uptimeSec by remember(controller.running, controller.connectedSinceMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(controller.running, controller.connectedSinceMs) {
+        if (!controller.running) {
+            uptimeSec = 0L
+        } else {
+            val base = if (controller.connectedSinceMs > 0L) controller.connectedSinceMs else System.currentTimeMillis()
+            while (true) {
+                uptimeSec = ((System.currentTimeMillis() - base) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
+            }
+        }
+    }
+    fun formatUptimeDesktop(sec: Long): String {
+        val h = sec / 3600L
+        val m = (sec % 3600L) / 60L
+        val ss = sec % 60L
+        return String.format(Locale.US, "%02d:%02d:%02d", h, m, ss)
+    }
+
+    val parsedProxies = remember(controller.configYaml) {
+        DesktopYamlHelper.parseProxyEntries(controller.configYaml).filterNot { p ->
+            val srv = p.server.trim().lowercase(Locale.US)
+            p.commented && (
+                srv.startsWith("198.51.100.") ||
+                    srv.endsWith(".example.com") ||
+                    srv == "example.com" ||
+                    srv.isEmpty()
+                )
+        }
+    }
+    val parsedGroups = remember(controller.configYaml) {
+        DesktopYamlHelper.parseProxyGroupEntries(controller.configYaml)
+    }
+    val serverOptions = remember(parsedGroups, parsedProxies, s.byeDpiEnabled, s.pwdttEnabled, s.pwdttLink) {
+        val out = LinkedHashMap<String, String>()
+        parsedGroups.filter { !it.commented }.forEach { grp ->
+            out.putIfAbsent(grp.name, "группа")
+        }
+        parsedProxies.filter { !it.commented }.forEach { p ->
+            out.putIfAbsent(p.name, p.type.uppercase(Locale.US))
+        }
+        if (s.byeDpiEnabled) {
+            out.putIfAbsent("ByeDPI", if (s.isZapretActiveStrategy) "Zapret" else "DPI-обход")
+        }
+        if (s.pwdttEnabled && s.pwdttLink.isNotBlank()) {
+            out.putIfAbsent(DesktopPwdttManager.PROXY_NAME, "PWDTT")
+        }
+        out.putIfAbsent("DIRECT", "напрямую")
+        out.entries.map { it.key to it.value }
+    }
+
+    val activeServerName = when (s.routingMode) {
+        DesktopRoutingMode.GLOBAL -> s.globalProxyChain.takeIf { it.isNotEmpty() }?.joinToString(" → ")
+            ?: s.globalSelectedGroup.ifBlank { serverOptions.firstOrNull()?.first ?: "DIRECT" }
+        DesktopRoutingMode.APPS_ONLY -> s.appsOnlyProxyTarget.ifBlank { serverOptions.firstOrNull()?.first ?: "DIRECT" }
+        DesktopRoutingMode.DIRECT -> "DIRECT"
+        DesktopRoutingMode.RULE -> "По правилам (Rules)"
+    }
+    val activeServerPing = controller.proxyDelays[activeServerName]
+        ?: (if (activeServerName.contains("ByeDPI", ignoreCase = true)) controller.proxyDelays["ByeDPI"] else null)
+    val activeServerColor = DesktopProxyColorPalette.colorFor(activeServerName, proxyColors, palette.isDark)
+
+    fun selectMinimalServer(targetName: String) {
+        val clean = targetName.trim()
+        if (clean.isEmpty()) return
+        val cur = controller.settings
+        val next = when (cur.routingMode) {
+            DesktopRoutingMode.APPS_ONLY -> cur.copy(appsOnlyProxyTarget = clean)
+            DesktopRoutingMode.DIRECT -> if (clean.equals("DIRECT", ignoreCase = true)) cur else cur.copy(
+                routingMode = DesktopRoutingMode.GLOBAL,
+                globalSelectedGroup = clean,
+                globalProxyChain = emptyList()
+            )
+            DesktopRoutingMode.GLOBAL -> cur.copy(globalSelectedGroup = clean, globalProxyChain = emptyList())
+            DesktopRoutingMode.RULE -> cur.copy(
+                routingMode = DesktopRoutingMode.GLOBAL,
+                globalSelectedGroup = clean,
+                globalProxyChain = emptyList()
+            )
+        }
+        controller.updateSettings(next)
+        if (controller.running) {
+            scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+        }
+    }
+
+    fun pingAllMinimalServers() {
+        if (pingingAll || !controller.running) return
+        pingingAll = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                val names = serverOptions.map { it.first }.filterNot { it.equals("DIRECT", ignoreCase = true) }
+                val updated = controller.proxyDelays.toMutableMap()
+                names.forEach { n ->
+                    val ms = controller.coreClient.testProxyDelay(n)
+                    updated[n] = ms
+                }
+                controller.proxyDelays = updated
+            } finally {
+                pingingAll = false
+            }
+        }
+    }
+
+    val isTestingDpi = controller.dpiTesting || controller.dpiSpeedTestingKey != null || controller.dpiWatchdogStatus.isNotBlank()
+    val heroAccent = when {
+        controller.running -> palette.success
+        isTestingDpi -> palette.warning
+        else -> palette.primary
+    }
+    val pulseTransition = rememberInfiniteTransition(label = "desktopMinimalPulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.20f,
+        targetValue = 0.52f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "desktopPulseAlpha"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .widthIn(max = 500.dp)
+                .fillMaxSize()
+        ) {
+            val powerBtnSize = when {
+                maxHeight < 460.dp -> 118.dp
+                maxHeight < 580.dp -> 144.dp
+                else -> 166.dp
+            }
+            val outerRingSize = powerBtnSize + 32.dp
+
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                // 1. Верхняя компактная шапка (без боковой панели и вкладок)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surface, RoundedCornerShape(12.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "mwExtendedRoutes",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = "v${DesktopPlatform.appVersion}",
+                        fontSize = 10.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textMuted
+                    )
+                    Box {
+                        val modeShort = when (s.routingMode) {
+                            DesktopRoutingMode.GLOBAL -> "Global"
+                            DesktopRoutingMode.APPS_ONLY -> "Apps"
+                            DesktopRoutingMode.DIRECT -> "Direct"
+                            DesktopRoutingMode.RULE -> "Rules"
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                                .clickable { showModeMenu = true }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "$modeShort ▾",
+                                fontSize = 10.5.sp,
+                                fontFamily = DesktopMonoFont,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showModeMenu,
+                            onDismissRequest = { showModeMenu = false }
+                        ) {
+                            DesktopRoutingMode.entries.forEach { rm ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = (if (rm == s.routingMode) "● " else "○ ") + rm.label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (rm == s.routingMode) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        showModeMenu = false
+                                        controller.updateSettings(s.copy(routingMode = rm))
+                                        if (controller.running) {
+                                            scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    controller.releaseInfo?.takeIf { it.isNewer }?.let { rel ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.warning.copy(alpha = 0.16f))
+                                .border(1.dp, palette.warning.copy(alpha = 0.7f), RoundedCornerShape(7.dp))
+                                .clickable {
+                                    if (!controller.updateBusy) {
+                                        scope.launch(Dispatchers.IO) {
+                                            controller.updateBusy = true
+                                            DesktopUpdateManager.downloadAndApplyUpdate(rel) { pct, msg ->
+                                                controller.updateProgressPct = pct
+                                                controller.updateStatusMsg = msg
+                                            }.onFailure { err ->
+                                                controller.updateStatusMsg = "Ошибка: ${err.message}"
+                                                controller.updateBusy = false
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (controller.updateBusy) "${controller.updateProgressPct}%" else "↑ v${rel.cleanVersion}",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.warning
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.primarySoftBg)
+                            .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                            .clickable { onExitMinimal() }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "Полный режим ↗",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primary
+                        )
+                    }
+                }
+
+                // 2. Центральная зона: большая кнопка подключения + статус + скорость/пинг
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Box(
+                        modifier = Modifier.size(outerRingSize),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val ringAlpha = if (controller.running || isTestingDpi) pulseAlpha else 0.14f
+                        Box(
+                            modifier = Modifier
+                                .size(outerRingSize)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.radialGradient(
+                                        colors = listOf(
+                                            heroAccent.copy(alpha = ringAlpha),
+                                            heroAccent.copy(alpha = 0.02f)
+                                        )
+                                    )
+                                )
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(powerBtnSize)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = if (controller.running) {
+                                            listOf(palette.success, palette.success.copy(alpha = 0.78f))
+                                        } else {
+                                            listOf(palette.primary, palette.primary.copy(alpha = 0.78f))
+                                        }
+                                    )
+                                )
+                                .border(2.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                .clickable(enabled = !controller.restarting) {
+                                    scope.launch(Dispatchers.IO) {
+                                        if (controller.running) {
+                                            controller.stopAll(fromHomeUi = true)
+                                        } else {
+                                            controller.startAll()
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Canvas(modifier = Modifier.size(46.dp)) {
+                                    val stroke = Stroke(width = 4.2.dp.toPx(), cap = StrokeCap.Round)
+                                    val pad = 5.dp.toPx()
+                                    drawArc(
+                                        color = Color.White,
+                                        startAngle = -55f,
+                                        sweepAngle = 290f,
+                                        useCenter = false,
+                                        topLeft = Offset(pad, pad),
+                                        size = Size(size.width - pad * 2, size.height - pad * 2),
+                                        style = stroke
+                                    )
+                                    drawLine(
+                                        color = Color.White,
+                                        start = Offset(size.width / 2f, pad * 0.45f),
+                                        end = Offset(size.width / 2f, size.height * 0.46f),
+                                        strokeWidth = 4.2.dp.toPx(),
+                                        cap = StrokeCap.Round
+                                    )
+                                }
+                                Text(
+                                    text = when {
+                                        controller.restarting -> "ПЕРЕЗАПУСК…"
+                                        controller.running -> "ОТКЛЮЧИТЬ"
+                                        else -> "ПОДКЛЮЧИТЬ"
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.95f)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (controller.running) "● Подключено · ${formatUptimeDesktop(uptimeSec)}" else "○ Отключено",
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (controller.running) palette.success else palette.textPrimary
+                        )
+                        if (controller.running && controller.configNeedsRestart) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(palette.warning.copy(alpha = 0.18f))
+                                    .border(1.dp, palette.warning, RoundedCornerShape(7.dp))
+                                    .clickable {
+                                        scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text("↻ Применить", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.warning)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(5.dp))
+
+                    val telemetryLine = buildString {
+                        if (controller.running) {
+                            append("↓${formatSpeedDesktop(controller.snapshot.downSpeed)}  ↑${formatSpeedDesktop(controller.snapshot.upSpeed)}")
+                            if (activeServerPing != null && activeServerPing > 0) {
+                                append(" · ${activeServerPing} ms")
+                            }
+                            append(" · ${s.trafficMode.label}")
+                        } else {
+                            append(activeServerName)
+                            append(" · ${s.trafficMode.label}")
+                            if (s.byeDpiEnabled) append(if (s.isZapretActiveStrategy) " · Zapret" else " · ByeDPI")
+                            if (s.tgWsEnabled) append(" · TG-WS")
+                        }
+                    }
+                    Text(
+                        text = telemetryLine,
+                        fontSize = 11.5.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+
+                    if (isTestingDpi) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val progLabel = when {
+                            controller.dpiTesting && controller.dpiProgressTotal > 0 ->
+                                "⚡ Подбор стратегии ${controller.dpiProgressDone}/${controller.dpiProgressTotal}"
+                            controller.dpiWatchdogStatus.isNotBlank() -> controller.dpiWatchdogStatus
+                            else -> "🧠 Проверка DPI-стратегий…"
+                        }
+                        Text(progLabel, fontSize = 11.sp, color = palette.warning, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (controller.dpiTesting && controller.dpiProgressTotal > 0) {
+                            Spacer(modifier = Modifier.height(3.dp))
+                            LinearProgressIndicator(
+                                progress = { (controller.dpiProgressDone.toFloat() / controller.dpiProgressTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f) },
+                                modifier = Modifier.width(220.dp).height(3.dp).clip(RoundedCornerShape(2.dp)),
+                                color = palette.warning,
+                                trackColor = palette.border
+                            )
+                        }
+                    }
+
+                    if (controller.bannerText.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(palette.dangerSoftBg)
+                                .border(1.dp, palette.danger.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = controller.bannerText,
+                                fontSize = 10.5.sp,
+                                color = palette.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (DesktopPlatform.isLinux && !controller.isAdmin && !controller.linuxTunCapsReady && s.trafficMode == DesktopTrafficMode.TUN) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch(Dispatchers.IO) { controller.grantLinuxTunCapabilitiesAndRestart() }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text("🛡 Права TUN", fontSize = 10.sp)
+                                }
+                            } else if (DesktopPlatform.isWindows && !controller.isAdmin && s.trafficMode == DesktopTrafficMode.TUN) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (DesktopPlatform.relaunchAsAdmin()) {
+                                            controller.shutdown()
+                                            kotlin.system.exitProcess(0)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text("🛡 Админ", fontSize = 10.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Нижний блок: выпадающий выбор сервера + «+ Добавить» + чипы модулей
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                                    .clickable { showServerMenu = true }
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(activeServerColor))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = activeServerName,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = when {
+                                            activeServerPing != null && activeServerPing > 0 -> "Пинг: ${activeServerPing} ms"
+                                            activeServerPing != null && activeServerPing < 0 -> "Нет ответа"
+                                            else -> "Выбрать сервер"
+                                        },
+                                        fontSize = 10.sp,
+                                        color = palette.textMuted
+                                    )
+                                }
+                                Text("▾", fontSize = 14.sp, color = palette.textSecondary)
+                            }
+                            DropdownMenu(
+                                expanded = showServerMenu,
+                                onDismissRequest = { showServerMenu = false },
+                                modifier = Modifier.widthIn(min = 260.dp, max = 380.dp)
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (pingingAll) "⏳ Проверка пинга…" else "⚡ Проверить пинг всех",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.primary
+                                        )
+                                    },
+                                    enabled = !pingingAll && controller.running,
+                                    onClick = { pingAllMinimalServers() }
+                                )
+                                HorizontalDivider(color = palette.divider)
+                                serverOptions.forEach { (srvName, srvKind) ->
+                                    val isCur = srvName.equals(activeServerName, ignoreCase = true)
+                                    val srvColor = DesktopProxyColorPalette.colorFor(srvName, proxyColors, palette.isDark)
+                                    val dMs = controller.proxyDelays[srvName]
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(srvColor))
+                                                    Column {
+                                                        Text(
+                                                            text = srvName,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium,
+                                                            color = if (isCur) palette.primary else palette.textPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(srvKind, fontSize = 9.5.sp, color = palette.textMuted)
+                                                    }
+                                                }
+                                                if (dMs != null) {
+                                                    Text(
+                                                        text = if (dMs > 0) "${dMs} ms" else "✕",
+                                                        fontSize = 10.5.sp,
+                                                        fontFamily = DesktopMonoFont,
+                                                        color = if (dMs > 0) palette.success else palette.danger
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onClick = {
+                                            showServerMenu = false
+                                            selectMinimalServer(srvName)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.primarySoftBg)
+                                .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                                .clickable {
+                                    linkFeedback = ""
+                                    showAddProxyModal = true
+                                }
+                                .padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("+ Добавить", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+                        }
+                    }
+
+                    // 4. Компактные чипы-индикаторы модулей (клик → быстрые настройки)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Чип 1: TUN / Системный прокси
+                        val isTun = s.trafficMode == DesktopTrafficMode.TUN
+                        val tunOk = !isTun || controller.isAdmin || (DesktopPlatform.isLinux && controller.linuxTunCapsReady)
+                        val tunDot = when {
+                            isTun && !tunOk -> palette.warning
+                            controller.running -> palette.success
+                            else -> palette.primary
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface)
+                                .border(1.dp, tunDot.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                .clickable { showTrafficModal = true }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(tunDot))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isTun) "TUN" else "Прокси",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        // Чип 2: DPI (ByeDPI / Zapret)
+                        val dpiActive = s.byeDpiEnabled
+                        val dpiRunningNow = if (s.isZapretActiveStrategy) controller.zapretRunning else controller.byeDpiRunning
+                        val dpiDot = when {
+                            isTestingDpi -> palette.warning
+                            dpiActive && (dpiRunningNow || !controller.running) -> palette.success
+                            dpiActive -> palette.warning
+                            else -> palette.textMuted
+                        }
+                        val dpiLabel = when {
+                            isTestingDpi -> "DPI · Тест"
+                            !dpiActive -> "DPI · Выкл"
+                            s.isZapretActiveStrategy -> "Zapret"
+                            s.dpiSmartMode -> "ByeDPI · Умн."
+                            else -> "ByeDPI"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1.1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface)
+                                .border(1.dp, if (dpiActive) dpiDot.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(10.dp))
+                                .clickable { showDpiModal = true }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dpiDot))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = dpiLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        // Чип 3: TG-WS
+                        val tgDot = when {
+                            s.tgWsEnabled && (controller.tgWsRunning || !controller.running) -> palette.success
+                            s.tgWsEnabled -> palette.warning
+                            else -> palette.textMuted
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(0.95f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface)
+                                .border(1.dp, if (s.tgWsEnabled) tgDot.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    tgFeedback = ""
+                                    showTgWsModal = true
+                                }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(tgDot))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (s.tgWsEnabled) "TG-WS" else "TG · Выкл",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        // Чип 4: Приложения или PWDTT
+                        if (s.pwdttLink.isNotBlank()) {
+                            val pwDot = if (s.pwdttEnabled) palette.success else palette.textMuted
+                            Row(
+                                modifier = Modifier
+                                    .weight(0.9f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, if (s.pwdttEnabled) pwDot.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(10.dp))
+                                    .clickable { showPwdttModal = true }
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(pwDot))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("PWDTT", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1)
+                            }
+                        } else if (s.routingMode == DesktopRoutingMode.APPS_ONLY || s.routingMode == DesktopRoutingMode.GLOBAL) {
+                            val appsActive = s.routingMode == DesktopRoutingMode.APPS_ONLY || s.globalTunnelAppsOnly
+                            Row(
+                                modifier = Modifier
+                                    .weight(0.95f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, if (appsActive) palette.primary.copy(alpha = 0.45f) else palette.border, RoundedCornerShape(10.dp))
+                                    .clickable { showAppsModal = true }
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(if (appsActive) palette.primary else palette.textMuted))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Прилож.", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Модалка «+ Добавить прокси»
+    if (showAddProxyModal) {
+        AlertDialog(
+            onDismissRequest = { showAddProxyModal = false },
+            containerColor = palette.surface,
+            title = { Text("Добавить прокси / сервер", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+            text = {
+                Column(
+                    modifier = Modifier.widthIn(min = 340.dp, max = 440.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = linkInput,
+                        onValueChange = { linkInput = it },
+                        label = { Text("Ссылка (vless://, vmess://, hy2://, trojan://, ss://, wg://, wdtt://)", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                val clip = runCatching {
+                                    java.awt.Toolkit.getDefaultToolkit().systemClipboard
+                                        .getData(java.awt.datatransfer.DataFlavor.stringFlavor)?.toString().orEmpty().trim()
+                                }.getOrDefault("")
+                                if (clip.isNotEmpty()) {
+                                    linkInput = clip
+                                    linkFeedback = ""
+                                } else {
+                                    linkFeedback = "Буфер обмена пуст"
+                                }
+                            }
+                        ) {
+                            Text("📋 Вставить", fontSize = 11.sp)
+                        }
+                        Button(
+                            enabled = linkInput.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val raw = linkInput.trim()
+                                if (raw.startsWith("wdtt://", true) || raw.startsWith("qwdtt://", true)) {
+                                    val next = s.copy(pwdttLink = raw, pwdttEnabled = true)
+                                    controller.updateSettings(next)
+                                    linkInput = ""
+                                    linkFeedback = "Добавлен PWDTT (127.0.0.1:${next.pwdttPort})"
+                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                } else {
+                                    val res = DesktopYamlHelper.appendProxyFromUri(controller.configYaml, raw)
+                                    if (res != null) {
+                                        controller.saveConfigYaml(res.first, "Добавлен прокси ${res.second}")
+                                        linkInput = ""
+                                        linkFeedback = "Добавлен «${res.second}» (и группа Proxy-${res.second})"
+                                        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                    } else {
+                                        linkFeedback = "Ссылка не распознана (поддерживаются vless, vmess, hy2, trojan, tuic, ss, wg/awg, socks5, http, wdtt)"
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("+ Добавить", fontSize = 11.5.sp)
+                        }
+                    }
+                    if (linkFeedback.isNotBlank()) {
+                        Text(linkFeedback, fontSize = 11.sp, color = palette.primary)
+                    }
+                    val userProxies = parsedProxies.filter { !it.commented && !it.name.equals("ByeDPI", true) && !it.name.equals(DesktopTgWsManager.PROXY_NAME, true) }
+                    if (userProxies.isNotEmpty()) {
+                        HorizontalDivider(color = palette.divider)
+                        Text("Активные серверы", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                        Column(
+                            modifier = Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            userProxies.forEach { p ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(palette.editorBg)
+                                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(p.name, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("${p.type.uppercase(Locale.US)} · ${p.server}:${p.port}", fontSize = 9.5.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, maxLines = 1)
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val updated = DesktopYamlHelper.deleteProxyByName(controller.configYaml, p.name)
+                                            controller.saveConfigYaml(updated, "Удалён прокси ${p.name}")
+                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Удалить", fontSize = 10.5.sp, color = palette.danger)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAddProxyModal = false }) { Text("Закрыть") }
+            }
+        )
+    }
+
+    // Модалка режима трафика (TUN / Системный прокси)
+    if (showTrafficModal) {
+        AlertDialog(
+            onDismissRequest = { showTrafficModal = false },
+            containerColor = palette.surface,
+            title = { Text("Режим перехвата трафика", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DesktopTrafficMode.entries.forEach { tm ->
+                        val active = s.trafficMode == tm
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (active) palette.primarySoftBg else palette.editorBg)
+                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(9.dp))
+                                .clickable {
+                                    controller.updateSettings(s.copy(trafficMode = tm))
+                                    if (controller.running) {
+                                        scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) }
+                                    }
+                                    showTrafficModal = false
+                                }
+                                .padding(horizontal = 11.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(if (active) "●" else "○", color = if (active) palette.primary else palette.textMuted)
+                            Column {
+                                Text(tm.label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                Text(
+                                    text = if (tm == DesktopTrafficMode.TUN) "Весь трафик ОС (игры, браузеры, приложения)" else "Системный HTTP/SOCKS прокси (без прав администратора)",
+                                    fontSize = 10.5.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+                    if (DesktopPlatform.isLinux && !controller.isAdmin && !controller.linuxTunCapsReady) {
+                        Button(
+                            onClick = {
+                                showTrafficModal = false
+                                scope.launch(Dispatchers.IO) { controller.grantLinuxTunCapabilitiesAndRestart() }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("🛡 Выдать права TUN (setcap)", fontSize = 11.5.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTrafficModal = false }) { Text("Готово") }
+            }
+        )
+    }
+
+    // Модалка быстрых настроек DPI (ByeDPI / Zapret)
+    if (showDpiModal) {
+        AlertDialog(
+            onDismissRequest = { showDpiModal = false },
+            containerColor = palette.surface,
+            title = { Text("DPI-обход · Быстрые настройки", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Встроенный обход DPI", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text(
+                                if (s.isZapretActiveStrategy) controller.zapretStatus else controller.byeDpiStatus,
+                                fontSize = 10.5.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                        Switch(
+                            checked = s.byeDpiEnabled,
+                            onCheckedChange = { checked ->
+                                val next = s.copy(byeDpiEnabled = checked)
+                                controller.updateSettings(next)
+                                if (controller.running) {
+                                    scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                }
+                            }
+                        )
+                    }
+                    if (DesktopPlatform.isWindows) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf("BYEDPI" to "ByeDPI", "ZAPRET" to "Zapret").forEach { (key, title) ->
+                                val sel = s.dpiActiveEngine.equals(key, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (sel) palette.primarySoftBg else palette.editorBg)
+                                        .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            val next = s.copy(dpiActiveEngine = key, byeDpiEnabled = true)
+                                            controller.updateSettings(next)
+                                            if (controller.running) {
+                                                scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                            }
+                                        }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = if (sel) palette.primary else palette.textPrimary)
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Умный подбор стратегии", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                            Text("Автоматически выбирает рабочую стратегию для сети", fontSize = 10.sp, color = palette.textMuted)
+                        }
+                        Switch(
+                            checked = s.dpiSmartMode,
+                            onCheckedChange = { checked ->
+                                controller.updateSettings(s.copy(dpiSmartMode = checked))
+                            }
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                if (!s.byeDpiEnabled) {
+                                    controller.updateSettings(s.copy(byeDpiEnabled = true))
+                                }
+                                controller.triggerQuickSmartDpiScan()
+                                showDpiModal = false
+                            },
+                            enabled = !controller.dpiTesting,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (controller.dpiTesting) "⏳ Идёт тест…" else "🧠 Подобрать", fontSize = 11.5.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    val ms = controller.coreClient.testProxyDelay("ByeDPI")
+                                    controller.proxyDelays = controller.proxyDelays + ("ByeDPI" to ms)
+                                }
+                            },
+                            enabled = controller.running
+                        ) {
+                            val pMs = controller.proxyDelays["ByeDPI"]
+                            Text(if (pMs != null && pMs > 0) "⚡ ${pMs}ms" else "⚡ Пинг", fontSize = 11.5.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDpiModal = false }) { Text("Готово") }
+            }
+        )
+    }
+
+    // Модалка TG-WS
+    if (showTgWsModal) {
+        AlertDialog(
+            onDismissRequest = { showTgWsModal = false },
+            containerColor = palette.surface,
+            title = { Text("TG-WS-Proxy · Telegram", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Локальный прокси Telegram", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text("127.0.0.1:${s.tgWsPort} · ${controller.tgWsStatus}", fontSize = 10.5.sp, color = palette.textSecondary)
+                        }
+                        Switch(
+                            checked = s.tgWsEnabled,
+                            onCheckedChange = { checked ->
+                                val next = s.copy(tgWsEnabled = checked)
+                                controller.updateSettings(next)
+                                scope.launch(Dispatchers.IO) { controller.syncTgWs(next) }
+                            }
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                val next = if (!s.tgWsEnabled) s.copy(tgWsEnabled = true) else s
+                                if (!s.tgWsEnabled) controller.updateSettings(next)
+                                scope.launch(Dispatchers.IO) {
+                                    if (!controller.tgWsRunning) controller.syncTgWs(next)
+                                    val opened = DesktopTgWsManager.openInTelegramApp(next.tgWsPort)
+                                    tgFeedback = if (opened) "Открыто в Telegram" else "Ссылка скопирована в буфер"
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("📲 В Telegram", fontSize = 11.5.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val link = DesktopTgWsManager.tgSocksLink(s.tgWsPort)
+                                DesktopTgWsManager.copyLinkToClipboard(link)
+                                tgFeedback = "Скопировано: $link"
+                            }
+                        ) {
+                            Text("📋 Ссылка", fontSize = 11.5.sp)
+                        }
+                    }
+                    if (tgFeedback.isNotBlank()) {
+                        Text(tgFeedback, fontSize = 10.5.sp, color = palette.primary)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTgWsModal = false }) { Text("Готово") }
+            }
+        )
+    }
+
+    // Модалка PWDTT
+    if (showPwdttModal) {
+        AlertDialog(
+            onDismissRequest = { showPwdttModal = false },
+            containerColor = palette.surface,
+            title = { Text("PWDTT · VK Calls TURN", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+            text = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Туннель PWDTT", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Text(controller.pwdttManager.statusText, fontSize = 10.5.sp, color = palette.textSecondary)
+                    }
+                    Switch(
+                        checked = s.pwdttEnabled,
+                        onCheckedChange = { checked ->
+                            controller.updateSettings(s.copy(pwdttEnabled = checked))
+                            if (controller.running) {
+                                scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                            }
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPwdttModal = false }) { Text("Готово") }
+            }
+        )
+    }
+
+    // Модалка приложений
+    if (showAppsModal) {
+        AlertDialog(
+            onDismissRequest = { showAppsModal = false },
+            containerColor = palette.surface,
+            title = { Text("Приложения", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (s.routingMode == DesktopRoutingMode.GLOBAL) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Только выбранные приложения", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                Text("Через VPN пойдут только выбранные процессы ОС", fontSize = 10.5.sp, color = palette.textSecondary)
+                            }
+                            Switch(
+                                checked = s.globalTunnelAppsOnly,
+                                onCheckedChange = { checked ->
+                                    controller.updateSettings(s.copy(globalTunnelAppsOnly = checked))
+                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                }
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = if (s.appsOnlyBlacklist) {
+                                "Режим Apps Only (чёрный список): исключено процессов — ${s.appsOnlyBlacklistProcesses.size}."
+                            } else {
+                                "Режим Apps Only (белый список): через выбранный прокси идут назначенные приложения."
+                            },
+                            fontSize = 11.5.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showAppsModal = false
+                            onOpenFullTab(1)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Открыть вкладку «Приложения» в Полном режиме ↗", fontSize = 11.5.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAppsModal = false }) { Text("Готово") }
+            }
+        )
     }
 }
 

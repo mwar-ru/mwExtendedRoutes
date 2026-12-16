@@ -1002,6 +1002,8 @@ class DesktopAppController {
     var homeProxiesListExpanded by mutableStateOf(false)
     var homeAddProxyExpanded by mutableStateOf(false)
     var homeBuiltinCardExpanded by mutableStateOf(true)
+    var activeHomeModuleModal by mutableStateOf<String?>(null) // null | "DPI" | "TG_WS" | "PWDTT"
+    var routesSubTab by mutableIntStateOf(0) // 0: Приложения, 1: Конфиг (YAML)
     var homeByeDpiExpanded by mutableStateOf(false)
     var homeStrategiesExpanded by mutableStateOf(false)
     var homeSniListExpanded by mutableStateOf(false)
@@ -3208,14 +3210,12 @@ fun DesktopAppRoot(controller: DesktopAppController) {
     val tabs = remember {
         listOf(
             Triple(0, "Главная", "⌂"),
-            Triple(1, "Приложения", "⊞"),
-            Triple(2, "YAML", "{}"),
-            Triple(3, "Log / Топология", "☍"),
-            Triple(4, "Настройки", "⚙")
+            Triple(1, "Маршруты", "⊞"),
+            Triple(2, "Настройки", "⚙")
         )
     }
     val compactLabels = remember {
-        mapOf(0 to "Главная", 1 to "Прилож.", 2 to "YAML", 3 to "Топол.", 4 to "Настр.")
+        mapOf(0 to "Главная", 1 to "Маршруты", 2 to "Настр.")
     }
 
     val activeConnNames = remember(
@@ -3292,10 +3292,9 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         val curPalette = LocalDesktopPalette.current
                         when (tab) {
                             0 -> DesktopDashboardTab(controller, curPalette, latestTargets)
-                            1 -> DesktopProcessesTab(controller, curPalette, latestTargets)
-                            2 -> DesktopYamlTab(controller, curPalette, latestTargets, yamlScrollState, yamlState)
+                            1 -> DesktopRoutesCombinedTab(controller, curPalette, latestTargets, yamlScrollState, yamlState)
+                            2 -> DesktopSettingsTab(controller, curPalette)
                             3 -> DesktopLogAndTopologyTab(controller, curPalette)
-                            4 -> DesktopSettingsTab(controller, curPalette)
                         }
                     }
                 }
@@ -3465,6 +3464,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                     }
 
                     DesktopRestartNeededBanner(controller, palette)
+                    DesktopGlobalHotReloadBanner(controller, palette)
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         activeTabContent()
@@ -3479,65 +3479,174 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             controller.updateSettings(controller.settings.copy(minimalUiMode = false))
                         },
                         onOpenFullTab = { targetTab ->
+                            if (targetTab == 1) controller.routesSubTab = 0
                             tab = targetTab
                             controller.updateSettings(controller.settings.copy(minimalUiMode = false))
                         }
                     )
                 } else if (isCompact) {
-                    // Мобильный вертикальный макет: компактный TopBar + контент на всю ширину + нижняя панель 5 вкладок как на Android
+                    // Вертикальный макет: единый компактный статус-блок (версия/платформа, обновления, Логи, Мин., скорость) + контент + 3 чистые вкладки
+                    val osShort = when {
+                        DesktopPlatform.isWindows -> "Win"
+                        DesktopPlatform.isLinux -> "Lin"
+                        else -> "Mac"
+                    }
+                    val hasAppUpdate = controller.releaseInfo?.isNewer == true
+                    val anyModUpdate = controller.moduleVersions.any { it.hasUpdate }
+                    val logsActive = tab == 3
                     Column(modifier = Modifier.fillMaxSize()) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(palette.headerSurfaceBrush)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.headerSurfaceBrush, RoundedCornerShape(10.dp))
+                                .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                // Строка 1: Название + версия + статус + активный профиль
+                            // Строка 1: Бренд + версия/платформа + явная кнопка обновлений + кнопка Логи + Мин. (без переноса)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "mwExtendedRoutes",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "v${DesktopPlatform.appVersion}·$osShort",
+                                        fontSize = 9.5.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = palette.textMuted,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                // Явная кнопка проверки/установки обновлений (единый стиль с мобилкой и широким сайдбаром)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(
+                                            when {
+                                                hasAppUpdate || anyModUpdate -> palette.warning.copy(alpha = 0.16f)
+                                                else -> palette.surface
+                                            }
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (hasAppUpdate || anyModUpdate) palette.warning else palette.border,
+                                            RoundedCornerShape(6.dp)
+                                        )
+                                        .clickable(enabled = !controller.moduleVersionsChecking && !controller.updateBusy) {
+                                            val rel = controller.releaseInfo
+                                            if (rel != null && rel.isNewer) {
+                                                scope.launch(Dispatchers.IO) {
+                                                    controller.updateBusy = true
+                                                    DesktopUpdateManager.downloadAndApplyUpdate(rel) { pct, msg ->
+                                                        controller.updateProgressPct = pct
+                                                        controller.updateStatusMsg = msg
+                                                    }.onFailure { err ->
+                                                        controller.updateStatusMsg = "Ошибка: ${err.message}"
+                                                        controller.updateBusy = false
+                                                    }
+                                                }
+                                            } else {
+                                                controller.refreshModuleVersions()
+                                            }
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            controller.updateBusy -> "${controller.updateProgressPct}%"
+                                            controller.moduleVersionsChecking -> "…"
+                                            hasAppUpdate -> "↑ v${controller.releaseInfo?.cleanVersion ?: ""}"
+                                            anyModUpdate -> "↑ Мод."
+                                            else -> "↻"
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (hasAppUpdate || anyModUpdate) palette.warning else palette.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                // Быстрый выход в Монитор (Топология / Использование / Логи)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (logsActive) palette.primarySoftBg else palette.surface)
+                                        .border(1.dp, if (logsActive) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable { tab = if (tab == 3) 0 else 3 }
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "📊 Логи",
+                                        fontSize = 10.sp,
+                                        fontWeight = if (logsActive) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (logsActive) palette.primary else palette.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            controller.updateSettings(controller.settings.copy(minimalUiMode = true))
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "✨ Мин.",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.primary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            // Строка 2: Статус + живая скорость + активные подключения + профиль + бейдж DPI-теста
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
                                     text = buildAnnotatedString {
-                                        withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = palette.textPrimary)) {
-                                            append("mwExtendedRoutes")
-                                        }
-                                        withStyle(SpanStyle(fontFamily = DesktopMonoFont, color = palette.textMuted, fontSize = 10.sp)) {
-                                            append(" v${DesktopPlatform.appVersion}")
-                                        }
-                                        withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
                                         withStyle(SpanStyle(
                                             fontWeight = FontWeight.SemiBold,
-                                            color = if (controller.running) palette.success else palette.textMuted,
-                                            fontSize = 11.sp
+                                            color = if (controller.running) palette.success else palette.textMuted
                                         )) {
-                                            append(if (controller.running) "● Подкл." else "○ Выкл")
+                                            append(if (controller.running) "● Активен" else "○ Выкл")
                                         }
-                                        withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
-                                        withStyle(SpanStyle(color = palette.primarySoftText, fontWeight = FontWeight.Medium, fontSize = 11.sp)) {
-                                            append(activeProfNameGlobal)
-                                        }
-                                    },
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                // Строка 2: Скорость + цветной список активных подключений (строго в 1 строку с Ellipsis)
-                                Text(
-                                    text = buildAnnotatedString {
                                         if (controller.running) {
+                                            withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
                                             withStyle(SpanStyle(color = palette.textSecondary)) {
                                                 append("↓${formatSpeedDesktop(controller.snapshot.downSpeed)} ↑${formatSpeedDesktop(controller.snapshot.upSpeed)}")
                                             }
-                                            if (activeConnNames.isNotEmpty()) {
-                                                withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
-                                            }
                                         }
+                                        withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
                                         if (activeConnNames.isEmpty()) {
                                             withStyle(SpanStyle(color = palette.textMuted)) {
-                                                append(if (controller.running) "DIRECT" else "Нет активных подключений")
+                                                append(if (controller.running) "DIRECT" else activeProfNameGlobal)
                                             }
                                         } else {
-                                            activeConnNames.forEachIndexed { cIdx, connName ->
+                                            activeConnNames.take(4).forEachIndexed { cIdx, connName ->
                                                 if (cIdx > 0) {
                                                     withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
                                                 }
@@ -3551,82 +3660,39 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     fontSize = 10.sp,
                                     fontFamily = DesktopMonoFont,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
-                            }
-                            if (controller.dpiTesting || controller.dpiSpeedTestingKey != null) {
-                                val badgeText = if (controller.dpiTesting) {
-                                    "⚡ ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
-                                } else {
-                                    "⚡ Скор."
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.primarySoftBg)
-                                        .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            controller.homeByeDpiExpanded = true
-                                            controller.homeTesterExpanded = true
-                                            tab = 0
-                                        }
-                                        .padding(horizontal = 7.dp, vertical = 4.dp)
-                                ) {
-                                    Text(badgeText, fontSize = 10.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.primary)
-                                }
-                                Spacer(modifier = Modifier.width(6.dp))
-                            }
-                            controller.releaseInfo?.takeIf { it.isNewer }?.let { rel ->
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.warning.copy(alpha = 0.16f))
-                                        .border(1.dp, palette.warning, RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            if (!controller.updateBusy) {
-                                                scope.launch(Dispatchers.IO) {
-                                                    controller.updateBusy = true
-                                                    DesktopUpdateManager.downloadAndApplyUpdate(rel) { pct, msg ->
-                                                        controller.updateProgressPct = pct
-                                                        controller.updateStatusMsg = msg
-                                                    }.onFailure { err ->
-                                                        controller.updateStatusMsg = "Ошибка: ${err.message}"
-                                                        controller.updateBusy = false
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = if (controller.updateBusy) "${controller.updateProgressPct}%" else "↑ v${rel.cleanVersion}",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.warning
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                    .clickable {
-                                        controller.updateSettings(controller.settings.copy(minimalUiMode = true))
+                                if (controller.dpiTesting || controller.dpiSpeedTestingKey != null) {
+                                    val badgeText = if (controller.dpiTesting) {
+                                        "⚡ ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
+                                    } else {
+                                        "⚡ Скор."
                                     }
-                                    .padding(horizontal = 7.dp, vertical = 4.dp)
-                            ) {
-                                Text("✨ Мин.", fontSize = 10.sp, fontWeight = FontWeight.Medium, color = palette.primary)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(palette.primarySoftBg)
+                                            .border(1.dp, palette.primary, RoundedCornerShape(5.dp))
+                                            .clickable {
+                                                controller.homeByeDpiExpanded = true
+                                                controller.homeTesterExpanded = true
+                                                controller.activeHomeModuleModal = "DPI"
+                                                tab = 0
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(badgeText, fontSize = 9.5.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.primary, maxLines = 1, softWrap = false)
+                                    }
+                                }
                             }
                         }
-                        HorizontalDivider(color = palette.divider)
 
                         Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             content = mainContent
                         )
@@ -3671,27 +3737,31 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         }
                     }
                 } else {
-                    // Широкий десктопный макет с аккуратной левой навигацией и индикаторами движков
+                    // Широкий десктопный макет с унифицированными блоками «Программа и Модули», 3 вкладками и «Подключения + Логи»
                     val activeProfName = controller.profiles.firstOrNull { it.id == s.activeProfileId }?.name ?: s.activeProfileId
+                    val logsActive = tab == 3
                     Row(modifier = Modifier.fillMaxSize()) {
                         Column(
                             modifier = Modifier
-                                .width(204.dp)
+                                .width(220.dp)
                                 .fillMaxHeight()
                                 .background(palette.headerSurfaceBrush)
                                 .padding(horizontal = 12.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            verticalArrangement = Arrangement.spacedBy(7.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     text = "mwExtendedRoutes",
-                                    fontSize = 14.sp,
+                                    fontSize = 13.5.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = palette.textPrimary
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
                                 Box(
                                     modifier = Modifier
@@ -3701,44 +3771,19 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         .clickable {
                                             controller.updateSettings(controller.settings.copy(minimalUiMode = true))
                                         }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
                                 ) {
-                                    Text("✨ Мин.", fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
-                                }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "v${DesktopPlatform.appVersion} · ${DesktopPlatform.os.name}",
-                                    fontSize = 10.sp,
-                                    fontFamily = DesktopMonoFont,
-                                    color = palette.textMuted,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (controller.dpiTesting || controller.dpiSpeedTestingKey != null) {
                                     Text(
-                                        text = if (controller.dpiTesting) "⚡ ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}" else "⚡ Скор.",
+                                        text = "✨ Мин.",
                                         fontSize = 10.sp,
-                                        fontFamily = DesktopMonoFont,
-                                        fontWeight = FontWeight.Bold,
+                                        fontWeight = FontWeight.SemiBold,
                                         color = palette.primary,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(palette.primarySoftBg)
-                                            .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                                            .clickable {
-                                                controller.homeByeDpiExpanded = true
-                                                controller.homeTesterExpanded = true
-                                                tab = 0
-                                            }
-                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
-                            // Компактный блок версий всех модулей (mihomo, tg-ws, byedpi, zapret, pwdtt) с подсветкой обновлений, проверкой обновлений самой программы и кнопкой Обновить для Zapret
+                            // Единый блок «Программа и Модули»: версия + платформа + явная кнопка проверки обновлений (как на мобилках) + статусы модулей
                             val anyModuleUpdate = controller.moduleVersions.any { it.hasUpdate }
                             val hasAppUpdate = controller.releaseInfo?.isNewer == true
                             val anyUpdateAvailable = anyModuleUpdate || hasAppUpdate
@@ -3747,54 +3792,81 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
+                                    .clip(RoundedCornerShape(8.dp))
                                     .background(palette.editorBg)
                                     .border(
                                         1.dp,
                                         when {
-                                            anyUpdateAvailable -> palette.warning.copy(alpha = 0.6f)
+                                            anyUpdateAvailable -> palette.warning.copy(alpha = 0.65f)
                                             hasCheckError -> palette.danger.copy(alpha = 0.6f)
                                             else -> palette.border
                                         },
-                                        RoundedCornerShape(6.dp)
+                                        RoundedCornerShape(8.dp)
                                     )
-                                    .padding(horizontal = 7.dp, vertical = 5.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "Модули",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.textSecondary
-                                    )
-                                    Text(
-                                        text = when {
-                                            controller.moduleVersionsChecking -> "проверка…"
-                                            anyUpdateAvailable -> "↑ есть обновл."
-                                            hasCheckError -> "⚠ ошибка"
-                                            allModulesChecked -> "✓ актуальные"
-                                            else -> "встроенные"
-                                        },
-                                        fontSize = 9.sp,
-                                        fontFamily = DesktopMonoFont,
-                                        fontWeight = if (anyUpdateAvailable || hasCheckError) FontWeight.Bold else FontWeight.Medium,
-                                        color = when {
-                                            controller.moduleVersionsChecking -> palette.textMuted
-                                            anyUpdateAvailable -> palette.warning
-                                            hasCheckError -> palette.danger
-                                            allModulesChecked -> palette.success
-                                            else -> palette.textMuted
-                                        },
-                                        modifier = Modifier.clickable(enabled = !controller.moduleVersionsChecking) {
-                                            controller.refreshModuleVersions()
-                                        }
-                                    )
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                        Text(
+                                            text = "v${DesktopPlatform.appVersion} · ${DesktopPlatform.os.name}",
+                                            fontSize = 10.5.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = when {
+                                                controller.moduleVersionsChecking -> "Проверка…"
+                                                anyUpdateAvailable -> "↑ Есть обновления"
+                                                hasCheckError -> "⚠ Ошибка проверки"
+                                                allModulesChecked -> "✓ Модули актуальны"
+                                                else -> "Модули"
+                                            },
+                                            fontSize = 9.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            color = when {
+                                                controller.moduleVersionsChecking -> palette.textMuted
+                                                anyUpdateAvailable -> palette.warning
+                                                hasCheckError -> palette.danger
+                                                allModulesChecked -> palette.success
+                                                else -> palette.textMuted
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (anyUpdateAvailable) palette.warning.copy(alpha = 0.16f) else palette.surface)
+                                            .border(
+                                                1.dp,
+                                                if (anyUpdateAvailable) palette.warning else palette.border,
+                                                RoundedCornerShape(6.dp)
+                                            )
+                                            .clickable(enabled = !controller.moduleVersionsChecking) {
+                                                controller.refreshModuleVersions()
+                                            }
+                                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (controller.moduleVersionsChecking) "…" else "↻",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (anyUpdateAvailable) palette.warning else palette.primary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
                                 }
+                                HorizontalDivider(color = palette.divider)
                                 controller.moduleVersions.forEach { mod ->
                                     val openGithubOnClick = mod.hasUpdate && !mod.canSelfUpdate && mod.releaseUrl.isNotBlank()
                                     Row(
@@ -3915,6 +3987,43 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                controller.releaseInfo?.takeIf { it.isNewer }?.let { rel ->
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(palette.warning.copy(alpha = 0.16f))
+                                            .border(1.dp, palette.warning, RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                if (!controller.updateBusy) {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        controller.updateBusy = true
+                                                        DesktopUpdateManager.downloadAndApplyUpdate(rel) { pct, msg ->
+                                                            controller.updateProgressPct = pct
+                                                            controller.updateStatusMsg = msg
+                                                        }.onFailure { err ->
+                                                            controller.updateStatusMsg = "Ошибка: ${err.message}"
+                                                            controller.updateBusy = false
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (controller.updateBusy) {
+                                                controller.updateStatusMsg.ifBlank { "Обновление ${controller.updateProgressPct}%..." }
+                                            } else {
+                                                "↑ Обновить до v${rel.cleanVersion}"
+                                            },
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.warning,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                             Box(
                                 modifier = Modifier
@@ -3922,7 +4031,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(palette.editorBg)
                                     .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                    .clickable { tab = 4 }
+                                    .clickable { tab = 2 }
                                     .padding(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Text(
@@ -3933,43 +4042,6 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                            }
-                            controller.releaseInfo?.takeIf { it.isNewer }?.let { rel ->
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.warning.copy(alpha = 0.16f))
-                                        .border(1.dp, palette.warning, RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            if (!controller.updateBusy) {
-                                                scope.launch(Dispatchers.IO) {
-                                                    controller.updateBusy = true
-                                                    DesktopUpdateManager.downloadAndApplyUpdate(rel) { pct, msg ->
-                                                        controller.updateProgressPct = pct
-                                                        controller.updateStatusMsg = msg
-                                                    }.onFailure { err ->
-                                                        controller.updateStatusMsg = "Ошибка: ${err.message}"
-                                                        controller.updateBusy = false
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 5.dp)
-                                ) {
-                                    Text(
-                                        text = if (controller.updateBusy) {
-                                            controller.updateStatusMsg.ifBlank { "Обновление ${controller.updateProgressPct}%..." }
-                                        } else {
-                                            "↑ Обновить до v${rel.cleanVersion}"
-                                        },
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.warning,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
                             }
                             HorizontalDivider(color = palette.divider, modifier = Modifier.padding(vertical = 2.dp))
 
@@ -3986,7 +4058,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                             shape = RoundedCornerShape(7.dp)
                                         )
                                         .clickable { tab = idx }
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -4019,6 +4091,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         .clickable {
                                             controller.homeByeDpiExpanded = true
                                             controller.homeTesterExpanded = true
+                                            controller.activeHomeModuleModal = "DPI"
                                             tab = 0
                                         }
                                         .padding(8.dp),
@@ -4075,21 +4148,47 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                             }
                             HorizontalDivider(color = palette.divider)
 
-                            // Статусы движков в подвале сайдбара
+                            // Единый блок «Подключения» в подвале сайдбара + компактная кнопка входа в Монитор/Логи
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                    .border(1.dp, if (logsActive) palette.primary.copy(alpha = 0.65f) else palette.border, RoundedCornerShape(8.dp))
                                     .padding(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                Text(
-                                    text = if (controller.running) "● Маршрутизатор активен" else "○ Остановлен",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (controller.running) palette.success else palette.textMuted
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (controller.running) "● Активен" else "○ Остановлен",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (controller.running) palette.success else palette.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(if (logsActive) palette.primarySoftBg else palette.surface)
+                                            .border(1.dp, if (logsActive) palette.primary else palette.border, RoundedCornerShape(5.dp))
+                                            .clickable { tab = if (tab == 3) 0 else 3 }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "📊 Логи",
+                                            fontSize = 9.5.sp,
+                                            fontWeight = if (logsActive) FontWeight.Bold else FontWeight.SemiBold,
+                                            color = if (logsActive) palette.primary else palette.textSecondary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
                                 if (controller.running) {
                                     Text(
                                         text = "↓ ${formatSpeedDesktop(controller.snapshot.downSpeed)} · ↑ ${formatSpeedDesktop(controller.snapshot.upSpeed)}",
@@ -4199,6 +4298,197 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                         }
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopGlobalHotReloadBanner(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val hotPending = controller.pendingChange
+    if (hotPending == null || hotPending.requiresRestart) return
+    var showHotDiffDialog by remember { mutableStateOf(false) }
+    val hotDiff = remember(controller.configYaml, controller.settings, hotPending) {
+        controller.computePendingRestartDiff()
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+            .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = "⚡ Конфиг изменён на горячую · ${hotPending.formattedDateTime()} · ${hotPending.profileName.ifBlank { "основной" }}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (hotPending.summary.isNotBlank()) {
+                    Text(
+                        text = hotPending.summary + if (hotDiff.addedCount + hotDiff.removedCount > 0) " (+${hotDiff.addedCount} / -${hotDiff.removedCount})" else "",
+                        fontSize = 10.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            OutlinedButton(
+                onClick = { controller.acceptHotChanges() },
+                border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f)),
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                modifier = Modifier.height(28.dp)
+            ) {
+                Text("✓ Принять изменения", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
+            }
+            OutlinedButton(
+                onClick = { showHotDiffDialog = true },
+                border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.65f)),
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                modifier = Modifier.height(28.dp)
+            ) {
+                Text("± Посмотреть изменения", fontSize = 10.5.sp, color = palette.primary)
+            }
+            OutlinedButton(
+                enabled = !controller.restarting,
+                onClick = { controller.rollbackHotChanges() },
+                border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.8f)),
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                modifier = Modifier.height(28.dp)
+            ) {
+                Text("↩ Откатить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.warning)
+            }
+            OutlinedButton(
+                onClick = { controller.dismissHotChangesNotice() },
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                modifier = Modifier.height(28.dp)
+            ) {
+                Text("✕ Скрыть", fontSize = 10.5.sp, color = palette.textSecondary)
+            }
+        }
+    }
+    if (showHotDiffDialog) {
+        AlertDialog(
+            onDismissRequest = { showHotDiffDialog = false },
+            containerColor = palette.surface,
+            title = {
+                Text(
+                    text = "Горячие изменения · ${hotPending.formattedDateTime()} (${hotPending.profileName})",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = { DesktopConfigDiffView(hotDiff, palette) },
+            confirmButton = {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(
+                        onClick = { showHotDiffDialog = false },
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) { Text("Закрыть", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            showHotDiffDialog = false
+                            controller.dismissHotChangesNotice()
+                        },
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) { Text("✕ Скрыть", fontSize = 11.sp, color = palette.textSecondary) }
+                    OutlinedButton(
+                        onClick = {
+                            showHotDiffDialog = false
+                            controller.acceptHotChanges()
+                        },
+                        border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f)),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) { Text("✓ Принять изменения", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.success) }
+                    OutlinedButton(
+                        onClick = {
+                            showHotDiffDialog = false
+                            controller.rollbackHotChanges()
+                        },
+                        border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.8f)),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) { Text("↩ Откатить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.warning) }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DesktopRoutesCombinedTab(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    targetCandidates: List<String>,
+    yamlScrollState: ScrollState,
+    yamlState: DesktopYamlUiState
+) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            listOf(
+                0 to "⊞ Приложения и процессы",
+                1 to "{} Конфиг и правила (YAML)"
+            ).forEach { (subIdx, label) ->
+                val active = controller.routesSubTab == subIdx
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (active) palette.primaryActionBrush else SolidColor(Color.Transparent))
+                        .clickable { controller.routesSubTab = subIdx }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        color = if (active) palette.primaryContent else palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (controller.routesSubTab == 0) {
+                DesktopProcessesTab(controller, palette, targetCandidates)
+            } else {
+                DesktopYamlTab(controller, palette, targetCandidates, yamlScrollState, yamlState)
             }
         }
     }
@@ -5447,65 +5737,215 @@ private fun DesktopDashboardTab(
         }
 
         DesktopDashboardRoutingCard(controller, palette, targetCandidates)
-        DesktopDashboardProxiesCard(controller, palette)
 
-        // Сворачиваемая карточка «Встроенные подключения»: ByeDPI + Zapret (Desktop) + TG-WS-Proxy + PWDTT
-        val activeBuiltinSummary = buildList {
-            if (s.byeDpiEnabled) {
-                if (s.isZapretActiveStrategy) {
-                    add("Zapret (${s.zapretStrategy.removeSuffix(".bat")})")
-                } else {
-                    add("ByeDPI (:${s.byeDpiPort} · SNI: ${s.byeDpiSni})")
-                }
-            }
-            if (s.tgWsEnabled) add("TG-WS (:${s.tgWsPort})")
-            if (s.pwdttEnabled) add("PWDTT (:${s.pwdttPort})")
-        }
+        // Компактная строка чипов-индикаторов встроенных модулей (как в Минимальном режиме): клик открывает полную модалку модуля
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
                 .background(palette.surface, RoundedCornerShape(12.dp))
                 .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { controller.homeBuiltinCardExpanded = !controller.homeBuiltinCardExpanded }
-                    .padding(vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "Встроенные подключения (${activeBuiltinSummary.size}/3)",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.textPrimary
-                    )
-                    Text(
-                        text = if (activeBuiltinSummary.isEmpty()) {
-                            "Все встроенные подключения выключены (запускаются только при включении)"
-                        } else {
-                            "Активны: ${activeBuiltinSummary.joinToString(" · ")}"
-                        },
-                        fontSize = 11.sp,
-                        fontFamily = DesktopMonoFont,
-                        color = if (activeBuiltinSummary.isNotEmpty()) palette.primary else palette.textMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                OutlinedButton(onClick = { controller.homeBuiltinCardExpanded = !controller.homeBuiltinCardExpanded }) {
-                    Text(if (controller.homeBuiltinCardExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 11.sp)
-                }
+                Text(
+                    text = "Встроенные модули",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "Нажмите на чип для настроек",
+                    fontSize = 10.sp,
+                    color = palette.textMuted
+                )
             }
-            if (controller.homeBuiltinCardExpanded) {
-                DesktopDashboardByeDpiCard(controller, palette)
-                DesktopDashboardTgWsCard(controller, palette)
-                DesktopDashboardPwdttCard(controller, palette)
+            val dpiActive = s.byeDpiEnabled
+            val dpiRunningNow = controller.byeDpiRunning || controller.zapretRunning
+            val dpiTitle = if (s.isZapretActiveStrategy) "Zapret" else "ByeDPI"
+            val dpiSub = when {
+                controller.dpiTesting -> "Тест ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
+                controller.dpiSpeedTestingKey != null -> "Замер…"
+                !dpiActive -> "Выкл"
+                s.isZapretActiveStrategy -> s.zapretStrategy.removeSuffix(".bat").take(14)
+                s.dpiSmartMode -> "Умный"
+                else -> ":${s.byeDpiPort}"
+            }
+            val tgActive = s.tgWsEnabled
+            val tgSub = when {
+                !tgActive -> "Выкл"
+                controller.tgWsRunning -> ":${s.tgWsPort}"
+                else -> "Ожид."
+            }
+            val pwdttActive = s.pwdttEnabled
+            val pwdttSub = when {
+                !pwdttActive -> "Выкл"
+                controller.pwdttManager.isRunning -> ":${s.pwdttPort}"
+                else -> "Настроен"
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                @Composable
+                fun FullModuleChip(
+                    title: String,
+                    sub: String,
+                    enabled: Boolean,
+                    live: Boolean,
+                    modifier: Modifier,
+                    onClick: () -> Unit
+                ) {
+                    val accent = when {
+                        live -> palette.success
+                        enabled -> palette.primary
+                        else -> palette.textMuted
+                    }
+                    Row(
+                        modifier = modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (enabled) accent.copy(alpha = 0.11f) else palette.editorBg)
+                            .border(
+                                1.dp,
+                                if (enabled) accent.copy(alpha = 0.55f) else palette.border,
+                                RoundedCornerShape(9.dp)
+                            )
+                            .clickable(onClick = onClick)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(accent)
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = title,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = sub,
+                                fontSize = 9.5.sp,
+                                fontFamily = DesktopMonoFont,
+                                color = if (enabled) accent else palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "⚙",
+                            fontSize = 11.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                }
+
+                FullModuleChip(
+                    title = dpiTitle,
+                    sub = dpiSub,
+                    enabled = dpiActive,
+                    live = dpiRunningNow,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        controller.homeByeDpiExpanded = true
+                        controller.activeHomeModuleModal = "DPI"
+                    }
+                )
+                FullModuleChip(
+                    title = "TG-WS",
+                    sub = tgSub,
+                    enabled = tgActive,
+                    live = controller.tgWsRunning,
+                    modifier = Modifier.weight(1f),
+                    onClick = { controller.activeHomeModuleModal = "TG_WS" }
+                )
+                FullModuleChip(
+                    title = "PWDTT",
+                    sub = pwdttSub,
+                    enabled = pwdttActive,
+                    live = controller.pwdttManager.isRunning,
+                    modifier = Modifier.weight(1f),
+                    onClick = { controller.activeHomeModuleModal = "PWDTT" }
+                )
+            }
+        }
+
+        DesktopDashboardProxiesCard(controller, palette)
+    }
+
+    // Полные модальные окна настройки каждого встроенного модуля по клику на чип
+    controller.activeHomeModuleModal?.let { modalKind ->
+        val modalTitle = when (modalKind) {
+            "DPI" -> if (DesktopPlatform.isWindows || DesktopPlatform.isLinux) "Обход DPI: ByeDPI и Zapret" else "Обход DPI: ByeDPI"
+            "TG_WS" -> "TG-WS-Proxy для Telegram"
+            "PWDTT" -> "PWDTT — VK Calls TURN туннель"
+            else -> "Настройки модуля"
+        }
+        Dialog(
+            onDismissRequest = { controller.activeHomeModuleModal = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.surface,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier
+                    .fillMaxWidth(0.94f)
+                    .widthIn(max = 840.dp)
+                    .fillMaxHeight(0.88f)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = modalTitle,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = { controller.activeHomeModuleModal = null },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text("✕ Закрыть", fontSize = 11.sp, color = palette.textSecondary)
+                        }
+                    }
+                    HorizontalDivider(color = palette.divider)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        when (modalKind) {
+                            "DPI" -> DesktopDashboardByeDpiCard(controller, palette)
+                            "TG_WS" -> DesktopDashboardTgWsCard(controller, palette, initialExpanded = true)
+                            "PWDTT" -> DesktopDashboardPwdttCard(controller, palette, initialExpanded = true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -5524,166 +5964,245 @@ private fun DesktopDashboardRoutingCard(
 
     val isCompact = LocalCompactMode.current
     var showDesktopDnsTooltip by remember { mutableStateOf(false) }
+    var showAdvancedParams by remember { mutableStateOf(false) }
 
-    // Карточка запуска и режимов маршрутизации
+    var uptimeSec by remember(controller.running, controller.connectedSinceMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(controller.running, controller.connectedSinceMs) {
+        if (!controller.running) {
+            uptimeSec = 0L
+        } else {
+            val base = if (controller.connectedSinceMs > 0L) controller.connectedSinceMs else System.currentTimeMillis()
+            while (true) {
+                uptimeSec = ((System.currentTimeMillis() - base) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
+            }
+        }
+    }
+    fun formatHeroUptime(sec: Long): String {
+        val h = sec / 3600L
+        val m = (sec % 3600L) / 60L
+        val r = sec % 60L
+        return String.format(Locale.US, "%02d:%02d:%02d", h, m, r)
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "desktopFullHeroPulse")
+    val pulsePhase by pulseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "desktopFullHeroPhase"
+    )
+
+    // Единая Hero-карточка подключения (визуально родственная Минимальному режиму) + расширенные параметры маршрутизации
     Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(palette.cardSurfaceBrush, RoundedCornerShape(12.dp))
                 .border(1.dp, palette.cardBorderBrush, RoundedCornerShape(12.dp))
-                .padding(if (isCompact) 11.dp else 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(if (isCompact) 12.dp else 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (isCompact) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column {
-                        Text(controller.statusText, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                        Text(controller.coreInfo, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val startBgBrush: Brush = if (controller.running) SolidColor(palette.danger) else palette.primaryActionBrush
-                        val startBrdBrush: Brush = if (controller.running) SolidColor(palette.danger) else palette.primaryActionBorderBrush
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 36.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(startBgBrush, RoundedCornerShape(8.dp))
-                                .border(1.dp, startBrdBrush, RoundedCornerShape(8.dp))
-                                .clickable(enabled = !controller.restarting) {
-                                    scope.launch(Dispatchers.IO) {
-                                        if (controller.running) controller.stopAll(fromHomeUi = true) else controller.startAll()
-                                    }
-                                }
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = when {
-                                    controller.restarting -> "Перезапуск..."
-                                    controller.running -> "Остановить"
-                                    else -> "Запустить"
-                                },
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (controller.running) Color.White else palette.primaryContent
-                            )
-                        }
-                        if (controller.running) {
-                            DesktopTooltipIconButton(
-                                icon = "↻",
-                                tooltip = "Полный перезапуск маршрутизатора",
-                                palette = palette,
-                                enabled = !controller.restarting,
-                                active = controller.configNeedsRestart,
-                                borderColor = if (controller.configNeedsRestart) palette.warning else palette.border,
-                                containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent,
-                                contentColor = if (controller.configNeedsRestart) palette.warning else palette.primary,
-                                onClick = { scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) } }
-                            )
-                            DesktopTooltipIconButton(
-                                icon = "🧹",
-                                tooltip = "Сбросить кэш DNS и пул FakeIP",
-                                palette = palette,
-                                enabled = !controller.restarting,
-                                onClick = { controller.flushDnsAndFakeIp() }
-                            )
-                            if (controller.hasHotReloadChanges) {
-                                DesktopTooltipIconButton(
-                                    icon = "↩",
-                                    label = "Откатить",
-                                    tooltip = "Откатить горячие изменения к исходному виду сессии (незакреплённые авто-версии удалятся)",
-                                    palette = palette,
-                                    enabled = !controller.restarting,
-                                    borderColor = palette.warning.copy(alpha = 0.8f),
-                                    containerColor = palette.warning.copy(alpha = 0.12f),
-                                    contentColor = palette.warning,
-                                    onClick = { controller.rollbackHotChanges() }
-                                )
-                            }
-                        }
-                    }
-                    if (controller.dnsFlushNotice.isNotBlank()) {
-                        Text(controller.dnsFlushNotice, fontSize = 11.sp, color = palette.primary)
-                    } else if (controller.hasHotReloadChanges && controller.hotReloadNotice.isNotBlank()) {
-                        Text("⚡ ${controller.hotReloadNotice} (можно откатить кнопкой ↩ до остановки VPN)", fontSize = 11.sp, color = palette.textSecondary)
-                    }
+            // Верхняя строка Hero: статус/ядро + быстрые иконки действий при активном VPN
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = controller.statusText,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (controller.running) palette.success else palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = controller.coreInfo,
+                        fontSize = 10.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(controller.statusText, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                        Text(controller.coreInfo, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
-                        if (controller.dnsFlushNotice.isNotBlank()) {
-                            Text(controller.dnsFlushNotice, fontSize = 11.sp, color = palette.primary)
-                        } else if (controller.hasHotReloadChanges && controller.hotReloadNotice.isNotBlank()) {
-                            Text("⚡ ${controller.hotReloadNotice}", fontSize = 11.sp, color = palette.textSecondary)
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (controller.running) {
-                            if (controller.hasHotReloadChanges) {
-                                DesktopTooltipIconButton(
-                                    icon = "↩",
-                                    label = "Откатить",
-                                    tooltip = "Откатить горячие изменения к исходному виду сессии (незакреплённые авто-версии удалятся)",
-                                    palette = palette,
-                                    enabled = !controller.restarting,
-                                    borderColor = palette.warning.copy(alpha = 0.8f),
-                                    containerColor = palette.warning.copy(alpha = 0.12f),
-                                    contentColor = palette.warning,
-                                    onClick = { controller.rollbackHotChanges() }
-                                )
-                            }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (controller.running) {
+                        if (controller.hasHotReloadChanges) {
                             DesktopTooltipIconButton(
-                                icon = "🧹",
-                                tooltip = "Сбросить кэш DNS и пул FakeIP",
+                                icon = "↩",
+                                tooltip = "Откатить горячие изменения к исходному виду сессии",
                                 palette = palette,
                                 enabled = !controller.restarting,
-                                onClick = { controller.flushDnsAndFakeIp() }
-                            )
-                            DesktopTooltipIconButton(
-                                icon = "↻",
-                                tooltip = if (controller.restarting) "Перезапуск..." else "Полный перезапуск маршрутизатора",
-                                palette = palette,
-                                enabled = !controller.restarting,
-                                active = controller.configNeedsRestart,
-                                borderColor = if (controller.configNeedsRestart) palette.warning else palette.border,
-                                containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent,
-                                contentColor = if (controller.configNeedsRestart) palette.warning else palette.primary,
-                                onClick = { scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) } }
+                                borderColor = palette.warning.copy(alpha = 0.8f),
+                                containerColor = palette.warning.copy(alpha = 0.12f),
+                                contentColor = palette.warning,
+                                onClick = { controller.rollbackHotChanges() }
                             )
                         }
                         DesktopTooltipIconButton(
-                            icon = when {
-                                controller.restarting -> "…"
-                                controller.running -> "⏹"
-                                else -> "▶"
-                            },
-                            label = when {
-                                controller.restarting -> "Перезапуск..."
-                                controller.running -> "Стоп"
-                                else -> "Старт"
-                            },
-                            tooltip = if (controller.running) "Остановить маршрутизатор" else "Запустить маршрутизатор",
+                            icon = "🧹",
+                            tooltip = "Сбросить кэш DNS и пул FakeIP",
                             palette = palette,
                             enabled = !controller.restarting,
-                            accent = !controller.running,
-                            containerColor = if (controller.running) palette.danger else null,
-                            borderColor = if (controller.running) palette.danger else null,
-                            contentColor = if (controller.running) Color.White else palette.primaryContent,
-                            onClick = {
+                            onClick = { controller.flushDnsAndFakeIp() }
+                        )
+                        DesktopTooltipIconButton(
+                            icon = "↻",
+                            tooltip = if (controller.restarting) "Перезапуск..." else "Полный перезапуск маршрутизатора",
+                            palette = palette,
+                            enabled = !controller.restarting,
+                            active = controller.configNeedsRestart,
+                            borderColor = if (controller.configNeedsRestart) palette.warning else palette.border,
+                            containerColor = if (controller.configNeedsRestart) palette.warning.copy(alpha = 0.14f) else Color.Transparent,
+                            contentColor = if (controller.configNeedsRestart) palette.warning else palette.primary,
+                            onClick = { scope.launch(Dispatchers.IO) { controller.restartAll(fromHomeUi = true) } }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (showAdvancedParams) palette.primarySoftBg else palette.editorBg)
+                            .border(1.dp, if (showAdvancedParams) palette.primary else palette.border, RoundedCornerShape(7.dp))
+                            .clickable { showAdvancedParams = !showAdvancedParams }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = if (showAdvancedParams) "⚙ DNS/Цепочка ▴" else "⚙ DNS/Цепочка ▾",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (showAdvancedParams) palette.primary else palette.textSecondary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
+            // Центральная круглая кнопка питания как в Минимальном режиме + таймер и живая телеметрия
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val btnSize = if (isCompact) 114.dp else 124.dp
+                val ringColor = when {
+                    controller.restarting -> palette.warning
+                    controller.running -> palette.success
+                    else -> palette.primary
+                }
+                Box(
+                    modifier = Modifier.size(btnSize + 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val baseR = btnSize.toPx() / 2f
+                        if (controller.running || controller.restarting) {
+                            val haloR = baseR + 12.dp.toPx() * pulsePhase
+                            drawCircle(
+                                color = ringColor.copy(alpha = (1f - pulsePhase) * 0.30f),
+                                radius = haloR,
+                                center = center,
+                                style = Stroke(width = 3.dp.toPx())
+                            )
+                        }
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(ringColor.copy(alpha = 0.16f), Color.Transparent),
+                                center = center,
+                                radius = baseR + 12.dp.toPx()
+                            ),
+                            radius = baseR + 12.dp.toPx(),
+                            center = center
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(btnSize)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = if (controller.running) {
+                                        listOf(palette.success.copy(alpha = 0.22f), palette.surface)
+                                    } else {
+                                        listOf(palette.primary.copy(alpha = 0.20f), palette.surface)
+                                    }
+                                )
+                            )
+                            .border(2.5.dp, ringColor, CircleShape)
+                            .clickable(enabled = !controller.restarting) {
                                 scope.launch(Dispatchers.IO) {
                                     if (controller.running) controller.stopAll(fromHomeUi = true) else controller.startAll()
                                 }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Canvas(modifier = Modifier.size(34.dp)) {
+                                val sw = 3.2.dp.toPx()
+                                val inset = sw
+                                drawArc(
+                                    color = ringColor,
+                                    startAngle = -55f,
+                                    sweepAngle = 290f,
+                                    useCenter = false,
+                                    topLeft = Offset(inset, inset),
+                                    size = Size(size.width - inset * 2f, size.height - inset * 2f),
+                                    style = Stroke(width = sw, cap = StrokeCap.Round)
+                                )
+                                drawLine(
+                                    color = ringColor,
+                                    start = Offset(size.width / 2f, inset * 0.45f),
+                                    end = Offset(size.width / 2f, size.height * 0.46f),
+                                    strokeWidth = sw,
+                                    cap = StrokeCap.Round
+                                )
                             }
+                            Text(
+                                text = when {
+                                    controller.restarting -> "ОБНОВЛ..."
+                                    controller.running -> "ОТКЛЮЧИТЬ"
+                                    else -> "ПОДКЛЮЧИТЬ"
+                                },
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ringColor,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (controller.running) "⏱ ${formatHeroUptime(uptimeSec)}" else "Готов к подключению",
+                        fontSize = 11.5.sp,
+                        fontFamily = DesktopMonoFont,
+                        fontWeight = if (controller.running) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (controller.running) palette.textPrimary else palette.textMuted
+                    )
+                    if (controller.running) {
+                        Text(
+                            text = "↓ ${formatSpeedDesktop(controller.snapshot.downSpeed)} · ↑ ${formatSpeedDesktop(controller.snapshot.upSpeed)}",
+                            fontSize = 11.sp,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textSecondary
                         )
                     }
+                }
+                if (controller.dnsFlushNotice.isNotBlank()) {
+                    Text(controller.dnsFlushNotice, fontSize = 11.sp, color = palette.primary)
                 }
             }
 
@@ -5734,132 +6253,13 @@ private fun DesktopDashboardRoutingCard(
                 }
             }
 
-            // Железобетонная плашка о горячих изменениях: отображается ТОЛЬКО на Главной, переживает перезапуск приложения/ПК и синхронизируется в JSON.
-            // Сбрасывается только при явной остановке/перезапуске с Главной или при откате.
-            val hotPending = controller.pendingChange
-            var showHomeHotDiffDialog by remember { mutableStateOf(false) }
-            if (hotPending != null && !hotPending.requiresRestart) {
-                val hotDiff = remember(controller.configYaml, controller.settings, hotPending) {
-                    controller.computePendingRestartDiff()
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
-                        .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Text(
-                        text = "⚡ Конфиг изменён на горячую · ${hotPending.formattedDateTime()} · Профиль: ${hotPending.profileName.ifBlank { "основной" }}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary
-                    )
-                    if (hotPending.summary.isNotBlank()) {
-                        Text(
-                            text = hotPending.summary + if (hotDiff.addedCount + hotDiff.removedCount > 0) " (+${hotDiff.addedCount} / -${hotDiff.removedCount})" else "",
-                            fontSize = 10.5.sp,
-                            fontFamily = DesktopMonoFont,
-                            color = palette.textSecondary
-                        )
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { controller.acceptHotChanges() },
-                            border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f)),
-                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                            modifier = Modifier.height(28.dp)
-                        ) {
-                            Text("✓ Принять изменения", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
-                        }
-                        OutlinedButton(
-                            onClick = { controller.dismissHotChangesNotice() },
-                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                            modifier = Modifier.height(28.dp)
-                        ) {
-                            Text("✕ Скрыть", fontSize = 10.5.sp, color = palette.textSecondary)
-                        }
-                        OutlinedButton(
-                            onClick = { showHomeHotDiffDialog = true },
-                            border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.65f)),
-                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                            modifier = Modifier.height(28.dp)
-                        ) {
-                            Text("± Посмотреть изменения", fontSize = 10.5.sp, color = palette.primary)
-                        }
-                        OutlinedButton(
-                            enabled = !controller.restarting,
-                            onClick = { controller.rollbackHotChanges() },
-                            border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.8f)),
-                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                            modifier = Modifier.height(28.dp)
-                        ) {
-                            Text("↩ Откатить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.warning)
-                        }
-                    }
-                }
-                if (showHomeHotDiffDialog) {
-                    AlertDialog(
-                        onDismissRequest = { showHomeHotDiffDialog = false },
-                        containerColor = palette.surface,
-                        title = {
-                            Text(
-                                text = "Горячие изменения · ${hotPending.formattedDateTime()} (${hotPending.profileName})",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.textPrimary
-                            )
-                        },
-                        text = { DesktopConfigDiffView(hotDiff, palette) },
-                        confirmButton = {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                TextButton(
-                                    onClick = { showHomeHotDiffDialog = false },
-                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(28.dp)
-                                ) { Text("Закрыть", fontSize = 11.sp) }
-                                OutlinedButton(
-                                    onClick = {
-                                        showHomeHotDiffDialog = false
-                                        controller.dismissHotChangesNotice()
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(28.dp)
-                                ) { Text("✕ Скрыть", fontSize = 11.sp, color = palette.textSecondary) }
-                                OutlinedButton(
-                                    onClick = {
-                                        showHomeHotDiffDialog = false
-                                        controller.acceptHotChanges()
-                                    },
-                                    border = BorderStroke(1.dp, palette.success.copy(alpha = 0.85f)),
-                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(28.dp)
-                                ) { Text("✓ Принять изменения", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.success) }
-                                OutlinedButton(
-                                    onClick = {
-                                        showHomeHotDiffDialog = false
-                                        controller.rollbackHotChanges()
-                                    },
-                                    border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.8f)),
-                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(28.dp)
-                                ) { Text("↩ Откатить", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.warning) }
-                            }
-                        }
-                    )
-                }
-            }
-
-            // Режим перехвата трафика, маршрутизация, DNS и режим мульти-прокси
+            // Основные переключатели режима трафика и маршрутизации (всегда под рукой)
             var showMultiProxyTooltip by remember { mutableStateOf(false) }
             val proxyColors = LocalDesktopProxyColors.current
+            HorizontalDivider(color = palette.divider)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -5903,80 +6303,97 @@ private fun DesktopDashboardRoutingCard(
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("DNS:", fontSize = 11.sp, color = palette.textSecondary)
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .background(palette.editorBg)
-                            .border(1.dp, palette.border, CircleShape)
-                            .clickable { showDesktopDnsTooltip = true },
-                        contentAlignment = Alignment.Center
+            }
+            if (showAdvancedParams) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
-                    }
-                    DesktopDnsEnhancedMode.entries.forEach { dm ->
-                        val active = s.dnsEnhancedMode == dm
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.secondaryActionBrush else SolidColor(palette.editorBg))
-                                .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
-                                .clickable {
-                                    if (s.dnsEnhancedMode != dm) {
-                                        controller.updateSettings(s.copy(dnsEnhancedMode = dm))
-                                        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                    }
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("DNS:", fontSize = 11.sp, color = palette.textSecondary)
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, CircleShape)
+                                    .clickable { showDesktopDnsTooltip = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
+                            }
+                            DesktopDnsEnhancedMode.entries.forEach { dm ->
+                                val active = s.dnsEnhancedMode == dm
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (s.dnsEnhancedMode != dm) {
+                                                controller.updateSettings(s.copy(dnsEnhancedMode = dm))
+                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                            }
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text(dm.label, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = if (active) palette.secondaryActionContent else palette.textPrimary)
                                 }
-                                .padding(horizontal = 9.dp, vertical = 5.dp)
-                        ) {
-                            Text(dm.label, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = if (active) palette.secondaryActionContent else palette.textPrimary)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Несколько прокси:", fontSize = 11.sp, color = palette.textSecondary)
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, CircleShape)
+                                    .clickable { showMultiProxyTooltip = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
+                            }
+                            DesktopMultiProxyMode.entries.forEach { mp ->
+                                val active = s.multiProxyMode == mp
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (s.multiProxyMode != mp) {
+                                                controller.updateSettings(s.copy(multiProxyMode = mp))
+                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                            }
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text(mp.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
+                                }
+                            }
                         }
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Несколько прокси:", fontSize = 11.sp, color = palette.textSecondary)
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .background(palette.editorBg)
-                            .border(1.dp, palette.border, CircleShape)
-                            .clickable { showMultiProxyTooltip = true },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
-                    }
-                    DesktopMultiProxyMode.entries.forEach { mp ->
-                        val active = s.multiProxyMode == mp
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.secondaryActionBrush else SolidColor(palette.editorBg))
-                                .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
-                                .clickable {
-                                    if (s.multiProxyMode != mp) {
-                                        controller.updateSettings(s.copy(multiProxyMode = mp))
-                                        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                    }
-                                }
-                                .padding(horizontal = 9.dp, vertical = 5.dp)
-                        ) {
-                            Text(mp.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
-                        }
-                    }
+                    Text(
+                        text = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) {
+                            "Приоритет (fallback): используется 1-й доступный прокси (A > B > C); при его отказе трафик автоматически переключается на следующий."
+                        } else {
+                            "Цепочка (dialer-proxy): трафик проходит последовательно каскадом через все указанные узлы (A → B → C)."
+                        },
+                        fontSize = 10.5.sp,
+                        color = palette.textSecondary
+                    )
                 }
             }
-            Text(
-                text = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) {
-                    "Приоритет (fallback): используется 1-й доступный прокси (A > B > C); при его отказе трафик автоматически переключается на следующий."
-                } else {
-                    "Цепочка (dialer-proxy): трафик проходит последовательно каскадом через все указанные узлы (A → B → C)."
-                },
-                fontSize = 11.sp,
-                color = palette.textSecondary
-            )
             if (showMultiProxyTooltip) {
                 AlertDialog(
                     onDismissRequest = { showMultiProxyTooltip = false },
@@ -7977,11 +8394,12 @@ private fun DesktopDashboardProxiesCard(
 @Composable
 private fun DesktopDashboardTgWsCard(
     controller: DesktopAppController,
-    palette: DesktopPalette
+    palette: DesktopPalette,
+    initialExpanded: Boolean = false
 ) {
     val s = controller.settings
     val scope = rememberCoroutineScope()
-    var tgWsExpanded by remember { mutableStateOf(false) }
+    var tgWsExpanded by remember(initialExpanded) { mutableStateOf(initialExpanded) }
     var tgWsPortInput by remember(s.tgWsPort) { mutableStateOf(s.tgWsPort.toString()) }
     var tgWsDcInput by remember(s.tgWsDcIps) { mutableStateOf(s.tgWsDcIps) }
     var showTgWsHowToDialog by remember { mutableStateOf(false) }
@@ -10915,12 +11333,13 @@ private fun DesktopSniSummaryCard(
 @Composable
 private fun DesktopDashboardPwdttCard(
     controller: DesktopAppController,
-    palette: DesktopPalette
+    palette: DesktopPalette,
+    initialExpanded: Boolean = false
 ) {
     val isCompact = LocalCompactMode.current
     val s = controller.settings
     val scope = rememberCoroutineScope()
-    var pwdttExpanded by remember { mutableStateOf(false) }
+    var pwdttExpanded by remember(initialExpanded) { mutableStateOf(initialExpanded) }
     var linkInput by remember(s.pwdttLink) { mutableStateOf(s.pwdttLink) }
     var portInput by remember(s.pwdttPort) { mutableStateOf(s.pwdttPort.toString()) }
     var workersInput by remember(s.pwdttWorkers) { mutableStateOf(s.pwdttWorkers.toString()) }

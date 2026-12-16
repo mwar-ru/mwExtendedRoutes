@@ -3513,13 +3513,20 @@ internal fun DashboardByeDpiSection(
     onEditGroup: (ProxyGroupYamlEntry) -> Unit,
     onCreateGroupForByeDpi: () -> Unit,
     onMutateRulesYaml: (String, String) -> Unit,
-    minimalMode: Boolean = false
+    minimalMode: Boolean = false,
+    forceExpanded: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var byeDpiBlockExpanded by remember(minimalMode) {
-        mutableStateOf(if (minimalMode) false else UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, false))
+    var byeDpiBlockExpanded by remember(minimalMode, forceExpanded) {
+        mutableStateOf(
+            when {
+                forceExpanded -> true
+                minimalMode -> false
+                else -> UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_BLOCK_EXPANDED, false)
+            }
+        )
     }
     var byeDpiStrategiesExpanded by remember {
         mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_BYEDPI_STRATEGIES_EXPANDED, false))

@@ -72,6 +72,7 @@ import ru.mwar.extendedroutes.data.ConfigAnonymizer
 import ru.mwar.extendedroutes.data.ConfigHistoryManager
 import ru.mwar.extendedroutes.data.ConfigParts
 import ru.mwar.extendedroutes.data.CoreState
+import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.GeoFileInfo
 import ru.mwar.extendedroutes.data.NetworkTrigger
 import ru.mwar.extendedroutes.data.ProfileCollection
@@ -541,24 +542,6 @@ internal fun SettingsTab(
     var profileSsidsInput by remember { mutableStateOf("") }
     var profileBindCurrent by remember { mutableStateOf(true) }
 
-    // Подписки и Geo-базы
-    var subscriptions by remember { mutableStateOf(SubscriptionManager.loadSubscriptions(context)) }
-    var showAddSubModal by remember { mutableStateOf(false) }
-    var newSubName by remember { mutableStateOf("") }
-    var newSubUrl by remember { mutableStateOf("") }
-    var subBusyId by remember { mutableStateOf<String?>(null) }
-    var subStatusMsg by remember { mutableStateOf("") }
-
-    var geoFiles by remember { mutableStateOf<List<GeoFileInfo>>(emptyList()) }
-    var geoUpdating by remember { mutableStateOf(false) }
-    var geoStatusMsg by remember { mutableStateOf("") }
-
-    LaunchedEffect(settingsSubTab) {
-        if (settingsSubTab == 1) {
-            geoFiles = SubscriptionManager.getGeoFilesStatus(context.filesDir)
-            subscriptions = SubscriptionManager.loadSubscriptions(context)
-        }
-    }
 
     // SAF-лаунчеры для общего файла синхронизации и бэкапов (с явным запросом прав записи для OneDrive/облака)
     val pickSyncFileLauncher = rememberLauncherForActivityResult(
@@ -662,7 +645,6 @@ internal fun SettingsTab(
                 res.onSuccess { imported ->
                     val nextSync = ProfileStore.loadSyncConfig(context)
                     onCollectionChanged(imported.collection, nextSync)
-                    subscriptions = SubscriptionManager.loadSubscriptions(context)
                     onAfterFullRestore()
                     syncMessage = "Импортировано профилей: ${imported.importedProfilesCount} · выбран «${imported.selectedProfile.name}»"
                 }.onFailure { err ->
@@ -1584,898 +1566,20 @@ internal fun SettingsTab(
                 }
 
                 1 -> {
-                    // Подвкладка «Подписки и Geo-базы»
-                    var showSubHelp by remember { mutableStateOf(false) }
-                    var showGeoHelp by remember { mutableStateOf(false) }
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(12.dp))
-                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "Подписки (${subscriptions.size})",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.textPrimary
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (showSubHelp) palette.primary else palette.editorBg)
-                                            .border(1.dp, if (showSubHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
-                                            .clickable { showSubHelp = !showSubHelp }
-                                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = if (showSubHelp) "? Скрыть ▴" else "? Подсказка ▾",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (showSubHelp) Color.White else palette.primary
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = "Автоимпорт серверов по ссылке провайдера (Clash YAML / Base64)",
-                                    fontSize = 11.sp,
-                                    color = palette.textMuted
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                if (subscriptions.isNotEmpty()) {
-                                    OutlinedButton(
-                                        enabled = subBusyId == null,
-                                        onClick = {
-                                            scope.launch {
-                                                var curProxies = proxiesYaml
-                                                var curRules = rulesYaml
-                                                var curList = subscriptions
-                                                var okCount = 0
-                                                for (sub in subscriptions) {
-                                                    subBusyId = sub.id
-                                                    val res = SubscriptionManager.fetchAndApplySubscription(sub, curProxies, curRules)
-                                                    res.onSuccess { applied ->
-                                                        curProxies = applied.updatedProxiesYaml
-                                                        curRules = applied.updatedRulesYaml
-                                                        curList = curList.map { if (it.id == sub.id) applied.subscription else it }
-                                                        okCount++
-                                                    }.onFailure { err ->
-                                                        curList = curList.map {
-                                                            if (it.id == sub.id) it.copy(lastError = err.message ?: "Ошибка") else it
-                                                        }
-                                                    }
-                                                }
-                                                subBusyId = null
-                                                subscriptions = curList
-                                                SubscriptionManager.saveSubscriptions(context, curList)
-                                                if (okCount > 0) {
-                                                    onApplySubscriptionYaml(curProxies, curRules, "Обновлены подписки ($okCount)")
-                                                }
-                                                subStatusMsg = "Обновлено подписок: $okCount/${subscriptions.size}"
-                                            }
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                        modifier = Modifier.height(32.dp)
-                                    ) {
-                                        Text("↻ Все", fontSize = 11.sp, color = palette.textPrimary)
-                                    }
-                                }
-                                Button(
-                                    onClick = {
-                                        newSubName = ""
-                                        newSubUrl = ""
-                                        showAddSubModal = true
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
-                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(32.dp)
-                                ) {
-                                    Text("+ URL", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                                }
-                            }
-                        }
-
-                        if (showSubHelp) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
-                                    .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                                    .padding(9.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "Зачем нужны подписки и как ими пользоваться:",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.primarySoftText
-                                )
-                                Text(
-                                    text = "• Вставьте HTTPS-ссылку подписки от вашего VPN-провайдера (Clash/Mihomo YAML или Base64 со списком vless://, hy2://, trojan://, ss://, wg://) через «+ URL».\n" +
-                                        "• Приложение скачает узлы, добавит их в config.yaml и создаст отдельную группу «Sub-Имя» — её можно сразу выбрать на вкладке Главная или назначить в правилах (rules).\n" +
-                                        "• Когда провайдер обновит серверы или ключи, нажмите «↻» — список обновится автоматически без ручного копирования, а если сервер передаёт заголовок subscription-userinfo, здесь покажется остаток трафика и срок действия.",
-                                    fontSize = 10.5.sp,
-                                    color = palette.textSecondary,
-                                    lineHeight = 14.sp
-                                )
-                            }
-                        }
-
-                        if (subscriptions.isNotEmpty()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                subscriptions.forEach { sub ->
-                                    val isBusy = subBusyId == sub.id
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-                                            .padding(9.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = sub.name,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = palette.textPrimary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = "Узлов: ${sub.proxyCount} · группа ${SubscriptionManager.groupNameForSubscription(sub)} · ${SubscriptionManager.formatUpdated(sub.lastUpdatedMs)}",
-                                                    fontSize = 10.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    color = palette.textMuted,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(28.dp)
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .background(palette.surface)
-                                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                                    .clickable(enabled = subBusyId == null) {
-                                                        scope.launch {
-                                                            subBusyId = sub.id
-                                                            val res = SubscriptionManager.fetchAndApplySubscription(sub, proxiesYaml, rulesYaml)
-                                                            subBusyId = null
-                                                            res.onSuccess { applied ->
-                                                                val nextList = subscriptions.map { if (it.id == sub.id) applied.subscription else it }
-                                                                subscriptions = nextList
-                                                                SubscriptionManager.saveSubscriptions(context, nextList)
-                                                                onApplySubscriptionYaml(
-                                                                    applied.updatedProxiesYaml,
-                                                                    applied.updatedRulesYaml,
-                                                                    "Подписка ${sub.name}: ${applied.subscription.proxyCount} узлов"
-                                                                )
-                                                                subStatusMsg = "Обновлена «${sub.name}»: ${applied.subscription.proxyCount} узлов"
-                                                            }.onFailure { err ->
-                                                                val errText = err.message ?: "Ошибка загрузки"
-                                                                val nextList = subscriptions.map { if (it.id == sub.id) it.copy(lastError = errText) else it }
-                                                                subscriptions = nextList
-                                                                SubscriptionManager.saveSubscriptions(context, nextList)
-                                                                subStatusMsg = "Ошибка «${sub.name}»: $errText"
-                                                            }
-                                                        }
-                                                    },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(if (isBusy) "…" else "↻", fontSize = 13.sp, color = palette.primary)
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(28.dp)
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .background(palette.surface)
-                                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                                    .clickable(enabled = subBusyId == null) {
-                                                        val (nextP, nextR) = SubscriptionManager.removeSubscriptionFromYaml(sub, proxiesYaml, rulesYaml)
-                                                        val nextList = subscriptions.filterNot { it.id == sub.id }
-                                                        subscriptions = nextList
-                                                        SubscriptionManager.saveSubscriptions(context, nextList)
-                                                        onApplySubscriptionYaml(nextP, nextR, "Удалена подписка: ${sub.name}")
-                                                        subStatusMsg = "Подписка «${sub.name}» удалена"
-                                                    },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text("✕", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.danger)
-                                            }
-                                        }
-
-                                        if (sub.totalBytes > 0L) {
-                                            val frac = (sub.usedBytes.toFloat() / sub.totalBytes.toFloat()).coerceIn(0f, 1f)
-                                            LinearProgressIndicator(
-                                                progress = { frac },
-                                                color = if (frac > 0.85f) palette.danger else palette.primary,
-                                                trackColor = palette.divider,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(4.dp)
-                                                    .clip(RoundedCornerShape(2.dp))
-                                            )
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text(
-                                                    text = "${SubscriptionManager.formatBytesShort(sub.usedBytes)} / ${SubscriptionManager.formatBytesShort(sub.totalBytes)}",
-                                                    fontSize = 10.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    color = palette.textSecondary
-                                                )
-                                                val exp = SubscriptionManager.formatExpireDate(sub.expireEpochSec)
-                                                if (exp.isNotEmpty()) {
-                                                    Text("до $exp", fontSize = 10.sp, color = palette.textMuted)
-                                                }
-                                            }
-                                        }
-                                        if (sub.lastError.isNotBlank()) {
-                                            Text("⚠ ${sub.lastError}", fontSize = 10.sp, color = palette.danger)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (subStatusMsg.isNotBlank()) {
-                            Text(subStatusMsg, fontSize = 11.sp, color = palette.primarySoftText)
-                        }
-                    }
-
-                    // Карточка «GeoIP / GeoSite базы»
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(12.dp))
-                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "Базы GeoIP и GeoSite",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.textPrimary
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (showGeoHelp) palette.primary else palette.editorBg)
-                                            .border(1.dp, if (showGeoHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
-                                            .clickable { showGeoHelp = !showGeoHelp }
-                                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = if (showGeoHelp) "? Скрыть ▴" else "? Подсказка ▾",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (showGeoHelp) Color.White else palette.primary
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = "Словари стран и сервисов для правил GEOIP / GEOSITE",
-                                    fontSize = 11.sp,
-                                    color = palette.textMuted
-                                )
-                            }
-                            Button(
-                                enabled = !geoUpdating,
-                                onClick = {
-                                    scope.launch {
-                                        geoUpdating = true
-                                        geoStatusMsg = "Загрузка Geo-баз..."
-                                        val res = SubscriptionManager.downloadGeoFiles(context.filesDir) { msg ->
-                                            geoStatusMsg = msg
-                                        }
-                                        geoUpdating = false
-                                        geoFiles = SubscriptionManager.getGeoFilesStatus(context.filesDir)
-                                        geoStatusMsg = res.fold(
-                                            onSuccess = {
-                                                CoreState.setGeoLastUpdatedMs(context, System.currentTimeMillis())
-                                                "Загружено файлов: $it (применится при перезапуске VPN)"
-                                            },
-                                            onFailure = { "Ошибка загрузки: ${it.message}" }
-                                        )
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.height(34.dp)
-                            ) {
-                                Text(if (geoUpdating) "Загрузка..." else "Обновить", fontSize = 11.sp, color = Color.White)
-                            }
-                        }
-
-                        if (showGeoHelp) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
-                                    .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                                    .padding(9.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "Зачем нужны Geo-базы и в чём разница GEOSITE / GEOIP:",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.primarySoftText
-                                )
-                                Text(
-                                    text = "• GEOSITE (geosite.dat) — готовые списки доменов сервисов и категорий. Одно правило GEOSITE,youtube заменяет сотни доменов YouTube, googlevideo и CDN.\n" +
-                                        "• GEOIP (geoip.metadb / country.mmdb) — определяет страну или сеть по IP-адресу. Например, GEOIP,RU,DIRECT пустит все российские IP напрямую, а GEOIP,PRIVATE,DIRECT не тронет локальную сеть.\n" +
-                                        "• Опция no-resolve для GEOIP пропускает DNS-запрос для доменных подключений и ускоряет работу.\n" +
-                                        "• Нажмите «Обновить» (достаточно раз в месяц), перезапустите VPN и соберите готовое правило в конструкторе ниже.",
-                                    fontSize = 10.5.sp,
-                                    color = palette.textSecondary,
-                                    lineHeight = 14.sp
-                                )
-                            }
-                        }
-
-                        // Автообновление Geo-баз (периодичность)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 9.dp, vertical = 7.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Автообновление Geo-баз",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = if (state.geoLastUpdatedMs > 0L) {
-                                        "Обновл.: ${SubscriptionManager.formatUpdated(state.geoLastUpdatedMs)}"
-                                    } else {
-                                        "Ещё не обновлялось"
-                                    },
-                                    fontSize = 10.sp,
-                                    color = palette.textMuted
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                listOf(0 to "Выкл", 3 to "3 дн.", 7 to "7 дн.", 30 to "30 дн.").forEach { (days, label) ->
-                                    val selected = state.geoAutoUpdateDays == days
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(7.dp))
-                                            .background(if (selected) palette.primary else palette.surface)
-                                            .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(7.dp))
-                                            .clickable { CoreState.setGeoAutoUpdateDays(context, days) }
-                                            .padding(vertical = 6.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            fontSize = 10.5.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (selected) Color.White else palette.textPrimary
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            geoFiles.forEach { gf ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(palette.editorBg, RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = gf.fileName,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = palette.textPrimary
-                                    )
-                                    Text(
-                                        text = if (gf.exists) {
-                                            "${SubscriptionManager.formatBytesShort(gf.sizeBytes)} · ${SubscriptionManager.formatUpdated(gf.lastModifiedMs)}"
-                                        } else {
-                                            "Не загружен"
-                                        },
-                                        fontSize = 10.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = if (gf.exists) palette.success else palette.textMuted
-                                    )
-                                }
-                            }
-                        }
-
-                        if (geoStatusMsg.isNotBlank()) {
-                            Text(geoStatusMsg, fontSize = 11.sp, color = palette.primarySoftText)
-                        }
-
-                        // Интерактивный конструктор Geo-правил (GEOSITE / GEOIP)
-                        val geoProxyColors = LocalProxyColors.current
-                        val geoTargets = remember(proxiesYaml, rulesYaml) {
-                            val groupNames = ProxyLinkParser.extractProxyGroupsDetailed(rulesYaml).map { it.name }
-                            val proxyNames = ProxyLinkParser.extractProxiesFromYaml(proxiesYaml).map { it.name }
-                            (groupNames + proxyNames + listOf("DIRECT", "REJECT")).distinct()
-                        }
-                        val geositePresets = remember {
-                            listOf(
-                                "youtube" to "YouTube + CDN",
-                                "google" to "Google",
-                                "openai" to "ChatGPT",
-                                "telegram" to "Telegram",
-                                "discord" to "Discord",
-                                "instagram" to "Instagram",
-                                "twitter" to "X / Twitter",
-                                "category-ads-all" to "Реклама",
-                                "ru" to "Сайты РФ",
-                                "cn" to "Сайты CN"
-                            )
-                        }
-                        val geoipPresets = remember {
-                            listOf(
-                                "RU" to "Россия",
-                                "PRIVATE" to "Локальная сеть",
-                                "US" to "США",
-                                "DE" to "Германия",
-                                "NL" to "Нидерланды",
-                                "TELEGRAM" to "IP Telegram",
-                                "GOOGLE" to "IP Google"
-                            )
-                        }
-                        var geoRuleType by remember { mutableStateOf("GEOSITE") }
-                        var geoTagInput by remember { mutableStateOf("youtube") }
-                        var geoNoResolve by remember { mutableStateOf(false) }
-                        var geoSelectedTarget by remember(geoTargets) {
-                            mutableStateOf(
-                                geoTargets.firstOrNull { !it.equals("DIRECT", true) && !it.equals("REJECT", true) }
-                                    ?: geoTargets.firstOrNull()
-                                    ?: "DIRECT"
-                            )
-                        }
-                        var geoBuilderFeedback by remember { mutableStateOf("") }
-                        var geoBuilderFeedbackIsError by remember { mutableStateOf(false) }
-
-                        val currentGeoPresets = if (geoRuleType == "GEOSITE") geositePresets else geoipPresets
-                        val cleanGeoTag = geoTagInput.trim().let { if (geoRuleType == "GEOIP") it.uppercase(Locale.US) else it.lowercase(Locale.US) }
-                        val effectiveTag = cleanGeoTag.ifBlank { if (geoRuleType == "GEOSITE") "youtube" else "RU" }
-                        val noResolveSuffix = if (geoRuleType == "GEOIP" && geoNoResolve) ",no-resolve" else ""
-                        val previewGeoRule = "- $geoRuleType,$effectiveTag,$geoSelectedTarget$noResolveSuffix"
-                        val presetHumanHint = currentGeoPresets.firstOrNull { it.first.equals(effectiveTag, ignoreCase = true) }?.second
-                        val targetHumanText = when (geoSelectedTarget.uppercase(Locale.US)) {
-                            "DIRECT" -> "пойдут напрямую (DIRECT)"
-                            "REJECT" -> "будут заблокированы (REJECT)"
-                            else -> "пойдут через «$geoSelectedTarget»"
-                        }
-                        val previewExplanation = if (geoRuleType == "GEOSITE") {
-                            val what = if (presetHumanHint != null) "категории «$effectiveTag» ($presetHumanHint)" else "категории «$effectiveTag»"
-                            "Все домены $what $targetHumanText."
-                        } else {
-                            val what = if (presetHumanHint != null) "«$effectiveTag» ($presetHumanHint)" else "«$effectiveTag»"
-                            val nr = if (geoNoResolve) " (без DNS-резолва)" else ""
-                            "Все IP-адреса $what$nr $targetHumanText."
-                        }
-
-                        HorizontalDivider(color = palette.divider)
-
-                        var showGeoBuilderAdvanced by remember { mutableStateOf(false) }
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(palette.editorBg, RoundedCornerShape(10.dp))
-                                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable { showGeoBuilderAdvanced = !showGeoBuilderAdvanced }
-                                    .padding(vertical = 2.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "⚙ Расширенные · Конструктор Geo-правил (GEOSITE / GEOIP)",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = if (showGeoBuilderAdvanced) "▲" else "▼",
-                                    fontSize = 11.sp,
-                                    color = palette.textMuted
-                                )
-                            }
-
-                            if (showGeoBuilderAdvanced) {
-                            // Переключатель GEOSITE / GEOIP
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                listOf(
-                                    "GEOSITE" to "GEOSITE (сервисы)",
-                                    "GEOIP" to "GEOIP (страны/IP)"
-                                ).forEach { (typeKey, typeLabel) ->
-                                    val active = geoRuleType == typeKey
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (active) palette.primary else palette.surface)
-                                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                if (geoRuleType != typeKey) {
-                                                    geoRuleType = typeKey
-                                                    geoTagInput = if (typeKey == "GEOSITE") "youtube" else "RU"
-                                                    if (typeKey == "GEOIP") geoSelectedTarget = "DIRECT"
-                                                    geoBuilderFeedback = ""
-                                                }
-                                            }
-                                            .padding(horizontal = 6.dp, vertical = 7.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = typeLabel,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (active) palette.primaryContent else palette.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-
-                            Text(
-                                text = if (geoRuleType == "GEOSITE") "1. Сервис / категория доменов:" else "1. Страна / IP-сеть:",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.textSecondary
-                            )
-
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                currentGeoPresets.forEach { (code, caption) ->
-                                    val isSel = cleanGeoTag.equals(code, ignoreCase = true)
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isSel) palette.primarySoftBg else palette.surface)
-                                            .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                geoTagInput = code
-                                                if (code == "category-ads-all") geoSelectedTarget = "REJECT"
-                                                else if (code == "RU" || code == "PRIVATE" || code == "ru") geoSelectedTarget = "DIRECT"
-                                                geoBuilderFeedback = ""
-                                            }
-                                            .padding(horizontal = 7.dp, vertical = 4.dp)
-                                    ) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = code,
-                                                fontSize = 10.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (isSel) palette.primary else palette.textPrimary
-                                            )
-                                            Text(
-                                                text = caption,
-                                                fontSize = 9.5.sp,
-                                                color = palette.textMuted
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedTextField(
-                                    value = geoTagInput,
-                                    onValueChange = {
-                                        geoTagInput = it.filter { ch -> ch.isLetterOrDigit() || ch == '-' || ch == '_' || ch == '@' || ch == '!' }
-                                        geoBuilderFeedback = ""
-                                    },
-                                    singleLine = true,
-                                    label = { Text(if (geoRuleType == "GEOSITE") "Категория GEOSITE" else "Код GEOIP", fontSize = 10.sp) },
-                                    textStyle = TextStyle(fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (geoRuleType == "GEOIP") {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable { geoNoResolve = !geoNoResolve }
-                                    ) {
-                                        Checkbox(
-                                            checked = geoNoResolve,
-                                            onCheckedChange = { geoNoResolve = it },
-                                            colors = CheckboxDefaults.colors(checkedColor = palette.primary)
-                                        )
-                                        Text("no-resolve", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary)
-                                    }
-                                }
-                            }
-
-                            Text(
-                                text = "2. Куда направить трафик:",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.textSecondary
-                            )
-
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                geoTargets.forEach { targetName ->
-                                    val isSel = geoSelectedTarget == targetName
-                                    val tColor = ProxyColorPalette.colorFor(targetName, geoProxyColors, palette.isDark)
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isSel) tColor.copy(alpha = 0.22f) else palette.surface)
-                                            .border(if (isSel) 1.5.dp else 1.dp, if (isSel) tColor else palette.border, RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                geoSelectedTarget = targetName
-                                                geoBuilderFeedback = ""
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    ) {
-                                        Text(
-                                            text = when (targetName) {
-                                                "DIRECT" -> "DIRECT (напрямую)"
-                                                "REJECT" -> "REJECT (блок)"
-                                                else -> targetName
-                                            },
-                                            fontSize = 10.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                            color = tColor
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Предпросмотр собранного правила + понятное описание
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.surface, RoundedCornerShape(8.dp))
-                                    .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 9.dp, vertical = 7.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Text(
-                                    text = previewGeoRule,
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.primary
-                                )
-                                Text(
-                                    text = previewExplanation,
-                                    fontSize = 10.5.sp,
-                                    color = palette.textSecondary
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                OutlinedButton(
-                                    enabled = cleanGeoTag.isNotBlank(),
-                                    onClick = {
-                                        onCopyText("Geo-правило", previewGeoRule)
-                                        geoBuilderFeedbackIsError = false
-                                        geoBuilderFeedback = "Скопировано: $previewGeoRule"
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                    modifier = Modifier.weight(1f).height(34.dp)
-                                ) {
-                                    Text("Скопировать", fontSize = 11.sp, color = palette.textPrimary)
-                                }
-                                Button(
-                                    enabled = cleanGeoTag.isNotBlank(),
-                                    onClick = {
-                                        val normTarget = previewGeoRule.removePrefix("-").trim()
-                                        val exists = rulesYaml.lineSequence().any { ln ->
-                                            val tr = ln.trim()
-                                            tr.startsWith("-") && tr.removePrefix("-").trim().equals(normTarget, ignoreCase = true)
-                                        }
-                                        if (exists) {
-                                            geoBuilderFeedbackIsError = true
-                                            geoBuilderFeedback = "Такое правило уже есть в rules:"
-                                        } else {
-                                            val rawLines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
-                                            var rulesIdx = -1
-                                            var matchIdx = -1
-                                            var inRules = false
-                                            for (i in rawLines.indices) {
-                                                val line = rawLines[i]
-                                                val t = line.trim()
-                                                if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
-                                                    inRules = t.startsWith("rules:")
-                                                    if (inRules) rulesIdx = i
-                                                    continue
-                                                }
-                                                if (inRules && t.startsWith("-") && t.removePrefix("-").trim().substringBefore(",").trim().equals("MATCH", true)) {
-                                                    matchIdx = i
-                                                }
-                                            }
-                                            val inserted = "  $previewGeoRule"
-                                            when {
-                                                matchIdx >= 0 -> rawLines.add(matchIdx, inserted)
-                                                rulesIdx >= 0 -> rawLines.add(rulesIdx + 1, inserted)
-                                                else -> {
-                                                    rawLines.add("rules:")
-                                                    rawLines.add(inserted)
-                                                    rawLines.add("  - MATCH,DIRECT")
-                                                }
-                                            }
-                                            onApplySubscriptionYaml(
-                                                proxiesYaml,
-                                                rawLines.joinToString("\n"),
-                                                "Geo-правило: $geoRuleType,$effectiveTag → $geoSelectedTarget"
-                                            )
-                                            geoBuilderFeedbackIsError = false
-                                            geoBuilderFeedback = "Правило вставлено в rules: перед MATCH"
-                                        }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                    modifier = Modifier.weight(1.2f).height(34.dp)
-                                ) {
-                                    Text("+ Вставить в конфиг", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                                }
-                            }
-
-                            if (geoBuilderFeedback.isNotBlank()) {
-                                Text(
-                                    text = geoBuilderFeedback,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (geoBuilderFeedbackIsError) palette.warning else palette.success
-                                )
-                            }
-                            }
-                        }
-                    }
+                    SettingsSubscriptionsAndGeoSubTab(
+                        palette = palette,
+                        state = state,
+                        proxiesYaml = proxiesYaml,
+                        rulesYaml = rulesYaml,
+                        onCopyText = onCopyText,
+                        onApplySubscriptionYaml = onApplySubscriptionYaml
+                    )
                 }
 
                 else -> {
-                    // Подвкладка «Система, Поведение VPN, Тема и Обновления»
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(12.dp))
-                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Поведение VPN и автозапуск",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Обход локальной сети (LAN / SMB)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                                Text("192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12 и mDNS идут напрямую", fontSize = 10.sp, color = palette.textMuted)
-                            }
-                            Switch(
-                                checked = state.lanBypassEnabled,
-                                onCheckedChange = { enabled ->
-                                    CoreState.setLanBypassEnabled(context, enabled)
-                                    if (state.running) CoreState.setConfigNeedsRestart(true)
-                                }
-                            )
-                        }
-
-                        HorizontalDivider(color = palette.divider)
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Автозапуск при открытии приложения", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                                Text("Поднимать VPN автоматически при входе в mwExtendedRoutes", fontSize = 10.sp, color = palette.textMuted)
-                            }
-                            Switch(
-                                checked = state.autoStartOnOpen,
-                                onCheckedChange = { CoreState.setAutoStartOnOpen(context, it) }
-                            )
-                        }
-
-                        HorizontalDivider(color = palette.divider)
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Автозапуск при загрузке Android", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                                Text("BootReceiver: поднимать VPN после перезагрузки телефона", fontSize = 10.sp, color = palette.textMuted)
-                            }
-                            Switch(
-                                checked = state.autoStartOnBoot,
-                                onCheckedChange = { CoreState.setAutoStartOnBoot(context, it) }
-                            )
-                        }
-                    }
-
-                    DashboardThemeAndUpdateSection(
-                        state = state,
+                    SettingsSystemAndThemeSubTab(
                         palette = palette,
+                        state = state,
                         updateInfo = updateInfo,
                         updateStatus = updateStatus,
                         checkingUpdate = checkingUpdate,
@@ -2485,19 +1589,8 @@ internal fun SettingsTab(
                         downloadedApk = downloadedApk,
                         releaseNotesExpanded = releaseNotesExpanded,
                         onToggleReleaseNotesExpanded = onToggleReleaseNotesExpanded,
-                        onSetThemeMode = { mode -> CoreState.setThemeMode(context, mode) },
-                        onSetAccentColorHex = { hex -> CoreState.setAccentColorHex(context, hex) },
-                        onSetAccentColorHex2 = { hex -> CoreState.setAccentColorHex2(context, hex) },
-                        onSetAccentGradientEnabled = { enabled -> CoreState.setAccentGradientEnabled(context, enabled) },
-                        onSetAccentButtonsStrength = { pct -> CoreState.setAccentButtonsStrength(context, pct) },
-                        onSetAccentSurfacesStrength = { pct -> CoreState.setAccentSurfacesStrength(context, pct) },
-                        onSetUiScalePercent = { pct -> CoreState.setUiScalePercent(context, pct) },
-                        onSetAutoCheckUpdates = { enabled -> CoreState.setAutoCheckUpdates(context, enabled) },
                         onShowFullReleaseNotes = onShowFullReleaseNotes,
-                        onOpenUrl = { directUrl ->
-                            runCatching { UpdateManager.openUrlInBrowser(context, directUrl) }
-                        },
-                        onCopyUrl = { directUrl -> onCopyText("Ссылка Releases", directUrl) },
+                        onCopyText = onCopyText,
                         onRunUpdateCheck = onRunUpdateCheck,
                         onDownloadOrInstall = onDownloadOrInstall
                     )
@@ -2633,6 +1726,854 @@ internal fun SettingsTab(
         }
     }
 
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsSubscriptionsAndGeoSubTab(
+    palette: MwPalette,
+    state: CoreUiState,
+    proxiesYaml: String,
+    rulesYaml: String,
+    onCopyText: (String, String) -> Unit,
+    onApplySubscriptionYaml: (newProxiesYaml: String, newRulesYaml: String, logNote: String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var subscriptions by remember { mutableStateOf(SubscriptionManager.loadSubscriptions(context)) }
+    var showAddSubModal by remember { mutableStateOf(false) }
+    var newSubName by remember { mutableStateOf("") }
+    var newSubUrl by remember { mutableStateOf("") }
+    var subBusyId by remember { mutableStateOf<String?>(null) }
+    var subStatusMsg by remember { mutableStateOf("") }
+
+    var geoFiles by remember { mutableStateOf<List<GeoFileInfo>>(emptyList()) }
+    var geoUpdating by remember { mutableStateOf(false) }
+    var geoStatusMsg by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        geoFiles = SubscriptionManager.getGeoFilesStatus(context.filesDir)
+        subscriptions = SubscriptionManager.loadSubscriptions(context)
+    }
+
+    // Подвкладка «Подписки и Geo-базы»
+    var showSubHelp by remember { mutableStateOf(false) }
+    var showGeoHelp by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(12.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Подписки (${subscriptions.size})",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (showSubHelp) palette.primary else palette.editorBg)
+                            .border(1.dp, if (showSubHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
+                            .clickable { showSubHelp = !showSubHelp }
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (showSubHelp) "? Скрыть ▴" else "? Подсказка ▾",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (showSubHelp) Color.White else palette.primary
+                        )
+                    }
+                }
+                Text(
+                    text = "Автоимпорт серверов по ссылке провайдера (Clash YAML / Base64)",
+                    fontSize = 11.sp,
+                    color = palette.textMuted
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                if (subscriptions.isNotEmpty()) {
+                    OutlinedButton(
+                        enabled = subBusyId == null,
+                        onClick = {
+                            scope.launch {
+                                var curProxies = proxiesYaml
+                                var curRules = rulesYaml
+                                var curList = subscriptions
+                                var okCount = 0
+                                for (sub in subscriptions) {
+                                    subBusyId = sub.id
+                                    val res = SubscriptionManager.fetchAndApplySubscription(sub, curProxies, curRules)
+                                    res.onSuccess { applied ->
+                                        curProxies = applied.updatedProxiesYaml
+                                        curRules = applied.updatedRulesYaml
+                                        curList = curList.map { if (it.id == sub.id) applied.subscription else it }
+                                        okCount++
+                                    }.onFailure { err ->
+                                        curList = curList.map {
+                                            if (it.id == sub.id) it.copy(lastError = err.message ?: "Ошибка") else it
+                                        }
+                                    }
+                                }
+                                subBusyId = null
+                                subscriptions = curList
+                                SubscriptionManager.saveSubscriptions(context, curList)
+                                if (okCount > 0) {
+                                    onApplySubscriptionYaml(curProxies, curRules, "Обновлены подписки ($okCount)")
+                                }
+                                subStatusMsg = "Обновлено подписок: $okCount/${subscriptions.size}"
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("↻ Все", fontSize = 11.sp, color = palette.textPrimary)
+                    }
+                }
+                Button(
+                    onClick = {
+                        newSubName = ""
+                        newSubUrl = ""
+                        showAddSubModal = true
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text("+ URL", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                }
+            }
+        }
+
+        if (showSubHelp) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                    .padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "Зачем нужны подписки и как ими пользоваться:",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primarySoftText
+                )
+                Text(
+                    text = "• Вставьте HTTPS-ссылку подписки от вашего VPN-провайдера (Clash/Mihomo YAML или Base64 со списком vless://, hy2://, trojan://, ss://, wg://) через «+ URL».\n" +
+                        "• Приложение скачает узлы, добавит их в config.yaml и создаст отдельную группу «Sub-Имя» — её можно сразу выбрать на вкладке Главная или назначить в правилах (rules).\n" +
+                        "• Когда провайдер обновит серверы или ключи, нажмите «↻» — список обновится автоматически без ручного копирования, а если сервер передаёт заголовок subscription-userinfo, здесь покажется остаток трафика и срок действия.",
+                    fontSize = 10.5.sp,
+                    color = palette.textSecondary,
+                    lineHeight = 14.sp
+                )
+            }
+        }
+
+        if (subscriptions.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                subscriptions.forEach { sub ->
+                    val isBusy = subBusyId == sub.id
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                            .padding(9.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = sub.name,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Узлов: ${sub.proxyCount} · группа ${SubscriptionManager.groupNameForSubscription(sub)} · ${SubscriptionManager.formatUpdated(sub.lastUpdatedMs)}",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .clickable(enabled = subBusyId == null) {
+                                        scope.launch {
+                                            subBusyId = sub.id
+                                            val res = SubscriptionManager.fetchAndApplySubscription(sub, proxiesYaml, rulesYaml)
+                                            subBusyId = null
+                                            res.onSuccess { applied ->
+                                                val nextList = subscriptions.map { if (it.id == sub.id) applied.subscription else it }
+                                                subscriptions = nextList
+                                                SubscriptionManager.saveSubscriptions(context, nextList)
+                                                onApplySubscriptionYaml(
+                                                    applied.updatedProxiesYaml,
+                                                    applied.updatedRulesYaml,
+                                                    "Подписка ${sub.name}: ${applied.subscription.proxyCount} узлов"
+                                                )
+                                                subStatusMsg = "Обновлена «${sub.name}»: ${applied.subscription.proxyCount} узлов"
+                                            }.onFailure { err ->
+                                                val errText = err.message ?: "Ошибка загрузки"
+                                                val nextList = subscriptions.map { if (it.id == sub.id) it.copy(lastError = errText) else it }
+                                                subscriptions = nextList
+                                                SubscriptionManager.saveSubscriptions(context, nextList)
+                                                subStatusMsg = "Ошибка «${sub.name}»: $errText"
+                                            }
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(if (isBusy) "…" else "↻", fontSize = 13.sp, color = palette.primary)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .clickable(enabled = subBusyId == null) {
+                                        val (nextP, nextR) = SubscriptionManager.removeSubscriptionFromYaml(sub, proxiesYaml, rulesYaml)
+                                        val nextList = subscriptions.filterNot { it.id == sub.id }
+                                        subscriptions = nextList
+                                        SubscriptionManager.saveSubscriptions(context, nextList)
+                                        onApplySubscriptionYaml(nextP, nextR, "Удалена подписка: ${sub.name}")
+                                        subStatusMsg = "Подписка «${sub.name}» удалена"
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("✕", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                            }
+                        }
+
+                        if (sub.totalBytes > 0L) {
+                            val frac = (sub.usedBytes.toFloat() / sub.totalBytes.toFloat()).coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { frac },
+                                color = if (frac > 0.85f) palette.danger else palette.primary,
+                                trackColor = palette.divider,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "${SubscriptionManager.formatBytesShort(sub.usedBytes)} / ${SubscriptionManager.formatBytesShort(sub.totalBytes)}",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textSecondary
+                                )
+                                val exp = SubscriptionManager.formatExpireDate(sub.expireEpochSec)
+                                if (exp.isNotEmpty()) {
+                                    Text("до $exp", fontSize = 10.sp, color = palette.textMuted)
+                                }
+                            }
+                        }
+                        if (sub.lastError.isNotBlank()) {
+                            Text("⚠ ${sub.lastError}", fontSize = 10.sp, color = palette.danger)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (subStatusMsg.isNotBlank()) {
+            Text(subStatusMsg, fontSize = 11.sp, color = palette.primarySoftText)
+        }
+    }
+
+    // Карточка «GeoIP / GeoSite базы»
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(12.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Базы GeoIP и GeoSite",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (showGeoHelp) palette.primary else palette.editorBg)
+                            .border(1.dp, if (showGeoHelp) palette.primary else palette.border, RoundedCornerShape(10.dp))
+                            .clickable { showGeoHelp = !showGeoHelp }
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (showGeoHelp) "? Скрыть ▴" else "? Подсказка ▾",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (showGeoHelp) Color.White else palette.primary
+                        )
+                    }
+                }
+                Text(
+                    text = "Словари стран и сервисов для правил GEOIP / GEOSITE",
+                    fontSize = 11.sp,
+                    color = palette.textMuted
+                )
+            }
+            Button(
+                enabled = !geoUpdating,
+                onClick = {
+                    scope.launch {
+                        geoUpdating = true
+                        geoStatusMsg = "Загрузка Geo-баз..."
+                        val res = SubscriptionManager.downloadGeoFiles(context.filesDir) { msg ->
+                            geoStatusMsg = msg
+                        }
+                        geoUpdating = false
+                        geoFiles = SubscriptionManager.getGeoFilesStatus(context.filesDir)
+                        geoStatusMsg = res.fold(
+                            onSuccess = {
+                                CoreState.setGeoLastUpdatedMs(context, System.currentTimeMillis())
+                                "Загружено файлов: $it (применится при перезапуске VPN)"
+                            },
+                            onFailure = { "Ошибка загрузки: ${it.message}" }
+                        )
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(34.dp)
+            ) {
+                Text(if (geoUpdating) "Загрузка..." else "Обновить", fontSize = 11.sp, color = Color.White)
+            }
+        }
+
+        if (showGeoHelp) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                    .padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "Зачем нужны Geo-базы и в чём разница GEOSITE / GEOIP:",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primarySoftText
+                )
+                Text(
+                    text = "• GEOSITE (geosite.dat) — готовые списки доменов сервисов и категорий. Одно правило GEOSITE,youtube заменяет сотни доменов YouTube, googlevideo и CDN.\n" +
+                        "• GEOIP (geoip.metadb / country.mmdb) — определяет страну или сеть по IP-адресу. Например, GEOIP,RU,DIRECT пустит все российские IP напрямую, а GEOIP,PRIVATE,DIRECT не тронет локальную сеть.\n" +
+                        "• Опция no-resolve для GEOIP пропускает DNS-запрос для доменных подключений и ускоряет работу.\n" +
+                        "• Нажмите «Обновить» (достаточно раз в месяц), перезапустите VPN и соберите готовое правило в конструкторе ниже.",
+                    fontSize = 10.5.sp,
+                    color = palette.textSecondary,
+                    lineHeight = 14.sp
+                )
+            }
+        }
+
+        // Автообновление Geo-баз (периодичность)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                .padding(horizontal = 9.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Автообновление Geo-баз",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = if (state.geoLastUpdatedMs > 0L) {
+                        "Обновл.: ${SubscriptionManager.formatUpdated(state.geoLastUpdatedMs)}"
+                    } else {
+                        "Ещё не обновлялось"
+                    },
+                    fontSize = 10.sp,
+                    color = palette.textMuted
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                listOf(0 to "Выкл", 3 to "3 дн.", 7 to "7 дн.", 30 to "30 дн.").forEach { (days, label) ->
+                    val selected = state.geoAutoUpdateDays == days
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (selected) palette.primary else palette.surface)
+                            .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(7.dp))
+                            .clickable { CoreState.setGeoAutoUpdateDays(context, days) }
+                            .padding(vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) Color.White else palette.textPrimary
+                        )
+                    }
+                }
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            geoFiles.forEach { gf ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = gf.fileName,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = if (gf.exists) {
+                            "${SubscriptionManager.formatBytesShort(gf.sizeBytes)} · ${SubscriptionManager.formatUpdated(gf.lastModifiedMs)}"
+                        } else {
+                            "Не загружен"
+                        },
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (gf.exists) palette.success else palette.textMuted
+                    )
+                }
+            }
+        }
+
+        if (geoStatusMsg.isNotBlank()) {
+            Text(geoStatusMsg, fontSize = 11.sp, color = palette.primarySoftText)
+        }
+
+        // Интерактивный конструктор Geo-правил (GEOSITE / GEOIP)
+        val geoProxyColors = LocalProxyColors.current
+        val geoTargets = remember(proxiesYaml, rulesYaml) {
+            val groupNames = ProxyLinkParser.extractProxyGroupsDetailed(rulesYaml).map { it.name }
+            val proxyNames = ProxyLinkParser.extractProxiesFromYaml(proxiesYaml).map { it.name }
+            (groupNames + proxyNames + listOf("DIRECT", "REJECT")).distinct()
+        }
+        val geositePresets = remember {
+            listOf(
+                "youtube" to "YouTube + CDN",
+                "google" to "Google",
+                "openai" to "ChatGPT",
+                "telegram" to "Telegram",
+                "discord" to "Discord",
+                "instagram" to "Instagram",
+                "twitter" to "X / Twitter",
+                "category-ads-all" to "Реклама",
+                "ru" to "Сайты РФ",
+                "cn" to "Сайты CN"
+            )
+        }
+        val geoipPresets = remember {
+            listOf(
+                "RU" to "Россия",
+                "PRIVATE" to "Локальная сеть",
+                "US" to "США",
+                "DE" to "Германия",
+                "NL" to "Нидерланды",
+                "TELEGRAM" to "IP Telegram",
+                "GOOGLE" to "IP Google"
+            )
+        }
+        var geoRuleType by remember { mutableStateOf("GEOSITE") }
+        var geoTagInput by remember { mutableStateOf("youtube") }
+        var geoNoResolve by remember { mutableStateOf(false) }
+        var geoSelectedTarget by remember(geoTargets) {
+            mutableStateOf(
+                geoTargets.firstOrNull { !it.equals("DIRECT", true) && !it.equals("REJECT", true) }
+                    ?: geoTargets.firstOrNull()
+                    ?: "DIRECT"
+            )
+        }
+        var geoBuilderFeedback by remember { mutableStateOf("") }
+        var geoBuilderFeedbackIsError by remember { mutableStateOf(false) }
+
+        val currentGeoPresets = if (geoRuleType == "GEOSITE") geositePresets else geoipPresets
+        val cleanGeoTag = geoTagInput.trim().let { if (geoRuleType == "GEOIP") it.uppercase(Locale.US) else it.lowercase(Locale.US) }
+        val effectiveTag = cleanGeoTag.ifBlank { if (geoRuleType == "GEOSITE") "youtube" else "RU" }
+        val noResolveSuffix = if (geoRuleType == "GEOIP" && geoNoResolve) ",no-resolve" else ""
+        val previewGeoRule = "- $geoRuleType,$effectiveTag,$geoSelectedTarget$noResolveSuffix"
+        val presetHumanHint = currentGeoPresets.firstOrNull { it.first.equals(effectiveTag, ignoreCase = true) }?.second
+        val targetHumanText = when (geoSelectedTarget.uppercase(Locale.US)) {
+            "DIRECT" -> "пойдут напрямую (DIRECT)"
+            "REJECT" -> "будут заблокированы (REJECT)"
+            else -> "пойдут через «$geoSelectedTarget»"
+        }
+        val previewExplanation = if (geoRuleType == "GEOSITE") {
+            val what = if (presetHumanHint != null) "категории «$effectiveTag» ($presetHumanHint)" else "категории «$effectiveTag»"
+            "Все домены $what $targetHumanText."
+        } else {
+            val what = if (presetHumanHint != null) "«$effectiveTag» ($presetHumanHint)" else "«$effectiveTag»"
+            val nr = if (geoNoResolve) " (без DNS-резолва)" else ""
+            "Все IP-адреса $what$nr $targetHumanText."
+        }
+
+        HorizontalDivider(color = palette.divider)
+
+        var showGeoBuilderAdvanced by remember { mutableStateOf(false) }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.editorBg, RoundedCornerShape(10.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { showGeoBuilderAdvanced = !showGeoBuilderAdvanced }
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "⚙ Расширенные · Конструктор Geo-правил (GEOSITE / GEOIP)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = if (showGeoBuilderAdvanced) "▲" else "▼",
+                    fontSize = 11.sp,
+                    color = palette.textMuted
+                )
+            }
+
+            if (showGeoBuilderAdvanced) {
+            // Переключатель GEOSITE / GEOIP
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "GEOSITE" to "GEOSITE (сервисы)",
+                    "GEOIP" to "GEOIP (страны/IP)"
+                ).forEach { (typeKey, typeLabel) ->
+                    val active = geoRuleType == typeKey
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (active) palette.primary else palette.surface)
+                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .clickable {
+                                if (geoRuleType != typeKey) {
+                                    geoRuleType = typeKey
+                                    geoTagInput = if (typeKey == "GEOSITE") "youtube" else "RU"
+                                    if (typeKey == "GEOIP") geoSelectedTarget = "DIRECT"
+                                    geoBuilderFeedback = ""
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = typeLabel,
+                            fontSize = 11.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            color = if (active) palette.primaryContent else palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = if (geoRuleType == "GEOSITE") "1. Сервис / категория доменов:" else "1. Страна / IP-сеть:",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.textSecondary
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                currentGeoPresets.forEach { (code, caption) ->
+                    val isSel = cleanGeoTag.equals(code, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isSel) palette.primarySoftBg else palette.surface)
+                            .border(1.dp, if (isSel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .clickable {
+                                geoTagInput = code
+                                if (code == "category-ads-all") geoSelectedTarget = "REJECT"
+                                else if (code == "RU" || code == "PRIVATE" || code == "ru") geoSelectedTarget = "DIRECT"
+                                geoBuilderFeedback = ""
+                            }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = code,
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isSel) palette.primary else palette.textPrimary
+                            )
+                            Text(
+                                text = caption,
+                                fontSize = 9.5.sp,
+                                color = palette.textMuted
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = geoTagInput,
+                    onValueChange = {
+                        geoTagInput = it.filter { ch -> ch.isLetterOrDigit() || ch == '-' || ch == '_' || ch == '@' || ch == '!' }
+                        geoBuilderFeedback = ""
+                    },
+                    singleLine = true,
+                    label = { Text(if (geoRuleType == "GEOSITE") "Категория GEOSITE" else "Код GEOIP", fontSize = 10.sp) },
+                    textStyle = TextStyle(fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
+                    modifier = Modifier.weight(1f)
+                )
+                if (geoRuleType == "GEOIP") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { geoNoResolve = !geoNoResolve }
+                    ) {
+                        Checkbox(
+                            checked = geoNoResolve,
+                            onCheckedChange = { geoNoResolve = it },
+                            colors = CheckboxDefaults.colors(checkedColor = palette.primary)
+                        )
+                        Text("no-resolve", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary)
+                    }
+                }
+            }
+
+            Text(
+                text = "2. Куда направить трафик:",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.textSecondary
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                geoTargets.forEach { targetName ->
+                    val isSel = geoSelectedTarget == targetName
+                    val tColor = ProxyColorPalette.colorFor(targetName, geoProxyColors, palette.isDark)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isSel) tColor.copy(alpha = 0.22f) else palette.surface)
+                            .border(if (isSel) 1.5.dp else 1.dp, if (isSel) tColor else palette.border, RoundedCornerShape(6.dp))
+                            .clickable {
+                                geoSelectedTarget = targetName
+                                geoBuilderFeedback = ""
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = when (targetName) {
+                                "DIRECT" -> "DIRECT (напрямую)"
+                                "REJECT" -> "REJECT (блок)"
+                                else -> targetName
+                            },
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                            color = tColor
+                        )
+                    }
+                }
+            }
+
+            // Предпросмотр собранного правила + понятное описание
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surface, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = previewGeoRule,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.primary
+                )
+                Text(
+                    text = previewExplanation,
+                    fontSize = 10.5.sp,
+                    color = palette.textSecondary
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    enabled = cleanGeoTag.isNotBlank(),
+                    onClick = {
+                        onCopyText("Geo-правило", previewGeoRule)
+                        geoBuilderFeedbackIsError = false
+                        geoBuilderFeedback = "Скопировано: $previewGeoRule"
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(34.dp)
+                ) {
+                    Text("Скопировать", fontSize = 11.sp, color = palette.textPrimary)
+                }
+                Button(
+                    enabled = cleanGeoTag.isNotBlank(),
+                    onClick = {
+                        val normTarget = previewGeoRule.removePrefix("-").trim()
+                        val exists = rulesYaml.lineSequence().any { ln ->
+                            val tr = ln.trim()
+                            tr.startsWith("-") && tr.removePrefix("-").trim().equals(normTarget, ignoreCase = true)
+                        }
+                        if (exists) {
+                            geoBuilderFeedbackIsError = true
+                            geoBuilderFeedback = "Такое правило уже есть в rules:"
+                        } else {
+                            val rawLines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
+                            var rulesIdx = -1
+                            var matchIdx = -1
+                            var inRules = false
+                            for (i in rawLines.indices) {
+                                val line = rawLines[i]
+                                val t = line.trim()
+                                if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                                    inRules = t.startsWith("rules:")
+                                    if (inRules) rulesIdx = i
+                                    continue
+                                }
+                                if (inRules && t.startsWith("-") && t.removePrefix("-").trim().substringBefore(",").trim().equals("MATCH", true)) {
+                                    matchIdx = i
+                                }
+                            }
+                            val inserted = "  $previewGeoRule"
+                            when {
+                                matchIdx >= 0 -> rawLines.add(matchIdx, inserted)
+                                rulesIdx >= 0 -> rawLines.add(rulesIdx + 1, inserted)
+                                else -> {
+                                    rawLines.add("rules:")
+                                    rawLines.add(inserted)
+                                    rawLines.add("  - MATCH,DIRECT")
+                                }
+                            }
+                            onApplySubscriptionYaml(
+                                proxiesYaml,
+                                rawLines.joinToString("\n"),
+                                "Geo-правило: $geoRuleType,$effectiveTag → $geoSelectedTarget"
+                            )
+                            geoBuilderFeedbackIsError = false
+                            geoBuilderFeedback = "Правило вставлено в rules: перед MATCH"
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1.2f).height(34.dp)
+                ) {
+                    Text("+ Вставить в конфиг", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                }
+            }
+
+            if (geoBuilderFeedback.isNotBlank()) {
+                Text(
+                    text = geoBuilderFeedback,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (geoBuilderFeedbackIsError) palette.warning else palette.success
+                )
+            }
+            }
+        }
+    }
+
     // Модалка добавления подписки
     if (showAddSubModal) {
         CompactModalDialog(
@@ -2710,6 +2651,124 @@ internal fun SettingsTab(
             }
         }
     }
+}
+
+@Composable
+private fun SettingsSystemAndThemeSubTab(
+    palette: MwPalette,
+    state: CoreUiState,
+    updateInfo: ReleaseUpdateInfo?,
+    updateStatus: String,
+    checkingUpdate: Boolean,
+    downloadingUpdate: Boolean,
+    downloadProgress: Int,
+    downloadProgressText: String,
+    downloadedApk: File?,
+    releaseNotesExpanded: Boolean,
+    onToggleReleaseNotesExpanded: () -> Unit,
+    onShowFullReleaseNotes: () -> Unit,
+    onCopyText: (String, String) -> Unit,
+    onRunUpdateCheck: () -> Unit,
+    onDownloadOrInstall: () -> Unit
+) {
+    val context = LocalContext.current
+    // Подвкладка «Система, Поведение VPN, Тема и Обновления»
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(12.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Поведение VPN и автозапуск",
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.textPrimary
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Обход локальной сети (LAN / SMB)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                Text("192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12 и mDNS идут напрямую", fontSize = 10.sp, color = palette.textMuted)
+            }
+            Switch(
+                checked = state.lanBypassEnabled,
+                onCheckedChange = { enabled ->
+                    CoreState.setLanBypassEnabled(context, enabled)
+                    if (state.running) CoreState.setConfigNeedsRestart(true)
+                }
+            )
+        }
+
+        HorizontalDivider(color = palette.divider)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Автозапуск при открытии приложения", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                Text("Поднимать VPN автоматически при входе в mwExtendedRoutes", fontSize = 10.sp, color = palette.textMuted)
+            }
+            Switch(
+                checked = state.autoStartOnOpen,
+                onCheckedChange = { CoreState.setAutoStartOnOpen(context, it) }
+            )
+        }
+
+        HorizontalDivider(color = palette.divider)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Автозапуск при загрузке Android", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                Text("BootReceiver: поднимать VPN после перезагрузки телефона", fontSize = 10.sp, color = palette.textMuted)
+            }
+            Switch(
+                checked = state.autoStartOnBoot,
+                onCheckedChange = { CoreState.setAutoStartOnBoot(context, it) }
+            )
+        }
+    }
+
+    DashboardThemeAndUpdateSection(
+        state = state,
+        palette = palette,
+        updateInfo = updateInfo,
+        updateStatus = updateStatus,
+        checkingUpdate = checkingUpdate,
+        downloadingUpdate = downloadingUpdate,
+        downloadProgress = downloadProgress,
+        downloadProgressText = downloadProgressText,
+        downloadedApk = downloadedApk,
+        releaseNotesExpanded = releaseNotesExpanded,
+        onToggleReleaseNotesExpanded = onToggleReleaseNotesExpanded,
+        onSetThemeMode = { mode -> CoreState.setThemeMode(context, mode) },
+        onSetAccentColorHex = { hex -> CoreState.setAccentColorHex(context, hex) },
+        onSetAccentColorHex2 = { hex -> CoreState.setAccentColorHex2(context, hex) },
+        onSetAccentGradientEnabled = { enabled -> CoreState.setAccentGradientEnabled(context, enabled) },
+        onSetAccentButtonsStrength = { pct -> CoreState.setAccentButtonsStrength(context, pct) },
+        onSetAccentSurfacesStrength = { pct -> CoreState.setAccentSurfacesStrength(context, pct) },
+        onSetUiScalePercent = { pct -> CoreState.setUiScalePercent(context, pct) },
+        onSetAutoCheckUpdates = { enabled -> CoreState.setAutoCheckUpdates(context, enabled) },
+        onShowFullReleaseNotes = onShowFullReleaseNotes,
+        onOpenUrl = { directUrl ->
+            runCatching { UpdateManager.openUrlInBrowser(context, directUrl) }
+        },
+        onCopyUrl = { directUrl -> onCopyText("Ссылка Releases", directUrl) },
+        onRunUpdateCheck = onRunUpdateCheck,
+        onDownloadOrInstall = onDownloadOrInstall
+    )
 }
 
 internal fun openLocalFileInDefaultApp(context: Context, file: File, mimeType: String): Result<Unit> = runCatching {

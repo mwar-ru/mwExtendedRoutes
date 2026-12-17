@@ -3623,7 +3623,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         }
                                         withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
                                         withStyle(SpanStyle(color = palette.textSecondary)) {
-                                            append(if (s.tunEnabled) "TUN" else "Прокси")
+                                            append(if (s.trafficMode == DesktopTrafficMode.TUN) "TUN" else "Прокси")
                                         }
                                         if (controller.running) {
                                             withStyle(SpanStyle(color = palette.textMuted)) { append(" · ") }
@@ -3917,7 +3917,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         maxLines = 1
                                     )
                                     Text(
-                                        text = if (s.tunEnabled) "TUN" else "Прокси",
+                                        text = if (s.trafficMode == DesktopTrafficMode.TUN) "TUN" else "Прокси",
                                         fontSize = 9.5.sp,
                                         fontFamily = DesktopMonoFont,
                                         color = palette.textMuted,
@@ -4966,14 +4966,20 @@ private fun DesktopDashboardRoutingCard(
         }
     }
 
+    val activeNonDirectProcessCount = remember(controller.configYaml) {
+        DesktopYamlHelper.extractAllProcessRules(controller.configYaml).count { (_, target) ->
+            !target.equals("DIRECT", true) && !target.equals("REJECT", true)
+        }
+    }
+
     val protectionSummary = remember(
         s.routingMode,
         activeServerName,
         activeServerPing,
         activeProxiesAndGroupsCount,
-        s.appsOnlyWhitelist.size,
-        s.appsOnlyBlacklist.size,
-        s.appsOnlyUseBlacklist,
+        activeNonDirectProcessCount,
+        s.appsOnlyBlacklistProcesses.size,
+        s.appsOnlyBlacklist,
         s.globalTunnelAppsOnly,
         s.trafficMode
     ) {
@@ -4985,10 +4991,10 @@ private fun DesktopDashboardRoutingCard(
             } else {
                 "Весь трафик → $activeServerName$pingSuffix"
             }
-            DesktopRoutingMode.APPS_ONLY -> if (s.appsOnlyUseBlacklist) {
-                "Все кроме ${s.appsOnlyBlacklist.size} прил. → $activeServerName$pingSuffix"
+            DesktopRoutingMode.APPS_ONLY -> if (s.appsOnlyBlacklist) {
+                "Все кроме ${s.appsOnlyBlacklistProcesses.size} прил. → $activeServerName$pingSuffix"
             } else {
-                "Только ${s.appsOnlyWhitelist.size} прил. → $activeServerName$pingSuffix"
+                "Только $activeNonDirectProcessCount прил. → $activeServerName$pingSuffix"
             }
             DesktopRoutingMode.DIRECT -> "Напрямую (без прокси, только обход DPI при включении)"
         }

@@ -2202,6 +2202,7 @@ private fun AndroidTopStatusBar(
     palette: MwPalette,
     coreState: CoreUiState,
     profileCollection: ProfileCollection,
+    activeProfileId: String,
     downSpeed: Long,
     upSpeed: Long,
     activeConnNames: List<String>,
@@ -2220,8 +2221,8 @@ private fun AndroidTopStatusBar(
     var showLongTapTip by remember { mutableStateOf(false) }
     var showProfileMenu by remember { mutableStateOf(false) }
 
-    val activeProfileName = remember(profileCollection) {
-        profileCollection.profiles.firstOrNull { it.id == profileCollection.activeProfileId }?.name
+    val activeProfileName = remember(profileCollection, activeProfileId) {
+        profileCollection.profiles.firstOrNull { it.id == activeProfileId }?.name
             ?: profileCollection.profiles.firstOrNull()?.name
             ?: "Основной"
     }
@@ -2293,7 +2294,7 @@ private fun AndroidTopStatusBar(
                     modifier = Modifier.background(palette.surface)
                 ) {
                     profileCollection.profiles.forEach { prof ->
-                        val active = prof.id == profileCollection.activeProfileId
+                        val active = prof.id == activeProfileId
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -4012,6 +4013,7 @@ private fun MwAppRoot(
                 palette = palette,
                 coreState = coreState,
                 profileCollection = profileCollection,
+                activeProfileId = syncConfig.activeProfileId,
                 downSpeed = monitorState.downSpeed,
                 upSpeed = monitorState.upSpeed,
                 activeConnNames = topActiveConnNames,
@@ -8656,7 +8658,7 @@ private fun DashboardVpnRoutingCard(
     serverOptions: List<Pair<String, String>>,
     proxyDelays: Map<String, Int>,
     pingingAll: Boolean,
-    liveSelectGroups: List<LiveProxyGroup>,
+    liveSelectGroups: List<LiveProxyGroupInfo>,
     proxyGroupEntries: List<ProxyGroupEntry>,
     detailedProxyGroups: List<ProxyGroupYamlEntry>,
     yamlProxies: List<ProxyYamlEntry>,

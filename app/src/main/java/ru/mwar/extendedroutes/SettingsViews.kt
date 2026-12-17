@@ -732,7 +732,8 @@ internal fun SettingsTab(
         ) {
             when (settingsSubTab) {
                 0 -> {
-                    // 1. Карточка «Это устройство» (для автовыбора профиля из общего массива)
+                    // 1. Сворачиваемая карточка «Имя устройства» (для автовыбора профиля из общего массива)
+                    var showDeviceNameAdvanced by remember { mutableStateOf(false) }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -741,42 +742,62 @@ internal fun SettingsTab(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = "Имя устройства (для общего массива профилей)",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary
-                        )
-                        Text(
-                            text = "Если один и тот же файл профилей синхронизируется между телефоном и ПК, каждое устройство автоматически выбирает свой привязанный профиль.",
-                            fontSize = 11.sp,
-                            color = palette.textSecondary
-                        )
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showDeviceNameAdvanced = !showDeviceNameAdvanced }
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            OutlinedTextField(
-                                value = deviceNameInput,
-                                onValueChange = { deviceNameInput = it },
-                                singleLine = true,
-                                label = { Text("Название устройства", fontSize = 11.sp) },
-                                textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
+                            Text(
+                                text = "⚙ Расширенные · Имя устройства: ${deviceNameInput.ifBlank { "не задано" }}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            Button(
-                                onClick = {
-                                    val updated = ProfileStore.setDeviceName(context, deviceNameInput)
-                                    deviceNameInput = updated.deviceName
-                                    onCollectionChanged(collection, updated)
-                                    syncMessage = "Устройство сохранено: ${updated.deviceName}"
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.height(42.dp)
+                            Text(
+                                text = if (showDeviceNameAdvanced) "▲" else "▼",
+                                fontSize = 11.sp,
+                                color = palette.textMuted
+                            )
+                        }
+                        if (showDeviceNameAdvanced) {
+                            Text(
+                                text = "Если один и тот же файл профилей синхронизируется между телефоном и ПК, каждое устройство автоматически выбирает свой привязанный профиль.",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Сохр.", fontSize = 12.sp, color = Color.White)
+                                OutlinedTextField(
+                                    value = deviceNameInput,
+                                    onValueChange = { deviceNameInput = it },
+                                    singleLine = true,
+                                    label = { Text("Название устройства", fontSize = 11.sp) },
+                                    textStyle = TextStyle(fontSize = 12.sp, color = palette.textPrimary),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = {
+                                        val updated = ProfileStore.setDeviceName(context, deviceNameInput)
+                                        deviceNameInput = updated.deviceName
+                                        onCollectionChanged(collection, updated)
+                                        syncMessage = "Устройство сохранено: ${updated.deviceName}"
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(42.dp)
+                                ) {
+                                    Text("Сохр.", fontSize = 12.sp, color = Color.White)
+                                }
                             }
                         }
                     }
@@ -1407,121 +1428,151 @@ internal fun SettingsTab(
 
                         HorizontalDivider(color = palette.divider)
 
+                        var showSyncAdvanced by remember { mutableStateOf(false) }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                .clickable { showSyncAdvanced = !showSyncAdvanced }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Button(
+                            Text(
+                                text = "⚙ Расширенные · Ручной экспорт/импорт и файлы",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (showSyncAdvanced) "▲" else "▼",
+                                fontSize = 10.5.sp,
+                                color = palette.textMuted
+                            )
+                        }
+
+                        if (showSyncAdvanced) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Button(
+                                    enabled = !syncBusy,
+                                    onClick = {
+                                        scope.launch {
+                                            syncBusy = true
+                                            val res = withContext(Dispatchers.IO) {
+                                                val json = ProfileStore.exportSharedBundleJson(context, includeFullBackup = true)
+                                                ProfileStore.exportJsonToDownloads(context, json)
+                                            }
+                                            syncBusy = false
+                                            val refreshedCol = ProfileStore.loadCollection(context) ?: collection
+                                            onCollectionChanged(refreshedCol, syncConfig)
+                                            syncMessage = res.fold(
+                                                onSuccess = { path -> "Экспортировано в Загрузки: $path" },
+                                                onFailure = { err -> "Ошибка экспорта: ${err.message}" }
+                                            )
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
+                                ) {
+                                    Text("Экспорт JSON", fontSize = 11.sp, color = Color.White, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    enabled = !syncBusy,
+                                    onClick = { importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
+                                ) {
+                                    Text("Импорт JSON", fontSize = 11.sp, color = palette.primary, maxLines = 1)
+                                }
+                            }
+
+                            OutlinedButton(
                                 enabled = !syncBusy,
                                 onClick = {
                                     scope.launch {
                                         syncBusy = true
                                         val res = withContext(Dispatchers.IO) {
-                                            val json = ProfileStore.exportSharedBundleJson(context, includeFullBackup = true)
-                                            ProfileStore.exportJsonToDownloads(context, json)
+                                            val rawJson = ProfileStore.exportSharedBundleJson(
+                                                context,
+                                                includeFullBackup = true,
+                                                recordHistoryEntry = false
+                                            )
+                                            val anonJson = ConfigAnonymizer.anonymizeSharedJson(rawJson)
+                                            ProfileStore.exportJsonToDownloads(
+                                                context,
+                                                anonJson,
+                                                filePrefix = "mwExtendedRoutes-anonymized"
+                                            )
                                         }
                                         syncBusy = false
-                                        val refreshedCol = ProfileStore.loadCollection(context) ?: collection
-                                        onCollectionChanged(refreshedCol, syncConfig)
                                         syncMessage = res.fold(
-                                            onSuccess = { path -> "Экспортировано в Загрузки: $path" },
-                                            onFailure = { err -> "Ошибка экспорта: ${err.message}" }
+                                            onSuccess = { path -> "Обезличенный JSON в Загрузках: $path" },
+                                            onFailure = { err -> "Ошибка обезличенного экспорта: ${err.message}" }
                                         )
                                     }
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(34.dp)
+                                modifier = Modifier.fillMaxWidth().height(34.dp)
                             ) {
-                                Text("Экспорт JSON", fontSize = 11.sp, color = Color.White, maxLines = 1)
+                                Text("🛡 Обезличенный JSON (в Загрузки)", fontSize = 11.sp, color = palette.primary, maxLines = 1)
                             }
-                            OutlinedButton(
-                                enabled = !syncBusy,
-                                onClick = { importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(34.dp)
-                            ) {
-                                Text("Импорт JSON", fontSize = 11.sp, color = palette.primary, maxLines = 1)
-                            }
-                        }
-
-                        OutlinedButton(
-                            enabled = !syncBusy,
-                            onClick = {
-                                scope.launch {
-                                    syncBusy = true
-                                    val res = withContext(Dispatchers.IO) {
-                                        val rawJson = ProfileStore.exportSharedBundleJson(
-                                            context,
-                                            includeFullBackup = true,
-                                            recordHistoryEntry = false
-                                        )
-                                        val anonJson = ConfigAnonymizer.anonymizeSharedJson(rawJson)
-                                        ProfileStore.exportJsonToDownloads(
-                                            context,
-                                            anonJson,
-                                            filePrefix = "mwExtendedRoutes-anonymized"
-                                        )
-                                    }
-                                    syncBusy = false
-                                    syncMessage = res.fold(
-                                        onSuccess = { path -> "Обезличенный JSON в Загрузках: $path" },
-                                        onFailure = { err -> "Ошибка обезличенного экспорта: ${err.message}" }
-                                    )
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            modifier = Modifier.fillMaxWidth().height(34.dp)
-                        ) {
-                            Text("🛡 Обезличенный JSON (в Загрузки)", fontSize = 11.sp, color = palette.primary, maxLines = 1)
-                        }
-                        Text(
-                            text = "Вырезает все комментарии, маскирует ключи, серверы, порты, AWG-параметры и пароли символами A/a/0 и переименовывает прокси, группы, профили и устройства (Proxy1, ProxyGroup1, Profile1, Device1).",
-                            fontSize = 10.sp,
-                            color = palette.textMuted
-                        )
-
-                        HorizontalDivider(color = palette.divider)
-
-                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Text(
-                                text = "Локальные файлы конфигурации (в программе по умолчанию)",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary
+                                text = "Вырезает все комментарии, маскирует ключи, серверы, порты, AWG-параметры и пароли символами A/a/0 и переименовывает прокси, группы, профили и устройства (Proxy1, ProxyGroup1, Profile1, Device1).",
+                                fontSize = 10.sp,
+                                color = palette.textMuted
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val cfgFile = File(context.filesDir, "config.yaml")
-                                        if (!cfgFile.exists()) {
-                                            runCatching { cfgFile.writeText(ConfigParts(baseYaml, proxiesYaml, rulesYaml).combineToConfigYaml()) }
-                                        }
-                                        openLocalFileInDefaultApp(context, cfgFile, "text/plain").fold(
-                                            onSuccess = { syncMessage = "Открыт локальный config.yaml" },
-                                            onFailure = { err -> syncMessage = "Не удалось открыть config.yaml: ${err.message}" }
-                                        )
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    modifier = Modifier.weight(1f).height(34.dp)
+
+                            HorizontalDivider(color = palette.divider)
+
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Text(
+                                    text = "Локальные файлы конфигурации (в программе по умолчанию)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text("↗ config.yaml", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        val profFile = File(context.filesDir, "profiles_store_v1.json")
-                                        openLocalFileInDefaultApp(context, profFile, "application/json").fold(
-                                            onSuccess = { syncMessage = "Открыт локальный profiles.json" },
-                                            onFailure = { err -> syncMessage = "Не удалось открыть profiles.json: ${err.message}" }
-                                        )
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    modifier = Modifier.weight(1f).height(34.dp)
-                                ) {
-                                    Text("↗ profiles.json", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cfgFile = File(context.filesDir, "config.yaml")
+                                            if (!cfgFile.exists()) {
+                                                runCatching { cfgFile.writeText(ConfigParts(baseYaml, proxiesYaml, rulesYaml).combineToConfigYaml()) }
+                                            }
+                                            openLocalFileInDefaultApp(context, cfgFile, "text/plain").fold(
+                                                onSuccess = { syncMessage = "Открыт локальный config.yaml" },
+                                                onFailure = { err -> syncMessage = "Не удалось открыть config.yaml: ${err.message}" }
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.weight(1f).height(34.dp)
+                                    ) {
+                                        Text("↗ config.yaml", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val profFile = File(context.filesDir, "profiles_store_v1.json")
+                                            openLocalFileInDefaultApp(context, profFile, "application/json").fold(
+                                                onSuccess = { syncMessage = "Открыт локальный profiles.json" },
+                                                onFailure = { err -> syncMessage = "Не удалось открыть profiles.json: ${err.message}" }
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.weight(1f).height(34.dp)
+                                    ) {
+                                        Text("↗ profiles.json", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                                    }
                                 }
                             }
                         }
@@ -2054,6 +2105,7 @@ internal fun SettingsTab(
 
                         HorizontalDivider(color = palette.divider)
 
+                        var showGeoBuilderAdvanced by remember { mutableStateOf(false) }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2062,13 +2114,32 @@ internal fun SettingsTab(
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = "Конструктор Geo-правила",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { showGeoBuilderAdvanced = !showGeoBuilderAdvanced }
+                                    .padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "⚙ Расширенные · Конструктор Geo-правил (GEOSITE / GEOIP)",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = if (showGeoBuilderAdvanced) "▲" else "▼",
+                                    fontSize = 11.sp,
+                                    color = palette.textMuted
+                                )
+                            }
 
+                            if (showGeoBuilderAdvanced) {
                             // Переключатель GEOSITE / GEOIP
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -2326,6 +2397,7 @@ internal fun SettingsTab(
                                     fontWeight = FontWeight.Medium,
                                     color = if (geoBuilderFeedbackIsError) palette.warning else palette.success
                                 )
+                            }
                             }
                         }
                     }

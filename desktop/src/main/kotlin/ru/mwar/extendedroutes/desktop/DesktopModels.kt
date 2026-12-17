@@ -572,10 +572,10 @@ object DesktopDirs {
 }
 
 enum class DesktopRoutingMode(val key: String, val label: String) {
-    RULE("rule", "Rules"),
+    RULE("rule", "По правилам"),
     APPS_ONLY("apps_only", "Приложения"),
-    GLOBAL("global", "Global"),
-    DIRECT("direct", "Direct");
+    GLOBAL("global", "Весь трафик"),
+    DIRECT("direct", "Напрямую");
 
     companion object {
         fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: RULE
@@ -583,8 +583,8 @@ enum class DesktopRoutingMode(val key: String, val label: String) {
 }
 
 enum class DesktopDnsEnhancedMode(val key: String, val label: String) {
-    FAKE_IP("fake-ip", "fake-ip"),
-    REDIR_HOST("redir-host", "redir-host");
+    FAKE_IP("fake-ip", "Быстрый (fake-ip)"),
+    REDIR_HOST("redir-host", "Совместимый (redir-host)");
 
     companion object {
         fun fromKey(k: String?) = entries.firstOrNull { it.key.equals(k?.trim(), ignoreCase = true) } ?: FAKE_IP

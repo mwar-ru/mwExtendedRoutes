@@ -5220,6 +5220,136 @@ object DesktopYamlHelper {
         )
     }
 
+    private val GEOSITE_SERVICE_DOMAINS: Map<String, Set<String>> = mapOf(
+        "youtube" to setOf("youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "yt3.ggpht.com", "youtube-nocookie.com"),
+        "discord" to setOf("discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discordcdn.com"),
+        "instagram" to setOf("instagram.com", "cdninstagram.com", "ig.me"),
+        "twitter" to setOf("twitter.com", "x.com", "t.co", "twimg.com"),
+        "openai" to setOf("openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"),
+        "telegram" to setOf("telegram.org", "t.me", "telegram.me"),
+        "twitch" to setOf("twitch.tv", "ttvnw.net", "jtvnw.net"),
+        "netflix" to setOf("netflix.com", "nflxvideo.net", "nflxext.com", "nflximg.net"),
+        "spotify" to setOf("spotify.com", "scdn.co", "spoti.fi"),
+        "rutracker" to setOf("rutracker.org", "rutracker.net", "rutracker.cc"),
+        "facebook" to setOf("facebook.com", "fbcdn.net", "fb.com", "messenger.com"),
+        "tiktok" to setOf("tiktok.com", "tiktokcdn.com", "tiktokv.com", "musical.ly"),
+        "steam" to setOf("steampowered.com", "steamcommunity.com", "steamstatic.com", "steamcontent.com"),
+        "github" to setOf("github.com", "githubusercontent.com", "githubassets.com"),
+        "reddit" to setOf("reddit.com", "redd.it", "redditstatic.com", "redditmedia.com"),
+        "whatsapp" to setOf("whatsapp.com", "whatsapp.net"),
+        "anthropic" to setOf("anthropic.com", "claude.ai"),
+        "notion" to setOf("notion.so", "notion.site"),
+        "medium" to setOf("medium.com"),
+        "soundcloud" to setOf("soundcloud.com", "sndcdn.com"),
+        "patreon" to setOf("patreon.com"),
+        "canva" to setOf("canva.com"),
+        "figma" to setOf("figma.com")
+    )
+
+    fun geositeCategoryCoversDomain(category: String, domain: String): Boolean {
+        val cat = category.trim().lowercase(Locale.US)
+        val host = domain.trim().lowercase(Locale.US).removeSuffix(".")
+        val mapped = GEOSITE_SERVICE_DOMAINS[cat] ?: return false
+        return mapped.any { d -> host == d || host.endsWith(".$d") }
+    }
+
+    /**
+     * Geo-совместимое умное обновление правила для домена:
+     * - если выше в rules уже стоит односервисное правило GEOSITE (например GEOSITE,youtube,ProxyA),
+     *   обновляет именно его на newProxyTarget (чтобы YouTube и его CDN googlevideo/ytimg не расщеплялись),
+     *   либо пропускает, если GEOSITE уже ведёт в newProxyTarget (без дублирования DOMAIN-SUFFIX);
+     * - для широких GEOSITE/GEOIP/RULE-SET или при наличии явного доменного правила делегирует в applyTopologyRerouteRule,
+     *   поднимая точечное DOMAIN-SUFFIX правило выше перехватывающих правил.
+     */
+    fun applySmartRuleForDomain(
+        yaml: String,
+        domain: String,
+        newProxyTarget: String
+    ): DesktopTopologyRerouteResult {
+        val hostNorm = domain.trim().lowercase(Locale.US).removeSuffix(".")
+        val cleanProxy = newProxyTarget.trim()
+        if (hostNorm.isEmpty() || cleanProxy.isEmpty()) {
+            return DesktopTopologyRerouteResult(yaml, false, false, "", domain, cleanProxy, "")
+        }
+        val normalized = normalizeYaml(yaml)
+        val lines = normalized.split("\n").toMutableList()
+        var inRules = false
+        val trailingModSet = setOf("no-resolve", "src", "udp", "tcp")
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            if (!inRules) {
+                if (!trimmed.startsWith("#") && trimmed.matches(Regex("^rules\\s*:.*"))) {
+                    inRules = true
+                }
+                continue
+            }
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith("-") &&
+                !line.startsWith(" ") && !line.startsWith("\t") && trimmed.contains(":")
+            ) {
+                break
+            }
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || !trimmed.startsWith("-")) continue
+
+            val hashPos = line.indexOf('#')
+            val codePart = if (hashPos >= 0) line.substring(0, hashPos) else line
+            val inlineComment = if (hashPos >= 0) line.substring(hashPos).trimEnd() else ""
+            val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+            val rawRule = codePart.trim().removePrefix("-").trim().trim('"', '\'')
+            val parts = rawRule.split(",").map { it.trim() }
+            if (parts.size < 3) continue
+            val rType = parts[0].uppercase(Locale.US)
+            val rValRaw = parts[1].trim().trim('"', '\'')
+            val rValNorm = rValRaw.lowercase(Locale.US).removeSuffix(".")
+            val targets = parts.drop(2).filter { it.isNotEmpty() && it.lowercase(Locale.US) !in trailingModSet }
+            val trailingMods = parts.drop(2).filter { it.lowercase(Locale.US) in trailingModSet }
+            val targetJoined = targets.joinToString(",")
+
+            val isExplicitDomainMatch = when (rType) {
+                "DOMAIN" -> hostNorm == rValNorm
+                "DOMAIN-SUFFIX" -> rValNorm.isNotEmpty() && (hostNorm == rValNorm || hostNorm.endsWith(".$rValNorm"))
+                "DOMAIN-KEYWORD" -> rValNorm.isNotEmpty() && hostNorm.contains(rValNorm)
+                else -> false
+            }
+            if (isExplicitDomainMatch) {
+                break
+            }
+            if (rType == "GEOSITE" && geositeCategoryCoversDomain(rValNorm, hostNorm)) {
+                if (targetJoined.equals(cleanProxy, ignoreCase = true)) {
+                    return DesktopTopologyRerouteResult(
+                        yaml = yaml,
+                        changed = false,
+                        modifiedExisting = true,
+                        ruleType = "GEOSITE",
+                        ruleValue = rValRaw,
+                        targetProxy = cleanProxy,
+                        summary = "Уже покрыто правилом GEOSITE,$rValRaw → $cleanProxy"
+                    )
+                }
+                val modsStr = if (trailingMods.isNotEmpty()) "," + trailingMods.joinToString(",") else ""
+                val commentStr = if (inlineComment.isNotEmpty()) " $inlineComment" else ""
+                lines[i] = "$indent- GEOSITE,$rValRaw,$cleanProxy$modsStr$commentStr"
+                return DesktopTopologyRerouteResult(
+                    yaml = lines.joinToString("\n"),
+                    changed = true,
+                    modifiedExisting = true,
+                    ruleType = "GEOSITE",
+                    ruleValue = rValRaw,
+                    targetProxy = cleanProxy,
+                    summary = "Обновлено Geo-правило: GEOSITE,$rValRaw → $cleanProxy"
+                )
+            }
+        }
+
+        return applyTopologyRerouteRule(
+            yaml = yaml,
+            targetValue = hostNorm,
+            isProcess = false,
+            newProxyTarget = cleanProxy
+        )
+    }
+
     private data class DesktopParsedRuleLine(
         val prefixKey: String,
         val targets: List<String>,

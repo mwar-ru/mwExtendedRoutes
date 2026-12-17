@@ -2880,10 +2880,9 @@ object SmartRulesOptimizer {
 
             val sourceParts = ru.mwar.extendedroutes.data.ConfigHistoryManager.loadOrMigrate(appCtx.filesDir).parts
             val domainsToCheck = normalizedCandidates.filter { domain ->
-                ru.mwar.extendedroutes.data.ProxyLinkParser.applyTopologyRerouteRule(
+                ru.mwar.extendedroutes.data.ProxyLinkParser.applySmartRuleForDomain(
                     rulesYaml = sourceParts.rules,
-                    targetValue = domain,
-                    isProcess = false,
+                    domain = domain,
                     newProxyTarget = "ByeDPI"
                 ).changed
             }
@@ -2912,16 +2911,16 @@ object SmartRulesOptimizer {
                     "$domain: rules=${if (curM.ok) "${curM.pingMs}мс/${String.format(java.util.Locale.US, "%.1f", curM.speedMbps)}Mbps" else "FAIL"} vs DPI=${if (dpiM.ok) "${dpiM.pingMs}мс/${String.format(java.util.Locale.US, "%.1f", dpiM.speedMbps)}Mbps" else "FAIL"} → ${if (dpiWins) "обновить → ByeDPI" else "оставить"} ($reason)"
                 )
                 if (dpiWins) {
-                    val res = ru.mwar.extendedroutes.data.ProxyLinkParser.applyTopologyRerouteRule(
+                    val res = ru.mwar.extendedroutes.data.ProxyLinkParser.applySmartRuleForDomain(
                         rulesYaml = workingRules,
-                        targetValue = domain,
-                        isProcess = false,
+                        domain = domain,
                         newProxyTarget = "ByeDPI"
                     )
                     if (res.changed) {
                         workingRules = res.rulesYaml
-                        changedDomains.add(domain)
-                        changedDetails.add("$domain → ByeDPI ($reason)")
+                        val label = if (res.ruleType == "GEOSITE") "GEOSITE:${res.ruleValue}" else domain
+                        changedDomains.add(label)
+                        changedDetails.add("$label → ByeDPI ($reason)")
                     }
                 }
             }
@@ -2952,9 +2951,10 @@ object SmartRulesOptimizer {
                     beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
                     beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
                     beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
-                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain,
+                    currentParts = updatedParts
                 )
-                CoreState.refreshHotReloadState(updatedParts, "Умное обновление Rules (${changedDomains.size})")
+                CoreState.refreshHotReloadState(updatedParts, "Умное обновление Rules (${changedDomains.size})", appCtx)
                 runCatching {
                     appCtx.startService(
                         android.content.Intent(appCtx, MwVpnService::class.java)

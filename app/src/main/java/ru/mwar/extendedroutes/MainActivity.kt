@@ -1680,7 +1680,14 @@ class MainActivity : ComponentActivity() {
                                 ?.firstOrNull { it.id == syncCfg.activeProfileId }
                             val profId = activeProf?.id ?: syncCfg.activeProfileId
                             val profName = activeProf?.name ?: "Основной"
-                            if (structuralChanged || directAppsChanged) {
+                            if (CoreState.checkAndClearManualRollback(this, parts)) {
+                                if (CoreState.state.value.running) {
+                                    startService(
+                                        Intent(this, MwVpnService::class.java)
+                                            .setAction(MwVpnService.ACTION_RELOAD)
+                                    )
+                                }
+                            } else if (structuralChanged || directAppsChanged) {
                                 CoreState.setConfigNeedsRestart(true)
                                 val reasonNote = if (directAppsChanged && !structuralChanged) {
                                     "$note (изменён список DIRECT-приложений ОС)"
@@ -1695,7 +1702,8 @@ class MainActivity : ComponentActivity() {
                                     beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
                                     beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
                                     beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
-                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain,
+                                    currentParts = parts
                                 )
                                 CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $reasonNote) — требуется перезапуск службы")
                             } else {
@@ -1712,16 +1720,18 @@ class MainActivity : ComponentActivity() {
                                     beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
                                     beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
                                     beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
-                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain,
+                                    currentParts = parts
                                 )
                                 startService(
                                     Intent(this, MwVpnService::class.java)
                                         .setAction(MwVpnService.ACTION_RELOAD)
                                 )
-                                CoreState.refreshHotReloadState(parts, "На горячую: $note")
+                                CoreState.refreshHotReloadState(parts, "На горячую: $note", this)
                                 CoreState.appendLog("INFO", "UI", "config.yaml сохранён и применён на горячую ($combinedLen байт, $note)")
                             }
                         } else {
+                            CoreState.checkAndClearManualRollback(this, parts)
                             CoreState.appendLog("INFO", "UI", "config.yaml сохранён ($combinedLen байт, $note)")
                         }
                         versions
@@ -1751,7 +1761,12 @@ class MainActivity : ComponentActivity() {
                                 ?.firstOrNull { it.id == syncCfg.activeProfileId }
                             val profId = activeProf?.id ?: syncCfg.activeProfileId
                             val profName = activeProf?.name ?: "Основной"
-                            if (structuralChanged || directAppsChanged) {
+                            if (CoreState.checkAndClearManualRollback(this, parts)) {
+                                startService(
+                                    Intent(this, MwVpnService::class.java)
+                                        .setAction(MwVpnService.ACTION_RELOAD)
+                                )
+                            } else if (structuralChanged || directAppsChanged) {
                                 CoreState.setConfigNeedsRestart(true)
                                 val reasonNote = if (directAppsChanged && !structuralChanged) {
                                     "$note (изменён список DIRECT-приложений ОС)"
@@ -1766,7 +1781,8 @@ class MainActivity : ComponentActivity() {
                                     beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
                                     beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
                                     beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
-                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain,
+                                    currentParts = parts
                                 )
                                 CoreState.appendLog("INFO", "UI", "config.yaml применён ($combinedLen байт, $reasonNote) — требуется перезапуск службы")
                             } else {
@@ -1780,16 +1796,18 @@ class MainActivity : ComponentActivity() {
                                     beforeRoutingMode = baseline?.routingMode ?: CoreState.state.value.routingMode,
                                     beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
                                     beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
-                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
+                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain,
+                                    currentParts = parts
                                 )
                                 startService(
                                     Intent(this, MwVpnService::class.java)
                                         .setAction(MwVpnService.ACTION_RELOAD)
                                 )
-                                CoreState.refreshHotReloadState(parts, "На горячую: $note")
+                                CoreState.refreshHotReloadState(parts, "На горячую: $note", this)
                                 CoreState.appendLog("INFO", "UI", "config.yaml применён на горячую ($combinedLen байт, $note)")
                             }
                         } else {
+                            CoreState.checkAndClearManualRollback(this, parts)
                             CoreState.appendLog("INFO", "UI", "Выбрана версия конфига ($combinedLen байт, $note)")
                         }
                         versions
@@ -1986,6 +2004,142 @@ private fun HomeRouteShieldIcon(
 }
 
 @Composable
+internal fun MwVectorIcon(
+    kind: String,
+    color: Color,
+    size: Dp = 14.dp,
+    modifier: Modifier = Modifier
+) {
+    val norm = when (kind) {
+        "🧹" -> "dns_flush"
+        "📊" -> "monitor"
+        "⚙" -> "settings"
+        "↻", "🔄" -> "restart"
+        "↩" -> "rollback"
+        "⚡" -> "bolt"
+        "🛡" -> "shield"
+        "⊞" -> "routes"
+        else -> kind
+    }
+    Canvas(modifier = modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val sw = (w * 0.13f).coerceAtLeast(1.5f)
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (norm) {
+            "routes" -> {
+                val r = w * 0.13f
+                drawCircle(color, radius = r, center = Offset(w * 0.24f, h * 0.26f), style = stroke)
+                drawCircle(color, radius = r, center = Offset(w * 0.76f, h * 0.26f), style = stroke)
+                drawCircle(color, radius = r, center = Offset(w * 0.24f, h * 0.74f), style = stroke)
+                drawCircle(color, radius = r, center = Offset(w * 0.76f, h * 0.74f), style = stroke)
+                drawLine(color, Offset(w * 0.37f, h * 0.26f), Offset(w * 0.63f, h * 0.26f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.24f, h * 0.39f), Offset(w * 0.24f, h * 0.61f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.36f, h * 0.66f), Offset(w * 0.64f, h * 0.34f), sw, StrokeCap.Round)
+            }
+            "monitor" -> {
+                drawLine(color, Offset(w * 0.14f, h * 0.84f), Offset(w * 0.86f, h * 0.84f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.26f, h * 0.84f), Offset(w * 0.26f, h * 0.54f), sw * 1.45f, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.50f, h * 0.84f), Offset(w * 0.50f, h * 0.34f), sw * 1.45f, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.74f, h * 0.84f), Offset(w * 0.74f, h * 0.18f), sw * 1.45f, StrokeCap.Round)
+            }
+            "settings" -> {
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                drawCircle(color, radius = w * 0.16f, center = Offset(cx, cy), style = stroke)
+                drawCircle(color, radius = w * 0.31f, center = Offset(cx, cy), style = stroke)
+                for (i in 0 until 8) {
+                    val ang = Math.toRadians(i * 45.0)
+                    val x1 = cx + (w * 0.31f * kotlin.math.cos(ang)).toFloat()
+                    val y1 = cy + (h * 0.31f * kotlin.math.sin(ang)).toFloat()
+                    val x2 = cx + (w * 0.43f * kotlin.math.cos(ang)).toFloat()
+                    val y2 = cy + (h * 0.43f * kotlin.math.sin(ang)).toFloat()
+                    drawLine(color, Offset(x1, y1), Offset(x2, y2), sw * 1.15f, StrokeCap.Round)
+                }
+            }
+            "dns_flush" -> {
+                val inset = w * 0.16f
+                drawArc(
+                    color = color,
+                    startAngle = -35f,
+                    sweepAngle = 285f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = Size(w - inset * 2f, h - inset * 2f),
+                    style = stroke
+                )
+                drawLine(color, Offset(w * 0.72f, h * 0.16f), Offset(w * 0.84f, h * 0.34f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.84f, h * 0.34f), Offset(w * 0.64f, h * 0.38f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.39f, h * 0.41f), Offset(w * 0.61f, h * 0.63f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.61f, h * 0.41f), Offset(w * 0.39f, h * 0.63f), sw, StrokeCap.Round)
+            }
+            "restart" -> {
+                val inset = w * 0.16f
+                drawArc(
+                    color = color,
+                    startAngle = -45f,
+                    sweepAngle = 290f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = Size(w - inset * 2f, h - inset * 2f),
+                    style = stroke
+                )
+                drawLine(color, Offset(w * 0.74f, h * 0.15f), Offset(w * 0.84f, h * 0.34f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.84f, h * 0.34f), Offset(w * 0.64f, h * 0.37f), sw, StrokeCap.Round)
+            }
+            "rollback" -> {
+                drawLine(color, Offset(w * 0.22f, h * 0.42f), Offset(w * 0.42f, h * 0.22f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.22f, h * 0.42f), Offset(w * 0.42f, h * 0.60f), sw, StrokeCap.Round)
+                val p = Path().apply {
+                    moveTo(w * 0.24f, h * 0.42f)
+                    lineTo(w * 0.62f, h * 0.42f)
+                    cubicTo(w * 0.84f, h * 0.42f, w * 0.84f, h * 0.78f, w * 0.58f, h * 0.78f)
+                    lineTo(w * 0.34f, h * 0.78f)
+                }
+                drawPath(p, color = color, style = stroke)
+            }
+            "sliders" -> {
+                drawLine(color, Offset(w * 0.14f, h * 0.28f), Offset(w * 0.86f, h * 0.28f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.14f, h * 0.52f), Offset(w * 0.86f, h * 0.52f), sw, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.14f, h * 0.76f), Offset(w * 0.86f, h * 0.76f), sw, StrokeCap.Round)
+                drawCircle(color, radius = w * 0.10f, center = Offset(w * 0.34f, h * 0.28f))
+                drawCircle(color, radius = w * 0.10f, center = Offset(w * 0.68f, h * 0.52f))
+                drawCircle(color, radius = w * 0.10f, center = Offset(w * 0.44f, h * 0.76f))
+            }
+            "bolt" -> {
+                val p = Path().apply {
+                    moveTo(w * 0.58f, h * 0.12f)
+                    lineTo(w * 0.24f, h * 0.54f)
+                    lineTo(w * 0.50f, h * 0.54f)
+                    lineTo(w * 0.42f, h * 0.88f)
+                    lineTo(w * 0.78f, h * 0.44f)
+                    lineTo(w * 0.52f, h * 0.44f)
+                    close()
+                }
+                drawPath(p, color = color, style = stroke)
+            }
+            "shield" -> {
+                val p = Path().apply {
+                    moveTo(w * 0.50f, h * 0.12f)
+                    lineTo(w * 0.82f, h * 0.24f)
+                    lineTo(w * 0.82f, h * 0.52f)
+                    cubicTo(w * 0.82f, h * 0.72f, w * 0.66f, h * 0.82f, w * 0.50f, h * 0.88f)
+                    cubicTo(w * 0.34f, h * 0.82f, w * 0.18f, h * 0.72f, w * 0.18f, h * 0.52f)
+                    lineTo(w * 0.18f, h * 0.24f)
+                    close()
+                }
+                drawPath(p, color = color, style = stroke)
+            }
+        }
+    }
+}
+
+private val MW_VECTOR_ICON_KEYS = setOf(
+    "routes", "monitor", "settings", "dns_flush", "restart", "rollback", "sliders", "bolt", "shield",
+    "🧹", "📊", "⚙", "↻", "🔄", "↩", "⚡", "🛡", "⊞"
+)
+
+@Composable
 private fun StylizedNavBadge(
     label: String,
     prefixGlyph: String,
@@ -2015,16 +2169,24 @@ private fun StylizedNavBadge(
                         .border(1.1.dp, chipBorder, RoundedCornerShape(6.dp))
                         .padding(horizontal = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = prefixGlyph,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (selected) palette.primary else palette.textMuted,
-                        maxLines = 1
-                    )
+                    if (prefixGlyph in MW_VECTOR_ICON_KEYS) {
+                        MwVectorIcon(
+                            kind = prefixGlyph,
+                            color = if (selected) palette.primary else palette.textMuted,
+                            size = 12.dp
+                        )
+                    } else {
+                        Text(
+                            text = prefixGlyph,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (selected) palette.primary else palette.textMuted,
+                            maxLines = 1
+                        )
+                    }
                     Text(
                         text = label,
                         fontFamily = FontFamily.Monospace,
@@ -2107,9 +2269,10 @@ internal object UiPersistPrefs {
 
     const val KEY_GLOBAL_LIST_EXPANDED = "global_list_expanded"
     const val KEY_PROXIES_SECTION_COLLAPSED = "proxies_section_collapsed"
+    const val KEY_PROXIES_HOME_EXPANDED = "proxies_home_expanded_v14"
     const val KEY_PROXIES_BLOCK_EXPANDED = "proxies_block_expanded"
-    const val KEY_PROXIES_GROUPS_EXPANDED = "proxies_groups_expanded"
-    const val KEY_PROXIES_STANDALONE_EXPANDED = "proxies_standalone_expanded"
+    const val KEY_PROXIES_GROUPS_EXPANDED = "proxies_groups_expanded_v14"
+    const val KEY_PROXIES_STANDALONE_EXPANDED = "proxies_standalone_expanded_v14"
     const val KEY_BYEDPI_BLOCK_EXPANDED = "byedpi_block_expanded"
     const val KEY_BYEDPI_STRATEGIES_EXPANDED = "byedpi_strategies_expanded"
     const val KEY_BYEDPI_SNI_EXPANDED = "byedpi_sni_expanded"
@@ -3657,7 +3820,6 @@ private fun MwAppRoot(
         lastUnifiedSyncedCombined = comb
         savedParts = snap
         if (pc != null) {
-            CoreState.setRoutingMode(context, RoutingMode.fromKey(pc.beforeRoutingMode))
             CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(pc.beforeMultiProxyMode))
             if (pc.beforeGlobalGroup.isNotBlank()) CoreState.setGlobalProxyGroup(context, pc.beforeGlobalGroup)
             CoreState.setGlobalProxyChain(context, pc.beforeGlobalChain)
@@ -3892,7 +4054,6 @@ private fun MwAppRoot(
                             ConfigHistoryManager.setActiveVersionId(context.filesDir, ConfigHistoryManager.REFERENCE_VERSION_ID)
                     }
                     if (pc != null) {
-                        CoreState.setRoutingMode(context, RoutingMode.fromKey(pc.beforeRoutingMode))
                         CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(pc.beforeMultiProxyMode))
                         if (pc.beforeGlobalGroup.isNotBlank()) CoreState.setGlobalProxyGroup(context, pc.beforeGlobalGroup)
                         CoreState.setGlobalProxyChain(context, pc.beforeGlobalChain)
@@ -3900,7 +4061,6 @@ private fun MwAppRoot(
                         CoreState.setAppsOnlyProxyTarget(context, pc.beforeAppsOnlyProxyTarget)
                         CoreState.setAppsOnlyBlacklistPackages(context, pc.beforeAppsOnlyBlacklistPackages)
                     } else if (base != null) {
-                        CoreState.setRoutingMode(context, base.routingMode)
                         CoreState.setMultiProxyMode(context, base.multiProxyMode)
                         CoreState.setGlobalProxyGroup(context, base.globalProxyGroup)
                         CoreState.setGlobalProxyChain(context, base.globalProxyChain)
@@ -4316,38 +4476,41 @@ private fun MwAppRoot(
                             if (needsTunRebuild) {
                                 onRestartVpn()
                             } else {
-                                val baseline = CoreState.getSessionBaseline()
-                                CoreState.recordPendingChange(
-                                    context = context,
-                                    requiresRestart = false,
-                                    beforeParts = baseline?.parts ?: savedParts,
-                                    profileId = syncConfig.activeProfileId,
-                                    profileName = topProfileName.ifBlank { "Основной" },
-                                    summary = "Режим: ${mode.label}",
-                                    beforeRoutingMode = baseline?.routingMode ?: prevMode,
-                                    beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
-                                    beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
-                                    beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain
-                                )
                                 context.startService(
                                     Intent(context, MwVpnService::class.java)
                                         .setAction(MwVpnService.ACTION_RELOAD)
                                 )
-                                CoreState.refreshHotReloadState(savedParts, "Режим: ${mode.label}")
+                                CoreState.appendLog("INFO", "UI", "Локальный режим маршрутизации: ${mode.label}")
                             }
                         }
                     },
                     onSelectGlobalProxyGroup = { entry ->
+                        val prevGroup = CoreState.state.value.globalProxyGroup
                         if (!entry.enabled) {
                             mutateProxyGroupEnabled(entry, enable = true, markRestart = false)
                         }
                         CoreState.setGlobalProxyGroup(context, entry.name)
                         if (CoreState.state.value.running && CoreState.state.value.routingMode == RoutingMode.GLOBAL) {
+                            val baseline = CoreState.getSessionBaseline()
+                            CoreState.recordPendingChange(
+                                context = context,
+                                requiresRestart = false,
+                                beforeParts = baseline?.parts ?: savedParts,
+                                profileId = syncConfig.activeProfileId,
+                                profileName = topProfileName.ifBlank { "Основной" },
+                                summary = "Global → ${entry.name}",
+                                beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
+                                beforeGlobalGroup = baseline?.globalProxyGroup ?: prevGroup,
+                                beforeGlobalChain = baseline?.globalProxyChain ?: CoreState.state.value.globalProxyChain,
+                                currentParts = savedParts
+                            )
                             context.startService(
                                 Intent(context, MwVpnService::class.java)
                                     .setAction(MwVpnService.ACTION_RELOAD)
                             )
-                            CoreState.refreshHotReloadState(savedParts, "Global → ${entry.name}")
+                            CoreState.refreshHotReloadState(savedParts, "Global → ${entry.name}", context)
+                        } else {
+                            CoreState.checkAndClearManualRollback(context, savedParts)
                         }
                     },
                     onToggleGlobalSelectedAppsOnly = { enabled ->
@@ -4695,13 +4858,29 @@ private fun MwAppRoot(
                         }
                     },
                     onSetGlobalProxyChain = { hops ->
+                        val prevChain = CoreState.state.value.globalProxyChain
                         CoreState.setGlobalProxyChain(context, hops)
                         if (CoreState.state.value.running && CoreState.state.value.routingMode == RoutingMode.GLOBAL) {
+                            val baseline = CoreState.getSessionBaseline()
+                            CoreState.recordPendingChange(
+                                context = context,
+                                requiresRestart = false,
+                                beforeParts = baseline?.parts ?: savedParts,
+                                profileId = syncConfig.activeProfileId,
+                                profileName = topProfileName.ifBlank { "Основной" },
+                                summary = "Global цепь",
+                                beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
+                                beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
+                                beforeGlobalChain = baseline?.globalProxyChain ?: prevChain,
+                                currentParts = savedParts
+                            )
                             context.startService(
                                 Intent(context, MwVpnService::class.java)
                                     .setAction(MwVpnService.ACTION_RELOAD)
                             )
-                            CoreState.refreshHotReloadState(savedParts, "Global цепь")
+                            CoreState.refreshHotReloadState(savedParts, "Global цепь", context)
+                        } else {
+                            CoreState.checkAndClearManualRollback(context, savedParts)
                         }
                     },
                     onMutateRulesYaml = { newRulesYaml, logNote ->
@@ -5367,7 +5546,7 @@ private fun MwAppRoot(
                         content = {
                             StylizedNavBadge(
                                 label = "Маршруты",
-                                prefixGlyph = "⊞",
+                                prefixGlyph = "routes",
                                 selected = tab == 1,
                                 palette = palette,
                                 showDirtyDot = anySectionDirty
@@ -5382,7 +5561,7 @@ private fun MwAppRoot(
                         content = {
                             StylizedNavBadge(
                                 label = "Монитор",
-                                prefixGlyph = "📊",
+                                prefixGlyph = "monitor",
                                 selected = tab == 2,
                                 palette = palette,
                                 showDirtyDot = false
@@ -5397,7 +5576,7 @@ private fun MwAppRoot(
                         content = {
                             StylizedNavBadge(
                                 label = "Настр.",
-                                prefixGlyph = "⚙",
+                                prefixGlyph = "settings",
                                 selected = tab == 3,
                                 palette = palette,
                                 showDirtyDot = updateInfo?.isNewer == true
@@ -6050,10 +6229,14 @@ internal fun AndroidLongTapIconButton(
             contentAlignment = Alignment.Center
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(icon, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
+                if (icon in MW_VECTOR_ICON_KEYS) {
+                    MwVectorIcon(kind = icon, color = fg, size = 14.dp)
+                } else {
+                    Text(icon, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
+                }
                 if (label.isNotBlank()) {
                     Text(label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1)
                 }
@@ -6144,18 +6327,18 @@ private fun DashboardTab(
     var showGlobalAppsTooltip by remember { mutableStateOf(false) }
     var showGlobalChainPicker by remember { mutableStateOf(false) }
 
-    // Блок «Прокси и подключения» можно свернуть целиком, а форму «+ Добавить» и ByeDPI раскрывать отдельно
-    var proxiesSectionCollapsed by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_SECTION_COLLAPSED, false))
+    // Блок «Прокси и группы» на Главной по умолчанию свёрнут; внутри: 1. Прокси (развёрнуты), 2. Группы (свёрнуты)
+    var proxiesHomeExpanded by remember {
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_HOME_EXPANDED, false))
     }
     var proxiesBlockExpanded by remember {
         mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_BLOCK_EXPANDED, false))
     }
     var proxiesGroupsExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_GROUPS_EXPANDED, true))
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_GROUPS_EXPANDED, false))
     }
     var proxiesStandaloneExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_STANDALONE_EXPANDED, false))
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_PROXIES_STANDALONE_EXPANDED, true))
     }
     var expandedRulesGroupName by remember { mutableStateOf<String?>(null) }
 
@@ -6778,7 +6961,11 @@ private fun DashboardTab(
                 }
             },
             onOpenAddProxy = { onActiveModuleModalChange("ADD_PROXY") },
-            onOpenProxiesManager = { onActiveModuleModalChange("PROXIES_MANAGER") },
+            onOpenProxiesManager = {
+                val next = !proxiesHomeExpanded
+                proxiesHomeExpanded = next
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_HOME_EXPANDED, next)
+            },
             onSelectGlobalProxyGroup = onSelectGlobalProxyGroup,
             onSetGlobalProxyChain = onSetGlobalProxyChain,
             onToggleGlobalSelectedAppsOnly = onToggleGlobalSelectedAppsOnly,
@@ -6888,6 +7075,121 @@ private fun DashboardTab(
             }
         }
 
+        // Раскрываемая inline-карточка «Прокси и группы» (свёрнута по умолчанию; внутри: 1. Прокси развёрнуты, 2. Группы свёрнуты)
+        DashboardInlineProxiesCard(
+            state = state,
+            palette = palette,
+            expanded = proxiesHomeExpanded,
+            proxiesBlockExpanded = proxiesBlockExpanded,
+            proxiesStandaloneExpanded = proxiesStandaloneExpanded,
+            proxiesGroupsExpanded = proxiesGroupsExpanded,
+            enabledProxyItems = enabledProxyItems,
+            totalProxyItems = totalProxyItems,
+            activeProxyGroupPreview = activeProxyGroupPreview,
+            detailedProxyGroups = detailedProxyGroups,
+            nonPwdttYamlProxies = nonPwdttYamlProxies,
+            liveProxies = liveProxies,
+            liveGroupsByName = liveGroupsByName,
+            liveGroupsExpanded = liveGroupsExpanded,
+            proxyDelays = proxyDelays,
+            pingingAll = pingingAll,
+            pingingProxies = pingingProxies,
+            rulesYaml = rulesYaml,
+            expandedRulesGroupName = expandedRulesGroupName,
+            unifiedLinkInput = unifiedLinkInput,
+            onToggleCardExpanded = {
+                val next = !proxiesHomeExpanded
+                proxiesHomeExpanded = next
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_HOME_EXPANDED, next)
+            },
+            onToggleAddFormExpanded = {
+                val next = !proxiesBlockExpanded
+                proxiesBlockExpanded = next
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_BLOCK_EXPANDED, next)
+            },
+            onToggleStandaloneExpanded = { next ->
+                proxiesStandaloneExpanded = next
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_STANDALONE_EXPANDED, next)
+            },
+            onToggleGroupsExpanded = { next ->
+                proxiesGroupsExpanded = next
+                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_GROUPS_EXPANDED, next)
+            },
+            onToggleLiveGroupsExpanded = onToggleLiveGroupsExpanded,
+            onPingAll = { pingAllActiveProxies() },
+            onPingProxy = { pingSingleProxy(it) },
+            onLinkInputChange = { unifiedLinkInput = it },
+            onPasteFromClipboard = {
+                val clip = readClipboardText()
+                if (clip.isNotEmpty()) {
+                    unifiedLinkInput = clip
+                    unifiedProxyHint = ""
+                } else {
+                    unifiedProxyHint = "Буфер обмена пуст"
+                }
+            },
+            onScanQr = { showQrScanChoiceDialog = true },
+            onSubmitLink = { handleUnifiedLinkSubmit(unifiedLinkInput) },
+            onAddManualProxy = {
+                proxyEditorOldName = null
+                proxyEditorQuickName = "MyProxy"
+                proxyEditorQuickType = "socks5"
+                proxyEditorQuickServer = "127.0.0.1"
+                proxyEditorQuickPort = "1080"
+                proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml("MyProxy", "socks5", "127.0.0.1", 1080)
+                proxyEditorEnabled = true
+                proxyEditorAutoGroup = true
+                showProxyEditorModal = true
+            },
+            onOpenGroupsManager = { showGroupsManagerModal = true },
+            onSelectLiveNode = { grpName, nodeName ->
+                scope.launch {
+                    val err = withContext(Dispatchers.IO) { CoreBridge.selectProxy(grpName, nodeName) }
+                    if (err.isBlank()) {
+                        CoreState.appendLog("INFO", "Proxy", "Группа $grpName → $nodeName (без перезапуска)")
+                        refreshLiveProxies()
+                    } else {
+                        unifiedProxyHint = "Ошибка выбора $grpName: $err"
+                    }
+                }
+            },
+            onRefreshLiveProxies = { refreshLiveProxies() },
+            onExpandedRulesGroupChange = { expandedRulesGroupName = it },
+            onCreateGroup = { openNewGroupEditorForProxy("") },
+            onEditGroup = { grp -> openGroupEditorFor(grp) },
+            onToggleGroup = { gName, checked -> requestToggleProxyGroup(gName, checked) },
+            onCopyProxyLink = { entry ->
+                copyShareLinkToClipboard(entry.name, ProxyLinkParser.buildShareUri(entry))
+            },
+            onShowProxyQr = { entry ->
+                qrSharePayload = entry.name to ProxyLinkParser.buildShareUri(entry)
+            },
+            onEditProxy = { entry ->
+                proxyEditorOldName = entry.name
+                proxyEditorQuickName = entry.name
+                proxyEditorQuickType = entry.type
+                proxyEditorQuickServer = entry.server
+                proxyEditorQuickPort = if (entry.port > 0) entry.port.toString() else ""
+                proxyEditorYaml = entry.uncommentedBlock
+                proxyEditorEnabled = entry.enabled
+                proxyEditorAutoGroup = false
+                showProxyEditorModal = true
+            },
+            onDeleteProxy = { entry ->
+                onDeleteProxyAndGroup(
+                    entry.name,
+                    "Proxy-${entry.name}",
+                    "Удалён прокси: ${entry.name}"
+                )
+                unifiedProxyHint = "Прокси ${entry.name} удалён из конфига"
+            },
+            onToggleProxy = { entry, checked ->
+                requestToggleProxy(entry.name, checked)
+            },
+            onHint = { unifiedProxyHint = it },
+            onMutateRulesYaml = onMutateRulesYaml
+        )
+
         if (unifiedProxyHint.isNotEmpty()) {
             Text(
                 text = unifiedProxyHint,
@@ -6899,7 +7201,7 @@ private fun DashboardTab(
         Spacer(modifier = Modifier.height(6.dp))
     }
 
-    // Полные модальные окна модулей, добавления прокси и менеджера прокси/групп
+    // Полные модальные окна модулей и добавления прокси
     when (activeModuleModal) {
         "ADD_PROXY" -> {
             CompactModalDialog(
@@ -6909,8 +7211,12 @@ private fun DashboardTab(
                 onDismiss = { onActiveModuleModalChange(null) },
                 footer = {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { onActiveModuleModalChange("PROXIES_MANAGER") }) {
-                            Text("⚙ Менеджер прокси")
+                        TextButton(onClick = {
+                            onActiveModuleModalChange(null)
+                            proxiesHomeExpanded = true
+                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_HOME_EXPANDED, true)
+                        }) {
+                            Text("Список прокси")
                         }
                         TextButton(onClick = { onActiveModuleModalChange(null) }) { Text("Закрыть") }
                     }
@@ -6951,188 +7257,6 @@ private fun DashboardTab(
                         },
                         onOpenGroupsManager = { showGroupsManagerModal = true }
                     )
-                    if (unifiedProxyHint.isNotEmpty()) {
-                        Text(unifiedProxyHint, fontSize = 11.sp, color = palette.primarySoftText)
-                    }
-                }
-            }
-        }
-        "PROXIES_MANAGER" -> {
-            CompactModalDialog(
-                title = "Прокси и подключения ($enabledProxyItems/$totalProxyItems)",
-                palette = palette,
-                fillHeightFraction = 0.88f,
-                onDismiss = { onActiveModuleModalChange(null) },
-                footer = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(
-                            enabled = !pingingAll,
-                            onClick = { pingAllActiveProxies() }
-                        ) {
-                            Text(if (pingingAll) "⏳ Пинг…" else "⚡ Пинг всех")
-                        }
-                        TextButton(onClick = { onActiveModuleModalChange(null) }) { Text("Закрыть") }
-                    }
-                }
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Групп: ${activeProxyGroupPreview.size}/${detailedProxyGroups.size} · Прокси: $enabledProxyItems/$totalProxyItems",
-                            fontSize = 11.sp,
-                            color = palette.textSecondary
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (proxiesBlockExpanded) palette.primarySoftBg else palette.editorBg)
-                                .border(1.dp, if (proxiesBlockExpanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                .clickable {
-                                    val next = !proxiesBlockExpanded
-                                    proxiesBlockExpanded = next
-                                    UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_BLOCK_EXPANDED, next)
-                                }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = if (proxiesBlockExpanded) "Скрыть ▴" else "+ Добавить",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.primary
-                            )
-                        }
-                    }
-
-                    if (proxiesBlockExpanded) {
-                        DashboardAddProxyPanel(
-                            palette = palette,
-                            unifiedLinkInput = unifiedLinkInput,
-                            groupsCount = detailedProxyGroups.size,
-                            onLinkInputChange = { unifiedLinkInput = it },
-                            onPasteFromClipboard = {
-                                val clip = readClipboardText()
-                                if (clip.isNotEmpty()) {
-                                    unifiedLinkInput = clip
-                                    unifiedProxyHint = ""
-                                } else {
-                                    unifiedProxyHint = "Буфер обмена пуст"
-                                }
-                            },
-                            onScanQr = { showQrScanChoiceDialog = true },
-                            onSubmitLink = { handleUnifiedLinkSubmit(unifiedLinkInput) },
-                            onAddManualProxy = {
-                                proxyEditorOldName = null
-                                proxyEditorQuickName = "MyProxy"
-                                proxyEditorQuickType = "socks5"
-                                proxyEditorQuickServer = "127.0.0.1"
-                                proxyEditorQuickPort = "1080"
-                                proxyEditorYaml = ProxyLinkParser.buildManualProxyYaml("MyProxy", "socks5", "127.0.0.1", 1080)
-                                proxyEditorEnabled = true
-                                proxyEditorAutoGroup = true
-                                showProxyEditorModal = true
-                            },
-                            onOpenGroupsManager = { showGroupsManagerModal = true }
-                        )
-                    }
-
-                    if (state.running && liveProxies.groups.isNotEmpty()) {
-                        LiveProxyGroupsCard(
-                            palette = palette,
-                            groups = liveProxies.groups,
-                            delays = proxyDelays,
-                            expanded = liveGroupsExpanded,
-                            onToggleExpanded = onToggleLiveGroupsExpanded,
-                            onSelectNode = { grpName, nodeName ->
-                                scope.launch {
-                                    val err = withContext(Dispatchers.IO) { CoreBridge.selectProxy(grpName, nodeName) }
-                                    if (err.isBlank()) {
-                                        CoreState.appendLog("INFO", "Proxy", "Группа $grpName → $nodeName (без перезапуска)")
-                                        refreshLiveProxies()
-                                    } else {
-                                        unifiedProxyHint = "Ошибка выбора $grpName: $err"
-                                    }
-                                }
-                            },
-                            onRefreshGroups = { refreshLiveProxies() }
-                        )
-                    }
-
-                    DashboardProxyGroupsSection(
-                        state = state,
-                        palette = palette,
-                        expanded = proxiesGroupsExpanded,
-                        detailedProxyGroups = detailedProxyGroups,
-                        activeProxyGroupPreview = activeProxyGroupPreview,
-                        liveGroupsByName = liveGroupsByName,
-                        proxyDelays = proxyDelays,
-                        rulesYaml = rulesYaml,
-                        expandedRulesGroupName = expandedRulesGroupName,
-                        onToggleExpanded = { next ->
-                            proxiesGroupsExpanded = next
-                            UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_GROUPS_EXPANDED, next)
-                        },
-                        onExpandedRulesGroupChange = { expandedRulesGroupName = it },
-                        onCreateGroup = { openNewGroupEditorForProxy("") },
-                        onEditGroup = { grp -> openGroupEditorFor(grp) },
-                        onToggleGroup = { gName, checked -> requestToggleProxyGroup(gName, checked) },
-                        onRefreshLiveProxies = { refreshLiveProxies() },
-                        onHint = { unifiedProxyHint = it },
-                        onMutateRulesYaml = onMutateRulesYaml
-                    )
-
-                    if (nonPwdttYamlProxies.isNotEmpty()) {
-                        DashboardStandaloneProxiesSection(
-                            palette = palette,
-                            expanded = proxiesStandaloneExpanded,
-                            proxiesBlockExpanded = true,
-                            nonPwdttYamlProxies = nonPwdttYamlProxies,
-                            proxyDelays = proxyDelays,
-                            pingingProxies = pingingProxies,
-                            onToggleExpanded = { next ->
-                                proxiesStandaloneExpanded = next
-                                UiPersistPrefs.setBool(context, UiPersistPrefs.KEY_PROXIES_STANDALONE_EXPANDED, next)
-                            },
-                            onPingProxy = { pingSingleProxy(it) },
-                            onCopyLink = { entry ->
-                                copyShareLinkToClipboard(entry.name, ProxyLinkParser.buildShareUri(entry))
-                            },
-                            onShowQr = { entry ->
-                                qrSharePayload = entry.name to ProxyLinkParser.buildShareUri(entry)
-                            },
-                            onEditProxy = { entry ->
-                                proxyEditorOldName = entry.name
-                                proxyEditorQuickName = entry.name
-                                proxyEditorQuickType = entry.type
-                                proxyEditorQuickServer = entry.server
-                                proxyEditorQuickPort = if (entry.port > 0) entry.port.toString() else ""
-                                proxyEditorYaml = entry.uncommentedBlock
-                                proxyEditorEnabled = entry.enabled
-                                proxyEditorAutoGroup = false
-                                showProxyEditorModal = true
-                            },
-                            onDeleteProxy = { entry ->
-                                onDeleteProxyAndGroup(
-                                    entry.name,
-                                    "Proxy-${entry.name}",
-                                    "Удалён прокси: ${entry.name}"
-                                )
-                                unifiedProxyHint = "Прокси ${entry.name} удалён из конфига"
-                            },
-                            onToggleProxy = { entry, checked ->
-                                requestToggleProxy(entry.name, checked)
-                            }
-                        )
-                    }
-
                     if (unifiedProxyHint.isNotEmpty()) {
                         Text(unifiedProxyHint, fontSize = 11.sp, color = palette.primarySoftText)
                     }
@@ -8902,7 +9026,7 @@ private fun DashboardVpnRoutingCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     AndroidLongTapIconButton(
-                        icon = "↻",
+                        icon = "restart",
                         label = if (state.configNeedsRestart) "Применить" else "Рестарт",
                         tooltip = "Полный перезапуск VPN и ядра mihomo",
                         palette = palette,
@@ -8914,7 +9038,7 @@ private fun DashboardVpnRoutingCard(
                         onClick = { onRestartVpn() }
                     )
                     AndroidLongTapIconButton(
-                        icon = "🧹",
+                        icon = "dns_flush",
                         label = "DNS",
                         tooltip = "Сбросить кэш DNS и пул FakeIP без перезапуска",
                         palette = palette,
@@ -8923,7 +9047,7 @@ private fun DashboardVpnRoutingCard(
                     )
                     if (state.hasHotReloadChanges) {
                         AndroidLongTapIconButton(
-                            icon = "↩",
+                            icon = "rollback",
                             label = "Откат",
                             tooltip = "Откатить горячие изменения к исходному виду сессии (незакреплённые авто-версии удалятся)",
                             palette = palette,
@@ -9177,7 +9301,7 @@ private fun DashboardVpnRoutingCard(
                     ) {
                         Text("+ Доб.", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1, softWrap = false)
                     }
-                    Box(
+                    Row(
                         modifier = Modifier
                             .height(42.dp)
                             .clip(RoundedCornerShape(9.dp))
@@ -9185,9 +9309,11 @@ private fun DashboardVpnRoutingCard(
                             .border(1.dp, palette.border, RoundedCornerShape(9.dp))
                             .clickable(onClick = onOpenProxiesManager)
                             .padding(horizontal = 9.dp),
-                        contentAlignment = Alignment.Center
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("⚙ Прокси", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, softWrap = false)
+                        MwVectorIcon(kind = "sliders", color = palette.primary, size = 12.dp)
+                        Text("Прокси", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, softWrap = false)
                     }
                 }
             } else {
@@ -9208,15 +9334,22 @@ private fun DashboardVpnRoutingCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "⚙ Прокси и группы ($activeProxiesAndGroupsCount)",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text("Открыть ↗", fontSize = 10.sp, color = palette.primary)
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            MwVectorIcon(kind = "sliders", color = palette.primary, size = 12.dp)
+                            Text(
+                                text = "Прокси и группы ($activeProxiesAndGroupsCount)",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text("Раскрыть ▾", fontSize = 10.sp, color = palette.primary)
                     }
                     Box(
                         modifier = Modifier
@@ -9296,7 +9429,7 @@ private fun DashboardVpnRoutingCard(
                 }
             }
 
-            // Сворачиваемый блок «⚙ Расширенные»: DNS, несколько прокси, цепочка Global, фильтр приложений
+            // Сворачиваемый блок «Расширенные»: DNS, несколько прокси, цепочка Global, фильтр приложений
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -9308,15 +9441,25 @@ private fun DashboardVpnRoutingCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "⚙ Расширенные · DNS: ${state.dnsEnhancedMode.label} · ${state.multiProxyMode.label}",
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (showAdvancedParams) palette.primary else palette.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MwVectorIcon(
+                        kind = "sliders",
+                        color = if (showAdvancedParams) palette.primary else palette.textSecondary,
+                        size = 12.dp
+                    )
+                    Text(
+                        text = "Расширенные · DNS: ${state.dnsEnhancedMode.label} · ${state.multiProxyMode.label}",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (showAdvancedParams) palette.primary else palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Text(
                     text = if (showAdvancedParams) "Свернуть ▴" else "Развернуть ▾",
                     fontSize = 10.sp,
@@ -11417,6 +11560,387 @@ internal fun DashboardThemeAndUpdateSection(
                     )
                 }
             }
+        }
+
+        HorizontalDivider(color = palette.divider)
+
+        AndroidEmbeddedComponentsCard(
+            palette = palette,
+            onOpenUrl = onOpenUrl
+        )
+    }
+}
+
+private data class AndroidComponentVersionRow(
+    val id: String,
+    val title: String,
+    val installedVersion: String,
+    val repo: String,
+    val latestVersion: String = "",
+    val hasUpdate: Boolean = false,
+    val checked: Boolean = false
+)
+
+@Composable
+private fun AndroidEmbeddedComponentsCard(
+    palette: MwPalette,
+    onOpenUrl: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var rows by remember {
+        mutableStateOf(
+            listOf(
+                AndroidComponentVersionRow("mihomo", "Mihomo (libmwcore)", "1.19.35", "MetaCubeX/mihomo"),
+                AndroidComponentVersionRow("byedpi", "ByeDPI (libciadpi)", "0.17.3", "hufrea/byedpi"),
+                AndroidComponentVersionRow("tgws", "TG-WS Proxy", "1.12.0", "Flowseal/tg-ws-proxy"),
+                AndroidComponentVersionRow("pwdtt", "PWDTT (libpwdtt)", "1.6.0", "luminescq/PWDTT")
+            )
+        )
+    }
+    var checking by remember { mutableStateOf(false) }
+    var statusErr by remember { mutableStateOf("") }
+
+    fun compareSemver(a: String, b: String): Int {
+        val pa = a.removePrefix("v").removePrefix("V").split(".").mapNotNull { it.takeWhile { c -> c.isDigit() }.toIntOrNull() }
+        val pb = b.removePrefix("v").removePrefix("V").split(".").mapNotNull { it.takeWhile { c -> c.isDigit() }.toIntOrNull() }
+        val n = maxOf(pa.size, pb.size)
+        for (i in 0 until n) {
+            val d = pa.getOrElse(i) { 0 }.compareTo(pb.getOrElse(i) { 0 })
+            if (d != 0) return d
+        }
+        return 0
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Компоненты и модули",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.editorBg)
+                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                    .clickable(enabled = !checking) {
+                        checking = true
+                        statusErr = ""
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                rows.map { item ->
+                                    runCatching {
+                                        val conn = java.net.URL("https://api.github.com/repos/${item.repo}/releases/latest")
+                                            .openConnection() as java.net.HttpURLConnection
+                                        conn.connectTimeout = 6000
+                                        conn.readTimeout = 6000
+                                        conn.setRequestProperty("Accept", "application/vnd.github+json")
+                                        conn.setRequestProperty("User-Agent", "mwExtendedRoutes")
+                                        val code = conn.responseCode
+                                        if (code in 200..299) {
+                                            val body = conn.inputStream.bufferedReader().use { it.readText() }
+                                            val tag = org.json.JSONObject(body).optString("tag_name", "").trim()
+                                            val cleanLatest = Regex("""(\d+\.\d+(?:\.\d+)?)""").find(tag)?.groupValues?.getOrNull(1)
+                                                ?: tag.removePrefix("v").removePrefix("V")
+                                            item.copy(
+                                                latestVersion = cleanLatest,
+                                                hasUpdate = cleanLatest.isNotBlank() && compareSemver(cleanLatest, item.installedVersion) > 0,
+                                                checked = true
+                                            )
+                                        } else {
+                                            item
+                                        }
+                                    }.getOrElse { item }
+                                }
+                            }
+                            if (updated.none { it.checked }) {
+                                statusErr = "Не удалось связаться с GitHub API"
+                            }
+                            rows = updated
+                            checking = false
+                        }
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = if (checking) "Проверка…" else "Проверить компоненты",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary
+                )
+            }
+        }
+        if (statusErr.isNotBlank()) {
+            Text(statusErr, fontSize = 10.5.sp, color = palette.warning)
+        }
+        rows.forEach { item ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(palette.editorBg)
+                    .border(1.dp, if (item.hasUpdate) palette.warning.copy(alpha = 0.65f) else palette.divider, RoundedCornerShape(7.dp))
+                    .clickable { onOpenUrl("https://github.com/${item.repo}/releases") }
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(item.title, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                    Text("Встроен: v${item.installedVersion}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
+                }
+                Text(
+                    text = when {
+                        item.hasUpdate -> "Доступна v${item.latestVersion} ↗"
+                        item.checked -> "✓ Актуально"
+                        else -> "Релизы ↗"
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = if (item.hasUpdate) FontWeight.Bold else FontWeight.Medium,
+                    color = when {
+                        item.hasUpdate -> palette.warning
+                        item.checked -> palette.success
+                        else -> palette.primary
+                    }
+                )
+            }
+        }
+        Text(
+            text = "Встроенные модули на Android обновляются вместе с релизом приложения.",
+            fontSize = 10.sp,
+            color = palette.textMuted
+        )
+    }
+}
+
+@Composable
+private fun DashboardInlineProxiesCard(
+    state: CoreUiState,
+    palette: MwPalette,
+    expanded: Boolean,
+    proxiesBlockExpanded: Boolean,
+    proxiesStandaloneExpanded: Boolean,
+    proxiesGroupsExpanded: Boolean,
+    enabledProxyItems: Int,
+    totalProxyItems: Int,
+    activeProxyGroupPreview: List<String>,
+    detailedProxyGroups: List<ProxyGroupDetailedEntry>,
+    nonPwdttYamlProxies: List<YamlProxyEntry>,
+    liveProxies: LiveProxiesSnapshot,
+    liveGroupsByName: Map<String, LiveProxyGroupInfo>,
+    liveGroupsExpanded: Boolean,
+    proxyDelays: Map<String, Int>,
+    pingingAll: Boolean,
+    pingingProxies: Set<String>,
+    rulesYaml: String,
+    expandedRulesGroupName: String?,
+    unifiedLinkInput: String,
+    onToggleCardExpanded: () -> Unit,
+    onToggleAddFormExpanded: () -> Unit,
+    onToggleStandaloneExpanded: (Boolean) -> Unit,
+    onToggleGroupsExpanded: (Boolean) -> Unit,
+    onToggleLiveGroupsExpanded: () -> Unit,
+    onPingAll: () -> Unit,
+    onPingProxy: (String) -> Unit,
+    onLinkInputChange: (String) -> Unit,
+    onPasteFromClipboard: () -> Unit,
+    onScanQr: () -> Unit,
+    onSubmitLink: () -> Unit,
+    onAddManualProxy: () -> Unit,
+    onOpenGroupsManager: () -> Unit,
+    onSelectLiveNode: (String, String) -> Unit,
+    onRefreshLiveProxies: () -> Unit,
+    onExpandedRulesGroupChange: (String?) -> Unit,
+    onCreateGroup: () -> Unit,
+    onEditGroup: (ProxyGroupDetailedEntry) -> Unit,
+    onToggleGroup: (String, Boolean) -> Unit,
+    onCopyProxyLink: (YamlProxyEntry) -> Unit,
+    onShowProxyQr: (YamlProxyEntry) -> Unit,
+    onEditProxy: (YamlProxyEntry) -> Unit,
+    onDeleteProxy: (YamlProxyEntry) -> Unit,
+    onToggleProxy: (YamlProxyEntry, Boolean) -> Unit,
+    onHint: (String) -> Unit,
+    onMutateRulesYaml: (String, String) -> Unit
+) {
+    val activeProxyNames = remember(nonPwdttYamlProxies) {
+        nonPwdttYamlProxies.filter { it.enabled }.map { it.name }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(12.dp))
+            .border(1.dp, if (expanded) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(7.dp))
+                .clickable(onClick = onToggleCardExpanded)
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MwVectorIcon(kind = "sliders", color = palette.primary, size = 13.dp)
+                    Text(
+                        text = "Прокси и группы ($enabledProxyItems/$totalProxyItems)",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!expanded) {
+                    val previewText = when {
+                        activeProxyNames.isNotEmpty() -> activeProxyNames.take(3).joinToString(", ") +
+                            if (activeProxyNames.size > 3) " (+${activeProxyNames.size - 3})" else ""
+                        activeProxyGroupPreview.isNotEmpty() -> activeProxyGroupPreview.take(3).joinToString(", ")
+                        else -> "Прокси: $enabledProxyItems · Групп: ${activeProxyGroupPreview.size}/${detailedProxyGroups.size}"
+                    }
+                    Text(
+                        text = previewText,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Text(
+                text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.primary
+            )
+        }
+
+        if (expanded) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Прокси: $enabledProxyItems/$totalProxyItems · Групп: ${activeProxyGroupPreview.size}/${detailedProxyGroups.size}",
+                    fontSize = 10.5.sp,
+                    color = palette.textSecondary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            .clickable(enabled = !pingingAll, onClick = onPingAll)
+                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MwVectorIcon(kind = "bolt", color = palette.primary, size = 11.dp)
+                        Text(
+                            text = if (pingingAll) "Пинг…" else "Пинг",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (proxiesBlockExpanded) palette.primarySoftBg else palette.editorBg)
+                            .border(1.dp, if (proxiesBlockExpanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .clickable(onClick = onToggleAddFormExpanded)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (proxiesBlockExpanded) "Скрыть ▴" else "+ Добавить",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primary
+                        )
+                    }
+                }
+            }
+
+            if (proxiesBlockExpanded) {
+                DashboardAddProxyPanel(
+                    palette = palette,
+                    unifiedLinkInput = unifiedLinkInput,
+                    groupsCount = detailedProxyGroups.size,
+                    onLinkInputChange = onLinkInputChange,
+                    onPasteFromClipboard = onPasteFromClipboard,
+                    onScanQr = onScanQr,
+                    onSubmitLink = onSubmitLink,
+                    onAddManualProxy = onAddManualProxy,
+                    onOpenGroupsManager = onOpenGroupsManager
+                )
+            }
+
+            if (state.running && liveProxies.groups.isNotEmpty()) {
+                LiveProxyGroupsCard(
+                    palette = palette,
+                    groups = liveProxies.groups,
+                    delays = proxyDelays,
+                    expanded = liveGroupsExpanded,
+                    onToggleExpanded = onToggleLiveGroupsExpanded,
+                    onSelectNode = onSelectLiveNode,
+                    onRefreshGroups = onRefreshLiveProxies
+                )
+            }
+
+            // 1. Сначала — отдельные прокси (по умолчанию развёрнуты)
+            if (nonPwdttYamlProxies.isNotEmpty()) {
+                DashboardStandaloneProxiesSection(
+                    palette = palette,
+                    expanded = proxiesStandaloneExpanded,
+                    proxiesBlockExpanded = true,
+                    nonPwdttYamlProxies = nonPwdttYamlProxies,
+                    proxyDelays = proxyDelays,
+                    pingingProxies = pingingProxies,
+                    onToggleExpanded = onToggleStandaloneExpanded,
+                    onPingProxy = onPingProxy,
+                    onCopyLink = onCopyProxyLink,
+                    onShowQr = onShowProxyQr,
+                    onEditProxy = onEditProxy,
+                    onDeleteProxy = onDeleteProxy,
+                    onToggleProxy = onToggleProxy
+                )
+            }
+
+            // 2. Затем — прокси-группы (по умолчанию свёрнуты)
+            DashboardProxyGroupsSection(
+                state = state,
+                palette = palette,
+                expanded = proxiesGroupsExpanded,
+                detailedProxyGroups = detailedProxyGroups,
+                activeProxyGroupPreview = activeProxyGroupPreview,
+                liveGroupsByName = liveGroupsByName,
+                proxyDelays = proxyDelays,
+                rulesYaml = rulesYaml,
+                expandedRulesGroupName = expandedRulesGroupName,
+                onToggleExpanded = onToggleGroupsExpanded,
+                onExpandedRulesGroupChange = onExpandedRulesGroupChange,
+                onCreateGroup = onCreateGroup,
+                onEditGroup = onEditGroup,
+                onToggleGroup = onToggleGroup,
+                onRefreshLiveProxies = onRefreshLiveProxies,
+                onHint = onHint,
+                onMutateRulesYaml = onMutateRulesYaml
+            )
         }
     }
 }

@@ -733,15 +733,25 @@ internal fun SettingsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "⚙ Расширенные · Имя устройства: ${deviceNameInput.ifBlank { "не задано" }}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                MwVectorIcon(
+                                    kind = "sliders",
+                                    color = if (showDeviceNameAdvanced) palette.primary else palette.textSecondary,
+                                    size = 12.dp
+                                )
+                                Text(
+                                    text = "Расширенные · Имя устройства: ${deviceNameInput.ifBlank { "не задано" }}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Text(
                                 text = if (showDeviceNameAdvanced) "▲" else "▼",
                                 fontSize = 11.sp,
@@ -969,7 +979,7 @@ internal fun SettingsTab(
                                             },
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Text("⚙", fontSize = 13.sp, color = palette.primary)
+                                        MwVectorIcon(kind = "settings", color = palette.primary, size = 14.dp)
                                     }
 
                                     if (collection.profiles.size > 1) {
@@ -1422,15 +1432,25 @@ internal fun SettingsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "⚙ Расширенные · Ручной экспорт/импорт и файлы",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                MwVectorIcon(
+                                    kind = "sliders",
+                                    color = if (showSyncAdvanced) palette.primary else palette.textSecondary,
+                                    size = 12.dp
+                                )
+                                Text(
+                                    text = "Расширенные · Ручной экспорт/импорт и файлы",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Text(
                                 text = if (showSyncAdvanced) "▲" else "▼",
                                 fontSize = 10.5.sp,
@@ -1505,7 +1525,10 @@ internal fun SettingsTab(
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier.fillMaxWidth().height(34.dp)
                             ) {
-                                Text("🛡 Обезличенный JSON (в Загрузки)", fontSize = 11.sp, color = palette.primary, maxLines = 1)
+                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    MwVectorIcon(kind = "shield", color = palette.primary, size = 12.dp)
+                                    Text("Обезличенный JSON (в Загрузки)", fontSize = 11.sp, color = palette.primary, maxLines = 1)
+                                }
                             }
                             Text(
                                 text = "Вырезает все комментарии, маскирует ключи, серверы, порты, AWG-параметры и пароли символами A/a/0 и переименовывает прокси, группы, профили и устройства (Proxy1, ProxyGroup1, Profile1, Device1).",
@@ -2295,15 +2318,25 @@ private fun SettingsSubscriptionsAndGeoSubTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "⚙ Расширенные · Конструктор Geo-правил (GEOSITE / GEOIP)",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MwVectorIcon(
+                        kind = "sliders",
+                        color = if (showGeoBuilderAdvanced) palette.primary else palette.textSecondary,
+                        size = 12.dp
+                    )
+                    Text(
+                        text = "Расширенные · Конструктор Geo-правил (GEOSITE / GEOIP)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Text(
                     text = if (showGeoBuilderAdvanced) "▲" else "▼",
                     fontSize = 11.sp,

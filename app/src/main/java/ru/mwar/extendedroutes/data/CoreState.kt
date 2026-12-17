@@ -395,10 +395,42 @@ object CoreState {
         }
     }
 
+    private fun normalizeYamlForCompare(yaml: String): String =
+        yaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+
+    fun isRevertedToPendingBaseline(currentParts: ru.mwar.extendedroutes.data.ConfigParts): Boolean {
+        val st = _state.value
+        val pc = st.pendingChange ?: return false
+        val beforeYaml = pc.beforeCombinedYaml()
+        if (beforeYaml.isBlank()) return false
+        if (normalizeYamlForCompare(currentParts.combineToConfigYaml()) != normalizeYamlForCompare(beforeYaml)) {
+            return false
+        }
+        if (st.multiProxyMode != MultiProxyMode.fromKey(pc.beforeMultiProxyMode)) return false
+        if (pc.beforeGlobalGroup.isNotBlank() && st.globalProxyGroup != pc.beforeGlobalGroup) return false
+        if (st.globalProxyChain != pc.beforeGlobalChain) return false
+        if (st.appsOnlyBlacklist != pc.beforeAppsOnlyBlacklist) return false
+        if (st.appsOnlyProxyTarget != pc.beforeAppsOnlyProxyTarget) return false
+        if (st.appsOnlyBlacklistPackages != pc.beforeAppsOnlyBlacklistPackages) return false
+        return true
+    }
+
+    fun checkAndClearManualRollback(
+        context: Context,
+        currentParts: ru.mwar.extendedroutes.data.ConfigParts
+    ): Boolean {
+        if (!isRevertedToPendingBaseline(currentParts)) return false
+        persistPendingChange(context, null)
+        setSmartRulesUpdateNotice("")
+        appendLog("INFO", "Config", "Обнаружен ручной возврат к исходной конфигурации — уведомление об изменениях снято")
+        return true
+    }
+
     /**
      * Фиксирует изменение конфига (на горячую или требующее перезапуска).
      * Если уже есть активная незакрытая запись отката — сохраняет исходный before-снимок
      * (чтобы пользователь мог откатиться к состоянию ДО всей серии изменений), обновляя дату, профиль и флаг restart.
+     * Если текущее состояние совпало с before-снимком — автоматически снимает уведомление как ручной откат.
      */
     fun recordPendingChange(
         context: Context,
@@ -413,9 +445,13 @@ object CoreState {
         beforeGlobalChain: List<String> = _state.value.globalProxyChain,
         beforeAppsOnlyBlacklist: Boolean = _state.value.appsOnlyBlacklist,
         beforeAppsOnlyProxyTarget: String = _state.value.appsOnlyProxyTarget,
-        beforeAppsOnlyBlacklistPackages: List<String> = _state.value.appsOnlyBlacklistPackages
+        beforeAppsOnlyBlacklistPackages: List<String> = _state.value.appsOnlyBlacklistPackages,
+        currentParts: ru.mwar.extendedroutes.data.ConfigParts? = null
     ) {
         val existing = _state.value.pendingChange ?: loadPendingChangeFromDisk(context)
+        if (existing != null && currentParts != null && checkAndClearManualRollback(context, currentParts)) {
+            return
+        }
         val merged = if (existing != null) {
             existing.copy(
                 requiresRestart = existing.requiresRestart || requiresRestart,
@@ -529,13 +565,19 @@ object CoreState {
         }
     }
 
-    fun refreshHotReloadState(currentParts: ru.mwar.extendedroutes.data.ConfigParts, notice: String = "") {
+    fun refreshHotReloadState(
+        currentParts: ru.mwar.extendedroutes.data.ConfigParts,
+        notice: String = "",
+        context: Context? = null
+    ) {
+        if (context != null && checkAndClearManualRollback(context, currentParts)) {
+            return
+        }
         val base = sessionBaseline
         val st = _state.value
         val persistedHot = st.pendingChange != null && !st.pendingChange.requiresRestart
         val changed = persistedHot || (st.running && base != null && (
-            base.parts != currentParts ||
-                base.routingMode != st.routingMode ||
+            normalizeYamlForCompare(base.parts.combineToConfigYaml()) != normalizeYamlForCompare(currentParts.combineToConfigYaml()) ||
                 base.multiProxyMode != st.multiProxyMode ||
                 base.globalProxyGroup != st.globalProxyGroup ||
                 base.globalProxyChain != st.globalProxyChain
@@ -543,7 +585,7 @@ object CoreState {
         _state.update {
             it.copy(
                 hasHotReloadChanges = changed,
-                hotReloadNotice = if (notice.isNotBlank()) notice else if (changed) it.hotReloadNotice else ""
+                hotReloadNotice = if (notice.isNotBlank() && changed) notice else if (changed) it.hotReloadNotice else ""
             )
         }
     }

@@ -3176,7 +3176,11 @@ data class DesktopProfileEntry(
     val updatedAt: Long = System.currentTimeMillis(),
     val deviceNames: List<String> = emptyList(),
     val networkTrigger: String = "any",
-    val wifiSsids: List<String> = emptyList()
+    val wifiSsids: List<String> = emptyList(),
+    val overrideRulesYaml: String = "",
+    val routingModeOverride: String = "",
+    val dnsModeOverride: String = "",
+    val globalProxyOverride: String = ""
 )
 
 data class DesktopSubscriptionEntry(
@@ -3522,7 +3526,11 @@ object DesktopStoreManager {
                     updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
                     deviceNames = devs,
                     networkTrigger = o.optString("networkTrigger", "any").ifBlank { "any" },
-                    wifiSsids = ssids
+                    wifiSsids = ssids,
+                    overrideRulesYaml = o.optString("overrideRulesYaml", ""),
+                    routingModeOverride = o.optString("routingModeOverride", ""),
+                    dnsModeOverride = o.optString("dnsModeOverride", ""),
+                    globalProxyOverride = o.optString("globalProxyOverride", "")
                 )
             }
             if (migratedLegacyDefault && list.isNotEmpty()) {
@@ -3543,6 +3551,10 @@ object DesktopStoreManager {
                 put("deviceNames", JSONArray(p.deviceNames))
                 put("networkTrigger", p.networkTrigger)
                 put("wifiSsids", JSONArray(p.wifiSsids))
+                if (p.overrideRulesYaml.isNotBlank()) put("overrideRulesYaml", p.overrideRulesYaml)
+                if (p.routingModeOverride.isNotBlank()) put("routingModeOverride", p.routingModeOverride)
+                if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
+                if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
             })
         }
         profilesFile.writeText(arr.toString(2), Charsets.UTF_8)
@@ -6169,22 +6181,110 @@ object DesktopYamlHelper {
         return lines.joinToString("\n")
     }
 
+    fun countProfileOverrideRules(overrideRulesYaml: String): Int {
+        if (overrideRulesYaml.isBlank()) return 0
+        return overrideRulesYaml.replace("\r\n", "\n").lineSequence()
+            .map { it.trim() }
+            .count { l -> l.isNotEmpty() && !l.startsWith("#") && !l.equals("rules:", ignoreCase = true) }
+    }
+
+    private fun extractRulePriorityMatchKey(rawRuleLine: String): String? {
+        val cleaned = rawRuleLine.trim().removePrefix("-").trim().trim('"').trim('\'')
+        if (cleaned.isEmpty() || cleaned.startsWith("#")) return null
+        val parts = cleaned.split(",").map { it.trim() }
+        if (parts.isEmpty()) return null
+        val kind = parts[0].uppercase(Locale.US)
+        if (kind == "MATCH") return "MATCH"
+        if (parts.size < 2 || parts[1].isEmpty()) return null
+        return "$kind::${parts[1].lowercase(Locale.US)}"
+    }
+
+    /**
+     * Вставляет локальные правила активного профиля в САМОЕ НАЧАЛО секции rules: (приоритет выше глобальных)
+     * и подавляет дублирующиеся глобальные правила с тем же типом и адресом только в runtime YAML.
+     */
+    fun mergeProfileOverrideRules(baseYaml: String, overrideRulesYaml: String): Pair<String, Int> {
+        if (overrideRulesYaml.isBlank()) return baseYaml to 0
+        val overrideEntries = overrideRulesYaml.replace("\r\n", "\n").lines()
+            .map { it.trim() }
+            .filter { l -> l.isNotEmpty() && !l.startsWith("#") && !l.equals("rules:", ignoreCase = true) }
+            .map { l -> "  - " + l.removePrefix("-").trim() }
+        if (overrideEntries.isEmpty()) return baseYaml to 0
+        val overrideKeys = overrideEntries.mapNotNull { extractRulePriorityMatchKey(it) }.toSet()
+
+        val lines = baseYaml.replace("\r\n", "\n").split('\n')
+        val out = ArrayList<String>(lines.size + overrideEntries.size + 4)
+        var inRules = false
+        var inserted = false
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                if (t.startsWith("rules:")) {
+                    inRules = true
+                    out.add(line)
+                    if (!inserted) {
+                        out.addAll(overrideEntries)
+                        inserted = true
+                    }
+                    continue
+                } else {
+                    inRules = false
+                }
+            }
+            if (inRules && t.startsWith("-")) {
+                val key = extractRulePriorityMatchKey(t)
+                if (key != null && key in overrideKeys) {
+                    continue
+                }
+            }
+            out.add(line)
+        }
+        if (!inserted) {
+            out.add("rules:")
+            out.addAll(overrideEntries)
+        }
+        return out.joinToString("\n") to overrideEntries.size
+    }
+
     fun buildRuntimeYaml(
         rawYaml: String,
         settings: DesktopSettings,
         effectiveMixedPort: Int = settings.mixedPort,
         effectiveDnsPort: Int? = null,
-        extraDirectProcesses: Set<String> = emptySet()
+        extraDirectProcesses: Set<String> = emptySet(),
+        activeProfile: DesktopProfileEntry? = null,
+        proxyPatches: List<DesktopProxyPatchEntry> = emptyList()
     ): String {
+        val effectiveRoutingMode = activeProfile?.routingModeOverride?.takeIf { it.isNotBlank() }
+            ?.let { DesktopRoutingMode.fromKey(it) } ?: settings.routingMode
+        val effectiveDnsMode = activeProfile?.dnsModeOverride?.takeIf { it.isNotBlank() }
+            ?.let { DesktopDnsEnhancedMode.fromKey(it) } ?: settings.dnsEnhancedMode
+        val effectiveGlobalGroup = activeProfile?.globalProxyOverride?.takeIf { it.isNotBlank() }
+            ?: settings.globalSelectedGroup
+
         var yaml = rawYaml.replace("\r\n", "\n")
+        if (activeProfile != null && proxyPatches.isNotEmpty()) {
+            yaml = DesktopStoreManager.applyProxyPatchesForProfile(
+                yaml = yaml,
+                patches = proxyPatches,
+                profileId = activeProfile.id,
+                profileName = activeProfile.name,
+                deviceName = settings.deviceName
+            ).first
+        }
+        // 0. Локальные приоритетные правила активного профиля (поверх глобальных правил, только в runtime)
+        if (activeProfile != null && activeProfile.overrideRulesYaml.isNotBlank()) {
+            yaml = mergeProfileOverrideRules(yaml, activeProfile.overrideRulesYaml).first
+        }
         // 1. Обновляем mode, mixed-port, dns.listen (если порт занят) и DNS enhanced-mode (fake-ip / redir-host)
-        val topMode = if (settings.routingMode == DesktopRoutingMode.APPS_ONLY) "rule" else settings.routingMode.key
+        val topMode = if (effectiveRoutingMode == DesktopRoutingMode.APPS_ONLY) "rule" else effectiveRoutingMode.key
         yaml = replaceTopLevelScalar(yaml, "mode", topMode)
         yaml = replaceTopLevelScalar(yaml, "mixed-port", effectiveMixedPort.toString())
         if (effectiveDnsPort != null) {
             yaml = replaceDnsListenPort(yaml, effectiveDnsPort)
         }
-        yaml = applyDesktopDnsEnhancedMode(yaml, settings.dnsEnhancedMode)
+        yaml = applyDesktopDnsEnhancedMode(yaml, effectiveDnsMode)
 
         // 2. Управляем блоком tun: в зависимости от режима трафика (Системный прокси vs TUN).
         //    Когда включён TG-WS-Proxy, исключаем целевые DC IP (по умолчанию 149.154.167.220/32) из маршрута TUN
@@ -6235,11 +6335,13 @@ object DesktopYamlHelper {
         }
 
         // 4. Режим Global (выбор группы ИЛИ цепочки + фильтр «Туннелировать только выбранные приложения»)
-        if (settings.routingMode == DesktopRoutingMode.GLOBAL) {
-            val target = if (settings.globalProxyChain.isNotEmpty()) {
+        if (effectiveRoutingMode == DesktopRoutingMode.GLOBAL) {
+            val target = if (activeProfile?.globalProxyOverride?.isNotBlank() == true) {
+                effectiveGlobalGroup
+            } else if (settings.globalProxyChain.isNotEmpty()) {
                 settings.globalProxyChain.joinToString(",")
             } else {
-                settings.globalSelectedGroup.ifBlank { "PROXY" }
+                effectiveGlobalGroup.ifBlank { "PROXY" }
             }
             if (settings.globalProxyChain.isNotEmpty() ||
                 settings.globalTunnelAppsOnly ||
@@ -6260,7 +6362,7 @@ object DesktopYamlHelper {
         }
 
         // 5. Режим «Только приложения» (Белый список / Чёрный список)
-        if (settings.routingMode == DesktopRoutingMode.APPS_ONLY) {
+        if (effectiveRoutingMode == DesktopRoutingMode.APPS_ONLY) {
             yaml = replaceTopLevelScalar(yaml, "mode", "rule")
             val procRules = extractAllProcessRules(yaml)
             if (!settings.appsOnlyBlacklist) {

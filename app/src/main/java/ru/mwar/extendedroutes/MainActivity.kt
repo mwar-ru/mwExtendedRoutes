@@ -724,26 +724,31 @@ private fun computeDiffHighlight(oldText: String, newText: String): TextRange? {
 private fun findChangedSectionHighlight(
     oldSnap: ConfigDraftSnapshot,
     newSnap: ConfigDraftSnapshot,
-    seq: Long
+    seq: Long,
+    currentSplitMode: Boolean = newSnap.isSplitMode
 ): HighlightedChange? {
-    if (!oldSnap.isSplitMode && !newSnap.isSplitMode) {
-        if (oldSnap.unified.text != newSnap.unified.text) {
-            val range = computeDiffHighlight(oldSnap.unified.text, newSnap.unified.text)
+    if (!currentSplitMode) {
+        val oldFull = if (!oldSnap.isSplitMode) oldSnap.unified.text else ConfigParts(oldSnap.base.text, oldSnap.proxies.text, oldSnap.rules.text).combineToConfigYaml()
+        val newFull = if (!newSnap.isSplitMode) newSnap.unified.text else ConfigParts(newSnap.base.text, newSnap.proxies.text, newSnap.rules.text).combineToConfigYaml()
+        if (oldFull != newFull) {
+            val range = computeDiffHighlight(oldFull, newFull)
             if (range != null) return HighlightedChange(0, range, seq)
         }
         return null
     }
+    val oldSplit = if (oldSnap.isSplitMode) ConfigParts(oldSnap.base.text, oldSnap.proxies.text, oldSnap.rules.text) else ConfigParts.splitFromConfigYaml(oldSnap.unified.text)
+    val newSplit = if (newSnap.isSplitMode) ConfigParts(newSnap.base.text, newSnap.proxies.text, newSnap.rules.text) else ConfigParts.splitFromConfigYaml(newSnap.unified.text)
     val order = listOf(newSnap.activeSection.coerceIn(0, 2), 0, 1, 2).distinct()
     for (sec in order) {
         val oldT = when (sec) {
-            0 -> oldSnap.base.text
-            1 -> oldSnap.proxies.text
-            else -> oldSnap.rules.text
+            0 -> oldSplit.base
+            1 -> oldSplit.proxies
+            else -> oldSplit.rules
         }
         val newT = when (sec) {
-            0 -> newSnap.base.text
-            1 -> newSnap.proxies.text
-            else -> newSnap.rules.text
+            0 -> newSplit.base
+            1 -> newSplit.proxies
+            else -> newSplit.rules
         }
         if (oldT != newT) {
             val range = computeDiffHighlight(oldT, newT) ?: continue
@@ -2148,9 +2153,10 @@ private fun StylizedNavBadge(
     showDirtyDot: Boolean = false,
     subtitle: (@Composable (Color) -> Unit)? = null
 ) {
-    val fg = if (selected) palette.navSelectedText else palette.navUnselectedText
-    val chipBg = if (selected) palette.primary.copy(alpha = if (palette.isDark) 0.24f else 0.14f) else palette.surfaceAlt.copy(alpha = 0.65f)
-    val chipBorder = if (selected) palette.primary.copy(alpha = 0.7f) else palette.border
+    val fg = if (selected) palette.primaryContent else palette.navUnselectedText
+    val iconColor = if (selected) palette.primaryContent else palette.textMuted
+    val chipBg = if (selected) Color.White.copy(alpha = 0.16f) else palette.surfaceAlt.copy(alpha = 0.65f)
+    val chipBorder = if (selected) Color.White.copy(alpha = 0.32f) else palette.border
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -2174,7 +2180,7 @@ private fun StylizedNavBadge(
                     if (prefixGlyph in MW_VECTOR_ICON_KEYS) {
                         MwVectorIcon(
                             kind = prefixGlyph,
-                            color = if (selected) palette.primary else palette.textMuted,
+                            color = iconColor,
                             size = 12.dp
                         )
                     } else {
@@ -2183,7 +2189,7 @@ private fun StylizedNavBadge(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (selected) palette.primary else palette.textMuted,
+                            color = iconColor,
                             maxLines = 1
                         )
                     }
@@ -3487,11 +3493,21 @@ private fun MwAppRoot(
         undoStack = nextUndo
         redoStack = (redoStack + current).takeLast(allowedRedo)
         restoreDraftSnapshot(prev)
-        val diff = findChangedSectionHighlight(current, prev, ++highlightSeq)
+        val diff = findChangedSectionHighlight(current, prev, ++highlightSeq, currentSplitMode = configSplitBlocks)
         if (diff != null) {
             undoRedoHighlight = diff
             lastActiveSection = if (configSplitBlocks) diff.section else 0
             lastCursorOffset = diff.range.start
+            if (!configSplitBlocks) {
+                val p = diff.range.start.coerceIn(0, unifiedField.text.length)
+                unifiedField = unifiedField.copy(selection = TextRange(p))
+            } else {
+                when (diff.section) {
+                    0 -> baseField = baseField.copy(selection = TextRange(diff.range.start.coerceIn(0, baseField.text.length)))
+                    1 -> proxiesField = proxiesField.copy(selection = TextRange(diff.range.start.coerceIn(0, proxiesField.text.length)))
+                    else -> rulesField = rulesField.copy(selection = TextRange(diff.range.start.coerceIn(0, rulesField.text.length)))
+                }
+            }
         } else {
             lastActiveSection = if (configSplitBlocks) prev.activeSection else 0
             lastCursorOffset = if (!configSplitBlocks) {
@@ -3515,11 +3531,21 @@ private fun MwAppRoot(
         redoStack = nextRedo
         undoStack = (undoStack + current).takeLast(allowedUndo)
         restoreDraftSnapshot(nextSnap)
-        val diff = findChangedSectionHighlight(current, nextSnap, ++highlightSeq)
+        val diff = findChangedSectionHighlight(current, nextSnap, ++highlightSeq, currentSplitMode = configSplitBlocks)
         if (diff != null) {
             undoRedoHighlight = diff
             lastActiveSection = if (configSplitBlocks) diff.section else 0
             lastCursorOffset = diff.range.start
+            if (!configSplitBlocks) {
+                val p = diff.range.start.coerceIn(0, unifiedField.text.length)
+                unifiedField = unifiedField.copy(selection = TextRange(p))
+            } else {
+                when (diff.section) {
+                    0 -> baseField = baseField.copy(selection = TextRange(diff.range.start.coerceIn(0, baseField.text.length)))
+                    1 -> proxiesField = proxiesField.copy(selection = TextRange(diff.range.start.coerceIn(0, proxiesField.text.length)))
+                    else -> rulesField = rulesField.copy(selection = TextRange(diff.range.start.coerceIn(0, rulesField.text.length)))
+                }
+            }
         } else {
             lastActiveSection = if (configSplitBlocks) nextSnap.activeSection else 0
             lastCursorOffset = if (!configSplitBlocks) {
@@ -6973,104 +6999,78 @@ private fun DashboardTab(
             onMutateRulesYaml = onMutateRulesYaml
         )
 
-        // Компактные чипы встроенных модулей (ByeDPI, TG-WS, PWDTT) — клик открывает полное модальное окно модуля
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.surface, RoundedCornerShape(12.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                .padding(horizontal = 10.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Встроенные модули",
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary
-                )
-                Text(
-                    text = "Нажмите для настройки",
-                    fontSize = 10.sp,
-                    color = palette.textMuted
-                )
-            }
-            val byeTesting = ByeDpiLiveTesterState.isBusy || state.byeDpiSmartAutoRunning
-            val byeDotColor = when {
-                byeTesting -> palette.warning
-                byeDpiEnabled -> palette.success
-                else -> palette.textMuted
-            }
-            val byeSubtitle = when {
-                byeTesting -> "Тест…"
-                byeDpiEnabled -> proxyDelays["ByeDPI"]?.takeIf { it > 0 }?.let { "${it} ms" }
-                    ?: byeDpiSni.ifBlank { "Активен" }
-                else -> "Выкл"
-            }
-            val tgDotColor = if (tgWsSettings.enabled) palette.success else palette.textMuted
-            val tgSubtitle = if (tgWsSettings.enabled) ":${tgWsSettings.port}" else "Выкл"
-            val activePwdttCount = pwdttProfiles.count { it.enabled }
-            val pwdttDotColor = if (activePwdttCount > 0) palette.success else palette.textMuted
-            val pwdttSubtitle = if (pwdttProfiles.isEmpty()) "Добавить" else "$activePwdttCount/${pwdttProfiles.size} вкл"
+        // Компактная строка чипов встроенных модулей (ByeDPI, TG-WS, PWDTT) без лишней обёртки и заголовка
+        val byeTesting = ByeDpiLiveTesterState.isBusy || state.byeDpiSmartAutoRunning
+        val byeDotColor = when {
+            byeTesting -> palette.warning
+            byeDpiEnabled -> palette.success
+            else -> palette.textMuted
+        }
+        val byeSubtitle = when {
+            byeTesting -> "Тест…"
+            byeDpiEnabled -> proxyDelays["ByeDPI"]?.takeIf { it > 0 }?.let { "${it} ms" }
+                ?: byeDpiSni.ifBlank { "Активен" }
+            else -> "Выкл"
+        }
+        val tgDotColor = if (tgWsSettings.enabled) palette.success else palette.textMuted
+        val tgSubtitle = if (tgWsSettings.enabled) ":${tgWsSettings.port}" else "Выкл"
+        val activePwdttCount = pwdttProfiles.count { it.enabled }
+        val pwdttDotColor = if (activePwdttCount > 0) palette.success else palette.textMuted
+        val pwdttSubtitle = if (pwdttProfiles.isEmpty()) "Добавить" else "$activePwdttCount/${pwdttProfiles.size} вкл"
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(
-                    Triple("BYEDPI", "ByeDPI", Pair(byeDotColor, byeSubtitle)),
-                    Triple("TG_WS", "TG-WS", Pair(tgDotColor, tgSubtitle)),
-                    Triple("PWDTT", "PWDTT", Pair(pwdttDotColor, pwdttSubtitle))
-                ).forEach { (key, title, meta) ->
-                    val (dotColor, sub) = meta
-                    val isActiveChip = dotColor != palette.textMuted
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(if (isActiveChip) dotColor.copy(alpha = 0.09f) else palette.editorBg)
-                            .border(
-                                1.dp,
-                                if (isActiveChip) dotColor.copy(alpha = 0.55f) else palette.border,
-                                RoundedCornerShape(9.dp)
-                            )
-                            .clickable { onActiveModuleModalChange(key) }
-                            .padding(horizontal = 8.dp, vertical = 7.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(
+                Triple("BYEDPI", "ByeDPI", Pair(byeDotColor, byeSubtitle)),
+                Triple("TG_WS", "TG-WS", Pair(tgDotColor, tgSubtitle)),
+                Triple("PWDTT", "PWDTT", Pair(pwdttDotColor, pwdttSubtitle))
+            ).forEach { (key, title, meta) ->
+                val (dotColor, sub) = meta
+                val isActiveChip = dotColor != palette.textMuted
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isActiveChip) dotColor.copy(alpha = 0.09f) else palette.surface)
+                        .border(
+                            1.dp,
+                            if (isActiveChip) dotColor.copy(alpha = 0.55f) else palette.border,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .clickable { onActiveModuleModalChange(key) }
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(dotColor)
-                            )
-                            Text(
-                                text = title,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
                         Text(
-                            text = sub,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = if (isActiveChip) dotColor else palette.textMuted,
+                            text = title,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Text(
+                        text = sub,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (isActiveChip) dotColor else palette.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -9301,69 +9301,9 @@ private fun DashboardVpnRoutingCard(
                     ) {
                         Text("+ Доб.", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1, softWrap = false)
                     }
-                    Row(
-                        modifier = Modifier
-                            .height(42.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(palette.editorBg)
-                            .border(1.dp, palette.border, RoundedCornerShape(9.dp))
-                            .clickable(onClick = onOpenProxiesManager)
-                            .padding(horizontal = 9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        MwVectorIcon(kind = "sliders", color = palette.primary, size = 12.dp)
-                        Text("Прокси", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, softWrap = false)
-                    }
                 }
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(palette.editorBg)
-                            .border(1.dp, palette.border, RoundedCornerShape(9.dp))
-                            .clickable(onClick = onOpenProxiesManager)
-                            .padding(horizontal = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            MwVectorIcon(kind = "sliders", color = palette.primary, size = 12.dp)
-                            Text(
-                                text = "Прокси и группы ($activeProxiesAndGroupsCount)",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Text("Раскрыть ▾", fontSize = 10.sp, color = palette.primary)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(palette.primarySoftBg)
-                            .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(9.dp))
-                            .clickable(onClick = onOpenAddProxy)
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("+ Доб.", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1, softWrap = false)
-                    }
-                }
+                // В режимах «По правилам» и «Напрямую» дубль кнопки «Прокси и группы» убран — единый блок находится внизу Главной
                 if (state.routingMode == RoutingMode.RULE && state.running && liveSelectGroups.isNotEmpty()) {
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -11830,12 +11770,31 @@ private fun DashboardInlineProxiesCard(
                     )
                 }
             }
-            Text(
-                text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.primary
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(palette.primarySoftBg)
+                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
+                        .clickable {
+                            if (!expanded) onToggleCardExpanded()
+                            if (!proxiesBlockExpanded) onToggleAddFormExpanded()
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("+ Доб.", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1, softWrap = false)
+                }
+                Text(
+                    text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary
+                )
+            }
         }
 
         if (expanded) {
@@ -15284,12 +15243,11 @@ private fun ConfigTab(
         if (splitBlocks || isViewingDefault) {
             ensureEffectiveSectionExpanded(targetSec)
         }
-        for (attempt in 0 until 14) {
-            delay(25)
+        for (attempt in 0 until 18) {
+            delay(28)
             val vp = viewportCoords ?: continue
             val fc = blockFieldCoords[targetSec] ?: continue
             if (!vp.isAttached || !fc.isAttached) continue
-            val layout = blockLayouts[targetSec] ?: continue
             val text = if (!splitBlocks && !isViewingDefault) {
                 unifiedField.text
             } else {
@@ -15307,15 +15265,28 @@ private fun ConfigTab(
                 activeScroll.animateScrollTo(target)
                 return
             }
-            if (layout.layoutInput.text.length != text.length) continue
             val safePos = charOffset.coerceIn(0, (text.length - 1).coerceAtLeast(0))
-            val line = layout.getLineForOffset(safePos)
-            val lineTop = layout.getLineTop(line)
-            val matchYInViewport = fieldTopInViewport + lineTop
-            val delta = matchYInViewport - desiredYInViewport
-            val target = (activeScroll.value + delta).toInt().coerceIn(0, activeScroll.maxValue)
-            activeScroll.animateScrollTo(target)
-            return
+            val layout = blockLayouts[targetSec]
+            if (layout != null && layout.layoutInput.text.length == text.length) {
+                val line = layout.getLineForOffset(safePos)
+                val lineTop = layout.getLineTop(line)
+                val matchYInViewport = fieldTopInViewport + lineTop
+                val delta = matchYInViewport - desiredYInViewport
+                val target = (activeScroll.value + delta).toInt().coerceIn(0, activeScroll.maxValue)
+                activeScroll.animateScrollTo(target)
+                return
+            }
+            // На последних попытках используем точный пропорциональный фоллбэк по номеру строки,
+            // чтобы прокрутка сработала даже на больших конфигах во время пересчёта подсветки
+            if (attempt >= 14) {
+                val totalLines = (text.count { it == '\n' } + 1).coerceAtLeast(1)
+                val targetLine = text.substring(0, safePos).count { it == '\n' }
+                val estY = fieldTopInViewport + (fc.size.height.toFloat() * (targetLine.toFloat() / totalLines.toFloat()))
+                val delta = estY - desiredYInViewport
+                val target = (activeScroll.value + delta).toInt().coerceIn(0, activeScroll.maxValue)
+                activeScroll.animateScrollTo(target)
+                return
+            }
         }
     }
 

@@ -469,12 +469,15 @@ class DesktopAppController {
         if (targetSettings.trafficMode != DesktopTrafficMode.TUN) return
         val targetYaml = appliedConfigYaml ?: configYaml
         val extraProcs = if (enableBypass) currentDesktopProcessNames() else emptySet()
+        val activeProf = profiles.firstOrNull { it.id == targetSettings.activeProfileId }
         val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
             rawYaml = targetYaml,
             settings = targetSettings,
             effectiveMixedPort = activeMixedPort,
             effectiveDnsPort = activeDnsPort,
-            extraDirectProcesses = extraProcs
+            extraDirectProcesses = extraProcs,
+            activeProfile = activeProf,
+            proxyPatches = proxyPatches
         )
         coreClient.reloadCore(runtimeYaml).onSuccess {
             if (enableBypass && extraProcs.isNotEmpty()) {
@@ -1698,6 +1701,14 @@ class DesktopAppController {
             append("|bd=").append(s.byeDpiEnabled).append(":").append(s.dpiActiveEngine).append(":").append(s.byeDpiPort)
             append("|tg=").append(s.tgWsEnabled).append(":").append(s.tgWsPort).append(":").append(s.tgWsDcIps)
             append("|pw=").append(s.pwdttEnabled).append(":").append(s.pwdttPort).append(":").append(s.pwdttLink).append(":").append(s.pwdttWorkers).append(":").append(s.pwdttObfsMode).append(":").append(s.pwdttTurnTcp)
+            val activeProf = profiles.firstOrNull { it.id == s.activeProfileId }
+            if (activeProf != null) {
+                append("|prof=").append(activeProf.id)
+                    .append(":").append(activeProf.routingModeOverride)
+                    .append(":").append(activeProf.dnsModeOverride)
+                    .append(":").append(activeProf.globalProxyOverride)
+                    .append(":").append(activeProf.overrideRulesYaml)
+            }
         }
         return sha256Text(raw)
     }
@@ -2051,12 +2062,15 @@ class DesktopAppController {
         controllerScope.launch(Dispatchers.IO) {
             synchronized(coreLifecycleLock) {
                 if (!running) return@synchronized
+                val activeProf = profiles.firstOrNull { it.id == targetSettings.activeProfileId }
                 val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
                     rawYaml = targetYaml,
                     settings = targetSettings,
                     effectiveMixedPort = activeMixedPort,
                     effectiveDnsPort = activeDnsPort,
-                    extraDirectProcesses = activeDirectTestProcesses()
+                    extraDirectProcesses = activeDirectTestProcesses(),
+                    activeProfile = activeProf,
+                    proxyPatches = proxyPatches
                 )
                 coreClient.reloadCore(runtimeYaml).fold(
                     onSuccess = {
@@ -2602,19 +2616,43 @@ class DesktopAppController {
     fun switchProfile(profileId: String) {
         val target = profiles.firstOrNull { it.id == profileId } ?: return
         val nextSettings = settings.copy(activeProfileId = target.id)
-        val (patchedYaml, applied) = DesktopStoreManager.applyProxyPatchesForProfile(
-            yaml = target.configYaml,
-            patches = proxyPatches,
-            profileId = target.id,
-            profileName = target.name,
-            deviceName = nextSettings.deviceName
-        )
-        configYaml = patchedYaml
-        DesktopDirs.configFile.writeText(patchedYaml, Charsets.UTF_8)
-        updateSettings(nextSettings)
-        val suffix = if (applied.isNotEmpty()) " (точечные патчи: ${applied.joinToString(", ")})" else ""
+        // Единый базовый YAML НЕ перезаписывается при смене профиля — локальные правила и переопределения
+        // профиля применяются поверх базового YAML только при сборке runtime YAML.
+        updateSettings(nextSettings, save = true, writeSync = false, recordChange = false)
+        val rulesCnt = DesktopYamlHelper.countProfileOverrideRules(target.overrideRulesYaml)
+        val suffix = if (rulesCnt > 0) " (локальных правил профиля: $rulesCnt)" else ""
         addLog("INFO", "Profile", "Активирован профиль: ${target.name}$suffix")
-        refreshConfigNeedsRestart()
+        if (running) {
+            controllerScope.launch(Dispatchers.IO) { reloadIfRunning() }
+        }
+    }
+
+    fun updateProfileOverrides(
+        profileId: String,
+        overrideRulesYaml: String,
+        routingModeOverride: String,
+        dnsModeOverride: String,
+        globalProxyOverride: String
+    ) {
+        val cleanRules = overrideRulesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+        val updated = profiles.map { p ->
+            if (p.id == profileId) {
+                p.copy(
+                    overrideRulesYaml = cleanRules,
+                    routingModeOverride = routingModeOverride.trim(),
+                    dnsModeOverride = dnsModeOverride.trim(),
+                    globalProxyOverride = globalProxyOverride.trim(),
+                    updatedAt = System.currentTimeMillis()
+                )
+            } else p
+        }
+        profiles = updated
+        DesktopStoreManager.saveProfiles(updated)
+        val targetName = updated.firstOrNull { it.id == profileId }?.name ?: profileId
+        addLog("INFO", "Profile", "Сохранены локальные правила/настройки профиля «$targetName»")
+        if (running && settings.activeProfileId == profileId) {
+            controllerScope.launch(Dispatchers.IO) { reloadIfRunning() }
+        }
     }
 
     fun applyActiveProxyPatches(note: String = "Точечный патч прокси"): List<String> {
@@ -2868,12 +2906,15 @@ class DesktopAppController {
         activeDnsPort = effDnsPort
 
         val appliedFp = computeRuntimeFingerprint(s, configYaml)
+        val activeProf = profiles.firstOrNull { it.id == s.activeProfileId }
         val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
             rawYaml = configYaml,
             settings = s,
             effectiveMixedPort = effMixedPort,
             effectiveDnsPort = if (effDnsPort != desiredDnsPort) effDnsPort else null,
-            extraDirectProcesses = activeDirectTestProcesses()
+            extraDirectProcesses = activeDirectTestProcesses(),
+            activeProfile = activeProf,
+            proxyPatches = proxyPatches
         )
 
         // Запускаем вспомогательные движки ТОЛЬКО если явно включены (взаимоисключающий запуск ByeDPI vs Zapret)
@@ -4036,6 +4077,65 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                 }
                             }
 
+                            // Найденные обновления отображаются прямо в верхнем блоке версии и проверки обновлений
+                            controller.releaseInfo?.takeIf { it.isNewer }?.let { rel ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.warning.copy(alpha = 0.16f))
+                                        .border(1.dp, palette.warning, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (!controller.updateBusy) {
+                                                controller.startAppUpdate(rel)
+                                            }
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = if (controller.updateBusy) {
+                                            controller.updateStatusMsg.ifBlank { "Обновление ${controller.updateProgressPct}%…" }
+                                        } else {
+                                            "↑ Обновить до v${rel.cleanVersion}"
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.warning,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            controller.moduleVersions.filter { it.hasUpdate }.forEach { mod ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(palette.warning.copy(alpha = 0.12f))
+                                        .border(1.dp, palette.warning.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
+                                        .clickable(enabled = !(mod.id == "zapret" && (controller.zapretUpdatingInline || controller.dpiTesting))) {
+                                            if (mod.canSelfUpdate) {
+                                                controller.updateZapretFromSidebar()
+                                            } else if (mod.releaseUrl.isNotBlank()) {
+                                                DesktopUpdateManager.openReleasePage(mod.releaseUrl)
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (mod.id == "zapret" && controller.zapretUpdatingInline) "Zapret обновл…" else "↑ ${mod.title} v${mod.latestVersion}",
+                                        fontSize = 9.5.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.warning,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
                             HorizontalDivider(color = palette.divider)
 
                             // 4 основные вкладки навигации
@@ -4265,64 +4365,6 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                                 )
                                             }
                                         }
-                                    }
-                                }
-                                // Обновления (показываются компактно только если найдены)
-                                controller.releaseInfo?.takeIf { it.isNewer }?.let { rel ->
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(palette.warning.copy(alpha = 0.16f))
-                                            .border(1.dp, palette.warning, RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                if (!controller.updateBusy) {
-                                                    controller.startAppUpdate(rel)
-                                                }
-                                            }
-                                            .padding(horizontal = 7.dp, vertical = 4.dp)
-                                    ) {
-                                        Text(
-                                            text = if (controller.updateBusy) {
-                                                controller.updateStatusMsg.ifBlank { "Обновление ${controller.updateProgressPct}%…" }
-                                            } else {
-                                                "↑ Обновить до v${rel.cleanVersion}"
-                                            },
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = palette.warning,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                                controller.moduleVersions.filter { it.hasUpdate }.forEach { mod ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(palette.warning.copy(alpha = 0.12f))
-                                            .border(1.dp, palette.warning.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
-                                            .clickable(enabled = !(mod.id == "zapret" && (controller.zapretUpdatingInline || controller.dpiTesting))) {
-                                                if (mod.canSelfUpdate) {
-                                                    controller.updateZapretFromSidebar()
-                                                } else if (mod.releaseUrl.isNotBlank()) {
-                                                    DesktopUpdateManager.openReleasePage(mod.releaseUrl)
-                                                }
-                                            }
-                                            .padding(horizontal = 6.dp, vertical = 3.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = if (mod.id == "zapret" && controller.zapretUpdatingInline) "Zapret обновл…" else "↑ ${mod.title} v${mod.latestVersion}",
-                                            fontSize = 9.5.sp,
-                                            fontFamily = DesktopMonoFont,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = palette.warning,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
                                     }
                                 }
                             }
@@ -4611,224 +4653,10 @@ private fun DesktopDashboardTab(
             onOpenAddProxy = {
                 linkFeedback = ""
                 controller.activeHomeModuleModal = "ADD_PROXY"
-            },
-            onOpenProxiesManager = {
-                controller.homeProxiesCardExpanded = !controller.homeProxiesCardExpanded
             }
         )
 
-        // Компактная строка чипов-индикаторов встроенных модулей и перехвата трафика: клик открывает полную модалку
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(palette.surface, RoundedCornerShape(12.dp))
-                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Модули и перехват трафика",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
-                Text(
-                    text = "Нажмите для настройки",
-                    fontSize = 10.sp,
-                    color = palette.textMuted
-                )
-            }
-            val isTun = s.trafficMode == DesktopTrafficMode.TUN
-            val tunOk = !isTun || controller.isAdmin || (DesktopPlatform.isLinux && controller.linuxTunCapsReady)
-            val tunSub = when {
-                isTun && !tunOk -> "Нет прав"
-                isTun -> "Весь ПК"
-                else -> ":${s.mixedPort}"
-            }
-            val dpiActive = s.byeDpiEnabled
-            val dpiRunningNow = controller.byeDpiRunning || controller.zapretRunning
-            val dpiTitle = if (s.isZapretActiveStrategy) "Zapret" else "ByeDPI"
-            val dpiSub = when {
-                controller.dpiTesting -> "Тест ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
-                controller.dpiSpeedTestingKey != null -> "Замер…"
-                !dpiActive -> "Выкл"
-                s.isZapretActiveStrategy -> s.zapretStrategy.removeSuffix(".bat").take(14)
-                s.dpiSmartMode -> "Умный"
-                else -> ":${s.byeDpiPort}"
-            }
-            val tgActive = s.tgWsEnabled
-            val tgSub = when {
-                !tgActive -> "Выкл"
-                controller.tgWsRunning -> ":${s.tgWsPort}"
-                else -> "Ожид."
-            }
-            val pwdttActive = s.pwdttEnabled
-            val pwdttSub = when {
-                !pwdttActive -> "Выкл"
-                controller.pwdttManager.isRunning -> ":${s.pwdttPort}"
-                else -> "Настроен"
-            }
-
-            @Composable
-            fun HomeModuleChip(
-                title: String,
-                sub: String,
-                enabled: Boolean,
-                live: Boolean,
-                warning: Boolean = false,
-                modifier: Modifier,
-                onClick: () -> Unit
-            ) {
-                val accent = when {
-                    warning -> palette.warning
-                    live -> palette.success
-                    enabled -> palette.primary
-                    else -> palette.textMuted
-                }
-                Row(
-                    modifier = modifier
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (enabled || warning) accent.copy(alpha = 0.11f) else palette.editorBg)
-                        .border(
-                            1.dp,
-                            if (enabled || warning) accent.copy(alpha = 0.55f) else palette.border,
-                            RoundedCornerShape(9.dp)
-                        )
-                        .clickable(onClick = onClick)
-                        .padding(horizontal = 9.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(accent)
-                    )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text(
-                            text = title,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = sub,
-                            fontSize = 9.5.sp,
-                            fontFamily = DesktopMonoFont,
-                            color = if (enabled || warning) accent else palette.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    DesktopVectorIcon(
-                        kind = "settings",
-                        color = palette.textMuted,
-                        size = 11.dp
-                    )
-                }
-            }
-
-            val isCompact = LocalCompactMode.current
-            if (isCompact) {
-                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        HomeModuleChip(
-                            title = if (isTun) "TUN" else "Прокси",
-                            sub = tunSub,
-                            enabled = true,
-                            live = controller.running && tunOk,
-                            warning = isTun && !tunOk,
-                            modifier = Modifier.weight(1f),
-                            onClick = { controller.activeHomeModuleModal = "TUN" }
-                        )
-                        HomeModuleChip(
-                            title = dpiTitle,
-                            sub = dpiSub,
-                            enabled = dpiActive,
-                            live = dpiRunningNow,
-                            warning = controller.dpiTesting || controller.dpiSpeedTestingKey != null,
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                controller.homeByeDpiExpanded = true
-                                controller.activeHomeModuleModal = "DPI"
-                            }
-                        )
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        HomeModuleChip(
-                            title = "TG-WS",
-                            sub = tgSub,
-                            enabled = tgActive,
-                            live = controller.tgWsRunning,
-                            modifier = Modifier.weight(1f),
-                            onClick = { controller.activeHomeModuleModal = "TG_WS" }
-                        )
-                        HomeModuleChip(
-                            title = "PWDTT",
-                            sub = pwdttSub,
-                            enabled = pwdttActive,
-                            live = controller.pwdttManager.isRunning,
-                            modifier = Modifier.weight(1f),
-                            onClick = { controller.activeHomeModuleModal = "PWDTT" }
-                        )
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    HomeModuleChip(
-                        title = if (isTun) "TUN" else "Прокси",
-                        sub = tunSub,
-                        enabled = true,
-                        live = controller.running && tunOk,
-                        warning = isTun && !tunOk,
-                        modifier = Modifier.weight(1f),
-                        onClick = { controller.activeHomeModuleModal = "TUN" }
-                    )
-                    HomeModuleChip(
-                        title = dpiTitle,
-                        sub = dpiSub,
-                        enabled = dpiActive,
-                        live = dpiRunningNow,
-                        warning = controller.dpiTesting || controller.dpiSpeedTestingKey != null,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            controller.homeByeDpiExpanded = true
-                            controller.activeHomeModuleModal = "DPI"
-                        }
-                    )
-                    HomeModuleChip(
-                        title = "TG-WS",
-                        sub = tgSub,
-                        enabled = tgActive,
-                        live = controller.tgWsRunning,
-                        modifier = Modifier.weight(1f),
-                        onClick = { controller.activeHomeModuleModal = "TG_WS" }
-                    )
-                    HomeModuleChip(
-                        title = "PWDTT",
-                        sub = pwdttSub,
-                        enabled = pwdttActive,
-                        live = controller.pwdttManager.isRunning,
-                        modifier = Modifier.weight(1f),
-                        onClick = { controller.activeHomeModuleModal = "PWDTT" }
-                    )
-                }
-            }
-        }
-
-        // Раскрываемая inline-карточка «Прокси и группы» (по умолчанию свёрнута; внутри: 1. Прокси развёрнуты, 2. Группы свёрнуты)
+        // Единый раскрываемый inline-блок «Прокси и подключения» внизу Главной (по умолчанию свёрнут; внутри: 1. Прокси развёрнуты, 2. Группы свёрнуты)
         DesktopDashboardProxiesCard(controller, palette)
     }
 
@@ -5095,8 +4923,7 @@ private fun DesktopDashboardRoutingCard(
     controller: DesktopAppController,
     palette: DesktopPalette,
     targetCandidates: List<String>,
-    onOpenAddProxy: () -> Unit,
-    onOpenProxiesManager: () -> Unit
+    onOpenAddProxy: () -> Unit
 ) {
     val s = controller.settings
     val scope = rememberCoroutineScope()
@@ -5349,163 +5176,412 @@ private fun DesktopDashboardRoutingCard(
             }
         }
 
-        // Центральная круглая кнопка подключения + таймер и живая скорость
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val btnSize = if (isCompact) 124.dp else 138.dp
-            val ringColor = when {
-                controller.restarting -> palette.warning
-                controller.running -> palette.success
-                else -> palette.primary
-            }
-            Box(
-                modifier = Modifier.size(btnSize + 26.dp),
-                contentAlignment = Alignment.Center
+        val btnSize = if (isCompact) 122.dp else 132.dp
+        val ringColor = when {
+            controller.restarting -> palette.warning
+            controller.running -> palette.success
+            else -> palette.primary
+        }
+
+        @Composable
+        fun HeroConnectBlock(modifier: Modifier = Modifier) {
+            Column(
+                modifier = modifier,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val center = Offset(size.width / 2f, size.height / 2f)
-                    val baseR = btnSize.toPx() / 2f
-                    if (controller.running || controller.restarting) {
-                        val haloR = baseR + 13.dp.toPx() * pulsePhase
-                        drawCircle(
-                            color = ringColor.copy(alpha = (1f - pulsePhase) * 0.30f),
-                            radius = haloR,
-                            center = center,
-                            style = Stroke(width = 3.dp.toPx())
-                        )
-                    }
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(ringColor.copy(alpha = 0.16f), Color.Transparent),
-                            center = center,
-                            radius = baseR + 13.dp.toPx()
-                        ),
-                        radius = baseR + 13.dp.toPx(),
-                        center = center
-                    )
-                }
                 Box(
-                    modifier = Modifier
-                        .size(btnSize)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = if (controller.running) {
-                                    listOf(palette.success.copy(alpha = 0.22f), palette.surface)
-                                } else {
-                                    listOf(palette.primary.copy(alpha = 0.20f), palette.surface)
-                                }
-                            )
-                        )
-                        .border(2.5.dp, ringColor, CircleShape)
-                        .clickable(enabled = !controller.restarting) {
-                            scope.launch(Dispatchers.IO) {
-                                if (controller.running) controller.stopAll(fromHomeUi = true) else controller.startAll()
-                            }
-                        },
+                    modifier = Modifier.size(btnSize + 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Canvas(modifier = Modifier.size(36.dp)) {
-                            val sw = 3.3.dp.toPx()
-                            val inset = sw
-                            drawArc(
-                                color = ringColor,
-                                startAngle = -55f,
-                                sweepAngle = 290f,
-                                useCenter = false,
-                                topLeft = Offset(inset, inset),
-                                size = Size(size.width - inset * 2f, size.height - inset * 2f),
-                                style = Stroke(width = sw, cap = StrokeCap.Round)
-                            )
-                            drawLine(
-                                color = ringColor,
-                                start = Offset(size.width / 2f, inset * 0.45f),
-                                end = Offset(size.width / 2f, size.height * 0.46f),
-                                strokeWidth = sw,
-                                cap = StrokeCap.Round
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val baseR = btnSize.toPx() / 2f
+                        if (controller.running || controller.restarting) {
+                            val haloR = baseR + 12.dp.toPx() * pulsePhase
+                            drawCircle(
+                                color = ringColor.copy(alpha = (1f - pulsePhase) * 0.30f),
+                                radius = haloR,
+                                center = center,
+                                style = Stroke(width = 3.dp.toPx())
                             )
                         }
-                        Text(
-                            text = when {
-                                controller.restarting -> "ОБНОВЛ..."
-                                controller.running -> "ОТКЛЮЧИТЬ"
-                                else -> "ПОДКЛЮЧИТЬ"
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(ringColor.copy(alpha = 0.16f), Color.Transparent),
+                                center = center,
+                                radius = baseR + 12.dp.toPx()
+                            ),
+                            radius = baseR + 12.dp.toPx(),
+                            center = center
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(btnSize)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = if (controller.running) {
+                                        listOf(palette.success.copy(alpha = 0.22f), palette.surface)
+                                    } else {
+                                        listOf(palette.primary.copy(alpha = 0.20f), palette.surface)
+                                    }
+                                )
+                            )
+                            .border(2.5.dp, ringColor, CircleShape)
+                            .clickable(enabled = !controller.restarting) {
+                                scope.launch(Dispatchers.IO) {
+                                    if (controller.running) controller.stopAll(fromHomeUi = true) else controller.startAll()
+                                }
                             },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Canvas(modifier = Modifier.size(34.dp)) {
+                                val sw = 3.2.dp.toPx()
+                                val inset = sw
+                                drawArc(
+                                    color = ringColor,
+                                    startAngle = -55f,
+                                    sweepAngle = 290f,
+                                    useCenter = false,
+                                    topLeft = Offset(inset, inset),
+                                    size = Size(size.width - inset * 2f, size.height - inset * 2f),
+                                    style = Stroke(width = sw, cap = StrokeCap.Round)
+                                )
+                                drawLine(
+                                    color = ringColor,
+                                    start = Offset(size.width / 2f, inset * 0.45f),
+                                    end = Offset(size.width / 2f, size.height * 0.46f),
+                                    strokeWidth = sw,
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                            Text(
+                                text = when {
+                                    controller.restarting -> "ОБНОВЛ..."
+                                    controller.running -> "ОТКЛЮЧИТЬ"
+                                    else -> "ПОДКЛЮЧИТЬ"
+                                },
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ringColor,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = if (controller.running) formatHeroUptime(uptimeSec) else "Готов · ${s.trafficMode.label}",
+                        fontSize = 11.sp,
+                        fontFamily = DesktopMonoFont,
+                        fontWeight = if (controller.running) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (controller.running) palette.textPrimary else palette.textMuted,
+                        maxLines = 1
+                    )
+                    if (controller.running) {
+                        Text(
+                            text = "↓ ${formatSpeedDesktop(controller.snapshot.downSpeed)} · ↑ ${formatSpeedDesktop(controller.snapshot.upSpeed)}",
                             fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = ringColor,
+                            fontFamily = DesktopMonoFont,
+                            color = palette.textSecondary,
                             maxLines = 1
                         )
                     }
                 }
             }
+        }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+        @Composable
+        fun RoutingModePill(rm: DesktopRoutingMode, modifier: Modifier) {
+            val active = s.routingMode == rm
+            Box(
+                modifier = modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (active) palette.secondaryActionBrush else SolidColor(palette.editorBg))
+                    .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(8.dp))
+                    .clickable {
+                        if (s.routingMode != rm) {
+                            controller.updateSettings(
+                                s.copy(routingMode = rm),
+                                save = true,
+                                writeSync = false,
+                                recordChange = false
+                            )
+                        }
+                    }
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (controller.running) "⏱ ${formatHeroUptime(uptimeSec)}" else "Готов к подключению · ${s.trafficMode.label}",
-                    fontSize = 11.5.sp,
-                    fontFamily = DesktopMonoFont,
-                    fontWeight = if (controller.running) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (controller.running) palette.textPrimary else palette.textMuted
+                    text = rm.label,
+                    fontSize = 11.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                    color = if (active) palette.secondaryActionContent else palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                if (controller.running) {
-                    Text(
-                        text = "↓ ${formatSpeedDesktop(controller.snapshot.downSpeed)} · ↑ ${formatSpeedDesktop(controller.snapshot.upSpeed)}",
-                        fontSize = 11.sp,
-                        fontFamily = DesktopMonoFont,
-                        color = palette.textSecondary
-                    )
-                }
             }
+        }
 
-            if (tunMissingLinux || tunMissingWindows) {
-                Row(
+        if (!isCompact) {
+            // Широкий ПК: 3-колоночный Hero — слева Режимы, по центру Кнопка подключения, справа Расширенные (DNS, Прокси, Перехват)
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Левая колонка: выбор режима работы (2x2) + краткое описание
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(palette.warning.copy(alpha = 0.13f))
-                        .border(1.dp, palette.warning.copy(alpha = 0.6f), RoundedCornerShape(9.dp))
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.editorBg.copy(alpha = 0.55f))
+                        .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     Text(
-                        text = if (tunMissingLinux) "Для режима TUN нужны права сетевого интерфейса (setcap)" else "Для режима TUN нужен запуск от имени администратора",
-                        fontSize = 11.sp,
-                        color = palette.textPrimary,
-                        modifier = Modifier.weight(1f)
+                        text = "Режим маршрутизации",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textSecondary
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Button(
-                        onClick = {
-                            if (tunMissingLinux) {
-                                scope.launch(Dispatchers.IO) { controller.grantLinuxTunCapabilitiesAndRestart() }
-                            } else if (DesktopPlatform.relaunchAsAdmin()) {
-                                controller.shutdown()
-                                kotlin.system.exitProcess(0)
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(30.dp)
+                    val modes = DesktopRoutingMode.entries
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        RoutingModePill(modes[0], Modifier.weight(1f))
+                        RoutingModePill(modes[1], Modifier.weight(1f))
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        RoutingModePill(modes[2], Modifier.weight(1f))
+                        RoutingModePill(modes[3], Modifier.weight(1f))
+                    }
+                    Text(
+                        text = modeDescription,
+                        fontSize = 10.sp,
+                        lineHeight = 13.5.sp,
+                        color = palette.textMuted,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Центр: большая круглая кнопка подключения + таймер/скорость
+                HeroConnectBlock()
+
+                // Правая колонка: Расширенные параметры всегда под рукой без лишнего клика
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.editorBg.copy(alpha = 0.55f))
+                        .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(if (tunMissingLinux) "🛡 Выдать права TUN" else "🛡 Запуск от админа", fontSize = 10.5.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            DesktopVectorIcon(kind = "sliders", color = palette.primary, size = 11.dp)
+                            Text("Параметры", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { controller.activeHomeModuleModal = "TUN" }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            DesktopVectorIcon(kind = "settings", color = palette.textMuted, size = 11.dp)
+                            Text("TUN/Порт", fontSize = 9.5.sp, color = palette.textMuted)
+                        }
+                    }
+
+                    // Перехват трафика (TUN / Прокси)
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("Перехват трафика", fontSize = 9.5.sp, color = palette.textMuted)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            DesktopTrafficMode.entries.forEach { tm ->
+                                val active = s.trafficMode == tm
+                                val shortLbl = if (tm == DesktopTrafficMode.TUN) "TUN (весь ПК)" else "Прокси :${s.mixedPort}"
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (s.trafficMode != tm) {
+                                                controller.updateSettings(s.copy(trafficMode = tm))
+                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.restartAll() }
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = shortLbl,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) palette.secondaryActionContent else palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // DNS (fake-ip / redir-host)
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("DNS", fontSize = 9.5.sp, color = palette.textMuted)
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, CircleShape)
+                                    .clickable { showDesktopDnsTooltip = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("?", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
+                            }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            DesktopDnsEnhancedMode.entries.forEach { dm ->
+                                val active = s.dnsEnhancedMode == dm
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (s.dnsEnhancedMode != dm) {
+                                                controller.updateSettings(s.copy(dnsEnhancedMode = dm))
+                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = dm.label,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) palette.secondaryActionContent else palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Несколько прокси (Цепочка / Приоритет)
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Несколько прокси", fontSize = 9.5.sp, color = palette.textMuted)
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, CircleShape)
+                                    .clickable { showMultiProxyTooltip = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("?", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
+                            }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            DesktopMultiProxyMode.entries.forEach { mp ->
+                                val active = s.multiProxyMode == mp
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (s.multiProxyMode != mp) {
+                                                controller.updateSettings(s.copy(multiProxyMode = mp))
+                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = mp.label,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) palette.secondaryActionContent else palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
+        } else {
+            // Компактный ПК: вертикальная компоновка Hero
+            HeroConnectBlock(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        }
 
-            if (controller.dnsFlushNotice.isNotBlank()) {
-                Text(controller.dnsFlushNotice, fontSize = 11.sp, color = palette.primary)
+        if (tunMissingLinux || tunMissingWindows) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(palette.warning.copy(alpha = 0.13f))
+                    .border(1.dp, palette.warning.copy(alpha = 0.6f), RoundedCornerShape(9.dp))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (tunMissingLinux) "Для режима TUN нужны права сетевого интерфейса (setcap)" else "Для режима TUN нужен запуск от имени администратора",
+                    fontSize = 11.sp,
+                    color = palette.textPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = {
+                        if (tunMissingLinux) {
+                            scope.launch(Dispatchers.IO) { controller.grantLinuxTunCapabilitiesAndRestart() }
+                        } else if (DesktopPlatform.relaunchAsAdmin()) {
+                            controller.shutdown()
+                            kotlin.system.exitProcess(0)
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text(if (tunMissingLinux) "Выдать права TUN" else "Запуск от админа", fontSize = 10.5.sp)
+                }
             }
+        }
+
+        if (controller.dnsFlushNotice.isNotBlank()) {
+            Text(controller.dnsFlushNotice, fontSize = 11.sp, color = palette.primary)
         }
 
         if (controller.smartRulesUpdateNotice.isNotBlank()) {
@@ -5523,7 +5599,7 @@ private fun DesktopDashboardRoutingCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "⚠ Конфиг обновлён по результатам умного тестирования",
+                        text = "Конфиг обновлён по результатам умного тестирования",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.warning,
@@ -5551,54 +5627,26 @@ private fun DesktopDashboardRoutingCard(
             }
         }
 
-        HorizontalDivider(color = palette.divider)
-
-        // Понятный переключатель режима работы + краткое пояснение
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                DesktopRoutingMode.entries.forEach { rm ->
-                    val active = s.routingMode == rm
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (active) palette.secondaryActionBrush else SolidColor(palette.editorBg))
-                            .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(8.dp))
-                            .clickable {
-                                if (s.routingMode != rm) {
-                                    controller.updateSettings(
-                                        s.copy(routingMode = rm),
-                                        save = true,
-                                        writeSync = false,
-                                        recordChange = false
-                                    )
-                                }
-                            }
-                            .padding(horizontal = 6.dp, vertical = 7.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = rm.label,
-                            fontSize = 11.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            color = if (active) palette.secondaryActionContent else palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+        if (isCompact) {
+            HorizontalDivider(color = palette.divider)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DesktopRoutingMode.entries.forEach { rm ->
+                        RoutingModePill(rm, Modifier.weight(1f))
                     }
                 }
+                Text(
+                    text = modeDescription,
+                    fontSize = 10.5.sp,
+                    color = palette.textMuted
+                )
             }
-            Text(
-                text = modeDescription,
-                fontSize = 10.5.sp,
-                color = palette.textMuted
-            )
         }
 
-        // Чистая строка выбора сервера / прокси и быстрые select-группы
+        // Выбор сервера (только в режимах Весь трафик / Приложения) или живые select-группы в режиме По правилам
         if (s.routingMode == DesktopRoutingMode.GLOBAL || s.routingMode == DesktopRoutingMode.APPS_ONLY) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -5609,7 +5657,7 @@ private fun DesktopDashboardRoutingCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(44.dp)
+                            .height(42.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(palette.editorBg)
                             .border(1.dp, palette.border, RoundedCornerShape(10.dp))
@@ -5649,7 +5697,7 @@ private fun DesktopDashboardRoutingCard(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    text = if (pingingAll) "⏳ Проверка пинга…" else "⚡ Проверить пинг всех",
+                                    text = if (pingingAll) "Проверка пинга…" else "Проверить пинг всех",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = palette.primary
@@ -5708,7 +5756,7 @@ private fun DesktopDashboardRoutingCard(
                 }
                 Box(
                     modifier = Modifier
-                        .height(44.dp)
+                        .height(42.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(palette.primarySoftBg)
                         .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
@@ -5718,130 +5766,66 @@ private fun DesktopDashboardRoutingCard(
                 ) {
                     Text("+ Доб.", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, softWrap = false, maxLines = 1)
                 }
-                Row(
-                    modifier = Modifier
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.editorBg)
-                        .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                        .clickable(onClick = onOpenProxiesManager)
-                        .padding(horizontal = 11.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    DesktopVectorIcon(kind = "sliders", color = palette.primary, size = 13.dp)
-                    Text("Прокси", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, softWrap = false, maxLines = 1)
-                }
             }
-        } else {
-            // В режимах «По правилам» и «Напрямую»: быстрый доступ к раскрываемому блоку прокси/групп + добавление + живое переключение select-групп
-            Row(
+        } else if (s.routingMode == DesktopRoutingMode.RULE && controller.running && liveSelectGroups.isNotEmpty()) {
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.editorBg)
-                        .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                        .clickable(onClick = onOpenProxiesManager)
-                        .padding(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        DesktopVectorIcon(kind = "sliders", color = palette.primary, size = 13.dp)
-                        Text(
-                            text = "Прокси и группы ($activeProxiesAndGroupsCount)",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Text(if (controller.homeProxiesCardExpanded) "Свернуть ▴" else "Раскрыть ▾", fontSize = 10.5.sp, color = palette.primary)
-                }
-                Box(
-                    modifier = Modifier
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.primarySoftBg)
-                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                        .clickable(onClick = onOpenAddProxy)
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("+ Доб.", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, softWrap = false, maxLines = 1)
-                }
-            }
-            if (s.routingMode == DesktopRoutingMode.RULE && controller.running && liveSelectGroups.isNotEmpty()) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    liveSelectGroups.forEach { grp ->
-                        var grpMenu by remember(grp.name) { mutableStateOf(false) }
-                        val grpColor = DesktopProxyColorPalette.colorFor(grp.now.ifBlank { grp.name }, proxyColors, palette.isDark)
-                        Box {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(grpColor.copy(alpha = 0.11f))
-                                    .border(1.dp, grpColor.copy(alpha = 0.50f), RoundedCornerShape(8.dp))
-                                    .clickable { grpMenu = true }
-                                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(grp.name, fontSize = 10.5.sp, color = palette.textSecondary, maxLines = 1)
-                                Text("→", fontSize = 10.sp, color = palette.textMuted)
-                                Text(grp.now.ifBlank { "—" }, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = grpColor, maxLines = 1)
-                                Text("▾", fontSize = 10.sp, color = palette.textMuted)
-                            }
-                            DropdownMenu(
-                                expanded = grpMenu,
-                                onDismissRequest = { grpMenu = false }
-                            ) {
-                                grp.all.forEach { candidate ->
-                                    val isCur = candidate == grp.now
-                                    val dMs = controller.proxyDelays[candidate]
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = if (isCur) "✓ $candidate" else candidate,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = if (isCur) FontWeight.Bold else FontWeight.Normal,
-                                                    color = if (isCur) palette.primary else palette.textPrimary
-                                                )
-                                                if (dMs != null && dMs > 0) {
-                                                    Spacer(modifier = Modifier.width(8.dp))
-                                                    Text("${dMs} ms", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.success)
-                                                }
-                                            }
-                                        },
-                                        onClick = {
-                                            grpMenu = false
-                                            scope.launch(Dispatchers.IO) {
-                                                controller.coreClient.selectProxyInGroup(grp.name, candidate)
-                                                controller.liveProxyGroups = controller.coreClient.getProxyGroupsLive()
+                liveSelectGroups.forEach { grp ->
+                    var grpMenu by remember(grp.name) { mutableStateOf(false) }
+                    val grpColor = DesktopProxyColorPalette.colorFor(grp.now.ifBlank { grp.name }, proxyColors, palette.isDark)
+                    Box {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(grpColor.copy(alpha = 0.11f))
+                                .border(1.dp, grpColor.copy(alpha = 0.50f), RoundedCornerShape(8.dp))
+                                .clickable { grpMenu = true }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(grp.name, fontSize = 10.5.sp, color = palette.textSecondary, maxLines = 1)
+                            Text("→", fontSize = 10.sp, color = palette.textMuted)
+                            Text(grp.now.ifBlank { "—" }, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = grpColor, maxLines = 1)
+                            Text("▾", fontSize = 10.sp, color = palette.textMuted)
+                        }
+                        DropdownMenu(
+                            expanded = grpMenu,
+                            onDismissRequest = { grpMenu = false }
+                        ) {
+                            grp.all.forEach { candidate ->
+                                val isCur = candidate == grp.now
+                                val dMs = controller.proxyDelays[candidate]
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (isCur) "✓ $candidate" else candidate,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (isCur) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (isCur) palette.primary else palette.textPrimary
+                                            )
+                                            if (dMs != null && dMs > 0) {
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text("${dMs} ms", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.success)
                                             }
                                         }
-                                    )
-                                }
+                                    },
+                                    onClick = {
+                                        grpMenu = false
+                                        scope.launch(Dispatchers.IO) {
+                                            controller.coreClient.selectProxyInGroup(grp.name, candidate)
+                                            controller.liveProxyGroups = controller.coreClient.getProxyGroupsLive()
+                                        }
+                                    }
+                                )
                             }
                         }
                     }
@@ -5849,120 +5833,287 @@ private fun DesktopDashboardRoutingCard(
             }
         }
 
-        // Сворачиваемый блок «⚙ Расширенные»: DNS, цепочка/приоритет прокси, фильтры приложений
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(palette.editorBg)
-                .border(1.dp, if (showAdvancedParams) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(10.dp))
+        // Компактные чипы встроенных модулей прямо внутри главного блока без отдельной карточки и заголовка
+        val modIsTun = s.trafficMode == DesktopTrafficMode.TUN
+        val modTunOk = !modIsTun || controller.isAdmin || (DesktopPlatform.isLinux && controller.linuxTunCapsReady)
+        val modTunSub = when {
+            modIsTun && !modTunOk -> "Нет прав"
+            modIsTun -> "Весь ПК"
+            else -> ":${s.mixedPort}"
+        }
+        val modDpiActive = s.byeDpiEnabled
+        val modDpiRunningNow = controller.byeDpiRunning || controller.zapretRunning
+        val modDpiTitle = if (s.isZapretActiveStrategy) "Zapret" else "ByeDPI"
+        val modDpiSub = when {
+            controller.dpiTesting -> "Тест ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
+            controller.dpiSpeedTestingKey != null -> "Замер…"
+            !modDpiActive -> "Выкл"
+            s.isZapretActiveStrategy -> s.zapretStrategy.removeSuffix(".bat").take(14)
+            s.dpiSmartMode -> "Умный"
+            else -> ":${s.byeDpiPort}"
+        }
+        val modTgActive = s.tgWsEnabled
+        val modTgSub = when {
+            !modTgActive -> "Выкл"
+            controller.tgWsRunning -> ":${s.tgWsPort}"
+            else -> "Ожид."
+        }
+        val modPwdttActive = s.pwdttEnabled
+        val modPwdttSub = when {
+            !modPwdttActive -> "Выкл"
+            controller.pwdttManager.isRunning -> ":${s.pwdttPort}"
+            else -> "Настроен"
+        }
+
+        @Composable
+        fun InlineModuleChip(
+            title: String,
+            sub: String,
+            enabled: Boolean,
+            live: Boolean,
+            warning: Boolean = false,
+            modifier: Modifier,
+            onClick: () -> Unit
         ) {
+            val accent = when {
+                warning -> palette.warning
+                live -> palette.success
+                enabled -> palette.primary
+                else -> palette.textMuted
+            }
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { showAdvancedParams = !showAdvancedParams }
-                    .padding(horizontal = 11.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (enabled || warning) accent.copy(alpha = 0.10f) else palette.editorBg)
+                    .border(
+                        1.dp,
+                        if (enabled || warning) accent.copy(alpha = 0.50f) else palette.border,
+                        RoundedCornerShape(8.dp)
+                    )
+                    .clickable(onClick = onClick)
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    DesktopVectorIcon(
-                        kind = "sliders",
-                        color = if (showAdvancedParams) palette.primary else palette.textSecondary,
-                        size = 12.dp
+                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(accent))
+                Text(
+                    text = title,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = sub,
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = if (enabled || warning) accent else palette.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                DesktopVectorIcon(kind = "settings", color = palette.textMuted, size = 11.dp)
+            }
+        }
+
+        HorizontalDivider(color = palette.divider)
+        if (isCompact) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InlineModuleChip(
+                        title = if (modIsTun) "TUN" else "Прокси",
+                        sub = modTunSub,
+                        enabled = true,
+                        live = controller.running && modTunOk,
+                        warning = modIsTun && !modTunOk,
+                        modifier = Modifier.weight(1f),
+                        onClick = { controller.activeHomeModuleModal = "TUN" }
                     )
-                    Text(
-                        text = "Расширенные · DNS: ${s.dnsEnhancedMode.label} · ${s.multiProxyMode.label}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (showAdvancedParams) palette.primary else palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    InlineModuleChip(
+                        title = modDpiTitle,
+                        sub = modDpiSub,
+                        enabled = modDpiActive,
+                        live = modDpiRunningNow,
+                        warning = controller.dpiTesting || controller.dpiSpeedTestingKey != null,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            controller.homeByeDpiExpanded = true
+                            controller.activeHomeModuleModal = "DPI"
+                        }
                     )
                 }
-                Text(
-                    text = if (showAdvancedParams) "Свернуть ▴" else "Развернуть ▾",
-                    fontSize = 10.5.sp,
-                    color = palette.primary
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InlineModuleChip(
+                        title = "TG-WS",
+                        sub = modTgSub,
+                        enabled = modTgActive,
+                        live = controller.tgWsRunning,
+                        modifier = Modifier.weight(1f),
+                        onClick = { controller.activeHomeModuleModal = "TG_WS" }
+                    )
+                    InlineModuleChip(
+                        title = "PWDTT",
+                        sub = modPwdttSub,
+                        enabled = modPwdttActive,
+                        live = controller.pwdttManager.isRunning,
+                        modifier = Modifier.weight(1f),
+                        onClick = { controller.activeHomeModuleModal = "PWDTT" }
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                InlineModuleChip(
+                    title = modDpiTitle,
+                    sub = modDpiSub,
+                    enabled = modDpiActive,
+                    live = modDpiRunningNow,
+                    warning = controller.dpiTesting || controller.dpiSpeedTestingKey != null,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        controller.homeByeDpiExpanded = true
+                        controller.activeHomeModuleModal = "DPI"
+                    }
+                )
+                InlineModuleChip(
+                    title = "TG-WS",
+                    sub = modTgSub,
+                    enabled = modTgActive,
+                    live = controller.tgWsRunning,
+                    modifier = Modifier.weight(1f),
+                    onClick = { controller.activeHomeModuleModal = "TG_WS" }
+                )
+                InlineModuleChip(
+                    title = "PWDTT",
+                    sub = modPwdttSub,
+                    enabled = modPwdttActive,
+                    live = controller.pwdttManager.isRunning,
+                    modifier = Modifier.weight(1f),
+                    onClick = { controller.activeHomeModuleModal = "PWDTT" }
                 )
             }
+        }
 
-            if (showAdvancedParams) {
-                HorizontalDivider(color = palette.divider)
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(9.dp)
+        // На компактном ПК: сворачиваемый блок «Расширенные» (на широком ПК они уже показаны справа от кнопки)
+        if (isCompact) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.editorBg)
+                    .border(1.dp, if (showAdvancedParams) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(10.dp))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAdvancedParams = !showAdvancedParams }
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("DNS:", fontSize = 11.sp, color = palette.textSecondary)
-                            Box(
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, CircleShape)
-                                    .clickable { showDesktopDnsTooltip = true },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
-                            }
-                            DesktopDnsEnhancedMode.entries.forEach { dm ->
-                                val active = s.dnsEnhancedMode == dm
+                        DesktopVectorIcon(
+                            kind = "sliders",
+                            color = if (showAdvancedParams) palette.primary else palette.textSecondary,
+                            size = 12.dp
+                        )
+                        Text(
+                            text = "Расширенные · DNS: ${s.dnsEnhancedMode.label} · ${s.multiProxyMode.label}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (showAdvancedParams) palette.primary else palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = if (showAdvancedParams) "Свернуть ▴" else "Развернуть ▾",
+                        fontSize = 10.5.sp,
+                        color = palette.primary
+                    )
+                }
+
+                if (showAdvancedParams) {
+                    HorizontalDivider(color = palette.divider)
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("DNS:", fontSize = 11.sp, color = palette.textSecondary)
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
-                                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            if (s.dnsEnhancedMode != dm) {
-                                                controller.updateSettings(s.copy(dnsEnhancedMode = dm))
-                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                            }
-                                        }
-                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.border, CircleShape)
+                                        .clickable { showDesktopDnsTooltip = true },
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Text(dm.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
+                                    Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
+                                }
+                                DesktopDnsEnhancedMode.entries.forEach { dm ->
+                                    val active = s.dnsEnhancedMode == dm
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                            .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                if (s.dnsEnhancedMode != dm) {
+                                                    controller.updateSettings(s.copy(dnsEnhancedMode = dm))
+                                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                                }
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(dm.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
+                                    }
                                 }
                             }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Несколько прокси:", fontSize = 11.sp, color = palette.textSecondary)
-                            Box(
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, CircleShape)
-                                    .clickable { showMultiProxyTooltip = true },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
-                            }
-                            DesktopMultiProxyMode.entries.forEach { mp ->
-                                val active = s.multiProxyMode == mp
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Несколько прокси:", fontSize = 11.sp, color = palette.textSecondary)
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
-                                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            if (s.multiProxyMode != mp) {
-                                                controller.updateSettings(s.copy(multiProxyMode = mp))
-                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                            }
-                                        }
-                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.border, CircleShape)
+                                        .clickable { showMultiProxyTooltip = true },
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Text(mp.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
+                                    Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
+                                }
+                                DesktopMultiProxyMode.entries.forEach { mp ->
+                                    val active = s.multiProxyMode == mp
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                            .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                if (s.multiProxyMode != mp) {
+                                                    controller.updateSettings(s.copy(multiProxyMode = mp))
+                                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                                }
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(mp.label, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary)
+                                    }
                                 }
                             }
                         }
@@ -6884,13 +7035,26 @@ private fun DesktopDashboardProxiesCard(
                             }
                         }
                     ) {
-                        Text(if (pingingAll) "Пинг..." else "⚡ Пинг всех", fontSize = 11.sp)
+                        Text(if (pingingAll) "Пинг..." else "Пинг всех", fontSize = 11.sp)
                     }
                 }
-                if (controller.homeProxiesCardExpanded) {
-                    OutlinedButton(onClick = { controller.homeAddProxyExpanded = !controller.homeAddProxyExpanded }) {
-                        Text(if (controller.homeAddProxyExpanded) "Скрыть доб. ▴" else "+ Добавить ▾", fontSize = 11.sp)
-                    }
+                OutlinedButton(
+                    onClick = {
+                        if (!controller.homeProxiesCardExpanded) {
+                            controller.homeProxiesCardExpanded = true
+                            controller.homeAddProxyExpanded = true
+                        } else {
+                            controller.homeAddProxyExpanded = !controller.homeAddProxyExpanded
+                        }
+                    },
+                    border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.65f))
+                ) {
+                    Text(
+                        text = if (controller.homeProxiesCardExpanded && controller.homeAddProxyExpanded) "Скрыть доб. ▴" else "+ Доб.",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primary
+                    )
                 }
                 OutlinedButton(onClick = { controller.homeProxiesCardExpanded = !controller.homeProxiesCardExpanded }) {
                     Text(if (controller.homeProxiesCardExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 11.sp)
@@ -13005,21 +13169,60 @@ private fun DesktopYamlTab(
         }
     }
 
+    fun firstDiffOffset(before: String, after: String): Int {
+        val minLen = minOf(before.length, after.length)
+        var i = 0
+        while (i < minLen && before[i] == after[i]) i++
+        return i.coerceIn(0, after.length)
+    }
+
+    fun focusAndScrollToDiff(prevFull: Triple<String, String, String>, prevUnified: String) {
+        if (!splitBlocks) {
+            val nextText = yamlState.unifiedField.text
+            if (prevUnified != nextText) {
+                val off = firstDiffOffset(prevUnified, nextText)
+                yamlState.unifiedField = yamlState.unifiedField.copy(selection = TextRange(off))
+                activeScrollJob?.cancel()
+                activeScrollJob = scope.launch { scrollToOffsetInSection(0, off) }
+            }
+        } else {
+            val nextParts = listOf(yamlState.field1.text, yamlState.field2.text, yamlState.field3.text)
+            val prevParts = listOf(prevFull.first, prevFull.second, prevFull.third)
+            val order = listOf(yamlState.focusedSection.coerceIn(0, 2), 0, 1, 2).distinct()
+            val changedSec = order.firstOrNull { prevParts[it] != nextParts[it] } ?: return
+            val off = firstDiffOffset(prevParts[changedSec], nextParts[changedSec])
+            yamlState.focusedSection = changedSec
+            when (changedSec) {
+                0 -> yamlState.field1 = yamlState.field1.copy(selection = TextRange(off))
+                1 -> yamlState.field2 = yamlState.field2.copy(selection = TextRange(off))
+                else -> yamlState.field3 = yamlState.field3.copy(selection = TextRange(off))
+            }
+            activeScrollJob?.cancel()
+            activeScrollJob = scope.launch { scrollToOffsetInSection(changedSec, off) }
+        }
+    }
+
     val performUndo = {
         if (yamlState.undoStack.isNotEmpty()) {
+            val prevParts = Triple(yamlState.field1.text, yamlState.field2.text, yamlState.field3.text)
+            val prevUnified = yamlState.unifiedField.text
             val last = yamlState.undoStack.last()
             yamlState.redoStack = (yamlState.redoStack + yamlState.snapshot(splitBlocks)).takeLast(50)
             yamlState.undoStack = yamlState.undoStack.dropLast(1)
             applyUndoSnapshot(last)
+            focusAndScrollToDiff(prevParts, prevUnified)
         }
     }
 
     val performRedo = {
         if (yamlState.redoStack.isNotEmpty()) {
+            val prevParts = Triple(yamlState.field1.text, yamlState.field2.text, yamlState.field3.text)
+            val prevUnified = yamlState.unifiedField.text
             val last = yamlState.redoStack.last()
             yamlState.undoStack = (yamlState.undoStack + yamlState.snapshot(splitBlocks)).takeLast(50)
             yamlState.redoStack = yamlState.redoStack.dropLast(1)
             applyUndoSnapshot(last)
+            focusAndScrollToDiff(prevParts, prevUnified)
         }
     }
 
@@ -17759,6 +17962,11 @@ private fun DesktopSettingsTab(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text("Коллекция профилей (${controller.profiles.size})", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text(
+                        text = "Единый базовый YAML используется для всех профилей. Индивидуальные правила и настройки профиля задаются в отдельном локальном блоке ниже и имеют приоритет выше глобальных.",
+                        fontSize = 11.sp,
+                        color = palette.textMuted
+                    )
                     val createProfileAction = {
                         val id = "prof-" + System.currentTimeMillis()
                         val entry = DesktopProfileEntry(id, newProfileName.trim(), controller.configYaml)
@@ -17781,7 +17989,7 @@ private fun DesktopSettingsTab(
                                 enabled = newProfileName.isNotBlank(),
                                 onClick = createProfileAction,
                                 modifier = Modifier.fillMaxWidth()
-                            ) { Text("+ Создать из текущего YAML", fontSize = 11.sp) }
+                            ) { Text("+ Создать профиль", fontSize = 11.sp) }
                         }
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -17795,7 +18003,7 @@ private fun DesktopSettingsTab(
                             Button(
                                 enabled = newProfileName.isNotBlank(),
                                 onClick = createProfileAction
-                            ) { Text("+ Создать из текущего YAML", fontSize = 11.sp) }
+                            ) { Text("+ Создать профиль", fontSize = 11.sp) }
                         }
                     }
 
@@ -17813,10 +18021,15 @@ private fun DesktopSettingsTab(
                             "mobile" -> "Мобильная сеть"
                             else -> ""
                         }
+                        val ovRulesCount = remember(prof.overrideRulesYaml) {
+                            DesktopYamlHelper.countProfileOverrideRules(prof.overrideRulesYaml)
+                        }
                         val metaSubLine = buildString {
-                            append("ID: ${prof.id} · ${prof.configYaml.length} байт")
+                            if (ovRulesCount > 0) append("Правил профиля: $ovRulesCount") else append("Общий YAML")
+                            if (prof.routingModeOverride.isNotBlank()) append(" · ${DesktopRoutingMode.fromKey(prof.routingModeOverride).label}")
+                            if (prof.dnsModeOverride.isNotBlank()) append(" · DNS: ${prof.dnsModeOverride}")
                             if (prof.deviceNames.isNotEmpty()) append(" · ★ ${prof.deviceNames.joinToString(", ")}")
-                            if (triggerBadge.isNotEmpty()) append(" · 📡 $triggerBadge")
+                            if (triggerBadge.isNotEmpty()) append(" · $triggerBadge")
                         }
                         val togglePinAction = {
                             val updatedList = controller.profiles.map { p ->
@@ -18001,6 +18214,167 @@ private fun DesktopSettingsTab(
                                 }
                             }
                         )
+                    }
+                }
+
+                // Отдельный блок локальных переопределений активного профиля (правила с приоритетом выше глобальных)
+                val activeDesktopProf = controller.profiles.firstOrNull { it.id == s.activeProfileId }
+                    ?: controller.profiles.firstOrNull()
+                if (activeDesktopProf != null) {
+                    var profRulesInput by remember(activeDesktopProf.id, activeDesktopProf.overrideRulesYaml) {
+                        mutableStateOf(activeDesktopProf.overrideRulesYaml)
+                    }
+                    var profModeOv by remember(activeDesktopProf.id, activeDesktopProf.routingModeOverride) {
+                        mutableStateOf(activeDesktopProf.routingModeOverride)
+                    }
+                    var profDnsOv by remember(activeDesktopProf.id, activeDesktopProf.dnsModeOverride) {
+                        mutableStateOf(activeDesktopProf.dnsModeOverride)
+                    }
+                    var profProxyOv by remember(activeDesktopProf.id, activeDesktopProf.globalProxyOverride) {
+                        mutableStateOf(activeDesktopProf.globalProxyOverride)
+                    }
+                    val profRulesCnt = remember(profRulesInput) { DesktopYamlHelper.countProfileOverrideRules(profRulesInput) }
+                    val profOvDirty = profRulesInput.trimEnd() != activeDesktopProf.overrideRulesYaml.trimEnd() ||
+                        profModeOv.trim() != activeDesktopProf.routingModeOverride.trim() ||
+                        profDnsOv.trim() != activeDesktopProf.dnsModeOverride.trim() ||
+                        profProxyOv.trim() != activeDesktopProf.globalProxyOverride.trim()
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.surface, RoundedCornerShape(12.dp))
+                            .border(
+                                1.dp,
+                                if (profRulesCnt > 0 || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Локальные правила и переопределения профиля «${activeDesktopProf.name}»",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "Хранятся локально и НЕ меняют общий базовый YAML. Правила ниже применяются поверх глобальных (приоритет выше).",
+                                    fontSize = 10.5.sp,
+                                    color = palette.textMuted
+                                )
+                            }
+                            if (profRulesCnt > 0) {
+                                Text(
+                                    text = "$profRulesCnt прав.",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.primary,
+                                    modifier = Modifier
+                                        .background(palette.primarySoftBg, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = profRulesInput,
+                            onValueChange = { profRulesInput = it },
+                            label = { Text("Приоритетные правила профиля (по одному в строке)", fontSize = 10.5.sp) },
+                            placeholder = {
+                                Text(
+                                    "DOMAIN-SUFFIX,example.com,DIRECT\nIP-CIDR,10.0.0.0/8,Proxy-Name,no-resolve",
+                                    fontSize = 10.5.sp,
+                                    fontFamily = DesktopMonoFont
+                                )
+                            },
+                            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+                            minLines = 3,
+                            maxLines = 8,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Режим работы для профиля:", fontSize = 10.5.sp, color = palette.textSecondary)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    (listOf("" to "Как в базе") + DesktopRoutingMode.entries.map { it.key to it.label }).forEach { (k, lbl) ->
+                                        val sel = profModeOv.equals(k, ignoreCase = true)
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (sel) palette.primary else palette.editorBg)
+                                                .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                                .clickable { profModeOv = k }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(lbl, fontSize = 10.5.sp, color = if (sel) palette.primaryContent else palette.textPrimary)
+                                        }
+                                    }
+                                }
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("DNS для профиля:", fontSize = 10.5.sp, color = palette.textSecondary)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    listOf("" to "Как в базе", "fake-ip" to "fake-ip", "redir-host" to "redir-host").forEach { (k, lbl) ->
+                                        val sel = profDnsOv.equals(k, ignoreCase = true)
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (sel) palette.primary else palette.editorBg)
+                                                .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                                .clickable { profDnsOv = k }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(lbl, fontSize = 10.5.sp, color = if (sel) palette.primaryContent else palette.textPrimary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = profProxyOv,
+                            onValueChange = { profProxyOv = it },
+                            singleLine = true,
+                            label = { Text("Прокси для «Весь трафик» (пусто = как в базе)", fontSize = 10.5.sp) },
+                            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Button(
+                                enabled = profOvDirty,
+                                onClick = {
+                                    controller.updateProfileOverrides(
+                                        profileId = activeDesktopProf.id,
+                                        overrideRulesYaml = profRulesInput,
+                                        routingModeOverride = profModeOv,
+                                        dnsModeOverride = profDnsOv,
+                                        globalProxyOverride = profProxyOv
+                                    )
+                                }
+                            ) { Text("Сохранить настройки профиля", fontSize = 11.5.sp) }
+                            if (profRulesInput.isNotBlank() || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        profRulesInput = ""
+                                        profModeOv = ""
+                                        profDnsOv = ""
+                                        profProxyOv = ""
+                                        controller.updateProfileOverrides(activeDesktopProf.id, "", "", "", "")
+                                    }
+                                ) { Text("Сбросить переопределения", fontSize = 11.sp) }
+                            }
+                        }
                     }
                 }
 

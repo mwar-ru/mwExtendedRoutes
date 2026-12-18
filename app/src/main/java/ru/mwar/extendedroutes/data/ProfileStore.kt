@@ -50,7 +50,12 @@ data class AppProfile(
     val byeDpiEnabled: Boolean = true,
     val byeDpiArgs: String = ByeDpiSettings.DEFAULT_ARGS,
     val byeDpiSni: String = ByeDpiSettings.DEFAULT_FAKE_SNI,
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    // Локальные переопределения профиля (хранятся локально, не ломают единый базовый YAML, имеют приоритет выше глобальных правил)
+    val overrideRulesYaml: String = "",
+    val routingModeOverride: String = "",
+    val dnsModeOverride: String = "",
+    val globalProxyOverride: String = ""
 ) {
     fun toConfigParts(): ConfigParts = ConfigParts(
         base = baseYaml,
@@ -174,10 +179,75 @@ object ProfileStore {
         markSyncedState(context, sha256Hex(writtenContent), localFp)
     }
 
+    const val DEFAULT_SYNC_FILE_NAME = "mwExtendedRoutes-sync.json"
+
+    fun isTreeSyncUri(uri: Uri): Boolean =
+        runCatching { android.provider.DocumentsContract.isTreeUri(uri) }.getOrDefault(false)
+
+    private fun findTreeChildDocumentId(context: Context, treeUri: Uri, targetName: String): String? {
+        return runCatching {
+            val treeDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+            val projection = arrayOf(
+                android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME
+            )
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0) ?: continue
+                    val disp = c.getString(1) ?: ""
+                    if (disp.equals(targetName, ignoreCase = true)) return@runCatching docId
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun resolveOrCreateTreeChildUri(
+        context: Context,
+        treeUri: Uri,
+        createIfMissing: Boolean
+    ): Uri? {
+        val existingId = findTreeChildDocumentId(context, treeUri, DEFAULT_SYNC_FILE_NAME)
+        if (!existingId.isNullOrBlank()) {
+            return android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
+        }
+        if (!createIfMissing) return null
+        return runCatching {
+            val treeDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            android.provider.DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                "application/json",
+                DEFAULT_SYNC_FILE_NAME
+            )
+        }.getOrNull()
+    }
+
+    private fun recreateTreeChildUri(context: Context, treeUri: Uri): Uri? {
+        return runCatching {
+            val existingId = findTreeChildDocumentId(context, treeUri, DEFAULT_SYNC_FILE_NAME)
+            if (!existingId.isNullOrBlank()) {
+                val oldDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
+                runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, oldDocUri) }
+            }
+            val treeDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            android.provider.DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                "application/json",
+                DEFAULT_SYNC_FILE_NAME
+            )
+        }.getOrNull()
+    }
+
     fun canWriteToUri(context: Context, uri: Uri): Boolean {
         val hasPersistedWrite = runCatching {
             context.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
         }.getOrDefault(false)
+        if (isTreeSyncUri(uri)) return hasPersistedWrite
         val docSupportsWrite = runCatching {
             context.contentResolver.query(
                 uri,
@@ -501,6 +571,18 @@ object ProfileStore {
     }
 
     fun resolveDisplayName(context: Context, uri: Uri): String {
+        if (isTreeSyncUri(uri)) {
+            val folderName = runCatching {
+                val treeDocId = android.provider.DocumentsContract.getTreeDocumentId(uri)
+                val docUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(uri, treeDocId)
+                context.contentResolver.query(docUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+                }
+            }.getOrNull()
+                ?: runCatching { android.provider.DocumentsContract.getTreeDocumentId(uri).substringAfterLast(':').substringAfterLast('/') }.getOrNull()
+                ?: "Папка"
+            return "Папка $folderName/$DEFAULT_SYNC_FILE_NAME"
+        }
         runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
@@ -778,6 +860,42 @@ object ProfileStore {
         return next
     }
 
+    fun getActiveProfile(context: Context): AppProfile? {
+        val col = loadCollection(context) ?: return null
+        val sync = loadSyncConfig(context)
+        return col.profiles.firstOrNull { it.id == sync.activeProfileId }
+            ?: resolveProfileForDevice(col, sync.deviceName, sync.activeProfileId)
+    }
+
+    fun updateProfileOverrides(
+        context: Context,
+        profileId: String,
+        overrideRulesYaml: String,
+        routingModeOverride: String,
+        dnsModeOverride: String,
+        globalProxyOverride: String
+    ): ProfileCollection {
+        val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+        val (col, _) = ensureInitialized(context, currentParts)
+        val now = System.currentTimeMillis()
+        val cleanRules = overrideRulesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+        val updated = col.profiles.map { p ->
+            if (p.id == profileId) {
+                p.copy(
+                    overrideRulesYaml = cleanRules,
+                    routingModeOverride = routingModeOverride.trim(),
+                    dnsModeOverride = dnsModeOverride.trim(),
+                    globalProxyOverride = globalProxyOverride.trim(),
+                    updatedAtMs = now
+                )
+            } else p
+        }
+        val next = col.copy(profiles = updated, updatedAtMs = now)
+        // Локальные переопределения профиля сохраняются локально и НЕ трогают единый базовый YAML / sync.
+        saveCollection(context, next)
+        return next
+    }
+
     fun activateProfile(
         context: Context,
         profileId: String,
@@ -785,41 +903,14 @@ object ProfileStore {
         currentPartsOverride: ConfigParts? = null
     ): AppProfile? {
         val currentParts = currentPartsOverride ?: ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-        val col = if (saveCurrentFirst) {
-            snapshotCurrentIntoActiveProfile(context, currentParts, triggerAutoSync = false)
-        } else {
-            ensureInitialized(context, currentParts).first
-        }
+        val col = ensureInitialized(context, currentParts).first
         val target = col.profiles.firstOrNull { it.id == profileId } ?: return null
         val sync = loadSyncConfig(context)
         prefs(context).edit().putString(KEY_ACTIVE_PROFILE_ID, target.id).commit()
 
-        val rawParts = target.toConfigParts()
-        val (patchedProxies, _) = applyProxyPatchesForProfile(
-            proxiesYaml = rawParts.proxies,
-            patches = col.proxyPatches,
-            profileId = target.id,
-            profileName = target.name,
-            deviceName = sync.deviceName
-        )
-        val nextParts = rawParts.copy(proxies = patchedProxies)
-        val prevParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
-        if (normYaml(nextParts.combineToConfigYaml()) != normYaml(prevParts.combineToConfigYaml())) {
-            ConfigHistoryManager.saveParts(context.filesDir, nextParts, "Профиль: ${target.name}", isNamed = false)
-        }
-        CoreState.setRoutingMode(context, target.routingMode)
-        CoreState.setMultiProxyMode(context, target.multiProxyMode)
-        CoreState.setGlobalProxyGroup(context, target.globalProxyGroup)
-        CoreState.setGlobalProxyChain(context, target.globalProxyChain)
-        CoreState.setGlobalSelectedAppsOnly(context, target.globalSelectedAppsOnly)
-        ByeDpiPrefs.save(
-            context,
-            ByeDpiSettings(
-                enabled = target.byeDpiEnabled,
-                args = target.byeDpiArgs,
-                selectedSni = target.byeDpiSni
-            )
-        )
+        // Единый базовый YAML не перезаписывается и не форкается при смене профиля!
+        // Переопределения профиля (overrideRulesYaml, routingModeOverride, dnsModeOverride, globalProxyOverride)
+        // применяются на лету при сборке runtime YAML в MwVpnService.
         if (col.deviceBindings[sync.deviceName] != target.id) {
             saveCollection(
                 context,
@@ -929,6 +1020,7 @@ object ProfileStore {
         }
         val root = serializeCollectionJson(col)
         root.put("format", "mwExtendedRoutes-config-bundle")
+        root.put("sharedConfigYaml", currentParts.combineToConfigYaml())
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("sourcePlatform", "android")
         root.put("sourceDevice", sync.deviceName)
@@ -1041,8 +1133,16 @@ object ProfileStore {
                 localCol.profiles.forEach { byId[it.id] = it }
                 importedCol.profiles.forEach { inc ->
                     val prev = byId[inc.id]
-                    if (prev == null || inc.updatedAtMs >= prev.updatedAtMs) {
+                    if (prev == null) {
                         byId[inc.id] = inc
+                    } else if (inc.updatedAtMs >= prev.updatedAtMs) {
+                        // Локальные переопределения профиля хранятся локально и не затираются внешней синхронизацией
+                        byId[inc.id] = inc.copy(
+                            overrideRulesYaml = prev.overrideRulesYaml.ifBlank { inc.overrideRulesYaml },
+                            routingModeOverride = prev.routingModeOverride.ifBlank { inc.routingModeOverride },
+                            dnsModeOverride = prev.dnsModeOverride.ifBlank { inc.dnsModeOverride },
+                            globalProxyOverride = prev.globalProxyOverride.ifBlank { inc.globalProxyOverride }
+                        )
                     }
                 }
                 byId.values.toList()
@@ -1262,6 +1362,21 @@ object ProfileStore {
             }
 
             val chosen = resolveProfileForDevice(finalCol, sync.deviceName, sync.activeProfileId)
+            // Применяем единый общий YAML из файла синхронизации (не затирая локальные правила профилей)
+            val sharedYamlRaw = root.optString("sharedConfigYaml", "").trim()
+            val importedSharedParts = if (sharedYamlRaw.isNotEmpty()) {
+                val sp = parseModularYaml(sharedYamlRaw)
+                ConfigParts(
+                    base = sp.first ?: CoreState.defaultBaseConfigYaml,
+                    proxies = sp.second ?: CoreState.defaultProxiesConfigYaml,
+                    rules = sp.third ?: CoreState.defaultRulesConfigYaml
+                )
+            } else {
+                (importedCol.profiles.maxByOrNull { it.updatedAtMs } ?: chosen).toConfigParts()
+            }
+            if (normYaml(importedSharedParts.combineToConfigYaml()) != normYaml(currentParts.combineToConfigYaml())) {
+                ConfigHistoryManager.saveParts(context.filesDir, importedSharedParts, "Синхронизация (единый YAML)", isNamed = false)
+            }
             activateProfile(context, chosen.id, saveCurrentFirst = false)
 
             ImportBundleResult(
@@ -1285,62 +1400,100 @@ object ProfileStore {
                 val resolver = context.contentResolver
                 val errors = mutableListOf<String>()
 
-                fun tryStreamMode(mode: String?, truncateBeforeWrite: Boolean): Boolean {
-                    return try {
-                        val stream = if (mode != null) resolver.openOutputStream(uri, mode) else resolver.openOutputStream(uri)
-                        if (stream == null) {
-                            errors.add("${mode ?: "default"}=null")
-                            false
-                        } else {
-                            stream.use { out ->
-                                if (truncateBeforeWrite && out is java.io.FileOutputStream) {
-                                    runCatching { out.channel.truncate(0L) }
+                fun writeBytesToDocUri(docUri: Uri): Boolean {
+                    fun tryStreamMode(mode: String?): Boolean {
+                        return try {
+                            val stream = if (mode != null) resolver.openOutputStream(docUri, mode) else resolver.openOutputStream(docUri)
+                            if (stream == null) {
+                                errors.add("${mode ?: "default"}=null")
+                                false
+                            } else {
+                                stream.use { out ->
+                                    out.write(bytes)
+                                    out.flush()
+                                    if (out is java.io.FileOutputStream) {
+                                        runCatching { out.channel.truncate(bytes.size.toLong()) }
+                                        runCatching { out.fd.sync() }
+                                    }
                                 }
-                                out.write(bytes)
-                                out.flush()
-                                if (out is java.io.FileOutputStream) {
-                                    runCatching { out.fd.sync() }
-                                }
+                                true
                             }
-                            true
+                        } catch (t: Throwable) {
+                            errors.add("${mode ?: "default"}:${t.javaClass.simpleName}:${t.message ?: ""}")
+                            false
                         }
-                    } catch (t: Throwable) {
-                        errors.add("${mode ?: "default"}:${t.javaClass.simpleName}:${t.message ?: ""}")
-                        false
                     }
+
+                    fun tryPfdRwRewrite(): Boolean {
+                        return try {
+                            val pfd = resolver.openFileDescriptor(docUri, "rw")
+                            if (pfd == null) {
+                                errors.add("pfd(rw)=null")
+                                false
+                            } else {
+                                pfd.use { d ->
+                                    java.io.FileOutputStream(d.fileDescriptor).use { fos ->
+                                        runCatching { fos.channel.position(0L) }
+                                        fos.write(bytes)
+                                        fos.flush()
+                                        runCatching { fos.channel.truncate(bytes.size.toLong()) }
+                                        runCatching { fos.fd.sync() }
+                                    }
+                                }
+                                true
+                            }
+                        } catch (t: Throwable) {
+                            errors.add("pfd(rw):${t.javaClass.simpleName}:${t.message ?: ""}")
+                            false
+                        }
+                    }
+
+                    fun tryPfdMode(mode: String): Boolean {
+                        return try {
+                            val pfd = resolver.openFileDescriptor(docUri, mode)
+                            if (pfd == null) {
+                                errors.add("pfd($mode)=null")
+                                false
+                            } else {
+                                android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { out ->
+                                    out.write(bytes)
+                                    out.flush()
+                                }
+                                true
+                            }
+                        } catch (t: Throwable) {
+                            errors.add("pfd($mode):${t.javaClass.simpleName}:${t.message ?: ""}")
+                            false
+                        }
+                    }
+
+                    // Облачные SAF-провайдеры (OneDrive / Google Drive) часто отдают EBADF на "wt" и на pre-truncate!
+                    // Пробуем сначала "rwt", затем ParcelFileDescriptor("rw") + post-truncate, затем "w", default, "wt", pfd("w").
+                    return tryStreamMode("rwt") ||
+                        tryPfdRwRewrite() ||
+                        tryStreamMode("w") ||
+                        tryStreamMode(null) ||
+                        tryStreamMode("wt") ||
+                        tryPfdMode("w") ||
+                        tryPfdMode("wt")
                 }
 
-                fun tryPfdMode(mode: String): Boolean {
-                    return try {
-                        val pfd = resolver.openFileDescriptor(uri, mode)
-                        if (pfd == null) {
-                            errors.add("pfd($mode)=null")
-                            false
-                        } else {
-                            android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { out ->
-                                out.write(bytes)
-                                out.flush()
-                            }
-                            true
-                        }
-                    } catch (t: Throwable) {
-                        errors.add("pfd($mode):${t.javaClass.simpleName}:${t.message ?: ""}")
-                        false
+                val ok = if (isTreeSyncUri(uri)) {
+                    val childUri = resolveOrCreateTreeChildUri(context, uri, createIfMissing = true)
+                    if (childUri != null && writeBytesToDocUri(childUri)) {
+                        true
+                    } else {
+                        // Запасной путь для OneDrive: пересоздание файла в выбранной папке гарантированно обходит EBADF на перезаписи
+                        val freshUri = recreateTreeChildUri(context, uri)
+                        freshUri != null && writeBytesToDocUri(freshUri)
                     }
+                } else {
+                    writeBytesToDocUri(uri)
                 }
-
-                // Облачные провайдеры (OneDrive / Google Drive) чувствительны к режиму открытия SAF:
-                // пробуем "wt" (без ручного truncate, чтобы не ломать pipe-потоки), затем "w", "rwt", default и ParcelFileDescriptor.
-                val ok = tryStreamMode("wt", truncateBeforeWrite = false) ||
-                    tryStreamMode("w", truncateBeforeWrite = true) ||
-                    tryStreamMode("rwt", truncateBeforeWrite = false) ||
-                    tryStreamMode(null, truncateBeforeWrite = false) ||
-                    tryPfdMode("wt") ||
-                    tryPfdMode("w")
 
                 if (!ok) {
-                    val detail = errors.firstOrNull()?.take(140) ?: "нет прав на запись"
-                    error("Нет доступа на запись в файл синхронизации ($detail). Перевыберите файл в Настройках или создайте новый JSON.")
+                    val detail = errors.distinct().take(3).joinToString(" | ").take(180).ifBlank { "нет прав на запись" }
+                    error("Нет доступа на запись в синхронизацию ($detail). Для OneDrive выберите папку («Выбрать папку») или создайте новый файл кнопкой «Создать файл».")
                 }
             }
         }
@@ -1354,7 +1507,13 @@ object ProfileStore {
                 f.readText(Charsets.UTF_8)
             } else {
                 val uri = Uri.parse(uriOrPath)
-                val stream = context.contentResolver.openInputStream(uri)
+                val targetUri = if (isTreeSyncUri(uri)) {
+                    resolveOrCreateTreeChildUri(context, uri, createIfMissing = false)
+                        ?: error("В выбранной папке ещё нет файла $DEFAULT_SYNC_FILE_NAME — нажмите «Записать»")
+                } else {
+                    uri
+                }
+                val stream = context.contentResolver.openInputStream(targetUri)
                     ?: error("Нет доступа на чтение выбранного файла")
                 stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             }
@@ -1525,6 +1684,10 @@ object ProfileStore {
                     put("byeDpiArgs", p.byeDpiArgs)
                     put("byeDpiSni", p.byeDpiSni)
                     put("updatedAtMs", p.updatedAtMs)
+                    if (p.overrideRulesYaml.isNotBlank()) put("overrideRulesYaml", p.overrideRulesYaml)
+                    if (p.routingModeOverride.isNotBlank()) put("routingModeOverride", p.routingModeOverride)
+                    if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
+                    if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
                 }
             )
         }
@@ -1578,7 +1741,11 @@ object ProfileStore {
                     byeDpiEnabled = o.optBoolean("byeDpiEnabled", true),
                     byeDpiArgs = o.optString("byeDpiArgs").ifBlank { ByeDpiSettings.DEFAULT_ARGS },
                     byeDpiSni = o.optString("byeDpiSni").ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI },
-                    updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis())
+                    updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis()),
+                    overrideRulesYaml = o.optString("overrideRulesYaml", ""),
+                    routingModeOverride = o.optString("routingModeOverride", ""),
+                    dnsModeOverride = o.optString("dnsModeOverride", ""),
+                    globalProxyOverride = o.optString("globalProxyOverride", "")
                 )
             )
         }

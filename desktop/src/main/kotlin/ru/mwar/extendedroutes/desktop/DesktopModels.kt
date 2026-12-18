@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.14"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.15"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -1379,6 +1379,7 @@ object DesktopSettingsStore {
         val root = JSONObject().apply {
             put("schemaVersion", 1)
             put("format", "mwExtendedRoutes-config-bundle")
+            put("sharedConfigYaml", configYaml)
             put("updatedAt", System.currentTimeMillis())
             put("updatedAtMs", System.currentTimeMillis())
             put("sourcePlatform", if (DesktopPlatform.isWindows) "windows" else "linux")
@@ -1536,16 +1537,21 @@ object DesktopSettingsStore {
             zapretDirPath = zap?.optString("dirPath", current.zapretDirPath) ?: current.zapretDirPath,
             zapretStrategy = zap?.optString("strategy", current.zapretStrategy)?.ifBlank { current.zapretStrategy } ?: current.zapretStrategy
         )
-        val importedYaml = chosenProfile?.let { prof ->
-            val direct = prof.optString("configYaml").trim()
-            if (direct.isNotEmpty()) direct
-            else {
-                val p1 = prof.optString("baseYaml").trim()
-                val p2 = prof.optString("proxiesYaml").trim()
-                val p3 = prof.optString("rulesYaml").trim()
-                if (p1.isNotEmpty() || p2.isNotEmpty() || p3.isNotEmpty()) {
-                    DesktopYamlHelper.mergeYaml3Parts(p1, p2, p3)
-                } else null
+        val sharedTop = root.optString("sharedConfigYaml", "").trim()
+        val importedYaml = if (sharedTop.isNotEmpty()) {
+            sharedTop
+        } else {
+            chosenProfile?.let { prof ->
+                val direct = prof.optString("configYaml").trim()
+                if (direct.isNotEmpty()) direct
+                else {
+                    val p1 = prof.optString("baseYaml").trim()
+                    val p2 = prof.optString("proxiesYaml").trim()
+                    val p3 = prof.optString("rulesYaml").trim()
+                    if (p1.isNotEmpty() || p2.isNotEmpty() || p3.isNotEmpty()) {
+                        DesktopYamlHelper.mergeYaml3Parts(p1, p2, p3)
+                    } else null
+                }
             }
         }
         return next to importedYaml

@@ -2370,6 +2370,79 @@ object ProxyLinkParser {
     }
 
     /**
+     * Подсчёт активных строк правил в блоке локальных переопределений профиля.
+     */
+    fun countProfileOverrideRules(overrideRulesYaml: String): Int {
+        if (overrideRulesYaml.isBlank()) return 0
+        return overrideRulesYaml.replace("\r\n", "\n").lineSequence()
+            .map { it.trim() }
+            .count { l -> l.isNotEmpty() && !l.startsWith("#") && !l.equals("rules:", ignoreCase = true) }
+    }
+
+    private fun extractRulePriorityMatchKey(rawRuleLine: String): String? {
+        val cleaned = rawRuleLine.trim().removePrefix("-").trim().trim('"').trim('\'')
+        if (cleaned.isEmpty() || cleaned.startsWith("#")) return null
+        val parts = cleaned.split(",").map { it.trim() }
+        if (parts.isEmpty()) return null
+        val kind = parts[0].uppercase(java.util.Locale.US)
+        if (kind == "MATCH") return "MATCH"
+        if (parts.size < 2 || parts[1].isEmpty()) return null
+        return "$kind::${parts[1].lowercase(java.util.Locale.US)}"
+    }
+
+    /**
+     * Применяет локальные правила профиля поверх единого базового YAML только в памяти (runtime):
+     * правила профиля вставляются в САМОЕ НАЧАЛО секции rules:, а дублирующиеся глобальные правила
+     * с тем же типом и адресом (например DOMAIN-SUFFIX,example.com) автоматически подавляются.
+     */
+    fun mergeProfileOverrideRules(baseYaml: String, overrideRulesYaml: String): Pair<String, Int> {
+        if (overrideRulesYaml.isBlank()) return baseYaml to 0
+        val overrideEntries = overrideRulesYaml.replace("\r\n", "\n").lines()
+            .map { it.trim() }
+            .filter { l -> l.isNotEmpty() && !l.startsWith("#") && !l.equals("rules:", ignoreCase = true) }
+            .map { l ->
+                val noDash = l.removePrefix("-").trim()
+                "  - $noDash"
+            }
+        if (overrideEntries.isEmpty()) return baseYaml to 0
+        val overrideKeys = overrideEntries.mapNotNull { extractRulePriorityMatchKey(it) }.toSet()
+
+        val lines = baseYaml.replace("\r\n", "\n").split('\n')
+        val out = ArrayList<String>(lines.size + overrideEntries.size + 4)
+        var inRules = false
+        var inserted = false
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                if (t.startsWith("rules:")) {
+                    inRules = true
+                    out.add(line)
+                    if (!inserted) {
+                        out.addAll(overrideEntries)
+                        inserted = true
+                    }
+                    continue
+                } else {
+                    inRules = false
+                }
+            }
+            if (inRules && t.startsWith("-")) {
+                val key = extractRulePriorityMatchKey(t)
+                if (key != null && key in overrideKeys) {
+                    continue
+                }
+            }
+            out.add(line)
+        }
+        if (!inserted) {
+            out.add("rules:")
+            out.addAll(overrideEntries)
+        }
+        return out.joinToString("\n") to overrideEntries.size
+    }
+
+    /**
      * Надёжный парсер URI без java.net.URI (не падает на кириллице, пробелах, скобках и не портит '+' в Base64-ключах).
      */
     private fun splitStandardUri(raw: String, defaultPort: Int): SplitUri {

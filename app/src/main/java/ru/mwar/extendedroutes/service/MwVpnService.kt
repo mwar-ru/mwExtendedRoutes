@@ -734,9 +734,24 @@ class MwVpnService : VpnService() {
         globalSelectedAppsOnly: Boolean = false,
         globalProxyChain: List<String> = emptyList()
     ): Pair<String, String> {
-        val dnsAdjustedYaml = applyDnsEnhancedModeToYaml(rawYaml, CoreState.state.value.dnsEnhancedMode)
-        val preparedYaml = TgWsManager.ensureInjectedInRuntimeYaml(dnsAdjustedYaml, TgWsPrefs.load(this))
-        val (candidateYaml, label) = when (mode) {
+        val activeProf = runCatching { ProfileStore.getActiveProfile(this) }.getOrNull()
+        val effectiveMode = activeProf?.routingModeOverride?.takeIf { it.isNotBlank() }
+            ?.let { RoutingMode.fromKey(it) } ?: mode
+        val effectiveDnsMode = activeProf?.dnsModeOverride?.takeIf { it.isNotBlank() }
+            ?.let { ru.mwar.extendedroutes.data.DnsEnhancedMode.fromKey(it) } ?: CoreState.state.value.dnsEnhancedMode
+        val effectiveGlobalGroup = activeProf?.globalProxyOverride?.takeIf { it.isNotBlank() } ?: globalGroup
+
+        val dnsAdjustedYaml = applyDnsEnhancedModeToYaml(rawYaml, effectiveDnsMode)
+        val tgPreparedYaml = TgWsManager.ensureInjectedInRuntimeYaml(dnsAdjustedYaml, TgWsPrefs.load(this))
+        val (preparedYaml, profileRuleOverrideCount) = if (activeProf != null && activeProf.overrideRulesYaml.isNotBlank()) {
+            ProxyLinkParser.mergeProfileOverrideRules(tgPreparedYaml, activeProf.overrideRulesYaml)
+        } else {
+            tgPreparedYaml to 0
+        }
+        if (profileRuleOverrideCount > 0) {
+            CoreState.appendLog("INFO", "Profile", "Применены локальные правила профиля «${activeProf?.name.orEmpty()}»: $profileRuleOverrideCount (приоритет выше глобальных)")
+        }
+        val (candidateYaml, label) = when (effectiveMode) {
             RoutingMode.RULE -> {
                 val (localOverriddenYaml, localOverrideCount) = LocalSmartRuleOverrides.applyLocalOverridesToYaml(this, preparedYaml)
                 if (localOverrideCount > 0) {
@@ -768,7 +783,7 @@ class MwVpnService : VpnService() {
                         }
                     val targetExpr = when {
                         validHops.isNotEmpty() -> validHops.joinToString(",")
-                        globalGroup.isNotBlank() && globalGroup in activeGroups -> globalGroup
+                        effectiveGlobalGroup.isNotBlank() && effectiveGlobalGroup in activeGroups -> effectiveGlobalGroup
                         activeGroups.isNotEmpty() -> activeGroups.first()
                         activeProxyNames.isNotEmpty() -> activeProxyNames.first()
                         else -> "DIRECT"
@@ -798,7 +813,7 @@ class MwVpnService : VpnService() {
                 }
                 val byeDpiEnabledNow = ByeDpiPrefs.load(this).enabled
                 val tgWsEnabledNow = TgWsPrefs.load(this).enabled
-                val rawChosen = globalGroup.takeIf { it.isNotBlank() && (it in activeGroups || it in activeProxyNames) }
+                val rawChosen = effectiveGlobalGroup.takeIf { it.isNotBlank() && (it in activeGroups || it in activeProxyNames) }
                     ?: activeGroups.firstOrNull()
                     ?: "DIRECT"
                 val chosen = if (

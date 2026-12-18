@@ -580,8 +580,36 @@ internal fun SettingsTab(
             syncMessage = if (writable) {
                 "Общий файл привязан (чтение + запись): $name"
             } else {
-                "Файл «$name» привязан, но облачный провайдер не выдал права на запись (только чтение). Для двусторонней синхронизации создайте новый файл кнопкой «Создать» в OneDrive."
+                "Файл «$name» привязан, но облачный провайдер не выдал права на запись (только чтение). Для OneDrive лучше выберите папку кнопкой «Выбрать папку» или создайте новый файл кнопкой «Создать файл»."
             }
+        }
+    }
+
+    val pickSyncFolderLauncher = rememberLauncherForActivityResult(
+        contract = object : ActivityResultContracts.OpenDocumentTree() {
+            override fun createIntent(context: Context, input: Uri?): Intent {
+                return super.createIntent(context, input).apply {
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                    )
+                }
+            }
+        }
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            val name = ProfileStore.resolveDisplayName(context, treeUri)
+            val updatedSync = ProfileStore.setSyncTarget(context, treeUri.toString(), name)
+            onCollectionChanged(collection, updatedSync)
+            syncMessage = "Папка синхронизации подключена (рекомендуется для OneDrive): $name"
         }
     }
 
@@ -916,9 +944,24 @@ internal fun SettingsTab(
                                                 )
                                             }
                                         }
+                                        val overrideRulesCnt = remember(profile.overrideRulesYaml) {
+                                            ru.mwar.extendedroutes.data.ProxyLinkParser.countProfileOverrideRules(profile.overrideRulesYaml)
+                                        }
                                         Text(
                                             text = buildString {
-                                                append(profile.routingMode.label)
+                                                if (overrideRulesCnt > 0) {
+                                                    append("Правил профиля: $overrideRulesCnt")
+                                                } else {
+                                                    append("Общий YAML")
+                                                }
+                                                if (profile.routingModeOverride.isNotBlank()) {
+                                                    append(" · ")
+                                                    append(ru.mwar.extendedroutes.data.RoutingMode.fromKey(profile.routingModeOverride).label)
+                                                }
+                                                if (profile.dnsModeOverride.isNotBlank()) {
+                                                    append(" · DNS: ")
+                                                    append(profile.dnsModeOverride)
+                                                }
                                                 append(" · ")
                                                 append(profile.networkTrigger.label)
                                                 if (profile.wifiSsids.isNotEmpty()) {
@@ -934,7 +977,7 @@ internal fun SettingsTab(
                                             },
                                             fontSize = 10.sp,
                                             fontFamily = FontFamily.Monospace,
-                                            color = palette.textMuted,
+                                            color = if (overrideRulesCnt > 0 || profile.routingModeOverride.isNotBlank() || profile.dnsModeOverride.isNotBlank()) palette.primary else palette.textMuted,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -1009,6 +1052,29 @@ internal fun SettingsTab(
                         }
                     }
 
+                    // 2.5. Отдельный блок локальных переопределений активного профиля (приоритет выше глобальных правил)
+                    val activeProfileObj = collection.profiles.firstOrNull { it.id == syncConfig.activeProfileId }
+                        ?: collection.profiles.firstOrNull()
+                    if (activeProfileObj != null) {
+                        ProfileOverridesEditorCard(
+                            profile = activeProfileObj,
+                            palette = palette,
+                            onSaveOverrides = { rulesText, modeOv, dnsOv, proxyOv ->
+                                val nextCol = ProfileStore.updateProfileOverrides(
+                                    context = context,
+                                    profileId = activeProfileObj.id,
+                                    overrideRulesYaml = rulesText,
+                                    routingModeOverride = modeOv,
+                                    dnsModeOverride = dnsOv,
+                                    globalProxyOverride = proxyOv
+                                )
+                                onCollectionChanged(nextCol, ProfileStore.loadSyncConfig(context))
+                                onActivateProfile(activeProfileObj.id)
+                                syncMessage = "Локальные правила и переопределения профиля «${activeProfileObj.name}» сохранены"
+                            }
+                        )
+                    }
+
                     // 3. Карточка «Синхронизация и экспорт JSON» (единый JSON-файл)
                     Column(
                         modifier = Modifier
@@ -1020,7 +1086,7 @@ internal fun SettingsTab(
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -1031,19 +1097,21 @@ internal fun SettingsTab(
                                     color = palette.textPrimary
                                 )
                                 Text(
-                                    text = "Переключатель включает или останавливает чтение/запись файла без удаления пути.",
+                                    text = "Включает или останавливает чтение/запись без удаления пути.",
                                     fontSize = 10.sp,
                                     color = palette.textMuted
                                 )
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = if (syncConfig.autoSyncOnSave) "Вкл" else "Остановлена",
+                                    text = if (syncConfig.autoSyncOnSave) "Вкл" else "Пауза",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     color = when {
                                         syncConfig.syncUri.isBlank() -> palette.textMuted
                                         !syncConfig.autoSyncOnSave -> palette.warning
@@ -1057,9 +1125,9 @@ internal fun SettingsTab(
                                         val updated = ProfileStore.setAutoSyncOnSave(context, enabled)
                                         onCollectionChanged(collection, updated)
                                         syncMessage = if (enabled) {
-                                            if (updated.syncUri.isNotBlank()) "Синхронизация включена" else "Синхронизация включена — выберите файл"
+                                            if (updated.syncUri.isNotBlank()) "Синхронизация включена" else "Синхронизация включена — выберите файл или папку"
                                         } else {
-                                            "Синхронизация остановлена (путь к файлу сохранён)"
+                                            "Синхронизация остановлена (путь сохранён)"
                                         }
                                     }
                                 )
@@ -1373,17 +1441,24 @@ internal fun SettingsTab(
                         ) {
                             OutlinedButton(
                                 onClick = { pickSyncFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(34.dp)
                             ) {
-                                Text("Выбрать файл", fontSize = 11.sp, color = palette.textPrimary, maxLines = 1)
+                                Text("Выбрать файл", fontSize = 10.5.sp, color = palette.textPrimary, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { pickSyncFolderLauncher.launch(null) },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                Text("Выбрать папку", fontSize = 10.5.sp, color = palette.primary, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = { createSyncFileLauncher.launch("mwExtendedRoutes-sync.json") },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(34.dp)
                             ) {
-                                Text("Создать файл", fontSize = 11.sp, color = palette.primary, maxLines = 1)
+                                Text("Создать", fontSize = 10.5.sp, color = palette.primary, maxLines = 1)
                             }
                         }
 
@@ -2836,4 +2911,163 @@ private fun launchViewUriIntent(context: Context, uri: Uri, mimeType: String, ti
         if (launched) return
     }
     throw (lastErr ?: IllegalStateException("Нет приложения для открытия файла"))
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProfileOverridesEditorCard(
+    profile: AppProfile,
+    palette: MwPalette,
+    onSaveOverrides: (overrideRulesYaml: String, routingModeOverride: String, dnsModeOverride: String, globalProxyOverride: String) -> Unit
+) {
+    var rulesInput by remember(profile.id, profile.overrideRulesYaml) { mutableStateOf(profile.overrideRulesYaml) }
+    var modeOverride by remember(profile.id, profile.routingModeOverride) { mutableStateOf(profile.routingModeOverride) }
+    var dnsOverride by remember(profile.id, profile.dnsModeOverride) { mutableStateOf(profile.dnsModeOverride) }
+    var proxyOverride by remember(profile.id, profile.globalProxyOverride) { mutableStateOf(profile.globalProxyOverride) }
+
+    val rulesCount = remember(rulesInput) {
+        ru.mwar.extendedroutes.data.ProxyLinkParser.countProfileOverrideRules(rulesInput)
+    }
+    val hasChanges = rulesInput.trimEnd() != profile.overrideRulesYaml.trimEnd() ||
+        modeOverride.trim() != profile.routingModeOverride.trim() ||
+        dnsOverride.trim() != profile.dnsModeOverride.trim() ||
+        proxyOverride.trim() != profile.globalProxyOverride.trim()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(12.dp))
+            .border(1.dp, if (rulesCount > 0 || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Правила и настройки профиля «${profile.name}»",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "Хранятся локально и НЕ меняют единый базовый YAML. Правила ниже применяются поверх глобальных (приоритет выше).",
+                    fontSize = 10.sp,
+                    color = palette.textMuted
+                )
+            }
+            if (rulesCount > 0) {
+                Text(
+                    text = "$rulesCount прав.",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.primary,
+                    modifier = Modifier
+                        .background(palette.primarySoftBg, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = rulesInput,
+            onValueChange = { rulesInput = it },
+            label = { Text("Локальные правила профиля (по одному в строке)", fontSize = 10.5.sp) },
+            placeholder = {
+                Text(
+                    "DOMAIN-SUFFIX,example.com,DIRECT\nIP-CIDR,10.0.0.0/8,Proxy-Name,no-resolve",
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            },
+            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
+            minLines = 3,
+            maxLines = 7,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Text("Переопределение режима работы (для этого профиля)", fontSize = 10.5.sp, color = palette.textSecondary)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            val modeItems = listOf("" to "Как в базе") +
+                ru.mwar.extendedroutes.data.RoutingMode.entries.map { it.key to it.label }
+            modeItems.forEach { (key, lbl) ->
+                val sel = modeOverride.equals(key, ignoreCase = true)
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (sel) palette.primary else palette.editorBg)
+                        .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                        .clickable { modeOverride = key }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(lbl, fontSize = 10.5.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) Color.White else palette.textPrimary)
+                }
+            }
+        }
+
+        Text("Переопределение DNS (для этого профиля)", fontSize = 10.5.sp, color = palette.textSecondary)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            listOf("" to "Как в базе", "fake-ip" to "fake-ip", "redir-host" to "redir-host").forEach { (key, lbl) ->
+                val sel = dnsOverride.equals(key, ignoreCase = true)
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (sel) palette.primary else palette.editorBg)
+                        .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                        .clickable { dnsOverride = key }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(lbl, fontSize = 10.5.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) Color.White else palette.textPrimary)
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = proxyOverride,
+            onValueChange = { proxyOverride = it },
+            singleLine = true,
+            label = { Text("Прокси для «Весь трафик» (пусто = как в базе)", fontSize = 10.5.sp) },
+            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                enabled = hasChanges,
+                onClick = { onSaveOverrides(rulesInput, modeOverride, dnsOverride, proxyOverride) },
+                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.weight(1f).height(34.dp)
+            ) {
+                Text("Сохранить настройки профиля", fontSize = 11.sp, color = Color.White)
+            }
+            if (rulesInput.isNotBlank() || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank()) {
+                OutlinedButton(
+                    onClick = {
+                        rulesInput = ""
+                        modeOverride = ""
+                        dnsOverride = ""
+                        proxyOverride = ""
+                        onSaveOverrides("", "", "", "")
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Text("Сбросить", fontSize = 11.sp, color = palette.textSecondary)
+                }
+            }
+        }
+    }
 }

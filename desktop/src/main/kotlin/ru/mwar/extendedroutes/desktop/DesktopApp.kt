@@ -17896,31 +17896,7 @@ private fun DesktopSettingsTab(
     palette: DesktopPalette
 ) {
     val isCompact = LocalCompactMode.current
-    val s = controller.settings
-    val scope = rememberCoroutineScope()
     val subTab = controller.settingsSubTab // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
-    var hexInput by remember(s.accentColorHex) { mutableStateOf(s.accentColorHex) }
-    var hexInput2 by remember(s.accentColorHex2) { mutableStateOf(s.accentColorHex2) }
-    var syncStatus by remember { mutableStateOf("") }
-    var newProfileName by remember { mutableStateOf("") }
-    var newSubName by remember { mutableStateOf("") }
-    var newSubUrl by remember { mutableStateOf("") }
-    var subStatusMsg by remember { mutableStateOf("") }
-    var geoBusy by remember { mutableStateOf(false) }
-    var geoStatus by remember { mutableStateOf(DesktopStoreManager.geoStatusSummary()) }
-    var mixedPortInput by remember(s.mixedPort) { mutableStateOf(s.mixedPort.toString()) }
-    var deviceNameInput by remember(s.deviceName) { mutableStateOf(s.deviceName) }
-    var osAutoStartStatus by remember { mutableStateOf("") }
-    var osAutoStartBusy by remember { mutableStateOf(false) }
-
-    LaunchedEffect(subTab) {
-        if (subTab == 2) {
-            val actual = withContext(Dispatchers.IO) { DesktopAutoStartManager.isEnabled() }
-            if (actual != s.autoStartWithOs) {
-                controller.updateSettings(s.copy(autoStartWithOs = actual))
-            }
-        }
-    }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -17952,6 +17928,25 @@ private fun DesktopSettingsTab(
 
         when (subTab) {
             0 -> {
+                DesktopSettingsProfilesSection(controller, palette)
+                DesktopSettingsSyncSection(controller, palette)
+            }
+            1 -> DesktopSettingsSubsAndGeoSection(controller, palette)
+            2 -> DesktopSettingsSystemAndThemeSection(controller, palette)
+        }
+    }
+}
+
+@Composable
+private fun DesktopSettingsProfilesSection(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val isCompact = LocalCompactMode.current
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var newProfileName by remember { mutableStateOf("") }
+
                 // Управление профилями (создание, переключение, дублирование, удаление)
                 Column(
                     modifier = Modifier
@@ -18377,6 +18372,17 @@ private fun DesktopSettingsTab(
                         }
                     }
                 }
+}
+
+@Composable
+private fun DesktopSettingsSyncSection(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val isCompact = LocalCompactMode.current
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var syncStatus by remember { mutableStateOf("") }
 
                 // Упрощённая синхронизация через единый JSON-файл + Экспорт в Загрузки / Импорт JSON
                 Column(
@@ -18959,8 +18965,21 @@ private fun DesktopSettingsTab(
                     }
                     if (syncStatus.isNotBlank()) Text(syncStatus, fontSize = 11.sp, color = palette.primarySoftText)
                 }
-            }
-            1 -> {
+}
+
+@Composable
+private fun DesktopSettingsSubsAndGeoSection(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val isCompact = LocalCompactMode.current
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var newSubName by remember { mutableStateOf("") }
+    var newSubUrl by remember { mutableStateOf("") }
+    var subStatusMsg by remember { mutableStateOf("") }
+    var geoBusy by remember { mutableStateOf(false) }
+    var geoStatus by remember { mutableStateOf(DesktopStoreManager.geoStatusSummary()) }
                 var showSubHelp by remember { mutableStateOf(false) }
                 var showGeoHelp by remember { mutableStateOf(false) }
 
@@ -19705,8 +19724,30 @@ private fun DesktopSettingsTab(
                     }
                     }
                 }
-            }
-            2 -> {
+}
+
+@Composable
+private fun DesktopSettingsSystemAndThemeSection(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val isCompact = LocalCompactMode.current
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
+    var hexInput by remember(s.accentColorHex) { mutableStateOf(s.accentColorHex) }
+    var hexInput2 by remember(s.accentColorHex2) { mutableStateOf(s.accentColorHex2) }
+    var mixedPortInput by remember(s.mixedPort) { mutableStateOf(s.mixedPort.toString()) }
+    var deviceNameInput by remember(s.deviceName) { mutableStateOf(s.deviceName) }
+    var osAutoStartStatus by remember { mutableStateOf("") }
+    var osAutoStartBusy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val actual = withContext(Dispatchers.IO) { DesktopAutoStartManager.isEnabled() }
+        if (actual != s.autoStartWithOs) {
+            controller.updateSettings(s.copy(autoStartWithOs = actual))
+        }
+    }
+
                 // Системные параметры ПК
                 Column(
                     modifier = Modifier
@@ -20355,9 +20396,6 @@ private fun DesktopSettingsTab(
                         }
                     )
                 }
-            }
-        }
-    }
 }
 
 @Composable

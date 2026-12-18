@@ -66,7 +66,15 @@ object DesktopPlatform {
         return candidates.firstOrNull { File(it).let { f -> f.exists() && f.canExecute() } } ?: name
     }
 
-    fun hasLinuxTunCapabilities(): Boolean {
+    private const val LINUX_RESOLVED_POLKIT_RULE = "/etc/polkit-1/rules.d/49-mwextendedroutes-resolved.rules"
+    private const val LINUX_RESOLVED_PKLA_RULE = "/etc/polkit-1/localauthority/50-local.d/49-mwextendedroutes-resolved.pkla"
+
+    fun currentLinuxUserName(): String {
+        val raw = System.getProperty("user.name").orEmpty().ifBlank { System.getenv("USER").orEmpty() }
+        return raw.replace(Regex("[^A-Za-z0-9._-]"), "").ifBlank { "root" }
+    }
+
+    fun hasLinuxFileCapabilitiesOnly(): Boolean {
         if (!isLinux) return true
         if (isAdmin) return true
         return runCatching {
@@ -83,6 +91,63 @@ object DesktopPlatform {
         }.getOrDefault(false)
     }
 
+    fun hasLinuxResolvedPolkitRule(): Boolean {
+        if (!isLinux || isAdmin) return true
+        // Если systemd-resolved не запущен в системе — правило polkit не требуется
+        if (!File("/run/systemd/resolve").exists()) return true
+        val rulesDir = File("/etc/polkit-1/rules.d")
+        if (rulesDir.isDirectory) {
+            return File(LINUX_RESOLVED_POLKIT_RULE).exists()
+        }
+        val pklaDir = File("/etc/polkit-1/localauthority/50-local.d")
+        if (pklaDir.isDirectory) {
+            return File(LINUX_RESOLVED_PKLA_RULE).exists()
+        }
+        return true
+    }
+
+    fun buildLinuxPolkitInstallSnippet(userName: String = currentLinuxUserName()): String {
+        val safeUser = userName.replace(Regex("[^A-Za-z0-9._-]"), "").ifBlank { "root" }
+        return """
+            |if [ -d /etc/polkit-1/rules.d ]; then
+            |    cat > '$LINUX_RESOLVED_POLKIT_RULE' << 'EOF_POLKIT_RULE'
+            |/* mwExtendedRoutes: allow local user to configure systemd-resolved for Mihomo TUN without repeated password prompts */
+            |polkit.addRule(function(action, subject) {
+            |    if (subject.user === "$safeUser" &&
+            |        (action.id === "org.freedesktop.resolve1.set-dns-servers" ||
+            |         action.id === "org.freedesktop.resolve1.set-domains" ||
+            |         action.id === "org.freedesktop.resolve1.set-default-route" ||
+            |         action.id === "org.freedesktop.resolve1.set-dnssec" ||
+            |         action.id === "org.freedesktop.resolve1.set-dns-over-tls" ||
+            |         action.id === "org.freedesktop.resolve1.set-llmnr" ||
+            |         action.id === "org.freedesktop.resolve1.set-mdns" ||
+            |         action.id === "org.freedesktop.resolve1.revert")) {
+            |        return polkit.Result.YES;
+            |    }
+            |});
+            |EOF_POLKIT_RULE
+            |    chmod 644 '$LINUX_RESOLVED_POLKIT_RULE' 2>/dev/null || true
+            |fi
+            |if [ -d /etc/polkit-1/localauthority/50-local.d ]; then
+            |    cat > '$LINUX_RESOLVED_PKLA_RULE' << 'EOF_POLKIT_PKLA'
+            |[mwExtendedRoutes systemd-resolved]
+            |Identity=unix-user:$safeUser
+            |Action=org.freedesktop.resolve1.set-dns-servers;org.freedesktop.resolve1.set-domains;org.freedesktop.resolve1.set-default-route;org.freedesktop.resolve1.set-dnssec;org.freedesktop.resolve1.set-dns-over-tls;org.freedesktop.resolve1.set-llmnr;org.freedesktop.resolve1.set-mdns;org.freedesktop.resolve1.revert
+            |ResultAny=yes
+            |ResultInactive=yes
+            |ResultActive=yes
+            |EOF_POLKIT_PKLA
+            |    chmod 644 '$LINUX_RESOLVED_PKLA_RULE' 2>/dev/null || true
+            |fi
+        """.trimMargin("|")
+    }
+
+    fun hasLinuxTunCapabilities(): Boolean {
+        if (!isLinux) return true
+        if (isAdmin) return true
+        return hasLinuxFileCapabilitiesOnly() && hasLinuxResolvedPolkitRule()
+    }
+
     fun grantLinuxTunCapabilities(): Result<String> = runCatching {
         if (!isLinux) error("Доступно только на Linux")
         val bin = DesktopDirs.resolveBin("mwcore-desktop")
@@ -90,25 +155,30 @@ object DesktopPlatform {
         bin.setExecutable(true)
         val setcap = resolveLinuxTool("setcap")
         val caps = "cap_net_admin,cap_net_bind_service,cap_net_raw=+ep"
+        val polkitSnippet = buildLinuxPolkitInstallSnippet()
+        val script = """
+            |set -e
+            |"${'$'}1" "${'$'}2" "${'$'}3"
+        """.trimMargin("|") + "\n" + polkitSnippet
         val cmd = if (isAdmin) {
-            listOf(setcap, caps, bin.absolutePath)
+            listOf("/bin/sh", "-c", script, "_", setcap, caps, bin.absolutePath)
         } else {
-            listOf("pkexec", setcap, caps, bin.absolutePath)
+            listOf("pkexec", "/bin/sh", "-c", script, "_", setcap, caps, bin.absolutePath)
         }
         val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
         val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
-        val finished = p.waitFor(35, java.util.concurrent.TimeUnit.SECONDS)
+        val finished = p.waitFor(45, java.util.concurrent.TimeUnit.SECONDS)
         if (!finished) {
             runCatching { p.destroyForcibly() }
-            error("Таймаут ожидания подтверждения pkexec setcap")
+            error("Таймаут ожидания подтверждения pkexec")
         }
         if (p.exitValue() == 126 || p.exitValue() == 127) {
             error("Отменено пользователем либо не установлен setcap (пакет libcap2-bin / libcap)")
         }
         if (p.exitValue() != 0) {
-            error(out.ifBlank { "Не удалось выполнить setcap (код ${p.exitValue()})" })
+            error(out.ifBlank { "Не удалось выдать права TUN / systemd-resolved (код ${p.exitValue()})" })
         }
-        "Права TUN (cap_net_admin, cap_net_raw, cap_net_bind_service) выданы для mwcore-desktop"
+        "Права TUN (setcap) и правило systemd-resolved выданы за 1 подтверждение"
     }
 
     fun waitForNetworkReady(maxWaitMs: Long = 15_000L): Boolean {

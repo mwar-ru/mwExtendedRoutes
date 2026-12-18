@@ -179,15 +179,45 @@ APP_DIR="$(if [[ -n "$EXE_PATH" ]]; then dirname "$(dirname "$EXE_PATH")"; else 
 CORE_BIN="$APP_DIR/bin/mwcore-desktop"
 if [[ -f "$CORE_BIN" ]]; then
   SETCAP_BIN="$(command -v setcap 2>/dev/null || ([[ -x /usr/sbin/setcap ]] && echo /usr/sbin/setcap) || ([[ -x /sbin/setcap ]] && echo /sbin/setcap) || true)"
-  if [[ -n "$SETCAP_BIN" ]]; then
-    if [[ "$(id -u)" == "0" ]]; then
-      "$SETCAP_BIN" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "$CORE_BIN" 2>/dev/null || true
-    elif command -v sudo >/dev/null 2>&1; then
-      echo "Выдача прав TUN (setcap cap_net_admin,cap_net_bind_service,cap_net_raw) для mwcore-desktop..."
-      sudo "$SETCAP_BIN" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "$CORE_BIN" 2>/dev/null || true
-    elif command -v pkexec >/dev/null 2>&1; then
-      pkexec "$SETCAP_BIN" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "$CORE_BIN" 2>/dev/null || true
-    fi
+  CUR_USER="${SUDO_USER:-$(id -un)}"
+  PRIV_SCRIPT="set -e
+[ -n '$SETCAP_BIN' ] && '$SETCAP_BIN' cap_net_admin,cap_net_bind_service,cap_net_raw=+ep '$CORE_BIN' || true
+if [ -d /etc/polkit-1/rules.d ]; then
+  cat > /etc/polkit-1/rules.d/49-mwextendedroutes-resolved.rules << 'EOF_PR'
+polkit.addRule(function(action, subject) {
+    if (subject.user === "$CUR_USER" &&
+        (action.id === "org.freedesktop.resolve1.set-dns-servers" ||
+         action.id === "org.freedesktop.resolve1.set-domains" ||
+         action.id === "org.freedesktop.resolve1.set-default-route" ||
+         action.id === "org.freedesktop.resolve1.set-dnssec" ||
+         action.id === "org.freedesktop.resolve1.set-dns-over-tls" ||
+         action.id === "org.freedesktop.resolve1.set-llmnr" ||
+         action.id === "org.freedesktop.resolve1.set-mdns" ||
+         action.id === "org.freedesktop.resolve1.revert")) {
+        return polkit.Result.YES;
+    }
+});
+EOF_PR
+  chmod 644 /etc/polkit-1/rules.d/49-mwextendedroutes-resolved.rules 2>/dev/null || true
+fi
+if [ -d /etc/polkit-1/localauthority/50-local.d ]; then
+  cat > /etc/polkit-1/localauthority/50-local.d/49-mwextendedroutes-resolved.pkla << 'EOF_PK'
+[mwExtendedRoutes systemd-resolved]
+Identity=unix-user:$CUR_USER
+Action=org.freedesktop.resolve1.set-dns-servers;org.freedesktop.resolve1.set-domains;org.freedesktop.resolve1.set-default-route;org.freedesktop.resolve1.set-dnssec;org.freedesktop.resolve1.set-dns-over-tls;org.freedesktop.resolve1.set-llmnr;org.freedesktop.resolve1.set-mdns;org.freedesktop.resolve1.revert
+ResultAny=yes
+ResultInactive=yes
+ResultActive=yes
+EOF_PK
+  chmod 644 /etc/polkit-1/localauthority/50-local.d/49-mwextendedroutes-resolved.pkla 2>/dev/null || true
+fi"
+  if [[ "$(id -u)" == "0" ]]; then
+    /bin/sh -c "$PRIV_SCRIPT" 2>/dev/null || true
+  elif command -v sudo >/dev/null 2>&1; then
+    echo "Выдача прав TUN (setcap) и правила systemd-resolved за 1 подтверждение..."
+    sudo /bin/sh -c "$PRIV_SCRIPT" 2>/dev/null || true
+  elif command -v pkexec >/dev/null 2>&1; then
+    pkexec /bin/sh -c "$PRIV_SCRIPT" 2>/dev/null || true
   fi
 fi
 if [[ -n "$EXE_PATH" ]]; then

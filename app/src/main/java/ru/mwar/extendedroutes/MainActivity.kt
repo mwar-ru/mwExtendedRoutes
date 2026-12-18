@@ -9672,6 +9672,7 @@ private fun DashboardVpnRoutingCard(
                     }
                 }
             }
+            }
 
             if (state.routingMode == RoutingMode.GLOBAL) {
                 Column(
@@ -10505,7 +10506,6 @@ private fun DashboardVpnRoutingCard(
                     }
                 }
             }
-            }
         }
     }
 }
@@ -10878,19 +10878,29 @@ internal fun DashboardThemeAndUpdateSection(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MwVectorIcon(
+                    kind = "sliders",
+                    color = if (showAccentAdvanced) palette.primary else palette.textSecondary,
+                    size = 12.dp
+                )
+                Text(
+                    text = "Расширенные · Второй акцент, градиент и насыщенность",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Text(
-                text = "⚙ Расширенные · Второй акцент, градиент и насыщенность",
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = if (showAccentAdvanced) "▲" else "▼",
-                fontSize = 10.5.sp,
-                color = palette.textMuted
+                text = if (showAccentAdvanced) "Свернуть ▴" else "Развернуть ▾",
+                fontSize = 10.sp,
+                color = palette.primary
             )
         }
 
@@ -11730,8 +11740,8 @@ private fun DashboardInlineProxiesCard(
     enabledProxyItems: Int,
     totalProxyItems: Int,
     activeProxyGroupPreview: List<String>,
-    detailedProxyGroups: List<ProxyGroupDetailedEntry>,
-    nonPwdttYamlProxies: List<YamlProxyEntry>,
+    detailedProxyGroups: List<ProxyGroupYamlEntry>,
+    nonPwdttYamlProxies: List<ProxyYamlEntry>,
     liveProxies: LiveProxiesSnapshot,
     liveGroupsByName: Map<String, LiveProxyGroupInfo>,
     liveGroupsExpanded: Boolean,
@@ -11758,13 +11768,13 @@ private fun DashboardInlineProxiesCard(
     onRefreshLiveProxies: () -> Unit,
     onExpandedRulesGroupChange: (String?) -> Unit,
     onCreateGroup: () -> Unit,
-    onEditGroup: (ProxyGroupDetailedEntry) -> Unit,
+    onEditGroup: (ProxyGroupYamlEntry) -> Unit,
     onToggleGroup: (String, Boolean) -> Unit,
-    onCopyProxyLink: (YamlProxyEntry) -> Unit,
-    onShowProxyQr: (YamlProxyEntry) -> Unit,
-    onEditProxy: (YamlProxyEntry) -> Unit,
-    onDeleteProxy: (YamlProxyEntry) -> Unit,
-    onToggleProxy: (YamlProxyEntry, Boolean) -> Unit,
+    onCopyProxyLink: (ProxyYamlEntry) -> Unit,
+    onShowProxyQr: (ProxyYamlEntry) -> Unit,
+    onEditProxy: (ProxyYamlEntry) -> Unit,
+    onDeleteProxy: (ProxyYamlEntry) -> Unit,
+    onToggleProxy: (ProxyYamlEntry, Boolean) -> Unit,
     onHint: (String) -> Unit,
     onMutateRulesYaml: (String, String) -> Unit
 ) {

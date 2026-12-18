@@ -561,13 +561,29 @@ object UpdateManager {
             }
 
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            updatesDir.listFiles()?.forEach { it.delete() }
-            val outFile = File(updatesDir, info.assetName.ifBlank { PREDICTABLE_APK_NAME })
+            val targetName = info.assetName.ifBlank { PREDICTABLE_APK_NAME }
+            val outFile = File(updatesDir, targetName)
+            val partFile = File(updatesDir, "$targetName.part")
+            val metaFile = File(updatesDir, "$targetName.meta")
+            // Очищаем только файлы от старых версий, сохраняя .part/.meta текущей версии для докачки
+            updatesDir.listFiles()?.forEach { f ->
+                if (f.name != outFile.name && f.name != partFile.name && f.name != metaFile.name) {
+                    runCatching { f.delete() }
+                }
+            }
+            if (outFile.exists() && outFile.length() > 100_000L && (info.assetSizeBytes <= 0L || outFile.length() == info.assetSizeBytes)) {
+                val finalSize = fmtUpdateSize(outFile.length())
+                withContext(Dispatchers.Main) {
+                    onProgress(100)
+                    onDetail("100% · $finalSize (уже загружен)")
+                }
+                return@runCatching outFile
+            }
 
             var lastError: Throwable? = null
             for (candidateUrl in candidates) {
                 val attempt = runCatching {
-                    downloadSingleUrl(candidateUrl, outFile, info.assetSizeBytes, onProgress, onDetail)
+                    downloadSingleUrl(candidateUrl, outFile, partFile, metaFile, info.assetSizeBytes, onProgress, onDetail)
                 }
                 if (attempt.isSuccess) {
                     return@runCatching attempt.getOrThrow()
@@ -595,88 +611,182 @@ object UpdateManager {
         else -> "$bps Б/с"
     }
 
+    private fun parseContentRangeTotal(header: String?): Long {
+        if (header.isNullOrBlank()) return 0L
+        val idx = header.lastIndexOf('/')
+        if (idx < 0 || idx + 1 >= header.length) return 0L
+        return header.substring(idx + 1).trim().toLongOrNull()?.takeIf { it > 0L } ?: 0L
+    }
+
     private suspend fun downloadSingleUrl(
         startUrl: String,
         outFile: File,
+        partFile: File,
+        metaFile: File,
         fallbackSizeBytes: Long,
         onProgress: (Int) -> Unit,
         onDetail: (String) -> Unit = {}
     ): File {
-        var currentUrl = startUrl
-        var conn: HttpURLConnection? = null
-        for (hop in 0 until 6) {
-            val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                setRequestProperty("User-Agent", userAgent)
-            }
-            val code = c.responseCode
-            if (code in listOf(301, 302, 303, 307, 308)) {
-                val loc = c.getHeaderField("Location")
-                c.disconnect()
-                if (loc.isNullOrBlank()) error("Пустой redirect при загрузке APK (HTTP $code)")
-                currentUrl = URL(URL(currentUrl), loc).toString()
-                continue
-            }
-            conn = c
-            break
+        val savedLines = if (metaFile.exists()) runCatching { metaFile.readLines(Charsets.UTF_8) }.getOrDefault(emptyList()) else emptyList()
+        val savedUrl = savedLines.getOrNull(0).orEmpty()
+        var expectedTotal = savedLines.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: fallbackSizeBytes
+        if (savedUrl.isNotBlank() && savedUrl != startUrl) {
+            runCatching { partFile.delete() }
+            runCatching { metaFile.delete() }
+            expectedTotal = fallbackSizeBytes
         }
 
-        val activeConn = conn ?: error("Слишком много перенаправлений при загрузке APK")
-        try {
-            val code = activeConn.responseCode
-            if (code !in 200..299) {
-                error("Ошибка загрузки APK: HTTP $code")
-            }
-            val total = activeConn.contentLengthLong.takeIf { it > 0L } ?: fallbackSizeBytes
-            var downloaded = 0L
-            var lastEmitMs = System.currentTimeMillis()
-            var lastWindowMs = lastEmitMs
-            var lastWindowBytes = 0L
-            var smoothedSpeed = 0L
+        val maxAttempts = 8
+        var attempt = 0
+        var completed = false
+        var lastErr: Throwable? = null
 
-            activeConn.inputStream.use { input ->
-                FileOutputStream(outFile).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        val now = System.currentTimeMillis()
-                        val dtWin = now - lastWindowMs
-                        if (dtWin >= 250L) {
-                            val instant = (((downloaded - lastWindowBytes) * 1000L) / dtWin).coerceAtLeast(0L)
-                            smoothedSpeed = if (smoothedSpeed <= 0L) instant else ((smoothedSpeed * 6L + instant * 4L) / 10L)
-                            lastWindowMs = now
-                            lastWindowBytes = downloaded
-                        }
-                        if (now - lastEmitMs >= 150L || (total > 0L && downloaded >= total)) {
-                            lastEmitMs = now
-                            val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
-                            val sizePart = if (total > 0L) "${fmtUpdateSize(downloaded)} / ${fmtUpdateSize(total)}" else fmtUpdateSize(downloaded)
-                            val speedPart = if (smoothedSpeed > 0L) " · ${fmtUpdateSpeed(smoothedSpeed)}" else ""
-                            val detail = "$pct% · $sizePart$speedPart"
-                            withContext(Dispatchers.Main) {
-                                onProgress(pct)
-                                onDetail(detail)
-                            }
-                        }
-                    }
+        while (attempt < maxAttempts && !completed) {
+            attempt++
+            val existingBytes = if (partFile.exists()) partFile.length() else 0L
+            if (existingBytes > 0L) {
+                val pct = if (expectedTotal > 0L) ((existingBytes * 100L) / expectedTotal).toInt().coerceIn(0, 99) else 0
+                withContext(Dispatchers.Main) {
+                    onProgress(pct)
+                    onDetail("Докачка с ${fmtUpdateSize(existingBytes)} (попытка $attempt/$maxAttempts)...")
                 }
             }
-            val finalSize = fmtUpdateSize(downloaded)
-            val finalDetail = "100% · $finalSize / ${if (total > 0L) fmtUpdateSize(total) else finalSize}"
-            withContext(Dispatchers.Main) {
-                onProgress(100)
-                onDetail(finalDetail)
+
+            var activeConn: HttpURLConnection? = null
+            try {
+                var currentUrl = startUrl
+                for (hop in 0 until 8) {
+                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 20_000
+                        readTimeout = 35_000
+                        setRequestProperty("User-Agent", userAgent)
+                        setRequestProperty("Accept-Encoding", "identity")
+                        setRequestProperty("Connection", "close")
+                        if (existingBytes > 0L) {
+                            setRequestProperty("Range", "bytes=$existingBytes-")
+                        }
+                    }
+                    val code = c.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val loc = c.getHeaderField("Location")
+                        c.disconnect()
+                        if (loc.isNullOrBlank()) error("Пустой redirect при загрузке APK (HTTP $code)")
+                        currentUrl = URL(URL(currentUrl), loc).toString()
+                        continue
+                    }
+                    activeConn = c
+                    break
+                }
+
+                val conn = activeConn ?: error("Слишком много перенаправлений при загрузке APK")
+                val code = conn.responseCode
+                if (code == 416) {
+                    val rt = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
+                    if (rt > 0L && existingBytes >= rt) {
+                        expectedTotal = rt
+                        completed = true
+                        break
+                    }
+                    runCatching { partFile.delete() }
+                    runCatching { metaFile.delete() }
+                    continue
+                }
+                if (code !in listOf(200, 206)) {
+                    error("Ошибка загрузки APK: HTTP $code")
+                }
+
+                val appendMode = (code == 206 && existingBytes > 0L)
+                var downloaded = if (appendMode) existingBytes else 0L
+                val respLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
+                val total = when {
+                    code == 206 -> parseContentRangeTotal(conn.getHeaderField("Content-Range")).takeIf { it > 0L }
+                        ?: if (respLen > 0L) existingBytes + respLen else expectedTotal
+                    respLen > 0L -> respLen
+                    else -> expectedTotal
+                }
+                if (total > 0L) {
+                    expectedTotal = total
+                    runCatching { metaFile.writeText("$startUrl\n$expectedTotal", Charsets.UTF_8) }
+                }
+
+                var lastEmitMs = System.currentTimeMillis()
+                var lastWindowMs = lastEmitMs
+                var lastWindowBytes = downloaded
+                var smoothedSpeed = 0L
+
+                conn.inputStream.use { input ->
+                    FileOutputStream(partFile, appendMode).use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            val dtWin = now - lastWindowMs
+                            if (dtWin >= 250L) {
+                                val instant = (((downloaded - lastWindowBytes) * 1000L) / dtWin).coerceAtLeast(0L)
+                                smoothedSpeed = if (smoothedSpeed <= 0L) instant else ((smoothedSpeed * 6L + instant * 4L) / 10L)
+                                lastWindowMs = now
+                                lastWindowBytes = downloaded
+                            }
+                            if (now - lastEmitMs >= 150L || (expectedTotal > 0L && downloaded >= expectedTotal)) {
+                                lastEmitMs = now
+                                val pct = if (expectedTotal > 0L) ((downloaded * 100L) / expectedTotal).toInt().coerceIn(0, 99) else 0
+                                val sizePart = if (expectedTotal > 0L) "${fmtUpdateSize(downloaded)} / ${fmtUpdateSize(expectedTotal)}" else fmtUpdateSize(downloaded)
+                                val speedPart = if (smoothedSpeed > 0L) " · ${fmtUpdateSpeed(smoothedSpeed)}" else ""
+                                val detail = "$pct% · $sizePart$speedPart"
+                                withContext(Dispatchers.Main) {
+                                    onProgress(pct)
+                                    onDetail(detail)
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                if (expectedTotal > 0L && downloaded < expectedTotal) {
+                    throw java.io.EOFException("Обрыв загрузки APK на ${fmtUpdateSize(downloaded)} из ${fmtUpdateSize(expectedTotal)}")
+                }
+                completed = true
+            } catch (err: Throwable) {
+                lastErr = err
+                val savedNow = if (partFile.exists()) partFile.length() else 0L
+                val curPct = if (expectedTotal > 0L && savedNow > 0L) ((savedNow * 100L) / expectedTotal).toInt().coerceIn(0, 99) else 0
+                if (attempt < maxAttempts) {
+                    val backoffMs = (1500L * attempt).coerceAtMost(7_000L)
+                    withContext(Dispatchers.Main) {
+                        onProgress(curPct)
+                        onDetail("Обрыв на $curPct% — автодокачка ($attempt/$maxAttempts)...")
+                    }
+                    kotlinx.coroutines.delay(backoffMs)
+                }
+            } finally {
+                runCatching { activeConn?.disconnect() }
             }
-            CoreState.appendLog("INFO", "Updater", "APK загружен: ${outFile.name} (${outFile.length() / 1024} КБ)")
-            return outFile
-        } finally {
-            activeConn.disconnect()
         }
+
+        if (!completed) {
+            val savedNow = if (partFile.exists()) partFile.length() else 0L
+            val hint = if (savedNow > 0L) " (сохранено ${fmtUpdateSize(savedNow)} — повторное нажатие продолжит докачку)" else ""
+            throw IllegalStateException((lastErr?.message ?: "Ошибка загрузки APK") + hint, lastErr)
+        }
+        if (outFile.exists()) runCatching { outFile.delete() }
+        if (!partFile.renameTo(outFile)) {
+            partFile.copyTo(outFile, overwrite = true)
+            runCatching { partFile.delete() }
+        }
+        runCatching { metaFile.delete() }
+
+        val finalSize = fmtUpdateSize(outFile.length())
+        val finalDetail = "100% · $finalSize / ${if (expectedTotal > 0L) fmtUpdateSize(expectedTotal) else finalSize}"
+        withContext(Dispatchers.Main) {
+            onProgress(100)
+            onDetail(finalDetail)
+        }
+        CoreState.appendLog("INFO", "Updater", "APK загружен: ${outFile.name} (${outFile.length() / 1024} КБ)")
+        return outFile
     }
 
     fun canInstallPackages(context: Context): Boolean {

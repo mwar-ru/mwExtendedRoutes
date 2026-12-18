@@ -75,6 +75,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -760,6 +761,44 @@ class DesktopAppController {
                 false
             }
         )
+    }
+
+    private var appUpdateJob: Job? = null
+
+    private fun stopForAppUpdateSync() {
+        runCatching {
+            smartWatchdogJob?.cancel()
+            dpiCancelFlag.set(true)
+            SystemProxyHelper.disable()
+            stopTgWsNow()
+            stopZapretNow()
+            pwdttManager.stop()
+            byeDpiManager.stop()
+            byeDpiRunning = false
+            coreClient.stopCore()
+            coreClient.shutdown()
+            running = false
+            DesktopSingleInstanceGuard.release()
+        }
+    }
+
+    fun startAppUpdate(rel: DesktopReleaseInfo) {
+        if (updateBusy) return
+        updateBusy = true
+        updateStatusMsg = "Подготовка обновления v${rel.cleanVersion}..."
+        appUpdateJob?.cancel()
+        appUpdateJob = controllerScope.launch(Dispatchers.IO) {
+            DesktopUpdateManager.downloadAndApplyUpdate(
+                info = rel,
+                beforeLaunchInstaller = { stopForAppUpdateSync() }
+            ) { pct, msg ->
+                updateProgressPct = pct
+                updateStatusMsg = msg
+            }.onFailure { err ->
+                updateStatusMsg = "Ошибка: ${err.message}"
+                updateBusy = false
+            }
+        }
     }
 
     var moduleVersions by mutableStateOf(
@@ -2783,8 +2822,21 @@ class DesktopAppController {
         } else if (s.trafficMode == DesktopTrafficMode.TUN && DesktopPlatform.isLinux) {
             refreshLinuxTunCaps()
             if (!isAdmin && !linuxTunCapsReady) {
-                bannerText = "Режим TUN на Linux требует прав cap_net_admin/cap_net_raw для mwcore-desktop — нажмите «🛡 Выдать права TUN (setcap)» либо выберите режим «Системный прокси»."
-                addLog("WARN", "Router", bannerText)
+                val hadCapsBefore = DesktopPlatform.hasLinuxFileCapabilitiesOnly()
+                addLog("INFO", "Linux", "Запрос единого подтверждения прав TUN (setcap + правило systemd-resolved)...")
+                val grantRes = DesktopPlatform.grantLinuxTunCapabilities()
+                refreshLinuxTunCaps()
+                if (grantRes.isSuccess) {
+                    bannerText = ""
+                    addLog("INFO", "Linux", grantRes.getOrNull().orEmpty())
+                    if (!hadCapsBefore) {
+                        coreClient.restartDaemon()
+                        Thread.sleep(300L)
+                    }
+                } else {
+                    bannerText = "Режим TUN на Linux требует прав TUN и правила systemd-resolved — нажмите «Выдать права TUN» либо выберите режим «Системный прокси»."
+                    addLog("WARN", "Router", bannerText)
+                }
             }
         }
 
@@ -3779,16 +3831,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         .clickable(enabled = !controller.moduleVersionsChecking && !controller.updateBusy) {
                                             val rel = controller.releaseInfo
                                             if (rel != null && rel.isNewer) {
-                                                scope.launch(Dispatchers.IO) {
-                                                    controller.updateBusy = true
-                                                    DesktopUpdateManager.downloadAndApplyUpdate(rel) { pct, msg ->
-                                                        controller.updateProgressPct = pct
-                                                        controller.updateStatusMsg = msg
-                                                    }.onFailure { err ->
-                                                        controller.updateStatusMsg = "Ошибка: ${err.message}"
-                                                        controller.updateBusy = false
-                                                    }
-                                                }
+                                                controller.startAppUpdate(rel)
                                             } else {
                                                 controller.refreshModuleVersions()
                                             }
@@ -4234,16 +4277,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                             .border(1.dp, palette.warning, RoundedCornerShape(6.dp))
                                             .clickable {
                                                 if (!controller.updateBusy) {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        controller.updateBusy = true
-                                                        DesktopUpdateManager.downloadAndApplyUpdate(rel) { pct, msg ->
-                                                            controller.updateProgressPct = pct
-                                                            controller.updateStatusMsg = msg
-                                                        }.onFailure { err ->
-                                                            controller.updateStatusMsg = "Ошибка: ${err.message}"
-                                                            controller.updateBusy = false
-                                                        }
-                                                    }
+                                                    controller.startAppUpdate(rel)
                                                 }
                                             }
                                             .padding(horizontal = 7.dp, vertical = 4.dp)
@@ -5933,66 +5967,66 @@ private fun DesktopDashboardRoutingCard(
                             }
                         }
                     }
+                }
+            }
+        }
 
-                    if (s.routingMode == DesktopRoutingMode.GLOBAL) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedButton(onClick = { showGlobalChainDialog = true }) {
-                                val sep = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) " > " else " → "
-                                val lbl = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) "Приоритет" else "Цепочка"
-                                Text(
-                                    text = if (s.globalProxyChain.isEmpty()) "⛓ $lbl прокси" else "⛓ ${s.globalProxyChain.joinToString(sep)}",
-                                    fontSize = 11.sp,
-                                    color = palette.primary
-                                )
-                            }
-                            if (s.globalProxyChain.isNotEmpty()) {
-                                TextButton(
-                                    onClick = {
-                                        controller.updateSettings(s.copy(globalProxyChain = emptyList()))
-                                        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                    }
-                                ) {
-                                    Text("Сбросить", fontSize = 10.5.sp, color = palette.textSecondary)
-                                }
-                            }
+        if (s.routingMode == DesktopRoutingMode.GLOBAL) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(onClick = { showGlobalChainDialog = true }) {
+                    val sep = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) " > " else " → "
+                    val lbl = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) "Приоритет" else "Цепочка"
+                    Text(
+                        text = if (s.globalProxyChain.isEmpty()) "$lbl прокси" else "${s.globalProxyChain.joinToString(sep)}",
+                        fontSize = 11.sp,
+                        color = palette.primary
+                    )
+                }
+                if (s.globalProxyChain.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            controller.updateSettings(s.copy(globalProxyChain = emptyList()))
+                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Checkbox(
-                                checked = s.globalTunnelAppsOnly,
-                                onCheckedChange = { checked ->
-                                    controller.updateSettings(s.copy(globalTunnelAppsOnly = checked))
-                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                }
-                            )
-                            Text(
-                                text = "Туннелировать только выбранные приложения (из вкладки «Маршруты»)",
-                                fontSize = 11.sp,
-                                color = palette.textPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(19.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, CircleShape)
-                                    .clickable { showGlobalAppTooltip = true },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("?", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.primary)
-                            }
-                        }
-                    }
-
-                    if (s.routingMode == DesktopRoutingMode.APPS_ONLY) {
-                        DesktopDashboardAppsOnlyPanel(controller, palette)
+                    ) {
+                        Text("Сбросить", fontSize = 10.5.sp, color = palette.textSecondary)
                     }
                 }
             }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Checkbox(
+                    checked = s.globalTunnelAppsOnly,
+                    onCheckedChange = { checked ->
+                        controller.updateSettings(s.copy(globalTunnelAppsOnly = checked))
+                        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                    }
+                )
+                Text(
+                    text = "Туннелировать только выбранные приложения (из вкладки «Маршруты»)",
+                    fontSize = 11.sp,
+                    color = palette.textPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(19.dp)
+                        .clip(CircleShape)
+                        .background(palette.surface)
+                        .border(1.dp, palette.border, CircleShape)
+                        .clickable { showGlobalAppTooltip = true },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("?", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.primary)
+                }
+            }
+        }
+
+        if (s.routingMode == DesktopRoutingMode.APPS_ONLY) {
+            DesktopDashboardAppsOnlyPanel(controller, palette)
         }
     }
 
@@ -11518,16 +11552,7 @@ private fun DesktopDashboardUpdateCard(
                         Button(
                             enabled = !controller.updateBusy && rel.downloadUrl != null,
                             onClick = {
-                                scope.launch(Dispatchers.IO) {
-                                    controller.updateBusy = true
-                                    DesktopUpdateManager.downloadAndApplyUpdate(rel) { pct, msg ->
-                                        controller.updateProgressPct = pct
-                                        controller.updateStatusMsg = msg
-                                    }.onFailure { err ->
-                                        controller.updateStatusMsg = "Ошибка: ${err.message}"
-                                        controller.updateBusy = false
-                                    }
-                                }
+                                controller.startAppUpdate(rel)
                             }
                         ) {
                             Text(
@@ -18405,13 +18430,19 @@ private fun DesktopSettingsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "⚙ Расширенные · Ручной JSON, песочница и локальные файлы",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (showSyncAdvanced) palette.primary else palette.textSecondary,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DesktopVectorIcon(kind = "sliders", color = if (showSyncAdvanced) palette.primary else palette.textSecondary, size = 12.dp)
+                                Text(
+                                    text = "Расширенные · Ручной JSON, песочница и локальные файлы",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (showSyncAdvanced) palette.primary else palette.textSecondary
+                                )
+                            }
                             Text(
                                 text = if (showSyncAdvanced) "Свернуть ▴" else "Развернуть ▾",
                                 fontSize = 10.5.sp,
@@ -18932,13 +18963,19 @@ private fun DesktopSettingsTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "⚙ Расширенные · Конструктор Geo-правил (GEOSITE / GEOIP)",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (showGeoBuilderAdvanced) palette.primary else palette.textSecondary,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            DesktopVectorIcon(kind = "sliders", color = if (showGeoBuilderAdvanced) palette.primary else palette.textSecondary, size = 12.dp)
+                            Text(
+                                text = "Расширенные · Конструктор Geo-правил (GEOSITE / GEOIP)",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (showGeoBuilderAdvanced) palette.primary else palette.textSecondary
+                            )
+                        }
                         Text(
                             text = if (showGeoBuilderAdvanced) "Свернуть ▴" else "Развернуть ▾",
                             fontSize = 10.5.sp,
@@ -19594,13 +19631,19 @@ private fun DesktopSettingsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "⚙ Расширенные · Рендеринг окна (Skiko API: ${s.renderApi})",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (showSkikoAdvanced) palette.primary else palette.textSecondary,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DesktopVectorIcon(kind = "sliders", color = if (showSkikoAdvanced) palette.primary else palette.textSecondary, size = 12.dp)
+                                Text(
+                                    text = "Расширенные · Рендеринг окна (Skiko API: ${s.renderApi})",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (showSkikoAdvanced) palette.primary else palette.textSecondary
+                                )
+                            }
                             Text(
                                 text = if (showSkikoAdvanced) "Свернуть ▴" else "Развернуть ▾",
                                 fontSize = 10.5.sp,
@@ -19735,13 +19778,19 @@ private fun DesktopSettingsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "⚙ Расширенные · Второй акцент, градиент и насыщенность",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (showAccentAdvanced) palette.primary else palette.textSecondary,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DesktopVectorIcon(kind = "sliders", color = if (showAccentAdvanced) palette.primary else palette.textSecondary, size = 12.dp)
+                                Text(
+                                    text = "Расширенные · Второй акцент, градиент и насыщенность",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (showAccentAdvanced) palette.primary else palette.textSecondary
+                                )
+                            }
                             Text(
                                 text = if (showAccentAdvanced) "Свернуть ▴" else "Развернуть ▾",
                                 fontSize = 10.5.sp,

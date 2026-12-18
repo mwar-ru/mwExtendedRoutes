@@ -389,8 +389,48 @@ object DesktopUpdateManager {
         }
     }
 
+    private fun parseContentRangeTotal(header: String?): Long {
+        if (header.isNullOrBlank()) return 0L
+        val slash = header.lastIndexOf('/')
+        if (slash < 0 || slash + 1 >= header.length) return 0L
+        return header.substring(slash + 1).trim().toLongOrNull()?.takeIf { it > 0L } ?: 0L
+    }
+
+    private fun openDownloadConnection(
+        startUrl: String,
+        rangeStart: Long,
+        userAgent: String
+    ): HttpURLConnection {
+        var currentUrl = startUrl
+        for (hop in 0 until 8) {
+            val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = 20_000
+                readTimeout = 35_000
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "close")
+                if (rangeStart > 0L) {
+                    setRequestProperty("Range", "bytes=$rangeStart-")
+                }
+            }
+            val code = c.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank()) error("Пустой redirect при загрузке обновления (HTTP $code)")
+                currentUrl = URL(URL(currentUrl), loc).toString()
+                continue
+            }
+            return c
+        }
+        error("Слишком много перенаправлений при скачивании обновления")
+    }
+
     fun downloadAndApplyUpdate(
         info: DesktopReleaseInfo,
+        beforeLaunchInstaller: () -> Unit = {},
         onProgress: (Int, String) -> Unit
     ): Result<String> = runCatching {
         val url = info.downloadUrl ?: error("В релизе ${info.tagName} не найден архив для вашей ОС")
@@ -400,6 +440,17 @@ object DesktopUpdateManager {
             else "mwExtendedRoutes-linux-x64-${info.tagName}.tar.gz"
         }
         val archiveFile = File(updatesDir, fileName)
+        val partFile = File(updatesDir, "$fileName.part")
+        val metaFile = File(updatesDir, "$fileName.meta")
+
+        // Удаляем временные файлы от других версий, но НЕ трогаем .part/.meta текущей версии (для докачки!)
+        updatesDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name != archiveFile.name && f.name != partFile.name && f.name != metaFile.name &&
+                (f.name.endsWith(".part") || f.name.endsWith(".meta") || f.name.endsWith(".zip") || f.name.endsWith(".tar.gz"))
+            ) {
+                runCatching { f.delete() }
+            }
+        }
 
         fun fmtSize(bytes: Long): String = when {
             bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ", bytes / (1024.0 * 1024.0))
@@ -413,62 +464,173 @@ object DesktopUpdateManager {
             else -> "$bps Б/с"
         }
 
-        onProgress(0, "Подключение к серверу загрузок...")
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            connectTimeout = 15000
-            readTimeout = 30000
-            setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
+        fun readMeta(): Pair<String, Long> {
+            if (!metaFile.exists()) return "" to 0L
+            val lines = runCatching { metaFile.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+            val savedUrl = lines.getOrNull(0).orEmpty()
+            val savedTotal = lines.getOrNull(1)?.toLongOrNull() ?: 0L
+            return savedUrl to savedTotal
         }
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) error("HTTP $code при скачивании архива обновления")
-            val knownTotal = conn.contentLengthLong.takeIf { it > 0L }
-                ?: (info.downloadSizeMb * 1024.0 * 1024.0).toLong().takeIf { it > 0L }
-                ?: 0L
-            var downloaded = 0L
-            var lastEmitMs = System.currentTimeMillis()
-            var lastWindowMs = lastEmitMs
-            var lastWindowBytes = 0L
-            var smoothedSpeed = 0L
-            conn.inputStream.use { inp ->
-                FileOutputStream(archiveFile).use { out ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        val n = inp.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        downloaded += n
-                        val now = System.currentTimeMillis()
-                        val dtWin = now - lastWindowMs
-                        if (dtWin >= 250L) {
-                            val instant = (((downloaded - lastWindowBytes) * 1000L) / dtWin).coerceAtLeast(0L)
-                            smoothedSpeed = if (smoothedSpeed <= 0L) instant else ((smoothedSpeed * 6L + instant * 4L) / 10L)
-                            lastWindowMs = now
-                            lastWindowBytes = downloaded
+
+        fun writeMeta(totalBytes: Long) {
+            runCatching { metaFile.writeText("$url\n$totalBytes\n${info.tagName}", Charsets.UTF_8) }
+        }
+
+        val (savedUrl, savedTotal) = readMeta()
+        if (savedUrl.isNotBlank() && savedUrl != url) {
+            runCatching { partFile.delete() }
+            runCatching { archiveFile.delete() }
+            runCatching { metaFile.delete() }
+        }
+
+        var expectedTotal = savedTotal.takeIf { it > 0L }
+            ?: (info.downloadSizeMb * 1024.0 * 1024.0).toLong().takeIf { it > 0L }
+            ?: 0L
+
+        // Если архив уже полностью скачан ранее (например, прошлый запуск прервался на установке) — проверяем и не качаем заново
+        val alreadyComplete = archiveFile.exists() && archiveFile.length() > 1024L * 100L &&
+            (expectedTotal <= 0L || archiveFile.length() == expectedTotal) &&
+            if (archiveFile.name.endsWith(".zip", ignoreCase = true)) {
+                runCatching { java.util.zip.ZipFile(archiveFile).use { it.size() > 0 } }.getOrDefault(false)
+            } else true
+
+        if (!alreadyComplete) {
+            val userAgent = "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}"
+            val maxAttempts = 10
+            var attempt = 0
+            var completed = false
+            var lastErr: Throwable? = null
+
+            while (attempt < maxAttempts && !completed) {
+                attempt++
+                val existingBytes = if (partFile.exists()) partFile.length() else 0L
+                val startPct = if (expectedTotal > 0L && existingBytes > 0L) {
+                    ((existingBytes * 100L) / expectedTotal).toInt().coerceIn(0, 99)
+                } else 0
+                if (existingBytes > 0L) {
+                    onProgress(startPct, "Докачка с ${fmtSize(existingBytes)} (попытка $attempt/$maxAttempts)...")
+                } else {
+                    onProgress(0, if (attempt == 1) "Подключение к серверу загрузок..." else "Повторное подключение ($attempt/$maxAttempts)...")
+                }
+
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = openDownloadConnection(url, existingBytes, userAgent)
+                    val code = conn.responseCode
+                    if (code == 416) {
+                        val rangeTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
+                        if (rangeTotal > 0L && existingBytes >= rangeTotal) {
+                            expectedTotal = rangeTotal
+                            completed = true
+                            break
                         }
-                        if (now - lastEmitMs >= 150L || (knownTotal > 0L && downloaded >= knownTotal)) {
-                            lastEmitMs = now
-                            val pct = if (knownTotal > 0L) ((downloaded * 100L) / knownTotal).toInt().coerceIn(0, 100) else 0
-                            val sizePart = if (knownTotal > 0L) "${fmtSize(downloaded)} / ${fmtSize(knownTotal)}" else fmtSize(downloaded)
-                            val speedPart = if (smoothedSpeed > 0L) " · ${fmtSpeed(smoothedSpeed)}" else ""
-                            onProgress(pct, "Скачивание: $pct% · $sizePart$speedPart")
+                        runCatching { partFile.delete() }
+                        runCatching { metaFile.delete() }
+                        continue
+                    }
+                    if (code !in listOf(200, 206)) {
+                        error("HTTP $code при скачивании архива обновления")
+                    }
+
+                    val appendMode = (code == 206 && existingBytes > 0L)
+                    var downloaded = if (appendMode) existingBytes else 0L
+                    val respLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
+                    val exactTotal = when {
+                        code == 206 -> parseContentRangeTotal(conn.getHeaderField("Content-Range")).takeIf { it > 0L }
+                            ?: if (respLen > 0L) existingBytes + respLen else expectedTotal
+                        respLen > 0L -> respLen
+                        else -> expectedTotal
+                    }
+                    if (exactTotal > 0L) {
+                        expectedTotal = exactTotal
+                        writeMeta(expectedTotal)
+                    } else if (existingBytes == 0L) {
+                        writeMeta(0L)
+                    }
+
+                    var lastEmitMs = System.currentTimeMillis()
+                    var lastWindowMs = lastEmitMs
+                    var lastWindowBytes = downloaded
+                    var smoothedSpeed = 0L
+
+                    conn.inputStream.use { inp ->
+                        FileOutputStream(partFile, appendMode).use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                downloaded += n
+                                val now = System.currentTimeMillis()
+                                val dtWin = now - lastWindowMs
+                                if (dtWin >= 250L) {
+                                    val instant = (((downloaded - lastWindowBytes) * 1000L) / dtWin).coerceAtLeast(0L)
+                                    smoothedSpeed = if (smoothedSpeed <= 0L) instant else ((smoothedSpeed * 6L + instant * 4L) / 10L)
+                                    lastWindowMs = now
+                                    lastWindowBytes = downloaded
+                                }
+                                if (now - lastEmitMs >= 150L || (expectedTotal > 0L && downloaded >= expectedTotal)) {
+                                    lastEmitMs = now
+                                    val pct = if (expectedTotal > 0L) ((downloaded * 100L) / expectedTotal).toInt().coerceIn(0, 99) else 0
+                                    val sizePart = if (expectedTotal > 0L) "${fmtSize(downloaded)} / ${fmtSize(expectedTotal)}" else fmtSize(downloaded)
+                                    val speedPart = if (smoothedSpeed > 0L) " · ${fmtSpeed(smoothedSpeed)}" else ""
+                                    onProgress(pct, "Скачивание: $pct% · $sizePart$speedPart")
+                                }
+                            }
+                            out.flush()
                         }
                     }
+
+                    if (expectedTotal > 0L && downloaded < expectedTotal) {
+                        throw java.io.EOFException("Обрыв загрузки на ${fmtSize(downloaded)} из ${fmtSize(expectedTotal)}")
+                    }
+                    completed = true
+                } catch (err: Throwable) {
+                    lastErr = err
+                    val savedNow = if (partFile.exists()) partFile.length() else 0L
+                    val curPct = if (expectedTotal > 0L && savedNow > 0L) ((savedNow * 100L) / expectedTotal).toInt().coerceIn(0, 99) else 0
+                    if (attempt < maxAttempts) {
+                        val backoffMs = (1500L * attempt).coerceAtMost(8_000L)
+                        onProgress(curPct, "Разрыв связи на $curPct% — автодокачка через ${backoffMs / 1000}с ($attempt/$maxAttempts)...")
+                        runCatching { Thread.sleep(backoffMs) }
+                    }
+                } finally {
+                    runCatching { conn?.disconnect() }
                 }
             }
-            val finalSize = fmtSize(downloaded)
-            onProgress(100, "Скачано: 100% · $finalSize / ${if (knownTotal > 0L) fmtSize(knownTotal) else finalSize}")
-        } finally {
-            conn.disconnect()
+
+            if (!completed) {
+                val savedNow = if (partFile.exists()) partFile.length() else 0L
+                val resumeHint = if (savedNow > 0L) " (сохранено ${fmtSize(savedNow)} — повторное нажатие продолжит докачку)" else ""
+                throw IllegalStateException((lastErr?.message ?: "Не удалось завершить загрузку") + resumeHint, lastErr)
+            }
+
+            // Проверяем целостность zip до замены старого архива
+            if (archiveFile.name.endsWith(".zip", ignoreCase = true)) {
+                val zipOk = runCatching { java.util.zip.ZipFile(partFile).use { it.size() > 0 } }.getOrDefault(false)
+                if (!zipOk) {
+                    runCatching { partFile.delete() }
+                    runCatching { metaFile.delete() }
+                    error("Скачанный ZIP-архив повреждён — попробуйте обновить ещё раз")
+                }
+            }
+            if (archiveFile.exists()) runCatching { archiveFile.delete() }
+            if (!partFile.renameTo(archiveFile)) {
+                partFile.copyTo(archiveFile, overwrite = true)
+                runCatching { partFile.delete() }
+            }
+            runCatching { metaFile.delete() }
+            val finalSize = fmtSize(archiveFile.length())
+            onProgress(92, "Скачано: 100% · $finalSize")
+        } else {
+            onProgress(92, "Используется ранее скачанный архив (${fmtSize(archiveFile.length())})...")
         }
 
         val stageDir = File(updatesDir, "staged_${info.cleanVersion}").apply {
             if (exists()) deleteRecursively()
             mkdirs()
         }
-        onProgress(100, "Распаковка обновления...")
+        onProgress(94, "Распаковка обновления...")
         if (archiveFile.name.endsWith(".zip", ignoreCase = true)) {
             unzipArchive(archiveFile, stageDir)
         } else if (archiveFile.name.endsWith(".tar.gz", ignoreCase = true)) {
@@ -485,11 +647,10 @@ object DesktopUpdateManager {
         val subDirs = stageDir.listFiles()?.filter { it.isDirectory }.orEmpty()
         val unpackedRoot = if (subDirs.size == 1 && !File(stageDir, "bin").exists()) subDirs.first() else stageDir
 
-        onProgress(95, "Подготовка автообновления и перезапуска...")
+        onProgress(96, "Подготовка автообновления и остановка ядра...")
         val targetAppDir = DesktopDirs.appDir
         // Обновляем папку zapret при обновлении приложения ТОЛЬКО если версия zapret в обновлении
         // выше установленной у пользователя (при этом сохраняем пользовательские списки lists/*-user.txt).
-        // Если установленная версия равна или новее — удаляем zapret из распакованного обновления, чтобы не перезаписывать её.
         val existingZapretDir = File(targetAppDir, "zapret")
         val stagedZapretDir = File(unpackedRoot, "zapret")
         fun readZapretVersionFromDir(dir: File): String {
@@ -512,7 +673,6 @@ object DesktopUpdateManager {
             val stagedZapretVer = readZapretVersionFromDir(stagedZapretDir)
             val shouldUpdateZapret = stagedZapretVer.isNotBlank() && installedZapretVer.isNotBlank() && isSemverNewer(stagedZapretVer, installedZapretVer)
             if (shouldUpdateZapret) {
-                // Переносим пользовательские списки *-user.txt в обновляемый zapret
                 val existingLists = File(existingZapretDir, "lists")
                 val stagedLists = File(stagedZapretDir, "lists").apply { mkdirs() }
                 existingLists.listFiles { f -> f.isFile && f.name.endsWith("-user.txt", ignoreCase = true) }?.forEach { uf ->
@@ -522,26 +682,95 @@ object DesktopUpdateManager {
                 runCatching { stagedZapretDir.deleteRecursively() }
             }
         }
+
+        // Останавливаем ядро и дочерние процессы ДО запуска скрипта замены, чтобы файлы на Windows не были заблокированы
+        runCatching { beforeLaunchInstaller() }
+
+        val currentPid = runCatching { ProcessHandle.current().pid() }.getOrDefault(0L)
+        val updateLogFile = File(updatesDir, "apply-update.log")
+
         if (DesktopPlatform.isWindows) {
             val psScript = File(updatesDir, "apply-update.ps1")
             val exeCandidate = File(targetAppDir, "mwExtendedRoutes.exe")
+            fun psEsc(path: String): String = path.replace("'", "''")
+            val srcPs = psEsc(unpackedRoot.absolutePath)
+            val dstPs = psEsc(targetAppDir.absolutePath)
+            val exePs = psEsc(exeCandidate.absolutePath)
+            val logPs = psEsc(updateLogFile.absolutePath)
+            val arcPs = psEsc(archiveFile.absolutePath)
+            val stgPs = psEsc(stageDir.absolutePath)
             psScript.writeText(
                 """
-                Start-Sleep -Milliseconds 1600
-                ${'$'}src = "${unpackedRoot.absolutePath.replace("\\", "\\\\")}"
-                ${'$'}dst = "${targetAppDir.absolutePath.replace("\\", "\\\\")}"
-                Copy-Item -Path "${'$'}src\\*" -Destination "${'$'}dst" -Recurse -Force
-                ${'$'}exe = "${exeCandidate.absolutePath.replace("\\", "\\\\")}"
-                if (Test-Path "${'$'}exe") {
-                    Start-Process -FilePath "${'$'}exe" -ArgumentList "--replace-instance"
+                ${'$'}ErrorActionPreference = 'Continue'
+                ${'$'}log = '$logPs'
+                function LogMsg(${'$'}m) {
+                    try { Add-Content -Path ${'$'}log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + ${'$'}m) -Encoding UTF8 } catch {}
+                }
+                LogMsg "Старт установки обновления v${info.cleanVersion} (parentPid=$currentPid)"
+                ${'$'}parentPid = $currentPid
+                if (${'$'}parentPid -gt 0) {
+                    for (${'$'}w = 0; ${'$'}w -lt 40; ${'$'}w++) {
+                        if (-not (Get-Process -Id ${'$'}parentPid -ErrorAction SilentlyContinue)) { break }
+                        Start-Sleep -Milliseconds 500
+                    }
+                    if (Get-Process -Id ${'$'}parentPid -ErrorAction SilentlyContinue) {
+                        LogMsg "Принудительное завершение родительского процесса PID ${'$'}parentPid"
+                        Stop-Process -Id ${'$'}parentPid -Force -ErrorAction SilentlyContinue
+                        Start-Sleep -Milliseconds 700
+                    }
+                } else {
+                    Start-Sleep -Milliseconds 1800
+                }
+                ${'$'}dst = '$dstPs'
+                ${'$'}src = '$srcPs'
+                ${'$'}exe = '$exePs'
+                foreach (${'$'}procName in @('mwcore-desktop', 'ciadpi', 'pwdtt', 'tg-ws-proxy')) {
+                    Get-Process -Name ${'$'}procName -ErrorAction SilentlyContinue | ForEach-Object {
+                        try {
+                            ${'$'}pPath = ${'$'}_.Path
+                            if (-not ${'$'}pPath -or ${'$'}pPath.StartsWith(${'$'}dst, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                Stop-Process -Id ${'$'}_.Id -Force -ErrorAction SilentlyContinue
+                            }
+                        } catch {}
+                    }
+                }
+                Start-Sleep -Milliseconds 500
+                ${'$'}copied = ${'$'}false
+                for (${'$'}try = 1; ${'$'}try -le 6; ${'$'}try++) {
+                    try {
+                        Copy-Item -Path (Join-Path ${'$'}src '*') -Destination ${'$'}dst -Recurse -Force -ErrorAction Stop
+                        ${'$'}copied = ${'$'}true
+                        LogMsg "Файлы успешно обновлены (попытка ${'$'}try)"
+                        break
+                    } catch {
+                        LogMsg ("Попытка копирования ${'$'}try не удалась: " + ${'$'}_.Exception.Message)
+                        Start-Sleep -Milliseconds 1200
+                    }
+                }
+                if (${'$'}copied) {
+                    try { Remove-Item -Path '$arcPs' -Force -ErrorAction SilentlyContinue } catch {}
+                    try { Remove-Item -Path '$stgPs' -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+                }
+                if (Test-Path -LiteralPath ${'$'}exe) {
+                    LogMsg "Запуск обновлённого приложения: ${'$'}exe"
+                    Start-Process -FilePath ${'$'}exe -ArgumentList '--replace-instance' -WorkingDirectory ${'$'}dst
+                } else {
+                    LogMsg "Не найден исполняемый файл: ${'$'}exe"
                 }
                 """.trimIndent(),
                 Charsets.UTF_8
             )
+            // Отвязываем PowerShell от JVM через cmd /c start /b с перенаправлением потоков, чтобы установка не зависела от фокуса окна и завершения JVM
             ProcessBuilder(
-                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                "cmd.exe", "/c", "start", "", "/b",
+                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
                 "-File", psScript.absolutePath
-            ).directory(updatesDir).start()
+            )
+                .directory(updatesDir)
+                .redirectInput(ProcessBuilder.Redirect.from(File("NUL")))
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(updateLogFile))
+                .redirectErrorStream(true)
+                .start()
         } else {
             val shScript = File(updatesDir, "apply-update.sh")
             val binCandidate = File(targetAppDir, "bin/mwExtendedRoutes")
@@ -550,19 +779,44 @@ object DesktopUpdateManager {
             val desktopFileName = desktopFile.name
             val iconFile = DesktopLinuxMenuIntegration.ensureIconsExtracted()
             val iconVal = iconFile?.absolutePath ?: File(targetAppDir, "mwextendedroutes.png").absolutePath
-            val hadTunCaps = DesktopPlatform.hasLinuxTunCapabilities() && !DesktopPlatform.isAdmin
+            val hadTunCaps = DesktopPlatform.hasLinuxFileCapabilitiesOnly() && !DesktopPlatform.isAdmin
+            val needsPolkit = !DesktopPlatform.hasLinuxResolvedPolkitRule() && !DesktopPlatform.isAdmin
+            val polkitBlockIndented = DesktopPlatform.buildLinuxPolkitInstallSnippet()
+                .lines()
+                .joinToString("\n") { "                $it" }
             shScript.writeText(
                 """
                 #!/usr/bin/env sh
-                sleep 2
+                PARENT_PID="$currentPid"
+                if [ -n "${'$'}PARENT_PID" ] && [ "${'$'}PARENT_PID" -gt 0 ] 2>/dev/null; then
+                    i=0
+                    while [ "${'$'}i" -lt 40 ]; do
+                        kill -0 "${'$'}PARENT_PID" 2>/dev/null || break
+                        sleep 0.5
+                        i=$((i + 1))
+                    done
+                else
+                    sleep 2
+                fi
                 cp -rf "${unpackedRoot.absolutePath}/." "${targetAppDir.absolutePath}/"
                 chmod +x "${binCandidate.absolutePath}" "${targetAppDir.absolutePath}/bin/"* 2>/dev/null || true
-                if [ "${if (hadTunCaps) "1" else "0"}" = "1" ] && [ -f "${coreCandidate.absolutePath}" ]; then
+                if [ "${if (hadTunCaps || needsPolkit) "1" else "0"}" = "1" ] && [ -f "${coreCandidate.absolutePath}" ]; then
                     SETCAP_BIN="$(command -v setcap 2>/dev/null || ([ -x /usr/sbin/setcap ] && echo /usr/sbin/setcap) || ([ -x /sbin/setcap ] && echo /sbin/setcap) || true)"
                     if [ -n "${'$'}SETCAP_BIN" ]; then
-                        pkexec "${'$'}SETCAP_BIN" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "${coreCandidate.absolutePath}" 2>/dev/null || true
+                        TMP_PRIV="${updatesDir.absolutePath}/grant-tun-once.sh"
+                        cat > "${'$'}TMP_PRIV" << 'EOF_GRANT_PRIV'
+                #!/usr/bin/env sh
+                set -e
+                "${'$'}1" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "${'$'}2"
+                $polkitBlockIndented
+                EOF_GRANT_PRIV
+                        chmod 755 "${'$'}TMP_PRIV" 2>/dev/null || true
+                        pkexec /bin/sh "${'$'}TMP_PRIV" "${'$'}SETCAP_BIN" "${coreCandidate.absolutePath}" 2>/dev/null || true
+                        rm -f "${'$'}TMP_PRIV" 2>/dev/null || true
                     fi
                 fi
+                rm -f "${archiveFile.absolutePath}" 2>/dev/null || true
+                rm -rf "${stageDir.absolutePath}" 2>/dev/null || true
                 DESK_DIR="${desktopFile.parentFile.absolutePath}"
                 mkdir -p "${'$'}DESK_DIR" 2>/dev/null || true
                 for f in "${'$'}DESK_DIR"/*.desktop; do
@@ -595,21 +849,30 @@ object DesktopUpdateManager {
                 xdg-desktop-menu forceupdate 2>/dev/null || true
                 kbuildsycoca6 --noincremental 2>/dev/null || kbuildsycoca5 --noincremental 2>/dev/null || true
                 if [ -x "${binCandidate.absolutePath}" ]; then
-                    nohup "${binCandidate.absolutePath}" --replace-instance >/dev/null 2>&1 &
+                    if command -v setsid >/dev/null 2>&1; then
+                        setsid "${binCandidate.absolutePath}" --replace-instance >/dev/null 2>&1 < /dev/null &
+                    else
+                        nohup "${binCandidate.absolutePath}" --replace-instance >/dev/null 2>&1 < /dev/null &
+                    fi
                 fi
                 """.trimIndent(),
                 Charsets.UTF_8
             )
             shScript.setExecutable(true)
-            ProcessBuilder("sh", shScript.absolutePath).directory(updatesDir).start()
+            ProcessBuilder("/bin/sh", shScript.absolutePath)
+                .directory(updatesDir)
+                .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(updateLogFile))
+                .redirectErrorStream(true)
+                .start()
         }
 
         onProgress(100, "Перезапуск в v${info.cleanVersion}...")
         Thread {
-            Thread.sleep(500)
+            runCatching { Thread.sleep(400) }
             DesktopSingleInstanceGuard.release()
             kotlin.system.exitProcess(0)
-        }.start()
+        }.apply { isDaemon = false }.start()
         "Обновление v${info.cleanVersion} установлено, перезапуск приложения..."
     }
 

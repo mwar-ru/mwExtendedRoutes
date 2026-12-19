@@ -19,6 +19,7 @@
 Скопируйте и вставьте команду в **PowerShell**:
 
 ```powershell
+& {
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $DefDir = Join-Path $env:LOCALAPPDATA 'mwExtendedRoutes'
@@ -27,112 +28,155 @@ $InstallDir = if ([string]::IsNullOrWhiteSpace($InDir)) { $DefDir } else { $InDi
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 Write-Host "Поиск самой новой версии mwar-ru/mwExtendedRoutes на GitHub..." -ForegroundColor Cyan
-$Rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mwar-ru/mwExtendedRoutes/releases/latest' -Headers @{ 'User-Agent' = 'mwExtendedRoutes-Installer' }
-$Asset = $Rel.assets | Where-Object { $_.name -match 'windows.*\.zip$' } | Select-Object -First 1
-if (-not $Asset) { throw "Не найден Windows ZIP-архив в релизе $($Rel.tag_name)" }
-
-$TmpZip = Join-Path $env:TEMP $Asset.name
-Write-Host "Скачивание $($Asset.name) ($($Rel.tag_name))..." -ForegroundColor Cyan
-$Req = [System.Net.HttpWebRequest]::Create($Asset.browser_download_url)
-$Req.UserAgent = 'mwExtendedRoutes-Installer'
-$Resp = $Req.GetResponse()
-$TotalBytes = $Resp.ContentLength
-$InStream = $Resp.GetResponseStream()
-$OutStream = [System.IO.File]::Create($TmpZip)
-$Buffer = New-Object byte[] 65536
-$ReadBytes = 0L
-$Sw = [System.Diagnostics.Stopwatch]::StartNew()
-$LastTick = 0L
+$TagName = $null
+$AssetName = $null
+$AssetUrl = $null
 try {
-    while (($n = $InStream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
-        $OutStream.Write($Buffer, 0, $n)
-        $ReadBytes += $n
-        if ($Sw.ElapsedMilliseconds - $LastTick -ge 120 -or $ReadBytes -eq $TotalBytes) {
-            $LastTick = $Sw.ElapsedMilliseconds
-            $Sec = [Math]::Max($Sw.Elapsed.TotalSeconds, 0.05)
-            $SpeedMb = ($ReadBytes / 1MB) / $Sec
-            $Pct = if ($TotalBytes -gt 0) { [Math]::Min(100.0, ($ReadBytes * 100.0 / $TotalBytes)) } else { 0.0 }
-            $Status = "{0:N1}% ({1:N2} / {2:N2} МБ) · {3:N2} МБ/с" -f $Pct, ($ReadBytes / 1MB), ([Math]::Max($TotalBytes, 0L) / 1MB), $SpeedMb
-            Write-Progress -Activity "Загрузка $($Asset.name)" -Status $Status -PercentComplete ([int]$Pct)
-            Write-Host ("`r  -> " + $Status + "      ") -NoNewline
+    $HeadReq = [System.Net.HttpWebRequest]::Create('https://github.com/mwar-ru/mwExtendedRoutes/releases/latest')
+    $HeadReq.Method = 'HEAD'
+    $HeadReq.UserAgent = 'mwExtendedRoutes-Installer'
+    $HeadReq.AllowAutoRedirect = $false
+    $HeadResp = $HeadReq.GetResponse()
+    try {
+        $Loc = $HeadResp.Headers['Location']
+        if ($Loc -and $Loc -match '/releases/tag/([^/?#]+)') {
+            $TagName = $Matches[1]
         }
+    } finally { $HeadResp.Close() }
+} catch [System.Net.WebException] {
+    if ($_.Exception.Response) {
+        $Loc = $_.Exception.Response.Headers['Location']
+        if ($Loc -and $Loc -match '/releases/tag/([^/?#]+)') { $TagName = $Matches[1] }
+        $_.Exception.Response.Close()
     }
-    Write-Host ""
-} finally {
-    $OutStream.Close(); $InStream.Close(); $Resp.Close(); $Sw.Stop()
-    Write-Progress -Activity "Загрузка $($Asset.name)" -Completed
-}
+} catch {}
 
-Write-Host "Остановка запущенных процессов mwExtendedRoutes в $InstallDir..." -ForegroundColor Cyan
-foreach ($procName in @('mwExtendedRoutes', 'mwcore-desktop', 'ciadpi', 'winws', 'pwdtt', 'tg-ws-proxy')) {
-    Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
-        try {
-            if (-not $_.Path -or $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-            }
-        } catch {}
-    }
-}
-Start-Sleep -Milliseconds 800
-
-Write-Host "Распаковка во временную папку и обновление $InstallDir..." -ForegroundColor Cyan
-$BackupZapret = Join-Path $env:TEMP ("mw_zapret_bak_" + [guid]::NewGuid().ToString("N"))
-$ExistingZapret = Get-ChildItem -Path $InstallDir -Directory -Filter "zapret" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($ExistingZapret -and (Get-ChildItem -Path $ExistingZapret.FullName -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-    Copy-Item -Path $ExistingZapret.FullName -Destination $BackupZapret -Recurse -Force
-}
-$TmpStage = Join-Path $env:TEMP ("mw_stage_" + [guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $TmpStage | Out-Null
-Expand-Archive -Path $TmpZip -DestinationPath $TmpStage -Force
-Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
-
-$StageAppDir = Join-Path $TmpStage "app"
-$DstAppDir = Join-Path $InstallDir "app"
-if ((Test-Path $StageAppDir) -and (Test-Path $DstAppDir)) {
-    $NewJars = @(Get-ChildItem -Path $StageAppDir -Filter "desktop-*.jar" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-    Get-ChildItem -Path $DstAppDir -Filter "desktop-*.jar" -File -ErrorAction SilentlyContinue | ForEach-Object {
-        if ($NewJars -notcontains $_.Name) { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
-    }
-}
-$RobocopyExe = Join-Path $env:SystemRoot "System32\robocopy.exe"
-if (Test-Path $RobocopyExe) {
-    & $RobocopyExe ($TmpStage.TrimEnd('\')) ($InstallDir.TrimEnd('\')) /E /IS /IT /R:5 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
-    $rc = $LASTEXITCODE
-    if ($rc -gt 7) { throw "Robocopy завершился с ошибкой (код $rc). Закройте mwExtendedRoutes и повторите." }
+if ($TagName) {
+    $AssetName = "mwExtendedRoutes-windows-x64-$TagName.zip"
+    $AssetUrl = "https://github.com/mwar-ru/mwExtendedRoutes/releases/download/$TagName/$AssetName"
 } else {
-    Copy-Item -Path (Join-Path $TmpStage '*') -Destination $InstallDir -Recurse -Force
+    $Rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mwar-ru/mwExtendedRoutes/releases/latest' -Headers @{ 'User-Agent' = 'mwExtendedRoutes-Installer' }
+    $Asset = $Rel.assets | Where-Object { $_.name -match 'windows.*\.zip$' } | Select-Object -First 1
+    if (-not $Asset) { throw "Не найден Windows ZIP-архив в релизе $($Rel.tag_name)" }
+    $TagName = $Rel.tag_name
+    $AssetName = $Asset.name
+    $AssetUrl = $Asset.browser_download_url
 }
-Remove-Item -Path $TmpStage -Recurse -Force -ErrorAction SilentlyContinue
 
-$Exe = Get-ChildItem -Path $InstallDir -Filter 'mwExtendedRoutes.exe' -Recurse | Select-Object -First 1
-$AppDir = if ($Exe) { $Exe.DirectoryName } else { $InstallDir }
-if (Test-Path $BackupZapret) {
-    $TargetZapret = Join-Path $AppDir "zapret"
-    Get-ChildItem -Path $TargetZapret -Directory -Filter "mw_zapret_bak_*" -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    $OldVerTxt = if (Test-Path (Join-Path $BackupZapret "zapret.version")) { (Get-Content (Join-Path $BackupZapret "zapret.version") -Raw).Trim().TrimStart('v','V') } else { "" }
-    $NewVerTxt = if (Test-Path (Join-Path $TargetZapret "zapret.version")) { (Get-Content (Join-Path $TargetZapret "zapret.version") -Raw).Trim().TrimStart('v','V') } else { "" }
-    $OldVerObj = $null; $NewVerObj = $null
-    $KeepOlderCustom = ([version]::TryParse($NewVerTxt, [ref]$NewVerObj) -and [version]::TryParse($OldVerTxt, [ref]$OldVerObj) -and ($OldVerObj -gt $NewVerObj))
-    if ($KeepOlderCustom) {
-        if (Test-Path $RobocopyExe) {
-            & $RobocopyExe ($BackupZapret.TrimEnd('\')) ($TargetZapret.TrimEnd('\')) /E /IS /IT /R:3 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
-        } else {
-            Copy-Item -Path (Join-Path $BackupZapret '*') -Destination $TargetZapret -Recurse -Force -ErrorAction SilentlyContinue
+$TmpZip = Join-Path $env:TEMP ("mwExtendedRoutes_" + [guid]::NewGuid().ToString("N") + ".zip")
+$TmpStage = $null
+try {
+    Write-Host "Скачивание $AssetName ($TagName)..." -ForegroundColor Cyan
+    $Req = [System.Net.HttpWebRequest]::Create($AssetUrl)
+    $Req.UserAgent = 'mwExtendedRoutes-Installer'
+    $Resp = $Req.GetResponse()
+    $TotalBytes = $Resp.ContentLength
+    $InStream = $Resp.GetResponseStream()
+    $OutStream = [System.IO.File]::Create($TmpZip)
+    $Buffer = New-Object byte[] 65536
+    $ReadBytes = 0L
+    $Sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $LastTick = 0L
+    try {
+        while (($n = $InStream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+            $OutStream.Write($Buffer, 0, $n)
+            $ReadBytes += $n
+            if ($Sw.ElapsedMilliseconds - $LastTick -ge 120 -or $ReadBytes -eq $TotalBytes) {
+                $LastTick = $Sw.ElapsedMilliseconds
+                $Sec = [Math]::Max($Sw.Elapsed.TotalSeconds, 0.05)
+                $SpeedMb = ($ReadBytes / 1MB) / $Sec
+                $Pct = if ($TotalBytes -gt 0) { [Math]::Min(100.0, ($ReadBytes * 100.0 / $TotalBytes)) } else { 0.0 }
+                $Status = "{0:N1}% ({1:N2} / {2:N2} МБ) · {3:N2} МБ/с" -f $Pct, ($ReadBytes / 1MB), ([Math]::Max($TotalBytes, 0L) / 1MB), $SpeedMb
+                Write-Progress -Activity "Загрузка $AssetName" -Status $Status -PercentComplete ([int]$Pct)
+                Write-Host ("`r  -> " + $Status + "      ") -NoNewline
+            }
         }
+        Write-Host ""
+    } finally {
+        if ($OutStream) { $OutStream.Close() }
+        if ($InStream) { $InStream.Close() }
+        if ($Resp) { $Resp.Close() }
+        $Sw.Stop()
+        Write-Progress -Activity "Загрузка $AssetName" -Completed
+    }
+
+    Write-Host "Остановка запущенных процессов mwExtendedRoutes в $InstallDir..." -ForegroundColor Cyan
+    foreach ($procName in @('mwExtendedRoutes', 'mwcore-desktop', 'ciadpi', 'winws', 'pwdtt', 'wdtt-plus', 'tg-ws-proxy')) {
+        Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                if (-not $_.Path -or $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+    }
+    Start-Sleep -Milliseconds 800
+
+    Write-Host "Распаковка во временную папку и обновление $InstallDir..." -ForegroundColor Cyan
+    $BackupZapret = Join-Path $env:TEMP ("mw_zapret_bak_" + [guid]::NewGuid().ToString("N"))
+    $ExistingZapret = Get-ChildItem -Path $InstallDir -Directory -Filter "zapret" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($ExistingZapret -and (Get-ChildItem -Path $ExistingZapret.FullName -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        Copy-Item -Path $ExistingZapret.FullName -Destination $BackupZapret -Recurse -Force
+    }
+    $TmpStage = Join-Path $env:TEMP ("mw_stage_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $TmpStage | Out-Null
+    Expand-Archive -LiteralPath $TmpZip -DestinationPath $TmpStage -Force
+
+    $StageAppDir = Join-Path $TmpStage "app"
+    $DstAppDir = Join-Path $InstallDir "app"
+    if ((Test-Path $StageAppDir) -and (Test-Path $DstAppDir)) {
+        $NewJars = @(Get-ChildItem -Path $StageAppDir -Filter "desktop-*.jar" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        Get-ChildItem -Path $DstAppDir -Filter "desktop-*.jar" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($NewJars -notcontains $_.Name) { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    $RobocopyExe = Join-Path $env:SystemRoot "System32\robocopy.exe"
+    if (Test-Path $RobocopyExe) {
+        & $RobocopyExe ($TmpStage.TrimEnd('\')) ($InstallDir.TrimEnd('\')) /E /IS /IT /R:5 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+        $rc = $LASTEXITCODE
+        if ($rc -gt 7) { throw "Robocopy завершился с ошибкой (код $rc). Закройте mwExtendedRoutes и повторите." }
     } else {
-        $TargetLists = Join-Path $TargetZapret "lists"
-        New-Item -ItemType Directory -Force -Path $TargetLists | Out-Null
-        Get-ChildItem -Path (Join-Path $BackupZapret "lists") -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*-user.txt" -or $_.Name -eq "mw-rules-hosts.txt" } | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $TargetLists $_.Name) -Force -ErrorAction SilentlyContinue
-        }
+        Copy-Item -Path (Join-Path $TmpStage '*') -Destination $InstallDir -Recurse -Force
     }
-    Remove-Item -LiteralPath $BackupZapret -Recurse -Force -ErrorAction SilentlyContinue
+
+    $Exe = Get-ChildItem -Path $InstallDir -Filter 'mwExtendedRoutes.exe' -Recurse | Select-Object -First 1
+    $AppDir = if ($Exe) { $Exe.DirectoryName } else { $InstallDir }
+    if (Test-Path $BackupZapret) {
+        $TargetZapret = Join-Path $AppDir "zapret"
+        Get-ChildItem -Path $TargetZapret -Directory -Filter "mw_zapret_bak_*" -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $OldVerTxt = if (Test-Path (Join-Path $BackupZapret "zapret.version")) { (Get-Content (Join-Path $BackupZapret "zapret.version") -Raw).Trim().TrimStart('v','V') } else { "" }
+        $NewVerTxt = if (Test-Path (Join-Path $TargetZapret "zapret.version")) { (Get-Content (Join-Path $TargetZapret "zapret.version") -Raw).Trim().TrimStart('v','V') } else { "" }
+        $OldVerObj = $null; $NewVerObj = $null
+        $KeepOlderCustom = ([version]::TryParse($NewVerTxt, [ref]$NewVerObj) -and [version]::TryParse($OldVerTxt, [ref]$OldVerObj) -and ($OldVerObj -gt $NewVerObj))
+        if ($KeepOlderCustom) {
+            if (Test-Path $RobocopyExe) {
+                & $RobocopyExe ($BackupZapret.TrimEnd('\')) ($TargetZapret.TrimEnd('\')) /E /IS /IT /R:3 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+            } else {
+                Copy-Item -Path (Join-Path $BackupZapret '*') -Destination $TargetZapret -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        } else {
+            $TargetLists = Join-Path $TargetZapret "lists"
+            New-Item -ItemType Directory -Force -Path $TargetLists | Out-Null
+            Get-ChildItem -Path (Join-Path $BackupZapret "lists") -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*-user.txt" -or $_.Name -eq "mw-rules-hosts.txt" } | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $TargetLists $_.Name) -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Remove-Item -LiteralPath $BackupZapret -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "Готово! Открываем папку дистрибутива и запускаем mwExtendedRoutes $TagName..." -ForegroundColor Green
+    Start-Process explorer.exe -ArgumentList $AppDir
+    if ($Exe) { Start-Process -FilePath $Exe.FullName -ArgumentList '--replace-instance' -WorkingDirectory $AppDir }
+} finally {
+    if ($TmpZip -and ($TmpZip -like '*.zip') -and (Test-Path -LiteralPath $TmpZip -PathType Leaf)) {
+        Remove-Item -LiteralPath $TmpZip -Force -ErrorAction SilentlyContinue
+    }
+    if ($TmpStage -and (Test-Path -LiteralPath $TmpStage -PathType Container)) {
+        Remove-Item -LiteralPath $TmpStage -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
-Write-Host "Готово! Открываем папку дистрибутива и запускаем mwExtendedRoutes $($Rel.tag_name)..." -ForegroundColor Green
-Start-Process explorer.exe -ArgumentList $AppDir
-if ($Exe) { Start-Process -FilePath $Exe.FullName -ArgumentList '--replace-instance' -WorkingDirectory $AppDir }
+}
 ```
 
 ### Linux x64 (Bash)
@@ -149,9 +193,16 @@ INSTALL_DIR="${INSTALL_DIR/#\~/$HOME}"
 mkdir -p "$INSTALL_DIR"
 
 echo "Поиск самой новой версии mwar-ru/mwExtendedRoutes на GitHub..."
-REL_JSON="$(curl -fsSL -H "User-Agent: mwExtendedRoutes-Installer" "https://api.github.com/repos/mwar-ru/mwExtendedRoutes/releases/latest")"
-TAG_NAME="$(printf "%s" "$REL_JSON" | grep -m1 -oE "\"tag_name\":\\s*\"[^\"]+\"" | cut -d"\"" -f4)"
-ASSET_URL="$(printf "%s" "$REL_JSON" | grep -oE "\"browser_download_url\":\\s*\"[^\"]+linux-x64[^\"]+\\.tar\\.gz\"" | head -n1 | cut -d"\"" -f4)"
+FINAL_URL="$(curl -fsSLI -o /dev/null -w "%{url_effective}" -A "mwExtendedRoutes-Installer" "https://github.com/mwar-ru/mwExtendedRoutes/releases/latest" || true)"
+TAG_NAME="$(printf "%s" "$FINAL_URL" | sed -nE "s|.*/releases/tag/([^/?#]+).*|\1|p")"
+ASSET_URL=""
+if [[ -n "$TAG_NAME" ]]; then
+  ASSET_URL="https://github.com/mwar-ru/mwExtendedRoutes/releases/download/$TAG_NAME/mwExtendedRoutes-linux-x64-$TAG_NAME.tar.gz"
+else
+  REL_JSON="$(curl -fsSL -H "User-Agent: mwExtendedRoutes-Installer" "https://api.github.com/repos/mwar-ru/mwExtendedRoutes/releases/latest")"
+  TAG_NAME="$(printf "%s" "$REL_JSON" | grep -m1 -oE "\"tag_name\":\\s*\"[^\"]+\"" | cut -d"\"" -f4)"
+  ASSET_URL="$(printf "%s" "$REL_JSON" | grep -oE "\"browser_download_url\":\\s*\"[^\"]+linux-x64[^\"]+\\.tar\\.gz\"" | head -n1 | cut -d"\"" -f4)"
+fi
 if [[ -z "$ASSET_URL" ]]; then
   echo "Ошибка: не найден Linux tar.gz архив в релизе ${TAG_NAME:-latest}" >&2
   exit 1

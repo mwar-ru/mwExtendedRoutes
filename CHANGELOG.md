@@ -2,6 +2,12 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v0.9.18] — Исправление автообновления Windows/Linux, безлимитные логи сессии и улучшенная диагностика WDTT на Android
+### Добавлено и изменено (дельта относительно v0.9.17)
+- **Исправление автообновления Windows и Linux (`DesktopEngines.kt`, `DesktopApp.kt`)**: запуск `apply-update.ps1` через `-EncodedCommand` (UTF-16LE Base64) с ожиданием старта лаунчера (устраняет скрытый сбой кавычек у `-File`), UTF-8 BOM для PowerShell 5.1, остановка `winws2`, подробный лог `robocopy` и фолбек на `Copy-Item`; на Linux добавлены остановка дочерних процессов, очистка старых `desktop-*.jar`, проверка кода возврата `cp -rf` и трассировка в `logs/apply-update.log`.
+- **Безлимитные логи последней сессии (`DesktopModels.kt`, `DesktopApp.kt`)**: добавлен `DesktopSessionLogger`, пишущий отдельные `logs/session-errors.log` и `logs/session-warns.log` (с ротацией в `*.prev.log`), без ограничения `logMaxLines`, включая перехват необработанных исключений JVM, сетевые WARN/ERROR из mihomo и ошибки автообновления.
+- **Диагностика WDTT на Android (`PwdttManager.kt`)**: добавлена обработка `PROXY_READY|`, `VK_ACCOUNT_V1|`, `USER_INTERACTION_REQUIRED_V1|`, `TEAMS_ERROR`, `finally`-перехват падения `libpwdtt.so` после запуска и уточнённое сообщение для серверного `device_mismatch`.
+
 ## [v0.9.17] — Исправление запуска WDTT-Plus (TARVIS), режим «Без аккаунта» по умолчанию и удаление устаревшего PWDTT
 ### Добавлено и изменено (дельта относительно v0.9.16)
 - **Исправление запуска `WDTT-Plus` / TARVIS на ПК и Android (`DesktopEngines.kt`, `DesktopApp.kt`, `PwdttManager.kt`)**: исправлен тип поля `vk_hashes` в `START_CONFIG` (`String` вместо `JSONArray`), устраняющий мгновенный выход `go_client` с выводом баннера `WDTT_RUNTIME_V1|22|...`; добавлен разбор структурированных событий `PROXY_READY|`, `SERVER_REJECTED_V1|`, `RUNTIME_ERROR_V1|`, `VK_ACCOUNT_V1|` и устойчивый двухпроходный поиск физического адаптера Windows (`-underlay-v4` / `-underlay-dns`).

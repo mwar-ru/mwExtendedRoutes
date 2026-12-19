@@ -3,6 +3,8 @@ package ru.mwar.extendedroutes.desktop
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 enum class DesktopOs { WINDOWS, LINUX, MAC }
@@ -18,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.17"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.18"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -638,6 +640,180 @@ object DesktopDirs {
         val inApp = File(appDir, withExt)
         if (inApp.exists()) return inApp
         return direct
+    }
+}
+
+/**
+ * Безлимитное файловое логирование последней сессии (отдельно WARN и ERROR + apply-update.log).
+ * Пишет в <папка программы>/logs, а при отсутствии прав на запись — в <dataDir>/logs.
+ * Не ограничено настройкой logMaxLines в интерфейсе.
+ */
+object DesktopSessionLogger {
+    private val lock = Any()
+    private val fullTimeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    private val dateOnlyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    private val seenCoreKeys = LinkedHashSet<String>()
+    private const val MAX_SEEN_CORE_KEYS = 8000
+    @Volatile
+    private var initialized = false
+    private var errorWriter: java.io.BufferedWriter? = null
+    private var warnWriter: java.io.BufferedWriter? = null
+
+    val logsDir: File by lazy {
+        val preferred = File(DesktopDirs.appDir, "logs")
+        val preferredOk = runCatching {
+            preferred.mkdirs()
+            val probe = File(preferred, ".mw-write-probe-${System.currentTimeMillis()}")
+            val created = probe.createNewFile()
+            if (created) probe.delete()
+            created
+        }.getOrDefault(false)
+        if (preferredOk) preferred else File(DesktopDirs.dataDir, "logs").apply { mkdirs() }
+    }
+
+    val errorsFile: File get() = File(logsDir, "session-errors.log")
+    val warnsFile: File get() = File(logsDir, "session-warns.log")
+    val updateLogFile: File get() = File(logsDir, "apply-update.log")
+
+    private fun rotateIfNonEmpty(active: File, prevName: String) {
+        if (active.exists() && active.length() > 0L) {
+            val prev = File(logsDir, prevName)
+            runCatching {
+                if (prev.exists()) prev.delete()
+                if (!active.renameTo(prev)) {
+                    active.copyTo(prev, overwrite = true)
+                }
+            }
+        }
+    }
+
+    private fun buildHeader(kind: String): String {
+        val pid = runCatching { ProcessHandle.current().pid() }.getOrDefault(0L)
+        return buildString {
+            appendLine("=== mwExtendedRoutes v${DesktopPlatform.appVersion} · $kind ===")
+            appendLine("Время старта: ${fullTimeFmt.format(Date())}")
+            appendLine("ОС: ${System.getProperty("os.name")} ${System.getProperty("os.version")} (${System.getProperty("os.arch")})")
+            appendLine("PID: $pid")
+            appendLine("Папка программы: ${DesktopDirs.appDir.absolutePath}")
+            appendLine("Папка данных: ${DesktopDirs.dataDir.absolutePath}")
+            appendLine("Папка логов: ${logsDir.absolutePath}")
+            appendLine("==================================================")
+        }
+    }
+
+    fun init() {
+        synchronized(lock) {
+            if (initialized) return
+            runCatching {
+                logsDir.mkdirs()
+                rotateIfNonEmpty(errorsFile, "session-errors.prev.log")
+                rotateIfNonEmpty(warnsFile, "session-warns.prev.log")
+                errorWriter = errorsFile.bufferedWriter(Charsets.UTF_8).also {
+                    it.write(buildHeader("ERRORS"))
+                    it.flush()
+                }
+                warnWriter = warnsFile.bufferedWriter(Charsets.UTF_8).also {
+                    it.write(buildHeader("WARNS"))
+                    it.flush()
+                }
+                initialized = true
+            }
+            installUncaughtHandler()
+        }
+    }
+
+    private fun installUncaughtHandler() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            logThrowable("CRASH", "UncaughtException[${thread.name}]", throwable)
+            prev?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun writeLine(isError: Boolean, line: String) {
+        synchronized(lock) {
+            if (!initialized) init()
+            val w = if (isError) errorWriter else warnWriter
+            if (w != null) {
+                runCatching {
+                    w.write(line)
+                    w.newLine()
+                    w.flush()
+                }
+            } else {
+                val f = if (isError) errorsFile else warnsFile
+                runCatching {
+                    f.parentFile?.mkdirs()
+                    f.appendText(line + "\n", Charsets.UTF_8)
+                }
+            }
+        }
+    }
+
+    fun record(level: String, tag: String, msg: String, timeOverride: String = "") {
+        val norm = level.trim().uppercase(Locale.US)
+        val isErr = norm == "ERROR" || norm == "FATAL" || norm == "CRASH"
+        val isWarn = norm == "WARN" || norm == "WARNING"
+        if (!isErr && !isWarn) return
+        val ts = synchronized(lock) {
+            if (timeOverride.isNotBlank()) {
+                "${dateOnlyFmt.format(Date())} $timeOverride"
+            } else {
+                fullTimeFmt.format(Date())
+            }
+        }
+        val cleanMsg = msg.replace("\r", "")
+        writeLine(isErr, "[$ts] [$norm] [$tag] $cleanMsg")
+    }
+
+    fun recordCoreLogs(entries: List<DesktopLogEntry>) {
+        if (entries.isEmpty()) return
+        val toWrite = ArrayList<DesktopLogEntry>()
+        synchronized(lock) {
+            for (e in entries) {
+                val norm = e.level.trim().uppercase(Locale.US)
+                if (norm != "WARN" && norm != "WARNING" && norm != "ERROR" && norm != "FATAL") continue
+                val key = "${e.time}|$norm|${e.tag}|${e.message}"
+                if (seenCoreKeys.add(key)) {
+                    toWrite.add(e)
+                    if (seenCoreKeys.size > MAX_SEEN_CORE_KEYS) {
+                        val it = seenCoreKeys.iterator()
+                        if (it.hasNext()) { it.next(); it.remove() }
+                    }
+                }
+            }
+        }
+        for (e in toWrite) {
+            record(e.level, e.tag.ifBlank { "mihomo" }, e.message, timeOverride = e.time)
+        }
+    }
+
+    fun logThrowable(level: String, tag: String, err: Throwable, context: String = "") {
+        val sw = java.io.StringWriter()
+        err.printStackTrace(java.io.PrintWriter(sw))
+        val prefix = if (context.isNotBlank()) "$context: " else ""
+        val message = prefix + (err.message?.ifBlank { err.javaClass.name } ?: err.javaClass.name) + "\n" + sw.toString().trimEnd()
+        record(level, tag, message)
+    }
+
+    fun appendUpdateTrace(msg: String) {
+        synchronized(lock) {
+            runCatching {
+                logsDir.mkdirs()
+                val line = "[${fullTimeFmt.format(Date())}] $msg\n"
+                updateLogFile.appendText(line, Charsets.UTF_8)
+            }
+        }
+    }
+
+    fun close() {
+        synchronized(lock) {
+            runCatching { errorWriter?.flush(); errorWriter?.close() }
+            runCatching { warnWriter?.flush(); warnWriter?.close() }
+            errorWriter = null
+            warnWriter = null
+            initialized = false
+        }
     }
 }
 

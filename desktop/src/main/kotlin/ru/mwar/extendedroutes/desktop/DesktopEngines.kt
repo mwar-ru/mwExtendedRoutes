@@ -716,7 +716,22 @@ object DesktopUpdateManager {
         runCatching { beforeLaunchInstaller() }
 
         val currentPid = runCatching { ProcessHandle.current().pid() }.getOrDefault(0L)
-        val updateLogFile = File(updatesDir, "apply-update.log")
+        val updateLogFile = DesktopSessionLogger.updateLogFile
+        runCatching {
+            DesktopSessionLogger.logsDir.mkdirs()
+            updateLogFile.writeText(
+                "=== mwExtendedRoutes auto-update -> v${info.cleanVersion} ===\n" +
+                    "Время: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}\n" +
+                    "Текущая версия: ${DesktopPlatform.appVersion}\n" +
+                    "ОС: ${System.getProperty("os.name")} (${System.getProperty("os.arch")})\n" +
+                    "parentPid: $currentPid\n" +
+                    "src: ${unpackedRoot.absolutePath}\n" +
+                    "dst: ${targetAppDir.absolutePath}\n" +
+                    "archive: ${archiveFile.absolutePath}\n" +
+                    "========================================\n",
+                Charsets.UTF_8
+            )
+        }
 
         if (DesktopPlatform.isWindows) {
             val psScript = File(updatesDir, "apply-update.ps1")
@@ -734,112 +749,177 @@ object DesktopUpdateManager {
             val logPs = psEsc(updateLogFile.absolutePath)
             val arcPs = psEsc(archiveFile.absolutePath)
             val stgPs = psEsc(stageDir.absolutePath)
-            psScript.writeText(
-                """
+            val rcLogPs = psEsc(File(updatesDir, "robocopy-update.log").absolutePath)
+            val psBody = """
                 ${'$'}ErrorActionPreference = 'Continue'
                 ${'$'}log = '$logPs'
+                ${'$'}rcLog = '$rcLogPs'
                 function LogMsg(${'$'}m) {
-                    try { Add-Content -Path ${'$'}log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + ${'$'}m) -Encoding UTF8 } catch {}
+                    try { Add-Content -LiteralPath ${'$'}log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + ${'$'}m) -Encoding UTF8 } catch {}
                 }
-                LogMsg "Старт установки обновления v${info.cleanVersion} (parentPid=$currentPid, dst=$dstPs)"
                 ${'$'}parentPid = $currentPid
                 ${'$'}dst = '$dstPs'
                 ${'$'}src = '$srcPs'
                 ${'$'}exe = '$exePs'
+                LogMsg "Старт apply-update.ps1 (v${info.cleanVersion}, parentPid=${'$'}parentPid, elevated=$([bool]([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)))"
+                if (-not (Test-Path -LiteralPath ${'$'}src)) {
+                    LogMsg "ERROR: Не найдена распакованная папка источника: ${'$'}src"
+                    exit 2
+                }
                 if (${'$'}parentPid -gt 0) {
-                    for (${'$'}w = 0; ${'$'}w -lt 30; ${'$'}w++) {
+                    for (${'$'}w = 0; ${'$'}w -lt 40; ${'$'}w++) {
                         if (-not (Get-Process -Id ${'$'}parentPid -ErrorAction SilentlyContinue)) { break }
-                        Start-Sleep -Milliseconds 400
+                        Start-Sleep -Milliseconds 350
                     }
                     if (Get-Process -Id ${'$'}parentPid -ErrorAction SilentlyContinue) {
                         LogMsg "Принудительное завершение родительского процесса PID ${'$'}parentPid"
                         Stop-Process -Id ${'$'}parentPid -Force -ErrorAction SilentlyContinue
-                        Start-Sleep -Milliseconds 600
+                        Start-Sleep -Milliseconds 700
                     }
                 } else {
                     Start-Sleep -Milliseconds 1500
                 }
-                foreach (${'$'}procName in @('mwExtendedRoutes', 'mwcore-desktop', 'ciadpi', 'winws', 'pwdtt', 'tg-ws-proxy')) {
+                foreach (${'$'}procName in @('mwExtendedRoutes', 'mwcore-desktop', 'ciadpi', 'winws', 'winws2', 'pwdtt', 'tg-ws-proxy')) {
                     Get-Process -Name ${'$'}procName -ErrorAction SilentlyContinue | ForEach-Object {
                         try {
                             ${'$'}pPath = ${'$'}_.Path
                             if (-not ${'$'}pPath -or ${'$'}pPath.StartsWith(${'$'}dst, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                LogMsg "Остановка процесса ${'$'}procName (PID ${'$'}(${'$'}_.Id))"
+                                LogMsg ("Остановка процесса " + ${'$'}procName + " (PID " + ${'$'}_.Id + ")")
                                 Stop-Process -Id ${'$'}_.Id -Force -ErrorAction SilentlyContinue
                             }
                         } catch {}
                     }
                 }
-                Start-Sleep -Milliseconds 700
+                Start-Sleep -Milliseconds 800
                 ${'$'}srcAppDir = Join-Path ${'$'}src 'app'
                 ${'$'}dstAppDir = Join-Path ${'$'}dst 'app'
                 if ((Test-Path -LiteralPath ${'$'}srcAppDir) -and (Test-Path -LiteralPath ${'$'}dstAppDir)) {
                     ${'$'}newJars = @(Get-ChildItem -LiteralPath ${'$'}srcAppDir -Filter 'desktop-*.jar' -File -ErrorAction SilentlyContinue | ForEach-Object { ${'$'}_.Name })
                     Get-ChildItem -LiteralPath ${'$'}dstAppDir -Filter 'desktop-*.jar' -File -ErrorAction SilentlyContinue | ForEach-Object {
                         if (${'$'}newJars -notcontains ${'$'}_.Name) {
-                            try { Remove-Item -LiteralPath ${'$'}_.FullName -Force -ErrorAction Stop; LogMsg "Удалён старый JAR: ${'$'}(${'$'}_.Name)" } catch {}
+                            try {
+                                Remove-Item -LiteralPath ${'$'}_.FullName -Force -ErrorAction Stop
+                                LogMsg ("Удалён старый JAR: " + ${'$'}_.Name)
+                            } catch {
+                                LogMsg ("WARN: Не удалось удалить старый JAR " + ${'$'}_.Name + ": " + ${'$'}_.Exception.Message)
+                            }
                         }
                     }
                 }
                 ${'$'}copied = ${'$'}false
+                ${'$'}copyErrors = 0
                 ${'$'}robocopyExe = Join-Path ${'$'}env:SystemRoot 'System32\robocopy.exe'
                 for (${'$'}try = 1; ${'$'}try -le 5; ${'$'}try++) {
                     try {
                         if (Test-Path -LiteralPath ${'$'}robocopyExe) {
-                            & ${'$'}robocopyExe (${'$'}src.TrimEnd('\')) (${'$'}dst.TrimEnd('\')) /E /IS /IT /R:4 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+                            Remove-Item -LiteralPath ${'$'}rcLog -Force -ErrorAction SilentlyContinue
+                            & ${'$'}robocopyExe (${'$'}src.TrimEnd('\')) (${'$'}dst.TrimEnd('\')) /E /IS /IT /R:4 /W:1 /NP /NFL /NDL /NJH /NJS /LOG:${'$'}rcLog | Out-Null
                             ${'$'}rc = ${'$'}LASTEXITCODE
                             if (${'$'}rc -ge 0 -and ${'$'}rc -le 7) {
                                 ${'$'}copied = ${'$'}true
-                                LogMsg "Robocopy завершён успешно (code=${'$'}rc, попытка ${'$'}try)"
+                                LogMsg ("Robocopy завершён успешно (code=" + ${'$'}rc + ", попытка " + ${'$'}try + ")")
                                 break
                             } else {
-                                LogMsg "Robocopy вернул код ${'$'}rc (попытка ${'$'}try)"
+                                LogMsg ("WARN: Robocopy вернул код " + ${'$'}rc + " (попытка " + ${'$'}try + ")")
+                                if (Test-Path -LiteralPath ${'$'}rcLog) {
+                                    Get-Content -LiteralPath ${'$'}rcLog -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { LogMsg ("  robocopy: " + ${'$'}_) }
+                                }
                             }
-                        } else {
-                            Get-ChildItem -LiteralPath ${'$'}src -Recurse -File | ForEach-Object {
-                                ${'$'}rel = ${'$'}_.FullName.Substring(${'$'}src.Length).TrimStart('\', '/')
-                                ${'$'}outPath = Join-Path ${'$'}dst ${'$'}rel
-                                ${'$'}outParent = Split-Path -Path ${'$'}outPath -Parent
-                                if (-not (Test-Path -LiteralPath ${'$'}outParent)) { New-Item -ItemType Directory -Path ${'$'}outParent -Force | Out-Null }
-                                Copy-Item -LiteralPath ${'$'}_.FullName -Destination ${'$'}outPath -Force -ErrorAction Stop
-                            }
-                            ${'$'}copied = ${'$'}true
-                            LogMsg "Пофайловое копирование завершено (попытка ${'$'}try)"
-                            break
                         }
                     } catch {
-                        LogMsg ("Попытка копирования ${'$'}try не удалась: " + ${'$'}_.Exception.Message)
+                        LogMsg ("WARN: Robocopy исключение (попытка " + ${'$'}try + "): " + ${'$'}_.Exception.Message)
                     }
                     Start-Sleep -Milliseconds 1200
+                }
+                if (-not ${'$'}copied) {
+                    LogMsg "Переход на пофайловое копирование Copy-Item..."
+                    ${'$'}copyErrors = 0
+                    Get-ChildItem -LiteralPath ${'$'}src -Recurse -File | ForEach-Object {
+                        ${'$'}rel = ${'$'}_.FullName.Substring(${'$'}src.Length).TrimStart('\', '/')
+                        ${'$'}outPath = Join-Path ${'$'}dst ${'$'}rel
+                        try {
+                            ${'$'}outParent = Split-Path -Path ${'$'}outPath -Parent
+                            if (-not (Test-Path -LiteralPath ${'$'}outParent)) { New-Item -ItemType Directory -Path ${'$'}outParent -Force | Out-Null }
+                            Copy-Item -LiteralPath ${'$'}_.FullName -Destination ${'$'}outPath -Force -ErrorAction Stop
+                        } catch {
+                            ${'$'}copyErrors++
+                            LogMsg ("ERROR: Не удалось скопировать " + ${'$'}rel + ": " + ${'$'}_.Exception.Message)
+                        }
+                    }
+                    if (${'$'}copyErrors -eq 0) {
+                        ${'$'}copied = ${'$'}true
+                        LogMsg "Пофайловое копирование завершено без ошибок"
+                    } else {
+                        LogMsg ("ERROR: Пофайловое копирование завершено с ошибками: " + ${'$'}copyErrors)
+                    }
                 }
                 if (${'$'}copied) {
                     try { Remove-Item -LiteralPath '$arcPs' -Force -ErrorAction SilentlyContinue } catch {}
                     try { Remove-Item -LiteralPath '$stgPs' -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+                    try { Remove-Item -LiteralPath ${'$'}rcLog -Force -ErrorAction SilentlyContinue } catch {}
                 } else {
-                    LogMsg "ВНИМАНИЕ: Не удалось полностью скопировать обновление в ${'$'}dst"
+                    LogMsg "ERROR: Обновление не применено полностью в ${'$'}dst"
                 }
                 if (Test-Path -LiteralPath ${'$'}exe) {
-                    LogMsg "Запуск обновлённого приложения: ${'$'}exe"
+                    ${'$'}exeInfo = Get-Item -LiteralPath ${'$'}exe -ErrorAction SilentlyContinue
+                    LogMsg ("Запуск приложения: " + ${'$'}exe + " (ver=" + ${'$'}exeInfo.VersionInfo.FileVersion + ", size=" + ${'$'}exeInfo.Length + ")")
                     Start-Process -FilePath ${'$'}exe -ArgumentList '--replace-instance' -WorkingDirectory ${'$'}dst
                 } else {
-                    LogMsg "Не найден исполняемый файл: ${'$'}exe"
+                    LogMsg ("ERROR: Не найден исполняемый файл: " + ${'$'}exe)
                 }
-                """.trimIndent(),
-                Charsets.UTF_8
-            )
+                """.trimIndent()
+            // Пишем apply-update.ps1 в UTF-8 С BOM, чтобы Windows PowerShell 5.1 корректно читал кириллицу в путях и логах
+            val utf8Bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+            psScript.writeBytes(utf8Bom + psBody.toByteArray(Charsets.UTF_8))
+
+            // Запускаем отвязанный PowerShell через -EncodedCommand (UTF-16LE Base64) без риска ошибок экранирования кавычек
             val scriptPs = psEsc(psScript.absolutePath)
+            val updatesDirPs = psEsc(updatesDir.absolutePath)
             val verbPart = if (needsElevation) " -Verb RunAs" else ""
-            val spawnCmd = "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','\"$scriptPs\"') -WindowStyle Hidden$verbPart"
-            // Спавним полностью отвязанный PowerShell через Start-Process без наследования дескрипторов лога
-            ProcessBuilder(
-                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                "-Command", spawnCmd
+            val psLauncher = """
+                ${'$'}ErrorActionPreference = 'Stop'
+                ${'$'}sp = '$scriptPs'
+                ${'$'}wd = '$updatesDirPs'
+                ${'$'}lp = '$logPs'
+                try {
+                    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + ${'$'}sp + '"')) -WorkingDirectory ${'$'}wd -WindowStyle Hidden$verbPart
+                    Add-Content -LiteralPath ${'$'}lp -Value ('[' + (Get-Date -Format 'HH:mm:ss') + '] [launcher] Start-Process OK (elevation=$needsElevation)') -Encoding UTF8
+                } catch {
+                    Add-Content -LiteralPath ${'$'}lp -Value ('[' + (Get-Date -Format 'HH:mm:ss') + '] [launcher ERROR] ' + ${'$'}_.Exception.Message) -Encoding UTF8
+                    [Console]::Error.WriteLine(${'$'}_.Exception.Message)
+                    exit 1
+                }
+            """.trimIndent()
+            val encodedLauncher = java.util.Base64.getEncoder()
+                .encodeToString(psLauncher.toByteArray(Charsets.UTF_16LE))
+            val launcher = ProcessBuilder(
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-EncodedCommand", encodedLauncher
             )
                 .directory(updatesDir)
-                .redirectInput(ProcessBuilder.Redirect.from(File("NUL")))
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .redirectErrorStream(true)
                 .start()
+            val launcherOut = java.io.ByteArrayOutputStream()
+            val drainThread = Thread {
+                runCatching { launcher.inputStream.copyTo(launcherOut) }
+            }.apply { isDaemon = true; start() }
+            val waitSec = if (needsElevation) 60L else 15L
+            val finished = launcher.waitFor(waitSec, java.util.concurrent.TimeUnit.SECONDS)
+            runCatching { drainThread.join(500) }
+            if (!finished) {
+                val msg = "Таймаут запуска установщика обновления (apply-update.ps1)"
+                DesktopSessionLogger.appendUpdateTrace("ERROR: $msg")
+                DesktopSessionLogger.record("ERROR", "Updater", msg)
+                error(msg)
+            }
+            if (launcher.exitValue() != 0) {
+                val detail = launcherOut.toString(Charsets.UTF_8).trim().ifBlank { "exit=${launcher.exitValue()}" }
+                val msg = if (needsElevation) "Отменено или не удалось запустить обновление с правами администратора: $detail"
+                else "Не удалось запустить установщик обновления: $detail"
+                DesktopSessionLogger.appendUpdateTrace("ERROR: $msg")
+                DesktopSessionLogger.record("ERROR", "Updater", msg)
+                error(msg)
+            }
         } else {
             val shScript = File(updatesDir, "apply-update.sh")
             val binCandidate = File(targetAppDir, "bin/mwExtendedRoutes")
@@ -853,50 +933,86 @@ object DesktopUpdateManager {
             val polkitBlockIndented = DesktopPlatform.buildLinuxPolkitInstallSnippet()
                 .lines()
                 .joinToString("\n") { "                $it" }
+            fun shEsc(s: String): String = s.replace("'", "'\\''")
             shScript.writeText(
                 """
                 #!/usr/bin/env sh
+                LOG='${shEsc(updateLogFile.absolutePath)}'
+                log_msg() {
+                    echo "[$(date '+%H:%M:%S')] $*" >> "${'$'}LOG" 2>/dev/null || true
+                }
                 PARENT_PID="$currentPid"
+                SRC='${shEsc(unpackedRoot.absolutePath)}'
+                DST='${shEsc(targetAppDir.absolutePath)}'
+                BIN='${shEsc(binCandidate.absolutePath)}'
+                CORE='${shEsc(coreCandidate.absolutePath)}'
+                log_msg "Старт apply-update.sh (v${info.cleanVersion}, parentPid=${'$'}PARENT_PID)"
+                if [ ! -d "${'$'}SRC" ]; then
+                    log_msg "ERROR: Не найден каталог источника: ${'$'}SRC"
+                    exit 2
+                fi
                 if [ -n "${'$'}PARENT_PID" ] && [ "${'$'}PARENT_PID" -gt 0 ] 2>/dev/null; then
                     i=0
                     while [ "${'$'}i" -lt 40 ]; do
                         kill -0 "${'$'}PARENT_PID" 2>/dev/null || break
-                        sleep 0.5
+                        sleep 0.4
                         i=$((i + 1))
                     done
                 else
                     sleep 2
                 fi
-                cp -rf "${unpackedRoot.absolutePath}/." "${targetAppDir.absolutePath}/"
-                chmod +x "${binCandidate.absolutePath}" "${targetAppDir.absolutePath}/bin/"* 2>/dev/null || true
-                if [ "${if (hadTunCaps || needsPolkit) "1" else "0"}" = "1" ] && [ -f "${coreCandidate.absolutePath}" ]; then
+                for pname in mwcore-desktop ciadpi pwdtt tg-ws-proxy; do
+                    pkill -f "${'$'}DST/.*/${'$'}pname" 2>/dev/null || true
+                done
+                sleep 0.4
+                if [ -d "${'$'}SRC/lib/app" ] && [ -d "${'$'}DST/lib/app" ]; then
+                    for oldjar in "${'$'}DST/lib/app"/desktop-*.jar; do
+                        [ -f "${'$'}oldjar" ] || continue
+                        bn="$(basename "${'$'}oldjar")"
+                        if [ ! -f "${'$'}SRC/lib/app/${'$'}bn" ]; then
+                            rm -f "${'$'}oldjar" 2>/dev/null && log_msg "Удалён старый JAR: ${'$'}bn" || log_msg "WARN: Не удалось удалить ${'$'}bn"
+                        fi
+                    done
+                fi
+                COPIED=0
+                if cp -rf "${'$'}SRC/." "${'$'}DST/" >> "${'$'}LOG" 2>&1; then
+                    COPIED=1
+                    log_msg "Копирование cp -rf завершено успешно"
+                else
+                    RC=$?
+                    log_msg "ERROR: cp -rf завершился с кодом ${'$'}RC"
+                fi
+                chmod +x "${'$'}BIN" "${'$'}DST/bin/"* 2>/dev/null || true
+                if [ "${if (hadTunCaps || needsPolkit) "1" else "0"}" = "1" ] && [ -f "${'$'}CORE" ]; then
                     SETCAP_BIN="$(command -v setcap 2>/dev/null || ([ -x /usr/sbin/setcap ] && echo /usr/sbin/setcap) || ([ -x /sbin/setcap ] && echo /sbin/setcap) || true)"
                     if [ -n "${'$'}SETCAP_BIN" ]; then
-                        TMP_PRIV="${updatesDir.absolutePath}/grant-tun-once.sh"
+                        TMP_PRIV='${shEsc(updatesDir.absolutePath)}/grant-tun-once.sh'
                         cat > "${'$'}TMP_PRIV" << 'EOF_GRANT_PRIV'
                 #!/usr/bin/env sh
                 set -e
-                "${'$'}1" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "${'$'}2"
+                "$1" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "$2"
                 $polkitBlockIndented
                 EOF_GRANT_PRIV
                         chmod 755 "${'$'}TMP_PRIV" 2>/dev/null || true
-                        pkexec /bin/sh "${'$'}TMP_PRIV" "${'$'}SETCAP_BIN" "${coreCandidate.absolutePath}" 2>/dev/null || true
+                        pkexec /bin/sh "${'$'}TMP_PRIV" "${'$'}SETCAP_BIN" "${'$'}CORE" >> "${'$'}LOG" 2>&1 || log_msg "WARN: pkexec setcap не выполнен"
                         rm -f "${'$'}TMP_PRIV" 2>/dev/null || true
                     fi
                 fi
-                rm -f "${archiveFile.absolutePath}" 2>/dev/null || true
-                rm -rf "${stageDir.absolutePath}" 2>/dev/null || true
-                DESK_DIR="${desktopFile.parentFile.absolutePath}"
+                if [ "${'$'}COPIED" = "1" ]; then
+                    rm -f '${shEsc(archiveFile.absolutePath)}' 2>/dev/null || true
+                    rm -rf '${shEsc(stageDir.absolutePath)}' 2>/dev/null || true
+                fi
+                DESK_DIR='${shEsc(desktopFile.parentFile.absolutePath)}'
                 mkdir -p "${'$'}DESK_DIR" 2>/dev/null || true
                 for f in "${'$'}DESK_DIR"/*.desktop; do
                     [ -f "${'$'}f" ] || continue
                     bn="$(basename "${'$'}f")"
-                    [ "${'$'}bn" = "$desktopFileName" ] && continue
+                    [ "${'$'}bn" = '${shEsc(desktopFileName)}' ] && continue
                     if grep -qiE '^(Name|StartupWMClass)=mwExtendedRoutes|mwExtendedRoutes' "${'$'}f" 2>/dev/null; then
                         rm -f "${'$'}f" 2>/dev/null || true
                     fi
                 done
-                cat > "${desktopFile.absolutePath}" << 'EOF_DESKTOP'
+                cat > '${shEsc(desktopFile.absolutePath)}' << 'EOF_DESKTOP'
                 [Desktop Entry]
                 Type=Application
                 Version=1.0
@@ -913,16 +1029,19 @@ object DesktopUpdateManager {
                 StartupNotify=true
                 StartupWMClass=${DesktopLinuxMenuIntegration.resolvedWmClass}
                 EOF_DESKTOP
-                chmod +x "${desktopFile.absolutePath}" 2>/dev/null || true
+                chmod +x '${shEsc(desktopFile.absolutePath)}' 2>/dev/null || true
                 update-desktop-database "${'$'}DESK_DIR" 2>/dev/null || true
                 xdg-desktop-menu forceupdate 2>/dev/null || true
                 kbuildsycoca6 --noincremental 2>/dev/null || kbuildsycoca5 --noincremental 2>/dev/null || true
-                if [ -x "${binCandidate.absolutePath}" ]; then
+                if [ -x "${'$'}BIN" ]; then
+                    log_msg "Запуск приложения: ${'$'}BIN"
                     if command -v setsid >/dev/null 2>&1; then
-                        setsid "${binCandidate.absolutePath}" --replace-instance >/dev/null 2>&1 < /dev/null &
+                        setsid "${'$'}BIN" --replace-instance >/dev/null 2>&1 < /dev/null &
                     else
-                        nohup "${binCandidate.absolutePath}" --replace-instance >/dev/null 2>&1 < /dev/null &
+                        nohup "${'$'}BIN" --replace-instance >/dev/null 2>&1 < /dev/null &
                     fi
+                else
+                    log_msg "ERROR: Не найден исполняемый файл: ${'$'}BIN"
                 fi
                 """.trimIndent(),
                 Charsets.UTF_8
@@ -934,11 +1053,13 @@ object DesktopUpdateManager {
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(updateLogFile))
                 .redirectErrorStream(true)
                 .start()
+            DesktopSessionLogger.appendUpdateTrace("[launcher] apply-update.sh запущен")
         }
 
         onProgress(100, "Перезапуск в v${info.cleanVersion}...")
         Thread {
-            runCatching { Thread.sleep(900) }
+            runCatching { Thread.sleep(600) }
+            DesktopSessionLogger.close()
             DesktopSingleInstanceGuard.release()
             kotlin.system.exitProcess(0)
         }.apply { isDaemon = false }.start()

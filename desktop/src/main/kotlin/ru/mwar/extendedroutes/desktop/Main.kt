@@ -534,6 +534,9 @@ fun main(args: Array<String>) {
     // На Linux задаём WM_CLASS до инициализации AWT/Swing окна для корректной привязки к .desktop ярлыку
     DesktopLinuxMenuIntegration.initWmClass()
 
+    // Инициализируем безлимитное логирование последней сессии (logs/session-warns.log и logs/session-errors.log)
+    DesktopSessionLogger.init()
+
     // Блокируем запуск второго экземпляра: если приложение уже открыто или свёрнуто в трей/панель задач,
     // разворачиваем существующее окно на передний план и сразу завершаем дублирующий процесс.
     DesktopSingleInstanceGuard.acquireOrForwardAndExit(args)
@@ -577,6 +580,7 @@ fun main(args: Array<String>) {
             val hook = Thread {
                 DesktopSingleInstanceGuard.release()
                 controller.shutdown()
+                DesktopSessionLogger.close()
             }
             Runtime.getRuntime().addShutdownHook(hook)
             onDispose {

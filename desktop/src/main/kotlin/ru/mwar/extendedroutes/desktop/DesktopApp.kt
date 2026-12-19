@@ -791,6 +791,7 @@ class DesktopAppController {
         if (updateBusy) return
         updateBusy = true
         updateStatusMsg = "Подготовка обновления v${rel.cleanVersion}..."
+        addLog("INFO", "Updater", "Запуск обновления до v${rel.cleanVersion} (${rel.assetName})")
         appUpdateJob?.cancel()
         appUpdateJob = controllerScope.launch(Dispatchers.IO) {
             DesktopUpdateManager.downloadAndApplyUpdate(
@@ -800,6 +801,8 @@ class DesktopAppController {
                 updateProgressPct = pct
                 updateStatusMsg = msg
             }.onFailure { err ->
+                DesktopSessionLogger.logThrowable("ERROR", "Updater", err, "Ошибка обновления до v${rel.cleanVersion}")
+                addLog("ERROR", "Updater", "Ошибка обновления: ${err.message}")
                 updateStatusMsg = "Ошибка: ${err.message}"
                 updateBusy = false
             }
@@ -2559,7 +2562,9 @@ class DesktopAppController {
     }
 
     fun addLog(level: String, tag: String, msg: String) {
-        val item = DesktopLogEntry(timeFmt.format(Date()), level, tag, msg)
+        val ts = timeFmt.format(Date())
+        val item = DesktopLogEntry(ts, level, tag, msg)
+        DesktopSessionLogger.record(level, tag, msg, timeOverride = ts)
         val limit = settings.logMaxLines.coerceIn(50, 20000)
         logs = (listOf(item) + logs).take(limit)
     }
@@ -2599,6 +2604,7 @@ class DesktopAppController {
             runCatching {
                 val coreLogs = coreClient.fetchLogs()
                 if (coreLogs.isNotEmpty()) {
+                    DesktopSessionLogger.recordCoreLogs(coreLogs)
                     logs = (coreLogs.reversed() + logs).distinctBy { it.time + it.tag + it.message }.take(nextLogMax)
                 }
             }
@@ -3038,6 +3044,7 @@ class DesktopAppController {
             Thread.sleep(if (s.trafficMode == DesktopTrafficMode.TUN) 420L else 250L)
             val allCoreLogs = coreClient.fetchLogs()
             if (allCoreLogs.isNotEmpty()) {
+                DesktopSessionLogger.recordCoreLogs(allCoreLogs)
                 logs = (allCoreLogs.reversed() + logs).distinctBy { it.time + it.tag + it.message }.take(s.logMaxLines)
             }
             val freshLogs = if (allCoreLogs.size > beforeLogCount) {
@@ -3560,6 +3567,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
             }
             val currentLogLimit = controller.settings.logMaxLines.coerceIn(50, 20000)
             if (coreLogs.isNotEmpty()) {
+                DesktopSessionLogger.recordCoreLogs(coreLogs)
                 controller.logs = (coreLogs.reversed() + controller.logs).distinctBy { it.time + it.tag + it.message }.take(currentLogLimit)
             } else if (controller.logs.size > currentLogLimit) {
                 controller.logs = controller.logs.take(currentLogLimit)

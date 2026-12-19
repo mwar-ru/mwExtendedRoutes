@@ -454,6 +454,7 @@ class PwdttManager(private val context: Context) {
 
                 val lastErrorLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
                 val lastOutputLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
+                val proxyReadyRef = java.util.concurrent.atomic.AtomicBoolean(false)
                 val readerThread = Thread {
                     try {
                         proc.inputStream.bufferedReader().useLines { lines ->
@@ -469,19 +470,32 @@ class PwdttManager(private val context: Context) {
                                             when (trimmed.substringAfter("SERVER_REJECTED_V1|").trim()) {
                                                 "wrong_password" -> "Неверный пароль сервера"
                                                 "expired" -> "Срок действия ключа истёк"
-                                                "device_mismatch" -> "Ключ привязан к другому устройству"
+                                                "device_mismatch" -> "Ключ привязан к другому устройству на сервере (одна ссылка = 1 устройство при активной привязке)"
                                                 "deactivated" -> "Доступ деактивирован на сервере"
+                                                "server_storage" -> "Ошибка хранилища на сервере"
                                                 else -> "Сервер отклонил подключение"
                                             }
                                         }
                                         trimmed.startsWith("RUNTIME_ERROR_V1|") -> {
                                             when (trimmed.substringAfter("RUNTIME_ERROR_V1|").trim()) {
+                                                "underlay" -> "Ошибка внешнего сетевого маршрута"
                                                 "proxy_port" -> "Порт 127.0.0.1:${profile.localPort} занят"
                                                 "server_dns" -> "Не удалось определить IP сервера"
                                                 "server_address" -> "Некорректный адрес сервера"
+                                                "transport_socket" -> "Ошибка локального UDP-сокета"
                                                 else -> "Ошибка запуска (${trimmed.substringAfter("RUNTIME_ERROR_V1|").trim()})"
                                             }
                                         }
+                                        trimmed.startsWith("VK_ACCOUNT_V1|") -> {
+                                            when (trimmed.substringAfter("VK_ACCOUNT_V1|").trim()) {
+                                                "ANON_BLOCKED" -> "VK отклонил анонимный вход по хешу (включите режим «Без аккаунта · VK Teams»)"
+                                                "CALL_UNAVAILABLE" -> "Ссылка VK-звонка недействительна"
+                                                "CALL_FULL" -> "VK-звонок переполнен"
+                                                else -> "Ошибка VK (${trimmed.substringAfter("VK_ACCOUNT_V1|").trim()})"
+                                            }
+                                        }
+                                        trimmed.startsWith("USER_INTERACTION_REQUIRED_V1|") -> "Требуется капча VK (включите режим «Без аккаунта · VK Teams»)"
+                                        trimmed.contains("TEAMS_ERROR") -> trimmed.take(160)
                                         trimmed.contains("[ERROR]") ||
                                             trimmed.contains("[ФАТАЛ]") ||
                                             trimmed.contains("PROXY_ERROR") ||
@@ -493,10 +507,16 @@ class PwdttManager(private val context: Context) {
                                     }
                                     if (mappedErr != null) {
                                         lastErrorLine.set(mappedErr)
+                                    } else if (trimmed.startsWith("PROXY_READY|")) {
+                                        proxyReadyRef.set(true)
+                                        if (running[profile.id]?.process === proc) {
+                                            val modeTag = if (useVkTeams) "VK Teams" else "VK хеши (${profile.hashes.size})"
+                                            CoreState.setPwdttState(true, "Активен · ${profile.proxyName}:${profile.localPort} ($modeTag)")
+                                        }
                                     }
                                     val lvl = when {
                                         mappedErr != null -> "ERROR"
-                                        trimmed.contains("[WARN]") -> "WARN"
+                                        trimmed.contains("[WARN]") || trimmed.contains("TEAMS_RETRY") -> "WARN"
                                         else -> "INFO"
                                     }
                                     CoreState.appendLog(lvl, "WDTT", "[${profile.proxyName}] $trimmed")
@@ -504,6 +524,19 @@ class PwdttManager(private val context: Context) {
                             }
                         }
                     } catch (_: Throwable) {
+                    } finally {
+                        val current = running[profile.id]
+                        if (current != null && current.process === proc && !proc.isAlive) {
+                            running.remove(profile.id, current)
+                            val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
+                            val detail = lastErrorLine.get() ?: lastOutputLine.get()
+                            val reason = if (!detail.isNullOrBlank()) "$detail (код $exitCode)" else "Процесс завершился (код $exitCode)"
+                            CoreState.appendLog("ERROR", "WDTT", "[${profile.proxyName}] Остановился: $reason")
+                            if (running.isEmpty()) {
+                                CoreState.setPwdttState(false, "Ошибка: $detail".take(90))
+                            }
+                            CoreState.reportErrorBanner("WDTT · ${profile.proxyName}", reason)
+                        }
                     }
                 }.apply {
                     isDaemon = true
@@ -512,9 +545,9 @@ class PwdttManager(private val context: Context) {
                 }
 
                 var portReady = false
-                for (attempt in 0 until 10) {
+                for (attempt in 0 until 20) {
                     if (!proc.isAlive) break
-                    if (probePort("127.0.0.1", profile.localPort)) {
+                    if (proxyReadyRef.get() || probePort("127.0.0.1", profile.localPort)) {
                         portReady = true
                         break
                     }
@@ -540,14 +573,14 @@ class PwdttManager(private val context: Context) {
                     val modeTag = if (useVkTeams) "VK Teams" else "VK хеши (${profile.hashes.size})"
                     CoreState.appendLog(
                         "INFO",
-                        "WDTT-Plus",
+                        "WDTT",
                         "Запущен ${profile.proxyName} -> 127.0.0.1:${profile.localPort} (peer=${profile.peerAddr}, $modeTag, w=$workers, ready=$portReady)"
                     )
                 }
             }.onFailure { t ->
                 val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-                CoreState.appendLog("ERROR", "WDTT-Plus", "Сбой запуска ${profile.proxyName}: $errText")
-                CoreState.reportErrorBanner("WDTT-Plus · ${profile.proxyName}", errText)
+                CoreState.appendLog("ERROR", "WDTT", "Сбой запуска ${profile.proxyName}: $errText")
+                CoreState.reportErrorBanner("WDTT · ${profile.proxyName}", errText)
                 reportedError = true
             }
         }

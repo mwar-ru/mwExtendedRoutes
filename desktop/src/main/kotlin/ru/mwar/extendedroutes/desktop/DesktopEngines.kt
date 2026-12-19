@@ -3176,12 +3176,21 @@ class DesktopPwdttManager {
         settings: DesktopSettings,
         onLog: (String, String) -> Unit = { _, _ -> },
         onStatusChange: (Boolean, String) -> Unit = { _, _ -> },
-        linkOverride: String = ""
+        linkOverride: String = "",
+        profileLastWorkingLink: String = "",
+        profileLastWorkingDeviceId: String = "",
+        onWorkingPairConfirmed: (effectiveLink: String, effectiveDeviceId: String, isOverride: Boolean) -> Unit = { _, _, _ -> }
     ): Boolean {
         val cleanOverride = linkOverride.trim()
         val effectiveLink = if (cleanOverride.isNotBlank()) cleanOverride else settings.pwdttLink.trim()
         val usingOverrideLink = cleanOverride.isNotBlank() && cleanOverride != settings.pwdttLink.trim()
-        val effectiveDeviceId = if (usingOverrideLink) getOrCreateLocalDeviceId() else getOrCreateDeviceId(settings)
+        val effectiveDeviceId = if (usingOverrideLink) {
+            settings.pwdttKnownPairs[cleanOverride]?.trim()?.takeIf { it.isNotBlank() }
+                ?: profileLastWorkingDeviceId.trim().takeIf { profileLastWorkingLink.trim() == cleanOverride && it.isNotBlank() }
+                ?: getOrCreateLocalDeviceId()
+        } else {
+            getOrCreateDeviceId(settings)
+        }
         if (!settings.pwdttEnabled || effectiveLink.isBlank()) {
             stop(onStatusChange)
             statusText = "Отключён"
@@ -3309,6 +3318,7 @@ class DesktopPwdttManager {
                                 }
                             } else if (t.startsWith("PROXY_READY|")) {
                                 proxyReadyRef.set(true)
+                                runCatching { onWorkingPairConfirmed(effectiveLink, effectiveDeviceId, usingOverrideLink) }
                                 if (proc === p) {
                                     isRunning = true
                                     statusText = "Активен 127.0.0.1:${settings.pwdttPort} (w:$workers · $modeTag)"
@@ -3784,7 +3794,9 @@ data class DesktopProfileEntry(
     val routingModeOverride: String = "",
     val dnsModeOverride: String = "",
     val globalProxyOverride: String = "",
-    val wdttLinkOverride: String = ""
+    val wdttLinkOverride: String = "",
+    val wdttLastWorkingLink: String = "",
+    val wdttLastWorkingDeviceId: String = ""
 )
 
 data class DesktopSubscriptionEntry(
@@ -4136,7 +4148,9 @@ object DesktopStoreManager {
                     routingModeOverride = o.optString("routingModeOverride", ""),
                     dnsModeOverride = o.optString("dnsModeOverride", ""),
                     globalProxyOverride = o.optString("globalProxyOverride", ""),
-                    wdttLinkOverride = o.optString("wdttLinkOverride", "").trim()
+                    wdttLinkOverride = o.optString("wdttLinkOverride", "").trim(),
+                    wdttLastWorkingLink = o.optString("wdttLastWorkingLink", "").trim(),
+                    wdttLastWorkingDeviceId = o.optString("wdttLastWorkingDeviceId", "").trim()
                 )
             }
             if (migratedLegacyDefault && list.isNotEmpty()) {
@@ -4163,6 +4177,8 @@ object DesktopStoreManager {
                 if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
                 if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
                 if (p.wdttLinkOverride.isNotBlank()) put("wdttLinkOverride", p.wdttLinkOverride)
+                if (p.wdttLastWorkingLink.isNotBlank()) put("wdttLastWorkingLink", p.wdttLastWorkingLink)
+                if (p.wdttLastWorkingDeviceId.isNotBlank()) put("wdttLastWorkingDeviceId", p.wdttLastWorkingDeviceId)
             })
         }
         profilesFile.writeText(arr.toString(2), Charsets.UTF_8)

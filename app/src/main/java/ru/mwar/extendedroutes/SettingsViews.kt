@@ -3017,6 +3017,7 @@ private fun ProfileOverridesEditorCard(
     var modeOverride by remember(profile.id, profile.routingModeOverride) { mutableStateOf(profile.routingModeOverride) }
     var dnsOverride by remember(profile.id, profile.dnsModeOverride) { mutableStateOf(profile.dnsModeOverride) }
     var proxyOverride by remember(profile.id, profile.globalProxyOverride) { mutableStateOf(profile.globalProxyOverride) }
+    val context = LocalContext.current
     var wdttLinkOverride by remember(profile.id, profile.wdttLinkOverride) { mutableStateOf(profile.wdttLinkOverride) }
 
     val rulesCount = remember(rulesInput) {
@@ -3220,8 +3221,48 @@ private fun ProfileOverridesEditorCard(
             textStyle = TextStyle(fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
             modifier = Modifier.fillMaxWidth()
         )
+        val cleanOvLink = wdttLinkOverride.trim()
+        val resolvedOvDevId = remember(cleanOvLink, profile.wdttLastWorkingLink, profile.wdttLastWorkingDeviceId) {
+            if (cleanOvLink.isEmpty()) {
+                ""
+            } else {
+                ru.mwar.extendedroutes.service.PwdttPrefs.lookupWorkingDeviceId(context, cleanOvLink)
+                    .ifBlank {
+                        if (profile.wdttLastWorkingLink.trim() == cleanOvLink) profile.wdttLastWorkingDeviceId.trim() else ""
+                    }
+            }
+        }
+        if (cleanOvLink.isNotEmpty() && resolvedOvDevId.isNotEmpty()) {
+            Text(
+                text = "✓ device_id подтянется автоматически: $resolvedOvDevId",
+                fontSize = 9.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = palette.success
+            )
+        }
+        if (profile.wdttLastWorkingLink.isNotBlank() && profile.wdttLastWorkingLink.trim() != cleanOvLink) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Сохранена рабочая ссылка профиля",
+                    fontSize = 10.sp,
+                    color = palette.success,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = { wdttLinkOverride = profile.wdttLastWorkingLink },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("Вернуть рабочую ссылку", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                }
+            }
+        }
         Text(
-            text = "⚠ Рекомендуется использовать разные WDTT-ссылки для разных устройств (при переопределении берётся локальный device_id этого устройства).",
+            text = "⚠ Достаточно указать только ссылку — сохранённый device_id подтянется сам (иначе берётся локальный device_id этого устройства). Для разных устройств рекомендуются отдельные ссылки.",
             fontSize = 10.sp,
             color = palette.warning,
             lineHeight = 13.sp

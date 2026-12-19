@@ -239,9 +239,15 @@ class MwVpnService : VpnService() {
             val effectivePwdttProfiles = PwdttPrefs.resolveEffectiveProfiles(
                 this,
                 PwdttPrefs.loadProfiles(this),
-                activeProfForWdtt?.wdttLinkOverride.orEmpty()
+                activeProfForWdtt?.wdttLinkOverride.orEmpty(),
+                profileLastWorkingLink = activeProfForWdtt?.wdttLastWorkingLink.orEmpty(),
+                profileLastWorkingDeviceId = activeProfForWdtt?.wdttLastWorkingDeviceId.orEmpty()
             )
-            val pwdttCount = pwdttManager.startAll(effectivePwdttProfiles)
+            val pwdttCount = pwdttManager.startAll(
+                effectivePwdttProfiles,
+                activeProfileIdForOverride = activeProfForWdtt?.id,
+                overrideLinkForProfile = activeProfForWdtt?.wdttLinkOverride.orEmpty()
+            )
 
             val builder = Builder()
                 .setSession("mwExtendedRoutes")
@@ -412,7 +418,9 @@ class MwVpnService : VpnService() {
         val profiles = PwdttPrefs.resolveEffectiveProfiles(
             this,
             PwdttPrefs.loadProfiles(this),
-            activeProfForWdtt?.wdttLinkOverride.orEmpty()
+            activeProfForWdtt?.wdttLinkOverride.orEmpty(),
+            profileLastWorkingLink = activeProfForWdtt?.wdttLastWorkingLink.orEmpty(),
+            profileLastWorkingDeviceId = activeProfForWdtt?.wdttLastWorkingDeviceId.orEmpty()
         )
         if (!CoreState.state.value.running) {
             val status = when {
@@ -423,7 +431,11 @@ class MwVpnService : VpnService() {
             CoreState.setPwdttState(false, status)
             return
         }
-        val started = pwdttManager.startAll(profiles)
+        val started = pwdttManager.startAll(
+            profiles,
+            activeProfileIdForOverride = activeProfForWdtt?.id,
+            overrideLinkForProfile = activeProfForWdtt?.wdttLinkOverride.orEmpty()
+        )
         val uiState = CoreState.state.value
         updateNotification(buildActiveNotificationText(uiState.routingMode.label, uiState.byeDpiRunning, started > 0, uiState.tgWsRunning))
     }

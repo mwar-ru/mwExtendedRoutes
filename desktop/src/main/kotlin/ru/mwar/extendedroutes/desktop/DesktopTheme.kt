@@ -1880,7 +1880,7 @@ object DesktopMiddleMouseAutoScroller {
                     val dx = (currScreenX - anchorScreenX).toDouble()
                     val deadzone = 6.0
 
-                    SwingUtilities.invokeLater {
+                    javax.swing.SwingUtilities.invokeLater {
                         if (!active) return@invokeLater
                         cursorWinX = anchorWinX + dx.toFloat()
                         cursorWinY = anchorWinY + dy.toFloat()

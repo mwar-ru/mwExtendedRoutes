@@ -2515,6 +2515,60 @@ class DesktopAppController {
             ?: targetSettings.pwdttLink.trim()
     }
 
+    fun recordWorkingWdttPair(
+        link: String,
+        deviceId: String,
+        isOverride: Boolean,
+        profileId: String?
+    ) {
+        val cleanLink = link.trim()
+        val cleanDev = deviceId.trim()
+        if (cleanLink.isEmpty() || cleanDev.isEmpty()) return
+        javax.swing.SwingUtilities.invokeLater {
+            var settingsChanged = false
+            var profilesChanged = false
+            var nextSettings = settings
+            val curPairs = nextSettings.pwdttKnownPairs
+            if (curPairs[cleanLink] != cleanDev) {
+                nextSettings = nextSettings.copy(pwdttKnownPairs = curPairs + (cleanLink to cleanDev))
+                settingsChanged = true
+            }
+            if (!isOverride) {
+                if (nextSettings.pwdttLastWorkingLink != cleanLink || nextSettings.pwdttLastWorkingDeviceId != cleanDev) {
+                    nextSettings = nextSettings.copy(
+                        pwdttLastWorkingLink = cleanLink,
+                        pwdttLastWorkingDeviceId = cleanDev
+                    )
+                    settingsChanged = true
+                }
+            } else if (!profileId.isNullOrBlank()) {
+                val target = profiles.firstOrNull { it.id == profileId }
+                if (target != null && (target.wdttLastWorkingLink != cleanLink || target.wdttLastWorkingDeviceId != cleanDev)) {
+                    val now = System.currentTimeMillis()
+                    profiles = profiles.map { p ->
+                        if (p.id == profileId) {
+                            p.copy(
+                                wdttLastWorkingLink = cleanLink,
+                                wdttLastWorkingDeviceId = cleanDev,
+                                updatedAt = now
+                            )
+                        } else p
+                    }
+                    profilesChanged = true
+                }
+            }
+            if (!settingsChanged && !profilesChanged) return@invokeLater
+            if (settingsChanged) settings = nextSettings
+            val savedSettings = nextSettings
+            val savedYaml = configYaml
+            controllerScope.launch(Dispatchers.IO) {
+                if (settingsChanged) DesktopSettingsStore.save(savedSettings)
+                if (profilesChanged) DesktopStoreManager.saveProfiles(profiles)
+                maybeWriteAutoSyncFile(savedSettings, savedYaml)
+            }
+        }
+    }
+
     fun syncPwdttEngine(targetSettings: DesktopSettings = settings): Boolean {
         val activeProf = if (targetSettings.profilesEnabled) {
             profiles.firstOrNull { it.id == targetSettings.activeProfileId }
@@ -2526,7 +2580,12 @@ class DesktopAppController {
                 pwdttRunning = r
                 pwdttStatusText = st
             },
-            linkOverride = activeProf?.wdttLinkOverride.orEmpty()
+            linkOverride = activeProf?.wdttLinkOverride.orEmpty(),
+            profileLastWorkingLink = activeProf?.wdttLastWorkingLink.orEmpty(),
+            profileLastWorkingDeviceId = activeProf?.wdttLastWorkingDeviceId.orEmpty(),
+            onWorkingPairConfirmed = { effLink, effDev, isOverride ->
+                recordWorkingWdttPair(effLink, effDev, isOverride, activeProf?.id)
+            }
         )
         pwdttRunning = pwdttManager.isRunning
         pwdttStatusText = pwdttManager.statusText
@@ -6809,6 +6868,8 @@ private fun DesktopDashboardProxiesCard(
 
     // Модальные окна настроек прокси/группы (по шестерёнке ⚙), YAML-блоков, QR и перенаправления правил
     var settingsProxyEntry by remember { mutableStateOf<DesktopProxyEntry?>(null) }
+    var showWdttSettingsModal by remember { mutableStateOf(false) }
+    var pingingWdtt by remember { mutableStateOf(false) }
     var settingsGroupEntry by remember { mutableStateOf<DesktopProxyGroupEntry?>(null) }
     var editingProxyEntry by remember { mutableStateOf<DesktopProxyEntry?>(null) }
     var editingProxyYamlText by remember { mutableStateOf("") }
@@ -6895,6 +6956,24 @@ private fun DesktopDashboardProxiesCard(
                 controller.proxyDelays = controller.proxyDelays + (p.name to ms)
             } finally {
                 if (pingingSingleName == p.name) pingingSingleName = null
+            }
+        }
+    }
+
+    fun pingWdttNow() {
+        if (pingingWdtt) return
+        pingingWdtt = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                val ms = if (controller.running && s.pwdttEnabled) {
+                    val apiMs = controller.coreClient.testProxyDelay(DesktopPwdttManager.PROXY_NAME)
+                    if (apiMs > 0) apiMs else DesktopYamlHelper.tcpPingHostPort("127.0.0.1", s.pwdttPort)
+                } else {
+                    DesktopYamlHelper.tcpPingHostPort("127.0.0.1", s.pwdttPort)
+                }
+                controller.proxyDelays = controller.proxyDelays + (DesktopPwdttManager.PROXY_NAME to ms)
+            } finally {
+                pingingWdtt = false
             }
         }
     }
@@ -7458,9 +7537,30 @@ private fun DesktopDashboardProxiesCard(
                 }
             }
 
-            // Вкладка 1: WDTT-Plus (TARVIS — строго внутри блока «Прокси и подключения»)
+            // Вкладка 1: WDTT-Plus (единый стиль строки как у обычных «Прокси», настройки по шестерёнке ⚙)
             if (activeSectionTab == 1) {
-                DesktopDashboardPwdttCard(controller, palette, initialExpanded = true)
+                if (s.pwdttLink.isBlank() && !s.pwdttEnabled && s.pwdttLastWorkingLink.isBlank()) {
+                    Text(
+                        text = "WDTT-подключение не добавлено. Нажмите верхнюю кнопку «+ Доб.» и вставьте ссылку wdtt:// или tarvis://.",
+                        fontSize = 11.sp,
+                        color = palette.textMuted
+                    )
+                } else {
+                    DesktopWdttItemRow(
+                        controller = controller,
+                        delayMs = controller.proxyDelays[DesktopPwdttManager.PROXY_NAME],
+                        pingingThis = pingingWdtt,
+                        palette = palette,
+                        onPingClick = { pingWdttNow() },
+                        onOpenSettings = { showWdttSettingsModal = true },
+                        onToggleEnabled = { checked ->
+                            val next = s.copy(pwdttEnabled = checked)
+                            scope.launch(Dispatchers.IO) {
+                                controller.applyWdttSettings(next, if (checked) "Включён WDTT" else "Отключён WDTT")
+                            }
+                        }
+                    )
+                }
             }
 
             // Вкладка 2: Группы прокси (proxy-groups)
@@ -7525,6 +7625,17 @@ private fun DesktopDashboardProxiesCard(
     }
 
     // Модальное окно настроек конкретного прокси (по шестерёнке ⚙): Пинг, Ссылка, QR, YAML, Правила, Удалить
+    if (showWdttSettingsModal) {
+        DesktopWdttSettingsModal(
+            controller = controller,
+            delayMs = controller.proxyDelays[DesktopPwdttManager.PROXY_NAME],
+            pinging = pingingWdtt,
+            palette = palette,
+            onPing = { pingWdttNow() },
+            onDismiss = { showWdttSettingsModal = false }
+        )
+    }
+
     settingsProxyEntry?.let { curP ->
         val freshProxy = parsedProxies.firstOrNull { it.name.equals(curP.name, ignoreCase = true) } ?: curP
         val rulesForProxy = remember(controller.configYaml, freshProxy.name) {
@@ -11418,15 +11529,234 @@ private fun DesktopProxyGroupSettingsModal(
 }
 
 @Composable
+private fun DesktopWdttItemRow(
+    controller: DesktopAppController,
+    delayMs: Int?,
+    pingingThis: Boolean,
+    palette: DesktopPalette,
+    onPingClick: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit
+) {
+    val s = controller.settings
+    val proxyColorsList = LocalDesktopProxyColors.current
+    val pColor = DesktopProxyColorPalette.colorFor(DesktopPwdttManager.PROXY_NAME, proxyColorsList, palette.isDark)
+    val isActive = s.pwdttEnabled || controller.pwdttRunning
+    val modeSub = if (s.pwdttVkTeams) "Без аккаунта · VK Teams" else "VK хеши"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.editorBg, RoundedCornerShape(9.dp))
+            .border(1.dp, if (isActive) pColor.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(9.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(
+                    when {
+                        controller.pwdttRunning -> palette.success
+                        controller.pwdttStatusText.startsWith("Ошибка", true) -> palette.danger
+                        isActive -> pColor
+                        else -> palette.textMuted.copy(alpha = 0.45f)
+                    }
+                )
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = DesktopPwdttManager.PROXY_NAME,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isActive) pColor else palette.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "WDTT · 127.0.0.1:${s.pwdttPort} · w:${DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers)} · $modeSub",
+                fontSize = 10.sp,
+                fontFamily = DesktopMonoFont,
+                color = palette.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (controller.pwdttStatusText.isNotBlank() && controller.pwdttStatusText != "Отключён") {
+                Text(
+                    text = controller.pwdttStatusText,
+                    fontSize = 9.5.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = when {
+                        controller.pwdttRunning -> palette.success
+                        controller.pwdttStatusText.startsWith("Ошибка", true) -> palette.danger
+                        else -> palette.textSecondary
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        val pingBg = when {
+            pingingThis -> palette.primarySoftBg
+            delayMs == null -> palette.surface
+            delayMs in 1..350 -> palette.success.copy(alpha = 0.14f)
+            delayMs > 350 -> palette.warning.copy(alpha = 0.14f)
+            else -> palette.danger.copy(alpha = 0.14f)
+        }
+        val pingColor = when {
+            pingingThis -> palette.primary
+            delayMs == null -> palette.textMuted
+            delayMs in 1..350 -> palette.success
+            delayMs > 350 -> palette.warning
+            else -> palette.danger
+        }
+        val pingLabel = when {
+            pingingThis -> "…"
+            delayMs == null -> "пинг"
+            delayMs > 0 -> "${delayMs} ms"
+            else -> "timeout"
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(pingBg)
+                .border(1.dp, pingColor.copy(alpha = 0.40f), RoundedCornerShape(6.dp))
+                .clickable(enabled = !pingingThis, onClick = onPingClick)
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = pingLabel,
+                fontSize = 10.5.sp,
+                fontFamily = DesktopMonoFont,
+                fontWeight = FontWeight.SemiBold,
+                color = pingColor,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                .clickable(onClick = onOpenSettings),
+            contentAlignment = Alignment.Center
+        ) {
+            DesktopVectorIcon(kind = "settings", color = palette.textPrimary, size = 14.dp)
+        }
+        Switch(
+            checked = s.pwdttEnabled,
+            onCheckedChange = onToggleEnabled
+        )
+    }
+}
+
+@Composable
+private fun DesktopWdttSettingsModal(
+    controller: DesktopAppController,
+    delayMs: Int?,
+    pinging: Boolean,
+    palette: DesktopPalette,
+    onPing: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val s = controller.settings
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Прокси: ${DesktopPwdttManager.PROXY_NAME} (TARVIS)", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "WDTT · 127.0.0.1:${s.pwdttPort}" +
+                        (if (controller.pwdttRunning) " · активен" else if (s.pwdttEnabled) " · включён" else " · выключен"),
+                    fontSize = 11.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.textMuted
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 460.dp, max = 640.dp)
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                DesktopWdttSettingsContent(
+                    controller = controller,
+                    palette = palette,
+                    delayMs = delayMs,
+                    pinging = pinging,
+                    onPing = onPing,
+                    onDeleted = onDismiss
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Закрыть") }
+        }
+    )
+}
+
+@Composable
 private fun DesktopDashboardPwdttCard(
     controller: DesktopAppController,
     palette: DesktopPalette,
     initialExpanded: Boolean = false
 ) {
-    val isCompact = LocalCompactMode.current
     val s = controller.settings
     val scope = rememberCoroutineScope()
-    var pwdttExpanded by remember(initialExpanded) { mutableStateOf(initialExpanded) }
+    var pinging by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.editorBg, RoundedCornerShape(10.dp))
+            .border(1.dp, if (s.pwdttEnabled) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(10.dp))
+            .padding(11.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DesktopWdttSettingsContent(
+            controller = controller,
+            palette = palette,
+            delayMs = controller.proxyDelays[DesktopPwdttManager.PROXY_NAME],
+            pinging = pinging,
+            onPing = {
+                if (!pinging) {
+                    pinging = true
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            val ms = if (controller.running && s.pwdttEnabled) {
+                                val apiMs = controller.coreClient.testProxyDelay(DesktopPwdttManager.PROXY_NAME)
+                                if (apiMs > 0) apiMs else DesktopYamlHelper.tcpPingHostPort("127.0.0.1", s.pwdttPort)
+                            } else {
+                                DesktopYamlHelper.tcpPingHostPort("127.0.0.1", s.pwdttPort)
+                            }
+                            controller.proxyDelays = controller.proxyDelays + (DesktopPwdttManager.PROXY_NAME to ms)
+                        } finally {
+                            pinging = false
+                        }
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DesktopWdttSettingsContent(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    delayMs: Int? = null,
+    pinging: Boolean = false,
+    onPing: (() -> Unit)? = null,
+    onDeleted: (() -> Unit)? = null
+) {
+    val s = controller.settings
+    val scope = rememberCoroutineScope()
     var linkInput by remember(s.pwdttLink) { mutableStateOf(s.pwdttLink) }
     var portInput by remember(s.pwdttPort) { mutableStateOf(s.pwdttPort.toString()) }
     var workersInput by remember(s.pwdttWorkers) { mutableStateOf(DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers).toString()) }
@@ -11440,272 +11770,336 @@ private fun DesktopDashboardPwdttCard(
     val pwdttRules = remember(controller.configYaml) {
         DesktopYamlHelper.extractRulesForTarget(controller.configYaml, DesktopPwdttManager.PROXY_NAME)
     }
+    val hasSavedWorkingPair = s.pwdttLastWorkingLink.isNotBlank() && s.pwdttLastWorkingDeviceId.isNotBlank()
+    val currentDiffersFromWorking = hasSavedWorkingPair && (
+        linkInput.trim() != s.pwdttLastWorkingLink.trim() ||
+            deviceIdInput.trim() != s.pwdttLastWorkingDeviceId.trim()
+    )
+    val knownDevForTypedLink = remember(linkInput, s.pwdttKnownPairs) {
+        s.pwdttKnownPairs[linkInput.trim()]?.trim().orEmpty()
+    }
+    val portNumPreview = portInput.toIntOrNull()
+    val portCollisionWarn = portNumPreview == 10809
 
-    // WDTT-Plus (TARVIS · Ivan4537/WDTT-Plus) — внутри блока «Прокси и подключения»
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.editorBg, RoundedCornerShape(10.dp))
-            .border(1.dp, if (s.pwdttEnabled) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(10.dp))
-            .padding(11.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+    val savePwdttAction: () -> Unit = {
+        val cleanLink = linkInput.trim()
+        val parsed = DesktopPwdttManager.parseWdttLink(cleanLink)
+        val nextPort = portNumPreview?.coerceIn(1024, 65535) ?: s.pwdttPort
+        val nextWorkers = DesktopPwdttManager.normalizeWorkers(workersInput.toIntOrNull() ?: parsed?.workers ?: s.pwdttWorkers)
+        portInput = nextPort.toString()
+        workersInput = nextWorkers.toString()
+        val next = s.copy(
+            pwdttLink = cleanLink,
+            pwdttPort = nextPort,
+            pwdttWorkers = nextWorkers,
+            pwdttTurnSni = turnSniInput.trim(),
+            pwdttDeviceId = deviceIdInput.trim()
+        )
+        pwdttShareHint = "Настройки сохранены (:$nextPort)"
+        scope.launch(Dispatchers.IO) {
+            controller.applyWdttSettings(next, "Обновлены настройки WDTT (:$nextPort)")
+        }
+    }
+
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        if (onPing != null) {
+            OutlinedButton(enabled = !pinging, onClick = onPing) {
+                val pingText = when {
+                    pinging -> "Пинг…"
+                    delayMs != null && delayMs > 0 -> "Пинг (${delayMs} ms)"
+                    delayMs != null -> "Пинг (timeout)"
+                    else -> "Проверить пинг"
+                }
+                Text(pingText, fontSize = 11.sp, maxLines = 1, softWrap = false)
+            }
+        }
+        if (linkInput.isNotBlank()) {
+            OutlinedButton(onClick = {
+                runCatching {
+                    val sel = java.awt.datatransfer.StringSelection(linkInput.trim())
+                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                }
+                pwdttShareHint = "Ссылка WDTT скопирована"
+            }) { Text("Скопировать ссылку", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+            OutlinedButton(onClick = { showPwdttQrDialog = true }) {
+                Text("QR-код", fontSize = 11.sp, maxLines = 1, softWrap = false)
+            }
+        }
+        OutlinedButton(onClick = {
+            val next = s.copy(
+                pwdttEnabled = false,
+                pwdttLink = "",
+                pwdttDeviceId = "",
+                pwdttLastWorkingLink = "",
+                pwdttLastWorkingDeviceId = ""
+            )
+            scope.launch(Dispatchers.IO) {
+                controller.applyWdttSettings(next, "Удалено подключение WDTT")
+            }
+            onDeleted?.invoke()
+        }) { Text("Удалить", fontSize = 11.sp, color = palette.danger, maxLines = 1, softWrap = false) }
+    }
+
+    if (pwdttShareHint.isNotBlank()) {
+        Text(pwdttShareHint, fontSize = 10.sp, color = palette.success)
+    }
+
+    Text(
+        text = "⚠ Рекомендуется использовать разные WDTT-ссылки для разных устройств. Общий device_id (переносится через единый конфиг) стабильно работает только по очереди.",
+        fontSize = 10.sp,
+        color = palette.warning,
+        lineHeight = 13.sp
+    )
+
+    if (hasSavedWorkingPair) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.surface, RoundedCornerShape(7.dp))
+                .border(1.dp, palette.success.copy(alpha = 0.40f), RoundedCornerShape(7.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("WDTT (TARVIS · 127.0.0.1:${s.pwdttPort})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                val modeSub = if (s.pwdttVkTeams) "Без аккаунта · VK Teams" else "VK хеши"
                 Text(
-                    text = controller.pwdttStatusText + (if (s.pwdttLink.isBlank()) " · вставьте ссылку wdtt:// или tarvis://" else " · w:${DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers)} · $modeSub"),
-                    fontSize = 11.sp,
+                    text = "Сохранена рабочая пара (ссылка + device_id)",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.success
+                )
+                Text(
+                    text = "${s.pwdttLastWorkingDeviceId}",
+                    fontSize = 9.5.sp,
                     fontFamily = DesktopMonoFont,
-                    color = when {
-                        controller.pwdttRunning -> palette.success
-                        controller.pwdttStatusText.startsWith("Ошибка", true) -> palette.danger
-                        else -> palette.textMuted
-                    },
-                    maxLines = 2,
+                    color = palette.textMuted,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            if (!isCompact && s.pwdttLink.isNotBlank()) {
-                OutlinedButton(onClick = {
-                    runCatching {
-                        val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
-                        java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
-                    }
-                    pwdttShareHint = "Ссылка WDTT скопирована"
-                }) { Text("Ссылка", fontSize = 10.sp, maxLines = 1, softWrap = false) }
-                OutlinedButton(onClick = { showPwdttQrDialog = true }) {
-                    Text("QR", fontSize = 10.sp, maxLines = 1, softWrap = false)
-                }
-            }
-            Switch(
-                checked = s.pwdttEnabled,
-                onCheckedChange = { checked ->
-                    val next = s.copy(pwdttEnabled = checked)
-                    scope.launch(Dispatchers.IO) {
-                        controller.applyWdttSettings(next, if (checked) "Включён WDTT" else "Отключён WDTT")
-                    }
-                }
-            )
-        }
-        if (isCompact && s.pwdttLink.isNotBlank()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = {
-                    runCatching {
-                        val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
-                        java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
-                    }
-                    pwdttShareHint = "Ссылка WDTT скопирована"
-                }) { Text("Ссылка", fontSize = 10.sp, maxLines = 1, softWrap = false) }
-                OutlinedButton(onClick = { showPwdttQrDialog = true }) {
-                    Text("QR", fontSize = 10.sp, maxLines = 1, softWrap = false)
-                }
-            }
-        }
-        if (pwdttShareHint.isNotBlank()) {
-            Text(pwdttShareHint, fontSize = 10.sp, color = palette.success)
-        }
-
-        if (pwdttExpanded) {
-            HorizontalDivider(color = palette.divider)
-            val savePwdttAction = {
-                val cleanLink = linkInput.trim()
-                val parsed = DesktopPwdttManager.parseWdttLink(cleanLink)
-                val nextPort = portInput.toIntOrNull()?.coerceIn(1024, 65535) ?: s.pwdttPort
-                val nextWorkers = DesktopPwdttManager.normalizeWorkers(workersInput.toIntOrNull() ?: parsed?.workers ?: s.pwdttWorkers)
-                workersInput = nextWorkers.toString()
-                val next = s.copy(
-                    pwdttLink = cleanLink,
-                    pwdttPort = nextPort,
-                    pwdttWorkers = nextWorkers,
-                    pwdttTurnSni = turnSniInput.trim(),
-                    pwdttDeviceId = deviceIdInput.trim()
-                )
-                scope.launch(Dispatchers.IO) {
-                    controller.applyWdttSettings(next, "Обновлены настройки WDTT (:$nextPort)")
-                }
-            }
-            Text(
-                text = "⚠ Рекомендуется использовать разные WDTT-ссылки для разных устройств. Общий device_id (переносится через единый конфиг) стабильно работает только по очереди.",
-                fontSize = 10.sp,
-                color = palette.warning,
-                lineHeight = 13.sp
-            )
-            OutlinedTextField(
-                value = linkInput,
-                onValueChange = { linkInput = it },
-                label = { Text("Ссылка wdtt://connect?... или tarvis://connect?...", fontSize = 10.sp) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = deviceIdInput,
-                    onValueChange = { deviceIdInput = it.trim() },
-                    label = { Text("device_id (переносится в конфиге)", fontSize = 10.sp) },
-                    singleLine = true,
-                    textStyle = TextStyle(fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
-                    modifier = Modifier.weight(1f)
-                )
+            if (currentDiffersFromWorking) {
                 OutlinedButton(
                     onClick = {
-                        runCatching {
-                            val sel = java.awt.datatransfer.StringSelection(deviceIdInput.trim())
-                            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                        linkInput = s.pwdttLastWorkingLink
+                        deviceIdInput = s.pwdttLastWorkingDeviceId
+                        val next = s.copy(
+                            pwdttLink = s.pwdttLastWorkingLink,
+                            pwdttDeviceId = s.pwdttLastWorkingDeviceId,
+                            pwdttEnabled = true
+                        )
+                        pwdttShareHint = "Восстановлена рабочая пара WDTT"
+                        scope.launch(Dispatchers.IO) {
+                            controller.applyWdttSettings(next, "Восстановлена рабочая пара WDTT")
                         }
-                        pwdttShareHint = "device_id скопирован"
                     }
-                ) { Text("Копировать", fontSize = 10.sp, maxLines = 1, softWrap = false) }
-                OutlinedButton(
-                    onClick = {
-                        deviceIdInput = java.util.UUID.randomUUID().toString()
-                        pwdttShareHint = "Сгенерирован новый device_id — нажмите «Применить»"
-                    }
-                ) { Text("Новый", fontSize = 10.sp, maxLines = 1, softWrap = false) }
-            }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                OutlinedTextField(
-                    value = portInput,
-                    onValueChange = { portInput = it.filter { ch -> ch.isDigit() } },
-                    label = { Text("SOCKS5 порт", fontSize = 10.sp) },
-                    singleLine = true,
-                    modifier = Modifier.width(105.dp)
-                )
-                OutlinedTextField(
-                    value = workersInput,
-                    onValueChange = { workersInput = it.filter { ch -> ch.isDigit() }.take(3) },
-                    label = { Text("Воркеры (9–108)", fontSize = 10.sp) },
-                    singleLine = true,
-                    modifier = Modifier.width(115.dp)
-                )
-                OutlinedTextField(
-                    value = turnSniInput,
-                    onValueChange = { turnSniInput = it },
-                    label = { Text("TURN SNI (опц.)", fontSize = 10.sp) },
-                    singleLine = true,
-                    modifier = Modifier.width(160.dp)
-                )
-                Row(
-                    modifier = Modifier.align(Alignment.CenterVertically),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = s.pwdttVkTeams,
-                        onCheckedChange = { vt ->
-                            val next = s.copy(pwdttVkTeams = vt)
-                            scope.launch(Dispatchers.IO) {
-                                controller.applyWdttSettings(next, if (vt) "WDTT: режим Без аккаунта (VK Teams)" else "WDTT: режим VK хешей")
-                            }
-                        }
-                    )
-                    Text("Без аккаунта (VK Teams)", fontSize = 11.sp, color = palette.textPrimary)
-                }
-                Row(
-                    modifier = Modifier.align(Alignment.CenterVertically),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = s.pwdttTurnTcp,
-                        onCheckedChange = { tcp ->
-                            val next = s.copy(pwdttTurnTcp = tcp)
-                            scope.launch(Dispatchers.IO) {
-                                controller.applyWdttSettings(next, "WDTT: TURN TCP/TLS")
-                            }
-                        }
-                    )
-                    Text("TURN TCP/TLS", fontSize = 11.sp, color = palette.textPrimary)
-                }
-                Button(
-                    onClick = { savePwdttAction() },
-                    modifier = Modifier.align(Alignment.CenterVertically)
-                ) { Text("Применить", fontSize = 11.sp) }
-            }
-
-            // Правила маршрутизации через WDTT
-            Text("Правила для WDTT (${pwdttRules.size}):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
-            pwdttRules.forEach { r ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = !r.commented,
-                        onCheckedChange = { en ->
-                            val updated = DesktopYamlHelper.toggleRuleLineCommented(controller.configYaml, r.rawLine, en)
-                            controller.saveConfigYaml(updated, if (en) "Включено правило ${r.value}" else "Отключено правило ${r.value}")
-                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                        }
-                    )
-                    Text(
-                        text = "${r.type} · ${r.value}",
-                        fontSize = 11.sp,
-                        fontFamily = DesktopMonoFont,
-                        color = if (r.commented) palette.textMuted else palette.textPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = {
-                        val updated = DesktopYamlHelper.removeRuleLine(controller.configYaml, r.rawLine)
-                        controller.saveConfigYaml(updated, "Удалено правило WDTT ${r.value}")
-                        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                    }) { Text("✕", fontSize = 10.sp, color = palette.danger) }
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                listOf("DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "PROCESS-NAME").forEach { rt ->
-                    val act = newPwdttRuleType == rt
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(if (act) palette.primary else palette.surface)
-                            .clickable { newPwdttRuleType = rt }
-                            .padding(horizontal = 6.dp, vertical = 3.dp)
-                    ) {
-                        Text(rt, fontSize = 9.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textSecondary)
-                    }
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = newPwdttRuleValue,
-                    onValueChange = { newPwdttRuleValue = it },
-                    label = { Text("Домен / IP / процесс для WDTT", fontSize = 10.sp) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                Button(
-                    enabled = newPwdttRuleValue.isNotBlank(),
-                    onClick = {
-                        val updated = DesktopYamlHelper.addRuleForTarget(controller.configYaml, newPwdttRuleType, newPwdttRuleValue, DesktopPwdttManager.PROXY_NAME)
-                        controller.saveConfigYaml(updated, "Правило ${newPwdttRuleValue} → WDTT")
-                        newPwdttRuleValue = ""
-                        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                    }
-                ) { Text("+ В WDTT", fontSize = 10.sp) }
+                ) { Text("Вернуть рабочую пару", fontSize = 10.sp, maxLines = 1, softWrap = false) }
             }
         }
     }
 
-    if (showPwdttQrDialog && s.pwdttLink.isNotBlank()) {
+    OutlinedTextField(
+        value = linkInput,
+        onValueChange = { linkInput = it },
+        label = { Text("Ссылка wdtt://connect?... или tarvis://connect?...", fontSize = 10.sp) },
+        singleLine = true,
+        textStyle = TextStyle(fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        OutlinedTextField(
+            value = deviceIdInput,
+            onValueChange = { deviceIdInput = it.trim() },
+            label = { Text("device_id (можно указать вручную)", fontSize = 10.sp) },
+            singleLine = true,
+            textStyle = TextStyle(fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+            modifier = Modifier.weight(1f)
+        )
+        OutlinedButton(
+            onClick = {
+                runCatching {
+                    val sel = java.awt.datatransfer.StringSelection(deviceIdInput.trim())
+                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                }
+                pwdttShareHint = "device_id скопирован"
+            }
+        ) { Text("Копировать", fontSize = 10.sp, maxLines = 1, softWrap = false) }
+        OutlinedButton(
+            onClick = {
+                deviceIdInput = java.util.UUID.randomUUID().toString()
+                pwdttShareHint = "Сгенерирован новый device_id — нажмите «Применить»"
+            }
+        ) { Text("Новый", fontSize = 10.sp, maxLines = 1, softWrap = false) }
+    }
+
+    if (knownDevForTypedLink.isNotBlank() && knownDevForTypedLink != deviceIdInput.trim()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "Для этой ссылки найден сохранённый device_id: $knownDevForTypedLink",
+                fontSize = 9.5.sp,
+                fontFamily = DesktopMonoFont,
+                color = palette.primary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            TextButton(onClick = { deviceIdInput = knownDevForTypedLink }) {
+                Text("Подставить", fontSize = 10.sp)
+            }
+        }
+    }
+
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        OutlinedTextField(
+            value = portInput,
+            onValueChange = { portInput = it.filter { ch -> ch.isDigit() }.take(5) },
+            label = { Text("SOCKS5 порт", fontSize = 10.sp) },
+            singleLine = true,
+            modifier = Modifier.width(110.dp)
+        )
+        OutlinedTextField(
+            value = workersInput,
+            onValueChange = { workersInput = it.filter { ch -> ch.isDigit() }.take(3) },
+            label = { Text("Воркеры (9–108)", fontSize = 10.sp) },
+            singleLine = true,
+            modifier = Modifier.width(118.dp)
+        )
+        OutlinedTextField(
+            value = turnSniInput,
+            onValueChange = { turnSniInput = it },
+            label = { Text("TURN SNI (опц.)", fontSize = 10.sp) },
+            singleLine = true,
+            modifier = Modifier.width(160.dp)
+        )
+        Row(
+            modifier = Modifier.align(Alignment.CenterVertically),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = s.pwdttVkTeams,
+                onCheckedChange = { vt ->
+                    val next = s.copy(pwdttVkTeams = vt)
+                    scope.launch(Dispatchers.IO) {
+                        controller.applyWdttSettings(next, if (vt) "WDTT: режим Без аккаунта (VK Teams)" else "WDTT: режим VK хешей")
+                    }
+                }
+            )
+            Text("Без аккаунта (VK Teams)", fontSize = 11.sp, color = palette.textPrimary)
+        }
+        Row(
+            modifier = Modifier.align(Alignment.CenterVertically),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = s.pwdttTurnTcp,
+                onCheckedChange = { tcp ->
+                    val next = s.copy(pwdttTurnTcp = tcp)
+                    scope.launch(Dispatchers.IO) {
+                        controller.applyWdttSettings(next, "WDTT: TURN TCP/TLS")
+                    }
+                }
+            )
+            Text("TURN TCP/TLS", fontSize = 11.sp, color = palette.textPrimary)
+        }
+        Button(
+            onClick = { savePwdttAction() },
+            modifier = Modifier.align(Alignment.CenterVertically)
+        ) { Text("Применить", fontSize = 11.sp) }
+    }
+    if (portCollisionWarn) {
+        Text(
+            text = "⚠ Порт 10809 обычно занят встроенным ByeDPI — выберите другой (например, 10808).",
+            fontSize = 10.sp,
+            color = palette.warning
+        )
+    }
+
+    HorizontalDivider(color = palette.divider)
+
+    // Правила маршрутизации через WDTT
+    Text("Правила для WDTT (${pwdttRules.size}):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+    pwdttRules.forEach { r ->
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = !r.commented,
+                onCheckedChange = { en ->
+                    val updated = DesktopYamlHelper.toggleRuleLineCommented(controller.configYaml, r.rawLine, en)
+                    controller.saveConfigYaml(updated, if (en) "Включено правило ${r.value}" else "Отключено правило ${r.value}")
+                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                }
+            )
+            Text(
+                text = "${r.type} · ${r.value}",
+                fontSize = 11.sp,
+                fontFamily = DesktopMonoFont,
+                color = if (r.commented) palette.textMuted else palette.textPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = {
+                val updated = DesktopYamlHelper.removeRuleLine(controller.configYaml, r.rawLine)
+                controller.saveConfigYaml(updated, "Удалено правило WDTT ${r.value}")
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            }) { Text("✕", fontSize = 10.sp, color = palette.danger) }
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        listOf("DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "PROCESS-NAME").forEach { rt ->
+            val act = newPwdttRuleType == rt
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(if (act) palette.primary else palette.surface)
+                    .clickable { newPwdttRuleType = rt }
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            ) {
+                Text(rt, fontSize = 9.sp, fontFamily = DesktopMonoFont, color = if (act) palette.primaryContent else palette.textSecondary)
+            }
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+            value = newPwdttRuleValue,
+            onValueChange = { newPwdttRuleValue = it },
+            label = { Text("Домен / IP / процесс для WDTT", fontSize = 10.sp) },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+        )
+        Button(
+            enabled = newPwdttRuleValue.isNotBlank(),
+            onClick = {
+                val updated = DesktopYamlHelper.addRuleForTarget(controller.configYaml, newPwdttRuleType, newPwdttRuleValue, DesktopPwdttManager.PROXY_NAME)
+                controller.saveConfigYaml(updated, "Правило ${newPwdttRuleValue} → WDTT")
+                newPwdttRuleValue = ""
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            }
+        ) { Text("+ В WDTT", fontSize = 10.sp) }
+    }
+
+    if (showPwdttQrDialog && linkInput.isNotBlank()) {
         DesktopShareProxyQrDialog(
             title = "WDTT (TARVIS)",
-            shareLink = s.pwdttLink.trim(),
+            shareLink = linkInput.trim(),
             palette = palette,
             onCopy = {
                 runCatching {
-                    val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
+                    val sel = java.awt.datatransfer.StringSelection(linkInput.trim())
                     java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
                 }
                 pwdttShareHint = "Ссылка WDTT скопирована"
@@ -18933,8 +19327,42 @@ private fun DesktopProfileOverridesEditorCard(
             textStyle = TextStyle(fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
             modifier = Modifier.fillMaxWidth()
         )
+        val cleanProfOvLink = profWdttLinkOv.trim()
+        val resolvedOvDevId = remember(cleanProfOvLink, controller.settings.pwdttKnownPairs, targetProf.wdttLastWorkingLink, targetProf.wdttLastWorkingDeviceId) {
+            if (cleanProfOvLink.isEmpty()) {
+                ""
+            } else {
+                controller.settings.pwdttKnownPairs[cleanProfOvLink]?.trim()?.takeIf { it.isNotBlank() }
+                    ?: targetProf.wdttLastWorkingDeviceId.trim().takeIf { targetProf.wdttLastWorkingLink.trim() == cleanProfOvLink && it.isNotBlank() }
+                    ?: ""
+            }
+        }
+        if (cleanProfOvLink.isNotEmpty() && resolvedOvDevId.isNotEmpty()) {
+            Text(
+                text = "✓ device_id подтянется автоматически: $resolvedOvDevId",
+                fontSize = 9.5.sp,
+                fontFamily = DesktopMonoFont,
+                color = palette.success
+            )
+        }
+        if (targetProf.wdttLastWorkingLink.isNotBlank() && targetProf.wdttLastWorkingLink.trim() != cleanProfOvLink) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Сохранена рабочая ссылка профиля",
+                    fontSize = 10.sp,
+                    color = palette.success,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(onClick = { profWdttLinkOv = targetProf.wdttLastWorkingLink }) {
+                    Text("Вернуть рабочую ссылку", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                }
+            }
+        }
         Text(
-            text = "⚠ Рекомендуется задавать отдельную WDTT-ссылку на каждое устройство (при переопределении используется локальный device_id этого ПК).",
+            text = "⚠ Достаточно указать только ссылку — сохранённый device_id подтянется сам (иначе используется локальный device_id этого ПК). Для разных устройств рекомендуются отдельные ссылки.",
             fontSize = 10.sp,
             color = palette.warning,
             lineHeight = 13.sp

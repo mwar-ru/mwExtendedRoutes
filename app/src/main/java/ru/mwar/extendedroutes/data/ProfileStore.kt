@@ -57,7 +57,9 @@ data class AppProfile(
     val routingModeOverride: String = "",
     val dnsModeOverride: String = "",
     val globalProxyOverride: String = "",
-    val wdttLinkOverride: String = ""
+    val wdttLinkOverride: String = "",
+    val wdttLastWorkingLink: String = "",
+    val wdttLastWorkingDeviceId: String = ""
 ) {
     fun toConfigParts(): ConfigParts = ConfigParts(
         base = baseYaml,
@@ -836,6 +838,36 @@ object ProfileStore {
         return next
     }
 
+    fun recordProfileWorkingWdttPair(
+        context: Context,
+        profileId: String,
+        link: String,
+        deviceId: String
+    ) {
+        val cleanLink = link.trim()
+        val cleanDev = deviceId.trim()
+        if (profileId.isBlank() || cleanLink.isEmpty() || cleanDev.isEmpty()) return
+        synchronized(syncIoLock) {
+            val col = loadCollection(context) ?: return
+            val target = col.profiles.firstOrNull { it.id == profileId } ?: return
+            if (target.wdttLastWorkingLink == cleanLink && target.wdttLastWorkingDeviceId == cleanDev) {
+                return
+            }
+            val now = System.currentTimeMillis()
+            val updated = col.profiles.map { p ->
+                if (p.id == profileId) {
+                    p.copy(
+                        wdttLastWorkingLink = cleanLink,
+                        wdttLastWorkingDeviceId = cleanDev,
+                        updatedAtMs = now
+                    )
+                } else p
+            }
+            saveCollection(context, col.copy(profiles = updated, updatedAtMs = now))
+            maybeAutoWriteSharedFile(context)
+        }
+    }
+
     fun bindProfileToCurrentDevice(context: Context, profileId: String): ProfileCollection {
         val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
         val (col, sync) = ensureInitialized(context, currentParts)
@@ -1079,10 +1111,21 @@ object ProfileStore {
                         put("rawLink", p.rawLink)
                         put("vkTeams", p.vkTeams)
                         put("turnSni", p.turnSni)
+                        if (p.lastWorkingLink.isNotBlank()) put("lastWorkingLink", p.lastWorkingLink)
+                        if (p.lastWorkingDeviceId.isNotBlank()) put("lastWorkingDeviceId", p.lastWorkingDeviceId)
                     }
                 )
             }
             extras.put("pwdttProfiles", pwdttArr)
+            val knownPairsObj = JSONObject()
+            PwdttPrefs.loadKnownPairs(context).forEach { (lnk, devId) ->
+                if (lnk.isNotBlank() && devId.isNotBlank()) {
+                    knownPairsObj.put(lnk, devId)
+                }
+            }
+            if (knownPairsObj.length() > 0) {
+                extras.put("wdttKnownPairs", knownPairsObj)
+            }
 
             val customPresetsArr = JSONArray()
             ByeDpiPrefs.loadCustomPresets(context).forEach { pr ->
@@ -1178,7 +1221,10 @@ object ProfileStore {
                             inc.globalProxyOverride.isNotBlank() ||
                             inc.wdttLinkOverride.isNotBlank()
                         byId[inc.id] = if (incHasAnyOv) {
-                            inc
+                            inc.copy(
+                                wdttLastWorkingLink = inc.wdttLastWorkingLink.ifBlank { prev.wdttLastWorkingLink },
+                                wdttLastWorkingDeviceId = inc.wdttLastWorkingDeviceId.ifBlank { prev.wdttLastWorkingDeviceId }
+                            )
                         } else {
                             inc.copy(
                                 overrideRulesYaml = prev.overrideRulesYaml,
@@ -1186,9 +1232,16 @@ object ProfileStore {
                                 routingModeOverride = prev.routingModeOverride,
                                 dnsModeOverride = prev.dnsModeOverride,
                                 globalProxyOverride = prev.globalProxyOverride,
-                                wdttLinkOverride = prev.wdttLinkOverride
+                                wdttLinkOverride = prev.wdttLinkOverride,
+                                wdttLastWorkingLink = inc.wdttLastWorkingLink.ifBlank { prev.wdttLastWorkingLink },
+                                wdttLastWorkingDeviceId = inc.wdttLastWorkingDeviceId.ifBlank { prev.wdttLastWorkingDeviceId }
                             )
                         }
+                    } else if (inc.wdttLastWorkingLink.isNotBlank() && prev.wdttLastWorkingLink.isBlank()) {
+                        byId[inc.id] = prev.copy(
+                            wdttLastWorkingLink = inc.wdttLastWorkingLink,
+                            wdttLastWorkingDeviceId = inc.wdttLastWorkingDeviceId.ifBlank { prev.wdttLastWorkingDeviceId }
+                        )
                     }
                 }
                 byId.values.toList()
@@ -1242,6 +1295,7 @@ object ProfileStore {
             if (extras != null) {
                 restoredExtras = true
                 extras.optJSONArray("pwdttProfiles")?.let { arr ->
+                    val existingById = PwdttPrefs.loadProfiles(context).associateBy { it.id }
                     val list = mutableListOf<PwdttProfile>()
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
@@ -1255,9 +1309,15 @@ object ProfileStore {
                         val rawPName = o.optString("proxyName").trim()
                         val pName = if (rawPName.equals("PWDTT", ignoreCase = true)) PwdttPrefs.DEFAULT_FIRST_PROXY_NAME else rawPName
                         if (pName.isNotEmpty()) {
+                            val itemId = o.optString("id").ifBlank { UUID.randomUUID().toString() }
+                            val prevItem = existingById[itemId]
+                            val incWorkLink = o.optString("lastWorkingLink", "").trim()
+                            val incWorkDev = o.optString("lastWorkingDeviceId", "").trim()
+                            val resolvedWorkLink = incWorkLink.ifBlank { prevItem?.lastWorkingLink.orEmpty() }
+                            val resolvedWorkDev = incWorkDev.ifBlank { prevItem?.lastWorkingDeviceId.orEmpty() }
                             list.add(
                                 PwdttProfile(
-                                    id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+                                    id = itemId,
                                     proxyName = pName,
                                     groupName = "",
                                     localPort = o.optInt("localPort", PwdttPrefs.DEFAULT_FIRST_PORT),
@@ -1271,13 +1331,32 @@ object ProfileStore {
                                     enabled = o.optBoolean("enabled", true),
                                     rawLink = o.optString("rawLink"),
                                     vkTeams = o.optBoolean("vkTeams", true),
-                                    turnSni = o.optString("turnSni", "")
+                                    turnSni = o.optString("turnSni", ""),
+                                    lastWorkingLink = resolvedWorkLink,
+                                    lastWorkingDeviceId = resolvedWorkDev
                                 )
                             )
+                            if (resolvedWorkLink.isNotBlank() && resolvedWorkDev.isNotBlank()) {
+                                PwdttPrefs.recordWorkingPair(context, resolvedWorkLink, resolvedWorkDev)
+                            }
                         }
                     }
                     if (list.isNotEmpty()) {
                         PwdttPrefs.saveProfiles(context, list)
+                    }
+                }
+                extras.optJSONObject("wdttKnownPairs")?.let { kpObj ->
+                    val incomingPairs = linkedMapOf<String, String>()
+                    val keys = kpObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next().trim()
+                        val v = kpObj.optString(k, "").trim()
+                        if (k.isNotEmpty() && v.isNotEmpty()) {
+                            incomingPairs[k] = v
+                        }
+                    }
+                    if (incomingPairs.isNotEmpty()) {
+                        PwdttPrefs.mergeKnownPairs(context, incomingPairs)
                     }
                 }
                 extras.optJSONArray("byeDpiCustomPresets")?.let { arr ->
@@ -1706,13 +1785,17 @@ object ProfileStore {
                     inc.dnsModeOverride.isNotBlank() ||
                     inc.globalProxyOverride.isNotBlank() ||
                     inc.wdttLinkOverride.isNotBlank()
+                val nextWorkLink = inc.wdttLastWorkingLink.ifBlank { prev.wdttLastWorkingLink }
+                val nextWorkDev = inc.wdttLastWorkingDeviceId.ifBlank { prev.wdttLastWorkingDeviceId }
                 if (incHasAnyOv && (
                         inc.overrideRulesYaml != prev.overrideRulesYaml ||
                         inc.overrideProxiesYaml != prev.overrideProxiesYaml ||
                         inc.routingModeOverride != prev.routingModeOverride ||
                         inc.dnsModeOverride != prev.dnsModeOverride ||
                         inc.globalProxyOverride != prev.globalProxyOverride ||
-                        inc.wdttLinkOverride != prev.wdttLinkOverride
+                        inc.wdttLinkOverride != prev.wdttLinkOverride ||
+                        nextWorkLink != prev.wdttLastWorkingLink ||
+                        nextWorkDev != prev.wdttLastWorkingDeviceId
                     )
                 ) {
                     byId[inc.id] = prev.copy(
@@ -1722,7 +1805,15 @@ object ProfileStore {
                         dnsModeOverride = inc.dnsModeOverride,
                         globalProxyOverride = inc.globalProxyOverride,
                         wdttLinkOverride = inc.wdttLinkOverride,
+                        wdttLastWorkingLink = nextWorkLink,
+                        wdttLastWorkingDeviceId = nextWorkDev,
                         updatedAtMs = inc.updatedAtMs
+                    )
+                    profilesChanged = true
+                } else if (inc.wdttLastWorkingLink.isNotBlank() && prev.wdttLastWorkingLink.isBlank()) {
+                    byId[inc.id] = prev.copy(
+                        wdttLastWorkingLink = inc.wdttLastWorkingLink,
+                        wdttLastWorkingDeviceId = inc.wdttLastWorkingDeviceId.ifBlank { prev.wdttLastWorkingDeviceId }
                     )
                     profilesChanged = true
                 }
@@ -1778,6 +1869,8 @@ object ProfileStore {
                     if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
                     if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
                     if (p.wdttLinkOverride.isNotBlank()) put("wdttLinkOverride", p.wdttLinkOverride)
+                    if (p.wdttLastWorkingLink.isNotBlank()) put("wdttLastWorkingLink", p.wdttLastWorkingLink)
+                    if (p.wdttLastWorkingDeviceId.isNotBlank()) put("wdttLastWorkingDeviceId", p.wdttLastWorkingDeviceId)
                 }
             )
         }
@@ -1837,7 +1930,9 @@ object ProfileStore {
                     routingModeOverride = o.optString("routingModeOverride", ""),
                     dnsModeOverride = o.optString("dnsModeOverride", ""),
                     globalProxyOverride = o.optString("globalProxyOverride", ""),
-                    wdttLinkOverride = o.optString("wdttLinkOverride", "").trim()
+                    wdttLinkOverride = o.optString("wdttLinkOverride", "").trim(),
+                    wdttLastWorkingLink = o.optString("wdttLastWorkingLink", "").trim(),
+                    wdttLastWorkingDeviceId = o.optString("wdttLastWorkingDeviceId", "").trim()
                 )
             )
         }
@@ -3166,12 +3261,24 @@ object ConfigAnonymizer {
                     if (p.has("password")) p.put("password", maskDeterministic(p.optString("password", "")))
                     if (p.has("deviceId")) p.put("deviceId", maskDeterministic(p.optString("deviceId", "")))
                     if (p.has("rawLink")) p.put("rawLink", maskUrlToken(p.optString("rawLink", "")))
+                    if (p.has("lastWorkingLink")) p.put("lastWorkingLink", maskUrlToken(p.optString("lastWorkingLink", "")))
+                    if (p.has("lastWorkingDeviceId")) p.put("lastWorkingDeviceId", maskDeterministic(p.optString("lastWorkingDeviceId", "")))
                     p.optJSONArray("hashes")?.let { hArr ->
                         val mh = JSONArray()
                         for (h in 0 until hArr.length()) mh.put(maskDeterministic(hArr.optString(h, "")))
                         p.put("hashes", mh)
                     }
                 }
+            }
+            extras.optJSONObject("wdttKnownPairs")?.let { kp ->
+                val masked = JSONObject()
+                val keys = kp.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = kp.optString(k, "")
+                    masked.put(maskUrlToken(k), maskDeterministic(v))
+                }
+                extras.put("wdttKnownPairs", masked)
             }
         }
 

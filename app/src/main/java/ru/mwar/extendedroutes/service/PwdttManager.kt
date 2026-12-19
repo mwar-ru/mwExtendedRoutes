@@ -40,7 +40,9 @@ data class PwdttProfile(
     val enabled: Boolean = true,
     val rawLink: String = "",
     val vkTeams: Boolean = true,
-    val turnSni: String = ""
+    val turnSni: String = "",
+    val lastWorkingLink: String = "",
+    val lastWorkingDeviceId: String = ""
 )
 
 object PwdttPrefs {
@@ -48,6 +50,7 @@ object PwdttPrefs {
     private const val KEY_PROFILES = "pwdtt_profiles_json"
     private const val KEY_TEAMS_KEY = "wdtt_teams_key_b64url"
     private const val KEY_LOCAL_DEVICE_ID = "wdtt_local_device_id"
+    private const val KEY_KNOWN_PAIRS = "wdtt_known_pairs_json"
     const val DEFAULT_FIRST_PROXY_NAME = "WDTT"
     const val DEFAULT_FIRST_GROUP_NAME = ""
     const val DEFAULT_FIRST_PORT = 10808
@@ -62,15 +65,95 @@ object PwdttPrefs {
         return created
     }
 
+    fun loadKnownPairs(context: Context): Map<String, String> {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_KNOWN_PAIRS, null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next().trim()
+                    val v = obj.optString(k, "").trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) put(k, v)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun lookupWorkingDeviceId(context: Context, link: String): String {
+        val clean = link.trim()
+        if (clean.isEmpty()) return ""
+        return loadKnownPairs(context)[clean].orEmpty().trim()
+    }
+
+    fun recordWorkingPair(context: Context, link: String, deviceId: String) {
+        val cleanLink = link.trim()
+        val cleanDev = deviceId.trim()
+        if (cleanLink.isEmpty() || cleanDev.isEmpty()) return
+        val map = LinkedHashMap<String, String>(loadKnownPairs(context))
+        map[cleanLink] = cleanDev
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_KNOWN_PAIRS, obj.toString())
+            .apply()
+    }
+
+    fun mergeKnownPairs(context: Context, incoming: Map<String, String>) {
+        if (incoming.isEmpty()) return
+        val map = LinkedHashMap<String, String>(loadKnownPairs(context))
+        var changed = false
+        incoming.forEach { (k, v) ->
+            val ck = k.trim()
+            val cv = v.trim()
+            if (ck.isNotEmpty() && cv.isNotEmpty() && map[ck] != cv) {
+                map[ck] = cv
+                changed = true
+            }
+        }
+        if (changed) {
+            val obj = JSONObject()
+            map.forEach { (k, v) -> obj.put(k, v) }
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_KNOWN_PAIRS, obj.toString())
+                .apply()
+        }
+    }
+
+    fun recordProfileWorkingPair(context: Context, profileId: String, link: String, deviceId: String) {
+        val cleanLink = link.trim()
+        val cleanDev = deviceId.trim()
+        if (cleanLink.isEmpty() || cleanDev.isEmpty()) return
+        recordWorkingPair(context, cleanLink, cleanDev)
+        val current = loadProfiles(context)
+        val updated = current.map { p ->
+            if (p.id == profileId && (p.lastWorkingLink != cleanLink || p.lastWorkingDeviceId != cleanDev)) {
+                p.copy(lastWorkingLink = cleanLink, lastWorkingDeviceId = cleanDev)
+            } else p
+        }
+        if (updated != current) {
+            saveProfiles(context, updated)
+        }
+    }
+
     fun resolveEffectiveProfiles(
         context: Context,
         profiles: List<PwdttProfile>,
-        activeProfileWdttLinkOverride: String
+        activeProfileWdttLinkOverride: String,
+        profileLastWorkingLink: String = "",
+        profileLastWorkingDeviceId: String = ""
     ): List<PwdttProfile> {
         val cleanOverride = activeProfileWdttLinkOverride.trim()
         if (cleanOverride.isBlank()) return profiles
         val parsed = parseWdttLink(cleanOverride) ?: return profiles
         if (parsed.password.isBlank()) return profiles
+        val knownDevId = lookupWorkingDeviceId(context, cleanOverride)
+            .ifBlank {
+                if (profileLastWorkingLink.trim() == cleanOverride) profileLastWorkingDeviceId.trim() else ""
+            }
         val localDevId = getOrCreateLocalDeviceId(context)
         if (profiles.isEmpty()) {
             return listOf(
@@ -82,7 +165,7 @@ object PwdttPrefs {
                     peerAddr = parsed.peerAddr,
                     password = parsed.password,
                     hashes = parsed.hashes,
-                    deviceId = localDevId,
+                    deviceId = knownDevId.ifBlank { localDevId },
                     workers = normalizeWorkers(parsed.workers),
                     obfsMode = "video",
                     turnTcp = false,
@@ -98,11 +181,16 @@ object PwdttPrefs {
             if (idx != targetIdx) p
             else {
                 val sameLink = p.rawLink.trim() == cleanOverride
+                val resolvedDev = when {
+                    knownDevId.isNotBlank() -> knownDevId
+                    sameLink && p.deviceId.isNotBlank() -> p.deviceId
+                    else -> localDevId
+                }
                 p.copy(
                     peerAddr = parsed.peerAddr,
                     password = parsed.password,
                     hashes = parsed.hashes,
-                    deviceId = if (sameLink && p.deviceId.isNotBlank()) p.deviceId else localDevId,
+                    deviceId = resolvedDev,
                     workers = normalizeWorkers(parsed.workers),
                     turnTcp = p.turnTcp,
                     rawLink = cleanOverride,
@@ -176,7 +264,9 @@ object PwdttPrefs {
                         enabled = obj.optBoolean("enabled", true),
                         rawLink = obj.optString("rawLink", ""),
                         vkTeams = obj.optBoolean("vkTeams", true) || hashes.isEmpty(),
-                        turnSni = obj.optString("turnSni", "").trim()
+                        turnSni = obj.optString("turnSni", "").trim(),
+                        lastWorkingLink = obj.optString("lastWorkingLink", "").trim(),
+                        lastWorkingDeviceId = obj.optString("lastWorkingDeviceId", "").trim()
                     )
                 )
             }
@@ -206,6 +296,8 @@ object PwdttPrefs {
                     put("rawLink", p.rawLink)
                     put("vkTeams", p.vkTeams)
                     put("turnSni", p.turnSni)
+                    if (p.lastWorkingLink.isNotBlank()) put("lastWorkingLink", p.lastWorkingLink.trim())
+                    if (p.lastWorkingDeviceId.isNotBlank()) put("lastWorkingDeviceId", p.lastWorkingDeviceId.trim())
                 }
             )
         }
@@ -436,7 +528,11 @@ class PwdttManager(private val context: Context) {
     }
 
     @Synchronized
-    fun startAll(profiles: List<PwdttProfile>): Int {
+    fun startAll(
+        profiles: List<PwdttProfile>,
+        activeProfileIdForOverride: String? = null,
+        overrideLinkForProfile: String = ""
+    ): Int {
         stopAll(silent = true)
 
         if (profiles.isEmpty()) {
@@ -571,6 +667,23 @@ class PwdttManager(private val context: Context) {
                                         lastErrorLine.set(mappedErr)
                                     } else if (trimmed.startsWith("PROXY_READY|")) {
                                         proxyReadyRef.set(true)
+                                        val effLink = profile.rawLink.trim().ifBlank { PwdttPrefs.buildShareLink(profile) }
+                                        runCatching {
+                                            val isOv = !activeProfileIdForOverride.isNullOrBlank() &&
+                                                overrideLinkForProfile.trim().isNotBlank() &&
+                                                profile.rawLink.trim() == overrideLinkForProfile.trim()
+                                            if (isOv) {
+                                                PwdttPrefs.recordWorkingPair(context, effLink, profile.deviceId)
+                                                ru.mwar.extendedroutes.data.ProfileStore.recordProfileWorkingWdttPair(
+                                                    context,
+                                                    activeProfileIdForOverride!!,
+                                                    effLink,
+                                                    profile.deviceId
+                                                )
+                                            } else {
+                                                PwdttPrefs.recordProfileWorkingPair(context, profile.id, effLink, profile.deviceId)
+                                            }
+                                        }
                                         if (running[profile.id]?.process === proc) {
                                             val modeTag = if (useVkTeams) "VK Teams" else "VK хеши (${profile.hashes.size})"
                                             CoreState.setPwdttState(true, "Активен · ${profile.proxyName}:${profile.localPort} ($modeTag)")

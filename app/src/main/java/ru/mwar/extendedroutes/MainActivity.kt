@@ -6427,6 +6427,9 @@ private fun DashboardTab(
     var pendingWdttName by remember { mutableStateOf("") }
     var pendingWdttHashes by remember { mutableStateOf("") }
     var editingPwdttProfile by remember { mutableStateOf<PwdttProfile?>(null) }
+    var editPwdttLink by remember { mutableStateOf("") }
+    var editPwdttDeviceId by remember { mutableStateOf("") }
+    var editPwdttPort by remember { mutableStateOf("10808") }
     var editPwdttHashes by remember { mutableStateOf("") }
     var editPwdttObfs by remember { mutableStateOf("audio") }
     var editPwdttTurnTcp by remember { mutableStateOf(false) }
@@ -7234,6 +7237,9 @@ private fun DashboardTab(
             },
             onEditPwdtt = { profile ->
                 editingPwdttProfile = profile
+                editPwdttLink = profile.rawLink.ifBlank { PwdttPrefs.buildShareLink(profile) }
+                editPwdttDeviceId = profile.deviceId
+                editPwdttPort = profile.localPort.toString()
                 editPwdttHashes = profile.hashes.joinToString(", ")
                 editPwdttObfs = profile.obfsMode
                 editPwdttTurnTcp = profile.turnTcp
@@ -7434,7 +7440,6 @@ private fun DashboardTab(
                 }
             }
             "WDTT", "PWDTT" -> {
-                var pwdttQuickLink by remember { mutableStateOf("") }
                 CompactModalDialog(
                     title = "WDTT · VK Teams / TURN",
                     palette = palette,
@@ -7450,35 +7455,9 @@ private fun DashboardTab(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = pwdttQuickLink,
-                                onValueChange = { pwdttQuickLink = it },
-                                placeholder = { Text("wdtt://...", fontSize = 11.sp) },
-                                singleLine = true,
-                                textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
-                                modifier = Modifier.weight(1f)
-                            )
-                            Button(
-                                onClick = {
-                                    val link = pwdttQuickLink.trim().ifEmpty { readClipboardText().trim() }
-                                    if (link.isNotEmpty()) {
-                                        pwdttQuickLink = ""
-                                        handleUnifiedLinkSubmit(link)
-                                    }
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                            ) {
-                                Text(if (pwdttQuickLink.isBlank()) "Вставить" else "+ Доб.", fontSize = 11.5.sp)
-                            }
-                        }
                         if (pwdttProfiles.isEmpty()) {
                             Text(
-                                text = "Профили WDTT (TARVIS) ещё не добавлены. Вставьте ссылку wdtt:// или tarvis:// выше или отсканируйте QR через «+ Доб.» в блоке прокси.",
+                                text = "Профили WDTT (TARVIS) ещё не добавлены. Нажмите верхнюю кнопку «+ Доб.» в блоке прокси и вставьте ссылку wdtt:// или tarvis:// (или отсканируйте QR).",
                                 fontSize = 11.5.sp,
                                 color = palette.textSecondary
                             )
@@ -7499,6 +7478,9 @@ private fun DashboardTab(
                                     },
                                     onEdit = {
                                         editingPwdttProfile = profile
+                                        editPwdttLink = profile.rawLink.ifBlank { PwdttPrefs.buildShareLink(profile) }
+                                        editPwdttDeviceId = profile.deviceId
+                                        editPwdttPort = profile.localPort.toString()
                                         editPwdttHashes = profile.hashes.joinToString(", ")
                                         editPwdttObfs = profile.obfsMode
                                         editPwdttTurnTcp = profile.turnTcp
@@ -7618,9 +7600,14 @@ private fun DashboardTab(
 
     val editingProfile = editingPwdttProfile
     if (editingProfile != null) {
+        val clipboardMgr = remember { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
         DashboardEditPwdttModal(
+            context = context,
             palette = palette,
             editingProfile = editingProfile,
+            editPwdttLink = editPwdttLink,
+            editPwdttDeviceId = editPwdttDeviceId,
+            editPwdttPort = editPwdttPort,
             editPwdttHashes = editPwdttHashes,
             editPwdttObfs = editPwdttObfs,
             editPwdttTurnTcp = editPwdttTurnTcp,
@@ -7631,6 +7618,9 @@ private fun DashboardTab(
             isTestingDelay = editingProfile.proxyName in pingingProxies,
             detailedProxyGroups = detailedProxyGroups,
             rulesYaml = rulesYaml,
+            onLinkChange = { editPwdttLink = it },
+            onDeviceIdChange = { editPwdttDeviceId = it },
+            onPortChange = { editPwdttPort = it },
             onHashesChange = { editPwdttHashes = it },
             onObfsChange = { editPwdttObfs = it },
             onTurnTcpChange = { editPwdttTurnTcp = it },
@@ -7639,10 +7629,43 @@ private fun DashboardTab(
             onTurnSniChange = { editPwdttTurnSni = it },
             onPing = { pingSingleProxy(editingProfile.proxyName) },
             onCopyLink = {
-                copyShareLinkToClipboard(editingProfile.proxyName, PwdttPrefs.buildShareLink(editingProfile))
+                val lnk = editPwdttLink.trim().ifBlank { PwdttPrefs.buildShareLink(editingProfile) }
+                copyShareLinkToClipboard(editingProfile.proxyName, lnk)
+            },
+            onCopyDeviceId = {
+                val dId = editPwdttDeviceId.trim()
+                if (dId.isNotEmpty()) {
+                    clipboardMgr?.setPrimaryClip(ClipData.newPlainText("device_id", dId))
+                    unifiedProxyHint = "device_id скопирован"
+                }
             },
             onShowQr = {
-                qrSharePayload = editingProfile.proxyName to PwdttPrefs.buildShareLink(editingProfile)
+                val lnk = editPwdttLink.trim().ifBlank { PwdttPrefs.buildShareLink(editingProfile) }
+                qrSharePayload = editingProfile.proxyName to lnk
+            },
+            onRestoreWorkingPair = {
+                if (editingProfile.lastWorkingLink.isNotBlank() && editingProfile.lastWorkingDeviceId.isNotBlank()) {
+                    editPwdttLink = editingProfile.lastWorkingLink
+                    editPwdttDeviceId = editingProfile.lastWorkingDeviceId
+                    val parsedBack = PwdttPrefs.parseWdttLink(editingProfile.lastWorkingLink)
+                    val updated = pwdttProfiles.map { p ->
+                        if (p.id == editingProfile.id) {
+                            p.copy(
+                                rawLink = editingProfile.lastWorkingLink,
+                                peerAddr = parsedBack?.peerAddr?.ifBlank { p.peerAddr } ?: p.peerAddr,
+                                password = parsedBack?.password?.ifBlank { p.password } ?: p.password,
+                                hashes = parsedBack?.hashes?.ifEmpty { p.hashes } ?: p.hashes,
+                                deviceId = editingProfile.lastWorkingDeviceId,
+                                enabled = true
+                            )
+                        } else p
+                    }
+                    pwdttProfiles = updated
+                    PwdttPrefs.saveProfiles(context, updated)
+                    notifyServiceRestartPwdtt()
+                    editingPwdttProfile = updated.firstOrNull { it.id == editingProfile.id }
+                    unifiedProxyHint = "Восстановлена рабочая пара ${editingProfile.proxyName}"
+                }
             },
             onDelete = {
                 val updated = pwdttProfiles.filterNot { it.id == editingProfile.id }
@@ -7662,16 +7685,22 @@ private fun DashboardTab(
             onCreateGroup = { openNewGroupEditorForProxy(editingProfile.proxyName) },
             onMutateRulesYaml = onMutateRulesYaml,
             onDismiss = { editingPwdttProfile = null },
-            onSave = { nextHashes, workersNum ->
+            onSave = { nextHashes, workersNum, nextPort, cleanLink, cleanDeviceId ->
+                val parsedLink = PwdttPrefs.parseWdttLink(cleanLink)
                 val updated = pwdttProfiles.map { p ->
                     if (p.id == editingProfile.id) {
                         p.copy(
-                            hashes = nextHashes,
+                            rawLink = cleanLink.ifBlank { p.rawLink },
+                            peerAddr = parsedLink?.peerAddr?.ifBlank { p.peerAddr } ?: p.peerAddr,
+                            password = parsedLink?.password?.ifBlank { p.password } ?: p.password,
+                            deviceId = cleanDeviceId.ifBlank { p.deviceId },
+                            localPort = nextPort,
+                            hashes = nextHashes.ifEmpty { parsedLink?.hashes ?: p.hashes },
                             obfsMode = editPwdttObfs,
                             turnTcp = editPwdttTurnTcp,
                             workers = PwdttPrefs.normalizeWorkers(workersNum),
                             vkTeams = editPwdttVkTeams,
-                            turnSni = editPwdttTurnSni.trim()
+                            turnSni = editPwdttTurnSni.trim().ifBlank { parsedLink?.turnSni.orEmpty() }
                         )
                     } else p
                 }
@@ -11794,7 +11823,6 @@ private fun DashboardInlineProxiesCard(
     onMutateRulesYaml: (String, String) -> Unit
 ) {
     var activeSubTab by remember { mutableIntStateOf(0) } // 0 = Прокси, 1 = WDTT-Plus, 2 = Группы
-    var wdttQuickLink by remember { mutableStateOf("") }
     val activeProxyNames = remember(nonPwdttYamlProxies, pwdttProfiles) {
         nonPwdttYamlProxies.filter { it.enabled }.map { it.name } +
             pwdttProfiles.filter { it.enabled }.map { it.proxyName }
@@ -12019,40 +12047,9 @@ private fun DashboardInlineProxiesCard(
                 }
                 1 -> {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = wdttQuickLink,
-                                onValueChange = { wdttQuickLink = it },
-                                placeholder = { Text("wdtt://connect?... или tarvis://...", fontSize = 10.5.sp) },
-                                singleLine = true,
-                                textStyle = TextStyle(fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
-                                modifier = Modifier.weight(1f)
-                            )
-                            Button(
-                                onClick = {
-                                    val link = wdttQuickLink.trim()
-                                    wdttQuickLink = ""
-                                    onSubmitDirectLink(link)
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                            ) {
-                                Text(
-                                    text = if (wdttQuickLink.isBlank()) "Вставить" else "+ Доб.",
-                                    fontSize = 11.sp,
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
                         if (pwdttProfiles.isEmpty()) {
                             Text(
-                                text = "Профили WDTT-Plus (TARVIS) ещё не добавлены. Вставьте ссылку wdtt:// или tarvis:// выше (VK Teams работает без хешей звонка).",
+                                text = "Профили WDTT (TARVIS) ещё не добавлены. Нажмите верхнюю кнопку «+ Доб.» и вставьте ссылку wdtt:// или tarvis:// (VK Teams работает без хешей звонка).",
                                 fontSize = 11.sp,
                                 color = palette.textMuted
                             )
@@ -12542,8 +12539,12 @@ private fun DashboardPendingWdttModal(
 
 @Composable
 private fun DashboardEditPwdttModal(
+    context: Context,
     palette: MwPalette,
     editingProfile: PwdttProfile,
+    editPwdttLink: String,
+    editPwdttDeviceId: String,
+    editPwdttPort: String,
     editPwdttHashes: String,
     editPwdttObfs: String,
     editPwdttTurnTcp: Boolean,
@@ -12554,6 +12555,9 @@ private fun DashboardEditPwdttModal(
     isTestingDelay: Boolean,
     detailedProxyGroups: List<ProxyGroupYamlEntry>,
     rulesYaml: String,
+    onLinkChange: (String) -> Unit,
+    onDeviceIdChange: (String) -> Unit,
+    onPortChange: (String) -> Unit,
     onHashesChange: (String) -> Unit,
     onObfsChange: (String) -> Unit,
     onTurnTcpChange: (Boolean) -> Unit,
@@ -12562,16 +12566,28 @@ private fun DashboardEditPwdttModal(
     onTurnSniChange: (String) -> Unit,
     onPing: () -> Unit,
     onCopyLink: () -> Unit,
+    onCopyDeviceId: () -> Unit,
     onShowQr: () -> Unit,
+    onRestoreWorkingPair: () -> Unit,
     onDelete: () -> Unit,
     onToggleGroup: (String, Boolean) -> Unit,
     onEditGroup: (ProxyGroupYamlEntry) -> Unit,
     onCreateGroup: () -> Unit,
     onMutateRulesYaml: (String, String) -> Unit,
     onDismiss: () -> Unit,
-    onSave: (nextHashes: List<String>, workersNum: Int) -> Unit
+    onSave: (nextHashes: List<String>, workersNum: Int, nextPort: Int, cleanLink: String, cleanDeviceId: String) -> Unit
 ) {
     val nextHashes = PwdttPrefs.parseHashesInput(editPwdttHashes)
+    val portNumPreview = editPwdttPort.toIntOrNull()
+    val portCollisionWarn = portNumPreview == 10809
+    val hasSavedWorkingPair = editingProfile.lastWorkingLink.isNotBlank() && editingProfile.lastWorkingDeviceId.isNotBlank()
+    val currentDiffersFromWorking = hasSavedWorkingPair && (
+        editPwdttLink.trim() != editingProfile.lastWorkingLink.trim() ||
+            editPwdttDeviceId.trim() != editingProfile.lastWorkingDeviceId.trim()
+    )
+    val knownDevForTypedLink = remember(editPwdttLink) {
+        PwdttPrefs.lookupWorkingDeviceId(context, editPwdttLink.trim())
+    }
     val pingLabel = when {
         isTestingDelay -> "Пинг…"
         delayMs == null -> "Пинг"
@@ -12579,9 +12595,9 @@ private fun DashboardEditPwdttModal(
         else -> "Пинг ${delayMs}ms"
     }
     CompactModalDialog(
-        title = "WDTT-Plus: ${editingProfile.proxyName}",
+        title = "WDTT: ${editingProfile.proxyName}",
         palette = palette,
-        fillHeightFraction = 0.88f,
+        fillHeightFraction = 0.90f,
         onDismiss = onDismiss,
         footer = {
             TextButton(onClick = onDelete) {
@@ -12589,11 +12605,12 @@ private fun DashboardEditPwdttModal(
             }
             TextButton(onClick = onDismiss) { Text("Отмена") }
             Button(
-                enabled = editPwdttVkTeams || nextHashes.isNotEmpty(),
+                enabled = editPwdttVkTeams || nextHashes.isNotEmpty() || editPwdttLink.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
                 onClick = {
                     val workersNum = PwdttPrefs.normalizeWorkers(editPwdttWorkers.toIntOrNull() ?: 18)
-                    onSave(nextHashes, workersNum)
+                    val safePort = (portNumPreview ?: editingProfile.localPort).coerceIn(1024, 65535)
+                    onSave(nextHashes, workersNum, safePort, editPwdttLink.trim(), editPwdttDeviceId.trim())
                 }
             ) {
                 Text("Сохранить", color = Color.White)
@@ -12612,19 +12629,7 @@ private fun DashboardEditPwdttModal(
                 fontFamily = FontFamily.Monospace,
                 color = palette.textMuted
             )
-            Text(
-                text = "device_id: ${editingProfile.deviceId}",
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                color = palette.textSecondary
-            )
-            Text(
-                text = "⚠ Рекомендуется использовать разные WDTT-ссылки для разных устройств. Общий device_id (из единого конфига) стабильно работает только по очереди.",
-                fontSize = 10.sp,
-                color = palette.warning,
-                lineHeight = 13.sp
-            )
-            // Все быстрые действия (Пинг, Ссылка, QR) внутри шестерёнки
+            // Быстрые действия (Пинг, Ссылка, QR) внутри шестерёнки
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -12652,6 +12657,104 @@ private fun DashboardEditPwdttModal(
                     Text("QR", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.primary, maxLines = 1, softWrap = false)
                 }
             }
+            Text(
+                text = "⚠ Рекомендуется использовать разные WDTT-ссылки для разных устройств. Общий device_id (из единого конфига) стабильно работает только по очереди.",
+                fontSize = 10.sp,
+                color = palette.warning,
+                lineHeight = 13.sp
+            )
+            if (hasSavedWorkingPair) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.success.copy(alpha = 0.40f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Сохранена рабочая пара",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.success
+                        )
+                        Text(
+                            text = editingProfile.lastWorkingDeviceId,
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (currentDiffersFromWorking) {
+                        OutlinedButton(
+                            onClick = onRestoreWorkingPair,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text("Вернуть пару", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = editPwdttLink,
+                onValueChange = onLinkChange,
+                singleLine = true,
+                label = { Text("Ссылка wdtt://connect?... или tarvis://connect?...", fontSize = 10.sp) },
+                textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, color = palette.textPrimary),
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = editPwdttDeviceId,
+                onValueChange = { onDeviceIdChange(it.trim()) },
+                singleLine = true,
+                label = { Text("device_id (можно указать вручную)", fontSize = 10.sp) },
+                textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, color = palette.textPrimary),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onCopyDeviceId,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(30.dp)
+                ) {
+                    Text("Копировать ID", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = { onDeviceIdChange(java.util.UUID.randomUUID().toString()) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(30.dp)
+                ) {
+                    Text("Новый ID", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                }
+            }
+            if (knownDevForTypedLink.isNotBlank() && knownDevForTypedLink != editPwdttDeviceId.trim()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Найден device_id для ссылки: $knownDevForTypedLink",
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.primary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    TextButton(onClick = { onDeviceIdChange(knownDevForTypedLink) }) {
+                        Text("Подставить", fontSize = 10.sp)
+                    }
+                }
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -12664,7 +12767,7 @@ private fun DashboardEditPwdttModal(
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(Modifier.width(6.dp))
-                Text("VK Teams (гостевой режим без хешей)", fontSize = 12.sp, color = palette.textPrimary)
+                Text("Без аккаунта (VK Teams)", fontSize = 12.sp, color = palette.textPrimary)
             }
             OutlinedTextField(
                 value = editPwdttHashes,
@@ -12679,7 +12782,7 @@ private fun DashboardEditPwdttModal(
                 value = editPwdttTurnSni,
                 onValueChange = onTurnSniChange,
                 singleLine = true,
-                label = { Text("TURN SNI (опционально, например calls.vk.com)", fontSize = 10.5.sp) },
+                label = { Text("TURN SNI (опц., например calls.vk.com)", fontSize = 10.5.sp) },
                 textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
                 modifier = Modifier.fillMaxWidth()
             )
@@ -12688,28 +12791,43 @@ private fun DashboardEditPwdttModal(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { onTurnTcpChange(!editPwdttTurnTcp) }
-                ) {
-                    Checkbox(
-                        checked = editPwdttTurnTcp,
-                        onCheckedChange = onTurnTcpChange,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("TURN TCP/TLS", fontSize = 12.sp, color = palette.textPrimary)
-                }
+                OutlinedTextField(
+                    value = editPwdttPort,
+                    onValueChange = { onPortChange(it.filter { ch -> ch.isDigit() }.take(5)) },
+                    singleLine = true,
+                    label = { Text("SOCKS5 порт", fontSize = 10.sp) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
                 OutlinedTextField(
                     value = editPwdttWorkers,
                     onValueChange = { onWorkersChange(it.filter { ch -> ch.isDigit() }.take(3)) },
                     singleLine = true,
                     label = { Text("Ворк. (9–108)", fontSize = 10.sp) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.width(106.dp)
+                    modifier = Modifier.weight(1f)
                 )
+            }
+            if (portCollisionWarn) {
+                Text(
+                    text = "⚠ Порт 10809 обычно занят встроенным ByeDPI — выберите другой (например, 10808).",
+                    fontSize = 10.sp,
+                    color = palette.warning
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onTurnTcpChange(!editPwdttTurnTcp) }
+            ) {
+                Checkbox(
+                    checked = editPwdttTurnTcp,
+                    onCheckedChange = onTurnTcpChange,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("TURN TCP/TLS", fontSize = 12.sp, color = palette.textPrimary)
             }
             LinkedProxyGroupsPanel(
                 proxyName = editingProfile.proxyName,

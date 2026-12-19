@@ -2,6 +2,12 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v1.0.0] — Единый интерфейс WDTT на ПК и Android, полное редактирование и сохранение рабочей пары ссылка + device_id
+### Добавлено и изменено (дельта относительно v0.9.19)
+- **Единый стиль строки WDTT и модальное окно на ПК (`DesktopApp.kt`)**: inline-карточка во вкладке WDTT заменена на компактный `DesktopWdttItemRow` в стиле обычных строк «Прокси» с переходом в `DesktopWdttSettingsModal` по кнопке шестерёнки.
+- **Полное редактирование WDTT на Android и очистка дублирующего поля (`MainActivity.kt`)**: убрано дублирующее поле ввода ссылки WDTT с кнопкой «Вставить» (оставлена только верхняя кнопка «+ Доб.»); в `DashboardEditPwdttModal` добавлено редактирование ссылки, `device_id` (с «Копировать ID» / «Новый ID») и SOCKS5-порта с проверкой конфликта `10809`.
+- **Сохранение и восстановление рабочей пары ссылка + `device_id` (`DesktopModels.kt`, `DesktopEngines.kt`, `DesktopApp.kt`, `PwdttManager.kt`, `ProfileStore.kt`, `SettingsViews.kt`, `MwVpnService.kt`)**: добавлен синхронизируемый реестр `wdttKnownPairs` и поля `lastWorkingLink`/`lastWorkingDeviceId` на подключениях и профилях, автоподстановка `device_id` по ссылке в переопределениях профиля и кнопки восстановления рабочей пары/ссылки; все новые поля замаскированы в обезличенном экспорте JSON.
+
 ## [v0.9.19] — Перенос WDTT и device_id через единый конфиг и переопределение WDTT-ссылки на профиль
 ### Добавлено и изменено (дельта относительно v0.9.18)
 - **Синхронизация WDTT и `device_id` (`DesktopModels.kt`, `DesktopEngines.kt`, `DesktopApp.kt`, `ProfileStore.kt`)**: экспорт и импорт `backupExtras.pwdttProfiles` (включая `rawLink` и `deviceId`) в Desktop JSON v1 бандле, поле `pwdttDeviceId` в `DesktopSettings`, отображение/копирование/генерация `device_id` на ПК и просмотр `device_id` в настройках WDTT на Android.

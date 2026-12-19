@@ -63,36 +63,76 @@ try {
     Write-Progress -Activity "Загрузка $($Asset.name)" -Completed
 }
 
-Write-Host "Распаковка в $InstallDir..." -ForegroundColor Cyan
+Write-Host "Остановка запущенных процессов mwExtendedRoutes в $InstallDir..." -ForegroundColor Cyan
+foreach ($procName in @('mwExtendedRoutes', 'mwcore-desktop', 'ciadpi', 'winws', 'pwdtt', 'tg-ws-proxy')) {
+    Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if (-not $_.Path -or $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+}
+Start-Sleep -Milliseconds 800
+
+Write-Host "Распаковка во временную папку и обновление $InstallDir..." -ForegroundColor Cyan
 $BackupZapret = Join-Path $env:TEMP ("mw_zapret_bak_" + [guid]::NewGuid().ToString("N"))
 $ExistingZapret = Get-ChildItem -Path $InstallDir -Directory -Filter "zapret" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($ExistingZapret -and (Get-ChildItem -Path $ExistingZapret.FullName -ErrorAction SilentlyContinue | Select-Object -First 1)) {
     Copy-Item -Path $ExistingZapret.FullName -Destination $BackupZapret -Recurse -Force
 }
-Expand-Archive -Path $TmpZip -DestinationPath $InstallDir -Force
+$TmpStage = Join-Path $env:TEMP ("mw_stage_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $TmpStage | Out-Null
+Expand-Archive -Path $TmpZip -DestinationPath $TmpStage -Force
 Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
+
+$StageAppDir = Join-Path $TmpStage "app"
+$DstAppDir = Join-Path $InstallDir "app"
+if ((Test-Path $StageAppDir) -and (Test-Path $DstAppDir)) {
+    $NewJars = @(Get-ChildItem -Path $StageAppDir -Filter "desktop-*.jar" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Get-ChildItem -Path $DstAppDir -Filter "desktop-*.jar" -File -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($NewJars -notcontains $_.Name) { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+}
+$RobocopyExe = Join-Path $env:SystemRoot "System32\robocopy.exe"
+if (Test-Path $RobocopyExe) {
+    & $RobocopyExe ($TmpStage.TrimEnd('\')) ($InstallDir.TrimEnd('\')) /E /IS /IT /R:5 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+    $rc = $LASTEXITCODE
+    if ($rc -gt 7) { throw "Robocopy завершился с ошибкой (код $rc). Закройте mwExtendedRoutes и повторите." }
+} else {
+    Copy-Item -Path (Join-Path $TmpStage '*') -Destination $InstallDir -Recurse -Force
+}
+Remove-Item -Path $TmpStage -Recurse -Force -ErrorAction SilentlyContinue
 
 $Exe = Get-ChildItem -Path $InstallDir -Filter 'mwExtendedRoutes.exe' -Recurse | Select-Object -First 1
 $AppDir = if ($Exe) { $Exe.DirectoryName } else { $InstallDir }
 if (Test-Path $BackupZapret) {
     $TargetZapret = Join-Path $AppDir "zapret"
+    Get-ChildItem -Path $TargetZapret -Directory -Filter "mw_zapret_bak_*" -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $OldVerTxt = if (Test-Path (Join-Path $BackupZapret "zapret.version")) { (Get-Content (Join-Path $BackupZapret "zapret.version") -Raw).Trim().TrimStart('v','V') } else { "" }
     $NewVerTxt = if (Test-Path (Join-Path $TargetZapret "zapret.version")) { (Get-Content (Join-Path $TargetZapret "zapret.version") -Raw).Trim().TrimStart('v','V') } else { "" }
     $OldVerObj = $null; $NewVerObj = $null
-    $ShouldUpdateZapret = ([version]::TryParse($NewVerTxt, [ref]$NewVerObj) -and [version]::TryParse($OldVerTxt, [ref]$OldVerObj) -and ($NewVerObj -gt $OldVerObj))
-    if ($ShouldUpdateZapret) {
-        Get-ChildItem -Path (Join-Path $BackupZapret "lists") -Filter "*-user.txt" -File -ErrorAction SilentlyContinue | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination (Join-Path $TargetZapret "lists\$($_.Name)") -Force -ErrorAction SilentlyContinue
+    $KeepOlderCustom = ([version]::TryParse($NewVerTxt, [ref]$NewVerObj) -and [version]::TryParse($OldVerTxt, [ref]$OldVerObj) -and ($OldVerObj -gt $NewVerObj))
+    if ($KeepOlderCustom) {
+        if (Test-Path $RobocopyExe) {
+            & $RobocopyExe ($BackupZapret.TrimEnd('\')) ($TargetZapret.TrimEnd('\')) /E /IS /IT /R:3 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+        } else {
+            Copy-Item -Path (Join-Path $BackupZapret '*') -Destination $TargetZapret -Recurse -Force -ErrorAction SilentlyContinue
         }
     } else {
-        Remove-Item -Path $TargetZapret -Recurse -Force -ErrorAction SilentlyContinue
-        Copy-Item -Path $BackupZapret -Destination $TargetZapret -Recurse -Force
+        $TargetLists = Join-Path $TargetZapret "lists"
+        New-Item -ItemType Directory -Force -Path $TargetLists | Out-Null
+        Get-ChildItem -Path (Join-Path $BackupZapret "lists") -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*-user.txt" -or $_.Name -eq "mw-rules-hosts.txt" } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $TargetLists $_.Name) -Force -ErrorAction SilentlyContinue
+        }
     }
-    Remove-Item -Path $BackupZapret -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $BackupZapret -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host "Готово! Открываем папку дистрибутива и запускаем mwExtendedRoutes $($Rel.tag_name)..." -ForegroundColor Green
 Start-Process explorer.exe -ArgumentList $AppDir
-if ($Exe) { Start-Process -FilePath $Exe.FullName -WorkingDirectory $AppDir }
+if ($Exe) { Start-Process -FilePath $Exe.FullName -ArgumentList '--replace-instance' -WorkingDirectory $AppDir }
 ```
 
 ### Linux x64 (Bash)
@@ -265,14 +305,14 @@ fi
 
 ---
 
-## Текущий статус — v0.9.15
+## Текущий статус — v0.9.16
 - [x] Этапы 1–5: VpnService, `libmwcore.so`, Non-Root `PROCESS-NAME`, ByeDPI + тестеры + тест скорости, PWDTT, цепочки прокси, живая топология/использование (`v0.1.0`–`v0.4.8`)
 - [x] Этап 6: Профили по устройствам/сетям, JSON v1 синхронизация, подписки, Geo-базы, 5-вкладочный UI, тональные акцентные темы с ползунками 0–100%, адаптивная топология, нумерованный конструктор цепочек (`v0.5.0`–`v0.5.4`)
-- [x] Этап 7: **Windows x64 & Linux x64 Desktop** (Compose Multiplatform + `mwcore-desktop`), единый блок **ByeDPI + Zapret v2.0.0** с общим прокси `ByeDPI` и фильтром стратегий по сайтам, встроенный **TG-WS-Proxy v1.12.0** (~70 мс), мобильная вертикальная вёрстка на ПК, нативные шрифты ОС, Mitchell-Netravali мультиразмерная иконка, 3-секционный экспорт/импорт YAML с подсветкой синтаксиса, точечный патч прокси по профилям, автозапуск на ПК с правами админа без UAC и полный паритет Android ↔ ПК (`v0.6.0`–`v0.9.15`)
+- [x] Этап 7: **Windows x64 & Linux x64 Desktop** (Compose Multiplatform + `mwcore-desktop`), единый блок **ByeDPI + Zapret v2.0.0** с общим прокси `ByeDPI` и фильтром стратегий по сайтам, встроенный **TG-WS-Proxy v1.12.0** (~70 мс), мобильная вертикальная вёрстка на ПК, нативные шрифты ОС, Mitchell-Netravali мультиразмерная иконка, 3-секционный экспорт/импорт YAML с подсветкой синтаксиса, точечный патч прокси по профилям, автозапуск на ПК с правами админа без UAC и полный паритет Android ↔ ПК (`v0.6.0`–`v0.9.16`)
 
 ## Облачная сборка и релизы (GitHub Actions)
 При каждом push / теге `v*` автоматически собираются все 3 платформы:
 - **Android**: подписанный Release APK (`arm64-v8a` + `x86_64`)
-- **Windows x64**: портативный архив (`mwExtendedRoutes-windows-x64-v0.9.15.zip`, включая `mwcore-desktop.exe`, `ciadpi.exe`, `pwdtt.exe`, `wintun.dll` и рекомендуемый `zapret v2.0.0`)
-- **Linux x64**: портативный архив (`mwExtendedRoutes-linux-x64-v0.9.15.tar.gz`, включая `mwcore-desktop`, `ciadpi`, `pwdtt` и `zapret v2.0.0`)
+- **Windows x64**: портативный архив (`mwExtendedRoutes-windows-x64-v0.9.16.zip`, включая `mwcore-desktop.exe`, `ciadpi.exe`, `pwdtt.exe`, `wintun.dll` и рекомендуемый `zapret v2.0.0`)
+- **Linux x64**: портативный архив (`mwExtendedRoutes-linux-x64-v0.9.16.tar.gz`, включая `mwcore-desktop`, `ciadpi`, `pwdtt` и `zapret v2.0.0`)
 - [Actions](https://github.com/mwar-ru/mwExtendedRoutes/actions) · [Releases](https://github.com/mwar-ru/mwExtendedRoutes/releases)

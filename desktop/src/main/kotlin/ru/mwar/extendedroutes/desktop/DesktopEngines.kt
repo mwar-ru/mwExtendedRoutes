@@ -692,6 +692,12 @@ object DesktopUpdateManager {
         if (DesktopPlatform.isWindows) {
             val psScript = File(updatesDir, "apply-update.ps1")
             val exeCandidate = File(targetAppDir, "mwExtendedRoutes.exe")
+            val needsElevation = runCatching {
+                val probe = File(targetAppDir, ".mw-update-write-test-${System.currentTimeMillis()}")
+                val ok = probe.createNewFile()
+                if (ok) probe.delete()
+                !ok
+            }.getOrDefault(true)
             fun psEsc(path: String): String = path.replace("'", "''")
             val srcPs = psEsc(unpackedRoot.absolutePath)
             val dstPs = psEsc(targetAppDir.absolutePath)
@@ -706,50 +712,82 @@ object DesktopUpdateManager {
                 function LogMsg(${'$'}m) {
                     try { Add-Content -Path ${'$'}log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + ${'$'}m) -Encoding UTF8 } catch {}
                 }
-                LogMsg "Старт установки обновления v${info.cleanVersion} (parentPid=$currentPid)"
+                LogMsg "Старт установки обновления v${info.cleanVersion} (parentPid=$currentPid, dst=$dstPs)"
                 ${'$'}parentPid = $currentPid
+                ${'$'}dst = '$dstPs'
+                ${'$'}src = '$srcPs'
+                ${'$'}exe = '$exePs'
                 if (${'$'}parentPid -gt 0) {
-                    for (${'$'}w = 0; ${'$'}w -lt 40; ${'$'}w++) {
+                    for (${'$'}w = 0; ${'$'}w -lt 30; ${'$'}w++) {
                         if (-not (Get-Process -Id ${'$'}parentPid -ErrorAction SilentlyContinue)) { break }
-                        Start-Sleep -Milliseconds 500
+                        Start-Sleep -Milliseconds 400
                     }
                     if (Get-Process -Id ${'$'}parentPid -ErrorAction SilentlyContinue) {
                         LogMsg "Принудительное завершение родительского процесса PID ${'$'}parentPid"
                         Stop-Process -Id ${'$'}parentPid -Force -ErrorAction SilentlyContinue
-                        Start-Sleep -Milliseconds 700
+                        Start-Sleep -Milliseconds 600
                     }
                 } else {
-                    Start-Sleep -Milliseconds 1800
+                    Start-Sleep -Milliseconds 1500
                 }
-                ${'$'}dst = '$dstPs'
-                ${'$'}src = '$srcPs'
-                ${'$'}exe = '$exePs'
-                foreach (${'$'}procName in @('mwcore-desktop', 'ciadpi', 'pwdtt', 'tg-ws-proxy')) {
+                foreach (${'$'}procName in @('mwExtendedRoutes', 'mwcore-desktop', 'ciadpi', 'winws', 'pwdtt', 'tg-ws-proxy')) {
                     Get-Process -Name ${'$'}procName -ErrorAction SilentlyContinue | ForEach-Object {
                         try {
                             ${'$'}pPath = ${'$'}_.Path
                             if (-not ${'$'}pPath -or ${'$'}pPath.StartsWith(${'$'}dst, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                LogMsg "Остановка процесса ${'$'}procName (PID ${'$'}(${'$'}_.Id))"
                                 Stop-Process -Id ${'$'}_.Id -Force -ErrorAction SilentlyContinue
                             }
                         } catch {}
                     }
                 }
-                Start-Sleep -Milliseconds 500
-                ${'$'}copied = ${'$'}false
-                for (${'$'}try = 1; ${'$'}try -le 6; ${'$'}try++) {
-                    try {
-                        Copy-Item -Path (Join-Path ${'$'}src '*') -Destination ${'$'}dst -Recurse -Force -ErrorAction Stop
-                        ${'$'}copied = ${'$'}true
-                        LogMsg "Файлы успешно обновлены (попытка ${'$'}try)"
-                        break
-                    } catch {
-                        LogMsg ("Попытка копирования ${'$'}try не удалась: " + ${'$'}_.Exception.Message)
-                        Start-Sleep -Milliseconds 1200
+                Start-Sleep -Milliseconds 700
+                ${'$'}srcAppDir = Join-Path ${'$'}src 'app'
+                ${'$'}dstAppDir = Join-Path ${'$'}dst 'app'
+                if ((Test-Path -LiteralPath ${'$'}srcAppDir) -and (Test-Path -LiteralPath ${'$'}dstAppDir)) {
+                    ${'$'}newJars = @(Get-ChildItem -LiteralPath ${'$'}srcAppDir -Filter 'desktop-*.jar' -File -ErrorAction SilentlyContinue | ForEach-Object { ${'$'}_.Name })
+                    Get-ChildItem -LiteralPath ${'$'}dstAppDir -Filter 'desktop-*.jar' -File -ErrorAction SilentlyContinue | ForEach-Object {
+                        if (${'$'}newJars -notcontains ${'$'}_.Name) {
+                            try { Remove-Item -LiteralPath ${'$'}_.FullName -Force -ErrorAction Stop; LogMsg "Удалён старый JAR: ${'$'}(${'$'}_.Name)" } catch {}
+                        }
                     }
                 }
+                ${'$'}copied = ${'$'}false
+                ${'$'}robocopyExe = Join-Path ${'$'}env:SystemRoot 'System32\robocopy.exe'
+                for (${'$'}try = 1; ${'$'}try -le 5; ${'$'}try++) {
+                    try {
+                        if (Test-Path -LiteralPath ${'$'}robocopyExe) {
+                            & ${'$'}robocopyExe (${'$'}src.TrimEnd('\')) (${'$'}dst.TrimEnd('\')) /E /IS /IT /R:4 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+                            ${'$'}rc = ${'$'}LASTEXITCODE
+                            if (${'$'}rc -ge 0 -and ${'$'}rc -le 7) {
+                                ${'$'}copied = ${'$'}true
+                                LogMsg "Robocopy завершён успешно (code=${'$'}rc, попытка ${'$'}try)"
+                                break
+                            } else {
+                                LogMsg "Robocopy вернул код ${'$'}rc (попытка ${'$'}try)"
+                            }
+                        } else {
+                            Get-ChildItem -LiteralPath ${'$'}src -Recurse -File | ForEach-Object {
+                                ${'$'}rel = ${'$'}_.FullName.Substring(${'$'}src.Length).TrimStart('\', '/')
+                                ${'$'}outPath = Join-Path ${'$'}dst ${'$'}rel
+                                ${'$'}outParent = Split-Path -Path ${'$'}outPath -Parent
+                                if (-not (Test-Path -LiteralPath ${'$'}outParent)) { New-Item -ItemType Directory -Path ${'$'}outParent -Force | Out-Null }
+                                Copy-Item -LiteralPath ${'$'}_.FullName -Destination ${'$'}outPath -Force -ErrorAction Stop
+                            }
+                            ${'$'}copied = ${'$'}true
+                            LogMsg "Пофайловое копирование завершено (попытка ${'$'}try)"
+                            break
+                        }
+                    } catch {
+                        LogMsg ("Попытка копирования ${'$'}try не удалась: " + ${'$'}_.Exception.Message)
+                    }
+                    Start-Sleep -Milliseconds 1200
+                }
                 if (${'$'}copied) {
-                    try { Remove-Item -Path '$arcPs' -Force -ErrorAction SilentlyContinue } catch {}
-                    try { Remove-Item -Path '$stgPs' -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+                    try { Remove-Item -LiteralPath '$arcPs' -Force -ErrorAction SilentlyContinue } catch {}
+                    try { Remove-Item -LiteralPath '$stgPs' -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+                } else {
+                    LogMsg "ВНИМАНИЕ: Не удалось полностью скопировать обновление в ${'$'}dst"
                 }
                 if (Test-Path -LiteralPath ${'$'}exe) {
                     LogMsg "Запуск обновлённого приложения: ${'$'}exe"
@@ -760,16 +798,18 @@ object DesktopUpdateManager {
                 """.trimIndent(),
                 Charsets.UTF_8
             )
-            // Отвязываем PowerShell от JVM через cmd /c start /b с перенаправлением потоков, чтобы установка не зависела от фокуса окна и завершения JVM
+            val scriptPs = psEsc(psScript.absolutePath)
+            val verbPart = if (needsElevation) " -Verb RunAs" else ""
+            val spawnCmd = "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','\"$scriptPs\"') -WindowStyle Hidden$verbPart"
+            // Спавним полностью отвязанный PowerShell через Start-Process без наследования дескрипторов лога
             ProcessBuilder(
-                "cmd.exe", "/c", "start", "", "/b",
-                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                "-File", psScript.absolutePath
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                "-Command", spawnCmd
             )
                 .directory(updatesDir)
                 .redirectInput(ProcessBuilder.Redirect.from(File("NUL")))
-                .redirectOutput(ProcessBuilder.Redirect.appendTo(updateLogFile))
-                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
         } else {
             val shScript = File(updatesDir, "apply-update.sh")
@@ -869,7 +909,7 @@ object DesktopUpdateManager {
 
         onProgress(100, "Перезапуск в v${info.cleanVersion}...")
         Thread {
-            runCatching { Thread.sleep(400) }
+            runCatching { Thread.sleep(900) }
             DesktopSingleInstanceGuard.release()
             kotlin.system.exitProcess(0)
         }.apply { isDaemon = false }.start()
@@ -2726,12 +2766,186 @@ class DesktopByeDpiManager {
     }
 }
 
+data class DesktopParsedWdttLink(
+    val peerHost: String,
+    val peerPort: Int,
+    val password: String,
+    val hashes: List<String>,
+    val suggestedName: String = "",
+    val workers: Int = 18,
+    val vkTeams: Boolean = false,
+    val turnTcp: Boolean = false,
+    val turnSni: String = ""
+) {
+    val peerAddr: String get() = "$peerHost:$peerPort"
+}
+
 class DesktopPwdttManager {
     companion object {
         const val PROXY_NAME = "PWDTT"
+        const val DEFAULT_WORKERS = 18
+
+        fun normalizeWorkers(raw: Int): Int {
+            if (raw <= 8) return DEFAULT_WORKERS
+            val clamped = raw.coerceIn(9, 108)
+            val rounded = ((clamped + 4) / 9) * 9
+            return rounded.coerceIn(9, 108)
+        }
+
+        fun parseHashesInput(raw: String): List<String> {
+            return raw.split(',', ';', ' ', '\n', '\t', '|')
+                .map { token ->
+                    val t = token.trim()
+                    when {
+                        t.contains("vk.com/call/join/") -> t.substringAfter("vk.com/call/join/").substringBefore("?").substringBefore("#").trim()
+                        t.contains("vk.ru/call/join/") -> t.substringAfter("vk.ru/call/join/").substringBefore("?").substringBefore("#").trim()
+                        else -> t
+                    }
+                }
+                .filter { it.isNotBlank() }
+                .distinct()
+        }
+
+        private fun urlDecode(s: String): String =
+            runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+
+        private fun parseQueryParams(query: String): Map<String, String> {
+            val map = LinkedHashMap<String, String>()
+            for (pair in query.split('&')) {
+                if (pair.isBlank()) continue
+                val eq = pair.indexOf('=')
+                if (eq > 0) {
+                    map[urlDecode(pair.substring(0, eq)).lowercase(Locale.US)] = urlDecode(pair.substring(eq + 1))
+                }
+            }
+            return map
+        }
+
+        fun parseWdttLink(rawLink: String): DesktopParsedWdttLink? {
+            val trimmed = rawLink.trim()
+            if (trimmed.isEmpty()) return null
+            val lower = trimmed.lowercase(Locale.US)
+            if (!lower.startsWith("wdtt://") && !lower.startsWith("tarvis://") && !lower.startsWith("qwdtt://")) {
+                return null
+            }
+
+            val fragName = if ('#' in trimmed) urlDecode(trimmed.substringAfter('#')).trim() else ""
+            val bodyNoFrag = trimmed.substringBefore('#')
+            val afterScheme = bodyNoFrag.substringAfter("://")
+
+            // Официальный формат Ivan4537/WDTT-Plus (TARVIS): wdtt://connect?v=1&host=...&dtls=...&password=...&hashes=...
+            // а также qwdtt://config?... и tarvis://connect?...
+            if (afterScheme.contains('?')) {
+                val q = parseQueryParams(afterScheme.substringAfter('?'))
+                val host = (q["host"] ?: q["server"] ?: q["ip"] ?: "").trim()
+                val peerRaw = (q["peer"] ?: "").trim()
+                val finalHost = when {
+                    host.isNotBlank() -> host
+                    peerRaw.contains(':') -> peerRaw.substringBeforeLast(':').trim('[', ']')
+                    else -> ""
+                }
+                val finalPort = (q["dtls"] ?: q["port"] ?: q["peer_port"] ?: peerRaw.substringAfterLast(':', "")).toIntOrNull()
+                    ?.takeIf { it in 1..65535 } ?: 56000
+                val password = (q["password"] ?: q["pass"] ?: q["key"] ?: "").trim()
+                val hashes = parseHashesInput(q["hashes"] ?: q["hash"] ?: q["vk_hashes"] ?: "")
+                val workers = normalizeWorkers((q["max_workers"] ?: q["workers"] ?: q["n"] ?: "").toIntOrNull() ?: DEFAULT_WORKERS)
+                val vkTeams = (q["vk_teams"] ?: q["teams"] ?: "").equals("true", true) ||
+                    (q["vk_teams"] ?: q["teams"] ?: "") == "1" ||
+                    hashes.isEmpty()
+                val turnTcp = (q["turn_tcp"] ?: q["turn_stream_first"] ?: q["tcp"] ?: "").let { it.equals("true", true) || it == "1" }
+                val turnSni = (q["turn_sni"] ?: q["sni"] ?: "").trim()
+                val name = (q["name"] ?: q["label"] ?: fragName).trim()
+                if (finalHost.isBlank()) return null
+                return DesktopParsedWdttLink(
+                    peerHost = finalHost,
+                    peerPort = finalPort,
+                    password = password,
+                    hashes = hashes,
+                    suggestedName = name,
+                    workers = workers,
+                    vkTeams = vkTeams,
+                    turnTcp = turnTcp,
+                    turnSni = turnSni
+                )
+            }
+
+            // Legacy формат: wdtt://IP:DTLS:WG:PROXY:PASS[:HASH1,HASH2][#Name]
+            val parts = afterScheme.split(':')
+            if (parts.size < 5) return null
+            val host = parts[0].trim()
+            val dtlsPort = parts[1].trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            val password = parts[4].trim()
+            val hashes = if (parts.size >= 6) parseHashesInput(parts.drop(5).joinToString(":")) else emptyList()
+            if (host.isBlank()) return null
+            return DesktopParsedWdttLink(
+                peerHost = host,
+                peerPort = dtlsPort,
+                password = password,
+                hashes = hashes,
+                suggestedName = fragName,
+                workers = DEFAULT_WORKERS,
+                vkTeams = hashes.isEmpty()
+            )
+        }
+
+        private fun getOrCreatePersistentSecret(fileName: String, generator: () -> String): String {
+            return runCatching {
+                val f = File(DesktopDirs.dataDir, fileName)
+                if (f.exists() && f.isFile) {
+                    val existing = f.readText(Charsets.UTF_8).trim()
+                    if (existing.isNotBlank()) return existing
+                }
+                val created = generator()
+                f.parentFile?.mkdirs()
+                f.writeText(created, Charsets.UTF_8)
+                created
+            }.getOrElse { generator() }
+        }
+
+        fun getOrCreateTeamsKey(): String = getOrCreatePersistentSecret("wdtt_teams_key.txt") {
+            val bytes = ByteArray(32)
+            java.security.SecureRandom().nextBytes(bytes)
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        }
+
+        fun getOrCreateDeviceId(): String = getOrCreatePersistentSecret("wdtt_device_id.txt") {
+            java.util.UUID.randomUUID().toString()
+        }
+
+        /**
+         * На Windows go_client из Ivan4537/WDTT-Plus требует -underlay-v4 <ifIndex> и -underlay-dns <ipv4>,
+         * указывающие на физический сетевой интерфейс (не Wintun/Mihomo/TAP/Loopback).
+         */
+        fun detectWindowsUnderlay(): Pair<Int, String>? {
+            if (!DesktopPlatform.isWindows) return null
+            return runCatching {
+                val script =
+                    "\$routes = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric; " +
+                    "foreach (\$r in \$routes) { " +
+                    "  \$a = Get-NetAdapter -InterfaceIndex \$r.InterfaceIndex -ErrorAction SilentlyContinue; " +
+                    "  if (\$null -eq \$a) { continue }; " +
+                    "  \$txt = (\$a.Name + ' ' + \$a.InterfaceDescription).ToLower(); " +
+                    "  if (\$txt -match 'wintun|mihomo|mwar|wireguard|tailscale|zerotier|tap-windows|openvpn|loopback|vethernet|hyper-v|vpn') { continue }; " +
+                    "  \$dns = (Get-DnsClientServerAddress -InterfaceIndex \$r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { \$_ -and \$_ -notmatch '^127\\.' -and \$_ -notmatch '^198\\.18\\.' } | Select-Object -First 1; " +
+                    "  if (-not \$dns) { \$dns = '77.88.8.8' }; " +
+                    "  Write-Output (\$r.InterfaceIndex.ToString() + '|' + \$dns); break " +
+                    "}"
+                val p = ProcessBuilder(
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                    "-Command", script
+                ).redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+                p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
+                val line = out.lines().map { it.trim() }.firstOrNull { it.contains('|') } ?: return@runCatching null
+                val idx = line.substringBefore('|').trim().toIntOrNull() ?: return@runCatching null
+                val dns = line.substringAfter('|').trim().ifBlank { "77.88.8.8" }
+                if (idx in 1..0xffffff) idx to dns else null
+            }.getOrNull()
+        }
     }
 
     private var proc: Process? = null
+    private var stdinWriter: java.io.BufferedWriter? = null
     private var activeSignature: String = ""
     @Volatile var isRunning: Boolean = false
         private set
@@ -2745,7 +2959,18 @@ class DesktopPwdttManager {
             statusText = "Отключён"
             return false
         }
-        val sig = "${settings.pwdttPort}|${settings.pwdttLink.trim()}|${settings.pwdttWorkers}|${settings.pwdttObfsMode}|${settings.pwdttTurnTcp}"
+        val parsed = parseWdttLink(settings.pwdttLink.trim())
+        if (parsed == null) {
+            stop()
+            statusText = "Неверная ссылка wdtt:// или tarvis://"
+            onLog("WARN", "WDTT-Plus: не удалось разобрать ссылку — ожидается wdtt://connect?... или tarvis://connect?...")
+            return false
+        }
+        val workers = normalizeWorkers(settings.pwdttWorkers)
+        val useVkTeams = settings.pwdttVkTeams || parsed.vkTeams || parsed.hashes.isEmpty()
+        val useTurnTcp = settings.pwdttTurnTcp || parsed.turnTcp
+        val turnSni = settings.pwdttTurnSni.trim().ifBlank { parsed.turnSni }
+        val sig = "${settings.pwdttPort}|${settings.pwdttLink.trim()}|$workers|$useVkTeams|$useTurnTcp|$turnSni"
         if (proc?.isAlive == true && activeSignature == sig) {
             return true
         }
@@ -2753,51 +2978,128 @@ class DesktopPwdttManager {
         val bin = DesktopDirs.resolveBin("pwdtt")
         if (!bin.exists()) {
             statusText = "pwdtt не найден"
-            onLog("WARN", "PWDTT: бинарник не найден (${bin.absolutePath})")
+            onLog("WARN", "WDTT-Plus: бинарник не найден (${bin.absolutePath})")
             return false
         }
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
         return try {
             val cmd = mutableListOf(
                 bin.absolutePath,
-                "-listen", "127.0.0.1:${settings.pwdttPort}",
-                "-link", settings.pwdttLink.trim(),
-                "-workers", settings.pwdttWorkers.coerceIn(1, 8).toString(),
-                "-obfs", settings.pwdttObfsMode.ifBlank { "video" }
+                "-peer", parsed.peerAddr,
+                "-startup-config-stdin=true",
+                "-mode", "socks5",
+                "-socks-listen", "127.0.0.1:${settings.pwdttPort}",
+                "-socks-udp=true",
+                "-listen", "127.0.0.1:0",
+                "-n", workers.toString(),
+                "-device-id", getOrCreateDeviceId(),
+                "-captcha-mode", "auto",
+                "-fingerprint", "firefox",
+                "-turn-stream-first=${if (useTurnTcp) "true" else "false"}"
             )
-            if (settings.pwdttTurnTcp) {
-                cmd += "-tcp"
+            if (turnSni.isNotBlank()) {
+                cmd += listOf("-turn-sni", turnSni)
             }
-            val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            Thread.sleep(160)
+            if (useVkTeams) {
+                cmd += "-vk-teams=true"
+            }
+            if (parsed.hashes.isNotEmpty()) {
+                cmd += "-hash-fallback=true"
+            }
+            if (DesktopPlatform.isWindows) {
+                val underlay = detectWindowsUnderlay()
+                if (underlay != null) {
+                    cmd += listOf("-underlay-v4", underlay.first.toString(), "-underlay-dns", underlay.second)
+                    onLog("INFO", "WDTT-Plus Windows underlay: ifIndex=${underlay.first}, dns=${underlay.second}")
+                } else {
+                    onLog("WARN", "WDTT-Plus: не удалось определить физический адаптер Windows (-underlay-v4)")
+                }
+            }
+
+            val teamsStoreFile = File(DesktopDirs.dataDir, "wdtt_teams_store.json")
+            val startPayload = JSONObject().apply {
+                put("vk_hashes", JSONArray(parsed.hashes))
+                put("connection_password", parsed.password)
+                put("teams_store", teamsStoreFile.absolutePath)
+                put("teams_key", getOrCreateTeamsKey())
+            }.toString()
+            val startB64 = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(startPayload.toByteArray(Charsets.UTF_8))
+
+            val p = ProcessBuilder(cmd)
+                .directory(DesktopDirs.dataDir)
+                .redirectErrorStream(true)
+                .start()
+
+            // Держим stdin открытым на всё время жизни процесса (на Windows EOF на stdin завершает go_client!)
+            val writer = p.outputStream.bufferedWriter(Charsets.UTF_8)
+            writer.write("START_CONFIG|$startB64\n")
+            writer.flush()
+
+            var lastOutLine = ""
+            Thread {
+                runCatching {
+                    p.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            val t = line!!.trim()
+                            if (t.isEmpty()) continue
+                            lastOutLine = t
+                            val lvl = when {
+                                t.contains("ERROR", true) || t.contains("FATAL", true) || t.contains("unavailable", true) -> "WARN"
+                                else -> "INFO"
+                            }
+                            onLog(lvl, t.take(260))
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; name = "wdtt-plus-log-reader" }.start()
+
+            Thread.sleep(280)
             if (!p.isAlive) {
-                statusText = "Ошибка запуска pwdtt"
+                runCatching { writer.close() }
+                val reason = lastOutLine.ifBlank { "exit=${runCatching { p.exitValue() }.getOrDefault(-1)}" }
+                statusText = "Ошибка запуска: ${reason.take(80)}"
+                onLog("ERROR", "WDTT-Plus завершился сразу после старта: $reason")
                 return false
             }
-            Thread {
-                runCatching { p.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
-            }.apply { isDaemon = true; name = "pwdtt-stdout-drain" }.start()
+
             proc = p
+            stdinWriter = writer
             activeSignature = sig
             isRunning = true
-            val tcpTag = if (settings.pwdttTurnTcp) ", TCP" else ""
-            statusText = "Активен 127.0.0.1:${settings.pwdttPort} (w:${settings.pwdttWorkers}, ${settings.pwdttObfsMode}$tcpTag)"
-            onLog("INFO", "PWDTT запущен на 127.0.0.1:${settings.pwdttPort} (workers=${settings.pwdttWorkers}, obfs=${settings.pwdttObfsMode}$tcpTag)")
+            val modeTag = buildString {
+                if (useVkTeams) append("VK Teams") else append("${parsed.hashes.size} хеш.")
+                if (useTurnTcp) append(" · TCP")
+            }
+            statusText = "Активен 127.0.0.1:${settings.pwdttPort} (w:$workers · $modeTag)"
+            onLog("INFO", "WDTT-Plus (TARVIS) запущен на 127.0.0.1:${settings.pwdttPort} -> ${parsed.peerAddr} (w=$workers, $modeTag)")
             true
         } catch (t: Throwable) {
             statusText = "Ошибка: ${t.message}"
+            onLog("ERROR", "WDTT-Plus ошибка запуска: ${t.message}")
             false
         }
     }
 
     @Synchronized
     fun stop() {
+        val w = stdinWriter
         val p = proc
+        stdinWriter = null
         proc = null
         activeSignature = ""
         isRunning = false
+        if (w != null) {
+            runCatching {
+                w.write("STOP\n")
+                w.flush()
+            }
+            runCatching { w.close() }
+        }
         if (p != null) {
-            runCatching { p.destroy() }
+            runCatching { p.waitFor(400, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            runCatching { if (p.isAlive) p.destroy() }
             runCatching { if (p.isAlive) p.destroyForcibly() }
         }
         statusText = "Остановлен"
@@ -3044,14 +3346,14 @@ object DesktopModuleVersionChecker {
     const val DEFAULT_TGWS_VERSION = DesktopTgWsManager.RECOMMENDED_VERSION
     const val DEFAULT_BYEDPI_VERSION = "0.17.3"
     const val DEFAULT_ZAPRET_VERSION = ZapretManager.RECOMMENDED_VERSION
-    const val DEFAULT_PWDTT_VERSION = "1.6.0"
+    const val DEFAULT_PWDTT_VERSION = "22"
 
     private val REPO_BY_ID = mapOf(
         "mihomo" to "MetaCubeX/mihomo",
         "tgws" to "Flowseal/tg-ws-proxy",
         "byedpi" to "hufrea/byedpi",
         "zapret" to "Flowseal/zapret-discord-youtube",
-        "pwdtt" to "luminescq/PWDTT"
+        "pwdtt" to "Ivan4537/WDTT-Plus"
     )
 
     private fun releasesUrlFor(id: String, latest: Boolean = false): String {
@@ -3079,7 +3381,7 @@ object DesktopModuleVersionChecker {
 
     private fun cleanVer(raw: String, fallback: String): String {
         val s = raw.trim().removePrefix("v").removePrefix("V")
-        val m = Regex("""(d+.d+(?:.d+)?)""").find(s)
+        val m = Regex("""(d+(?:.d+){0,2})""").find(s)
         return m?.groupValues?.getOrNull(1) ?: s.ifBlank { fallback }
     }
 
@@ -3098,7 +3400,7 @@ object DesktopModuleVersionChecker {
             DesktopModuleVersionItem(id = "tgws", title = "tg-ws", currentVersion = tgwsCur, releaseUrl = releasesUrlFor("tgws")),
             DesktopModuleVersionItem(id = "byedpi", title = "byedpi", currentVersion = byedpiCur, releaseUrl = releasesUrlFor("byedpi")),
             DesktopModuleVersionItem(id = "zapret", title = "zapret", currentVersion = zapretCur, canSelfUpdate = true, releaseUrl = releasesUrlFor("zapret")),
-            DesktopModuleVersionItem(id = "pwdtt", title = "pwdtt", currentVersion = pwdttCur, releaseUrl = releasesUrlFor("pwdtt"))
+            DesktopModuleVersionItem(id = "pwdtt", title = "wdtt-plus", currentVersion = pwdttCur, releaseUrl = releasesUrlFor("pwdtt"))
         )
     }
 
@@ -3178,6 +3480,7 @@ data class DesktopProfileEntry(
     val networkTrigger: String = "any",
     val wifiSsids: List<String> = emptyList(),
     val overrideRulesYaml: String = "",
+    val overrideProxiesYaml: String = "",
     val routingModeOverride: String = "",
     val dnsModeOverride: String = "",
     val globalProxyOverride: String = ""
@@ -3528,6 +3831,7 @@ object DesktopStoreManager {
                     networkTrigger = o.optString("networkTrigger", "any").ifBlank { "any" },
                     wifiSsids = ssids,
                     overrideRulesYaml = o.optString("overrideRulesYaml", ""),
+                    overrideProxiesYaml = o.optString("overrideProxiesYaml", ""),
                     routingModeOverride = o.optString("routingModeOverride", ""),
                     dnsModeOverride = o.optString("dnsModeOverride", ""),
                     globalProxyOverride = o.optString("globalProxyOverride", "")
@@ -3552,6 +3856,7 @@ object DesktopStoreManager {
                 put("networkTrigger", p.networkTrigger)
                 put("wifiSsids", JSONArray(p.wifiSsids))
                 if (p.overrideRulesYaml.isNotBlank()) put("overrideRulesYaml", p.overrideRulesYaml)
+                if (p.overrideProxiesYaml.isNotBlank()) put("overrideProxiesYaml", p.overrideProxiesYaml)
                 if (p.routingModeOverride.isNotBlank()) put("routingModeOverride", p.routingModeOverride)
                 if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
                 if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
@@ -3892,6 +4197,22 @@ data class DesktopTargetRuleItem(
 )
 
 object DesktopYamlHelper {
+    /**
+     * Прямой TCP-пинг host:port — используется для пинга закомментированных прокси,
+     * а также как фолбек, если ядро Mihomo остановлено или не вернуло задержку.
+     */
+    fun tcpPingHostPort(host: String, port: Int, timeoutMs: Int = 2500): Int {
+        val cleanHost = host.trim().trim('[', ']')
+        if (cleanHost.isEmpty() || port !in 1..65535) return -1
+        return runCatching {
+            val start = System.nanoTime()
+            java.net.Socket().use { sock ->
+                sock.connect(java.net.InetSocketAddress(cleanHost, port), timeoutMs.coerceIn(500, 6000))
+            }
+            ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+        }.getOrDefault(-1)
+    }
+
     fun extractAllTargetsForPicker(yaml: String): List<String> = extractAllTargetCandidates(yaml)
 
     fun extractAllTargetCandidates(yaml: String): List<String> {
@@ -6247,6 +6568,326 @@ object DesktopYamlHelper {
         return out.joinToString("\n") to overrideEntries.size
     }
 
+    private data class DesktopProfileProxyOverrideSpec(
+        val name: String,
+        val fields: LinkedHashMap<String, List<String>>
+    )
+
+    private fun splitTopLevelFlowPairs(inner: String): List<String> {
+        val parts = mutableListOf<String>()
+        val cur = StringBuilder()
+        var depthBrace = 0
+        var depthBracket = 0
+        var inSingle = false
+        var inDouble = false
+        for (ch in inner) {
+            when {
+                ch == '\'' && !inDouble -> { inSingle = !inSingle; cur.append(ch) }
+                ch == '"' && !inSingle -> { inDouble = !inDouble; cur.append(ch) }
+                !inSingle && !inDouble && ch == '{' -> { depthBrace++; cur.append(ch) }
+                !inSingle && !inDouble && ch == '}' -> { if (depthBrace > 0) depthBrace--; cur.append(ch) }
+                !inSingle && !inDouble && ch == '[' -> { depthBracket++; cur.append(ch) }
+                !inSingle && !inDouble && ch == ']' -> { if (depthBracket > 0) depthBracket--; cur.append(ch) }
+                !inSingle && !inDouble && depthBrace == 0 && depthBracket == 0 && ch == ',' -> {
+                    val s = cur.toString().trim()
+                    if (s.isNotEmpty()) parts.add(s)
+                    cur.setLength(0)
+                }
+                else -> cur.append(ch)
+            }
+        }
+        val tail = cur.toString().trim()
+        if (tail.isNotEmpty()) parts.add(tail)
+        return parts
+    }
+
+    private fun parseProfileProxyOverrideSpecs(overrideProxiesYaml: String): List<DesktopProfileProxyOverrideSpec> {
+        if (overrideProxiesYaml.isBlank()) return emptyList()
+        val rawLines = overrideProxiesYaml.replace("\r\n", "\n").replace("\r", "\n").lines()
+        val rawBlocks = mutableListOf<MutableList<String>>()
+        var curBlock: MutableList<String>? = null
+        var itemIndent = -1
+        for (line in rawLines) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            if (curBlock == null && t.equals("proxies:", ignoreCase = true)) continue
+            val lead = line.takeWhile { it == ' ' || it == '\t' }.length
+            if (t.startsWith("- ") && (curBlock == null || lead <= itemIndent)) {
+                itemIndent = lead
+                curBlock = mutableListOf(line)
+                rawBlocks.add(curBlock)
+            } else if (curBlock != null) {
+                curBlock.add(line)
+            }
+        }
+        val out = mutableListOf<DesktopProfileProxyOverrideSpec>()
+        for (block in rawBlocks) {
+            val firstTrim = block.first().trim()
+            val fields = linkedMapOf<String, List<String>>()
+            var name = ""
+            if (firstTrim.startsWith("-") && firstTrim.contains("{") && firstTrim.contains("}")) {
+                val inner = firstTrim.substringAfter("{").substringBeforeLast("}")
+                for (pair in splitTopLevelFlowPairs(inner)) {
+                    val cIdx = pair.indexOf(':')
+                    if (cIdx <= 0) continue
+                    val k = pair.substring(0, cIdx).trim()
+                    val v = pair.substring(cIdx + 1).trim()
+                    val kl = k.lowercase(Locale.US)
+                    if (kl == "name") {
+                        name = v.trim().trim('"', '\'')
+                    } else if (kl.isNotEmpty()) {
+                        fields[kl] = listOf("$k: $v")
+                    }
+                }
+            } else {
+                val expanded = mutableListOf<Pair<Int, String>>()
+                val baseLead = block.first().takeWhile { it == ' ' || it == '\t' }.length
+                val firstAfterDash = firstTrim.removePrefix("-").trim()
+                if (firstAfterDash.isNotEmpty()) {
+                    expanded.add((baseLead + 2) to firstAfterDash)
+                }
+                for (idx in 1 until block.size) {
+                    val l = block[idx]
+                    val lt = l.trim()
+                    if (lt.isEmpty() || lt.startsWith("#")) continue
+                    val ind = l.takeWhile { it == ' ' || it == '\t' }.length
+                    expanded.add(ind to lt)
+                }
+                val topFieldIndent = expanded.firstOrNull()?.first ?: (baseLead + 2)
+                var i = 0
+                while (i < expanded.size) {
+                    val (ind, text) = expanded[i]
+                    val cIdx = text.indexOf(':')
+                    if (cIdx <= 0) {
+                        i++
+                        continue
+                    }
+                    val k = text.substring(0, cIdx).trim()
+                    val kl = k.lowercase(Locale.US)
+                    val v = text.substring(cIdx + 1).trim()
+                    val collected = mutableListOf<String>()
+                    collected.add(if (v.isEmpty()) "$k:" else "$k: $v")
+                    var j = i + 1
+                    while (j < expanded.size && expanded[j].first > ind) {
+                        val relSpaces = (expanded[j].first - ind).coerceAtLeast(2)
+                        collected.add(" ".repeat(relSpaces) + expanded[j].second)
+                        j++
+                    }
+                    if (kl == "name") {
+                        name = v.substringBefore(" #").trim().trim('"', '\'')
+                    } else if (ind <= topFieldIndent && kl.isNotEmpty()) {
+                        fields[kl] = collected
+                    }
+                    i = j
+                }
+            }
+            if (name.isNotBlank() && fields.isNotEmpty()) {
+                out.add(DesktopProfileProxyOverrideSpec(name = name, fields = fields))
+            }
+        }
+        return out
+    }
+
+    fun countProfileProxyOverrides(overrideProxiesYaml: String): Int =
+        parseProfileProxyOverrideSpecs(overrideProxiesYaml).size
+
+    private fun extractProxyItemName(itemLines: List<String>): String {
+        for (line in itemLines) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            if (t.startsWith("-") && t.contains("{") && t.contains("}")) {
+                val inner = t.substringAfter("{").substringBeforeLast("}")
+                for (pair in splitTopLevelFlowPairs(inner)) {
+                    val cIdx = pair.indexOf(':')
+                    if (cIdx <= 0) continue
+                    if (pair.substring(0, cIdx).trim().equals("name", ignoreCase = true)) {
+                        return pair.substring(cIdx + 1).trim().trim('"', '\'')
+                    }
+                }
+                return ""
+            }
+            val cleaned = if (t.startsWith("- ")) t.removePrefix("- ").trim() else t
+            val cIdx = cleaned.indexOf(':')
+            if (cIdx > 0 && cleaned.substring(0, cIdx).trim().equals("name", ignoreCase = true)) {
+                return cleaned.substring(cIdx + 1).substringBefore(" #").trim().trim('"', '\'')
+            }
+        }
+        return ""
+    }
+
+    private fun applyProxyOverrideToItemLines(
+        itemLines: List<String>,
+        spec: DesktopProfileProxyOverrideSpec
+    ): List<String> {
+        if (itemLines.isEmpty()) return itemLines
+        val firstLine = itemLines.first()
+        val firstTrim = firstLine.trim()
+        val itemLeadSpaces = firstLine.takeWhile { it == ' ' || it == '\t' }.length
+        val itemIndent = " ".repeat(itemLeadSpaces)
+        val fieldIndent = " ".repeat(itemLeadSpaces + 2)
+
+        val normalizedBlock: List<String> = if (firstTrim.startsWith("-") && firstTrim.contains("{") && firstTrim.contains("}")) {
+            val inner = firstTrim.substringAfter("{").substringBeforeLast("}")
+            val pairs = splitTopLevelFlowPairs(inner)
+            val expanded = mutableListOf<String>()
+            pairs.forEachIndexed { idx, p ->
+                expanded.add(if (idx == 0) "${itemIndent}- $p" else "${fieldIndent}$p")
+            }
+            if (expanded.isEmpty()) itemLines else expanded
+        } else {
+            itemLines
+        }
+
+        val remaining = LinkedHashMap<String, List<String>>(spec.fields)
+        val out = mutableListOf<String>()
+        var idx = 0
+        while (idx < normalizedBlock.size) {
+            val line = normalizedBlock[idx]
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) {
+                out.add(line)
+                idx++
+                continue
+            }
+            val isDashLine = idx == 0 && t.startsWith("- ")
+            val lead = line.takeWhile { it == ' ' || it == '\t' }.length
+            val effIndent = if (isDashLine) lead + 2 else lead
+            val body = if (isDashLine) t.removePrefix("- ").trim() else t
+            val cIdx = body.indexOf(':')
+            val keyLower = if (cIdx > 0) body.substring(0, cIdx).trim().lowercase(Locale.US) else ""
+            if (keyLower.isNotEmpty() && keyLower != "name" && remaining.containsKey(keyLower)) {
+                val repl = remaining.remove(keyLower)!!
+                repl.forEachIndexed { rIdx, rLine ->
+                    if (isDashLine && rIdx == 0) {
+                        out.add("${itemIndent}- $rLine")
+                    } else {
+                        out.add("${fieldIndent}$rLine")
+                    }
+                }
+                idx++
+                while (idx < normalizedBlock.size) {
+                    val nt = normalizedBlock[idx].trim()
+                    if (nt.isEmpty() || nt.startsWith("#")) break
+                    val nLead = normalizedBlock[idx].takeWhile { it == ' ' || it == '\t' }.length
+                    if (nLead > effIndent) {
+                        idx++
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                out.add(line)
+                idx++
+            }
+        }
+        for ((_, extraLines) in remaining) {
+            for (rLine in extraLines) {
+                out.add("${fieldIndent}$rLine")
+            }
+        }
+        return out
+    }
+
+    fun mergeProfileProxyOverrides(baseYaml: String, overrideProxiesYaml: String): Pair<String, Int> {
+        val specs = parseProfileProxyOverrideSpecs(overrideProxiesYaml)
+        if (specs.isEmpty()) return baseYaml to 0
+        val specByName = linkedMapOf<String, DesktopProfileProxyOverrideSpec>()
+        for (s in specs) {
+            specByName[s.name.lowercase(Locale.US)] = s
+        }
+        val matchedKeys = mutableSetOf<String>()
+        var appliedCount = 0
+
+        val lines = baseYaml.replace("\r\n", "\n").split('\n')
+        var proxiesHeaderIdx = -1
+        var proxiesEndIdx = lines.size
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                if (proxiesHeaderIdx < 0 && t.startsWith("proxies:")) {
+                    proxiesHeaderIdx = i
+                } else if (proxiesHeaderIdx >= 0) {
+                    proxiesEndIdx = i
+                    break
+                }
+            }
+        }
+
+        fun formatStandaloneSpec(spec: DesktopProfileProxyOverrideSpec): List<String> {
+            val safeName = if (spec.name.any { it == ':' || it == '#' || it == ',' }) "\"${spec.name.replace("\"", "")}\"" else spec.name
+            val res = mutableListOf("  - name: $safeName")
+            for ((_, fl) in spec.fields) {
+                for (l in fl) res.add("    $l")
+            }
+            return res
+        }
+
+        val out = ArrayList<String>(lines.size + specs.size * 6)
+        if (proxiesHeaderIdx < 0) {
+            out.addAll(lines)
+            val additions = specs.filter { it.fields.containsKey("type") && it.fields.containsKey("server") }
+            if (additions.isNotEmpty()) {
+                out.add("proxies:")
+                for (sp in additions) {
+                    out.addAll(formatStandaloneSpec(sp))
+                    appliedCount++
+                }
+            }
+            return out.joinToString("\n") to appliedCount
+        }
+
+        for (i in 0..proxiesHeaderIdx) out.add(lines[i])
+
+        val sectionLines = lines.subList(proxiesHeaderIdx + 1, proxiesEndIdx)
+        var baseItemIndent = -1
+        var i = 0
+        while (i < sectionLines.size) {
+            val line = sectionLines[i]
+            val t = line.trim()
+            val lead = line.takeWhile { it == ' ' || it == '\t' }.length
+            val isItemStart = t.startsWith("- ") && (baseItemIndent < 0 || lead <= baseItemIndent)
+            if (!isItemStart) {
+                out.add(line)
+                i++
+                continue
+            }
+            if (baseItemIndent < 0) baseItemIndent = lead
+            val itemLines = mutableListOf(line)
+            i++
+            while (i < sectionLines.size) {
+                val nl = sectionLines[i]
+                val nt = nl.trim()
+                val nLead = nl.takeWhile { it == ' ' || it == '\t' }.length
+                if (nt.startsWith("- ") && nLead <= baseItemIndent) break
+                itemLines.add(nl)
+                i++
+            }
+            val pName = extractProxyItemName(itemLines)
+            val key = pName.lowercase(Locale.US)
+            val spec = if (key.isNotEmpty()) specByName[key] else null
+            if (spec != null) {
+                out.addAll(applyProxyOverrideToItemLines(itemLines, spec))
+                matchedKeys.add(key)
+                appliedCount++
+            } else {
+                out.addAll(itemLines)
+            }
+        }
+
+        for (spec in specs) {
+            val key = spec.name.lowercase(Locale.US)
+            if (key !in matchedKeys && spec.fields.containsKey("type") && spec.fields.containsKey("server")) {
+                out.addAll(formatStandaloneSpec(spec))
+                appliedCount++
+            }
+        }
+
+        for (k in proxiesEndIdx until lines.size) out.add(lines[k])
+        return out.joinToString("\n") to appliedCount
+    }
+
     fun buildRuntimeYaml(
         rawYaml: String,
         settings: DesktopSettings,
@@ -6256,26 +6897,30 @@ object DesktopYamlHelper {
         activeProfile: DesktopProfileEntry? = null,
         proxyPatches: List<DesktopProxyPatchEntry> = emptyList()
     ): String {
-        val effectiveRoutingMode = activeProfile?.routingModeOverride?.takeIf { it.isNotBlank() }
+        val effProf = if (settings.profilesEnabled) activeProfile else null
+        val effectiveRoutingMode = effProf?.routingModeOverride?.takeIf { it.isNotBlank() }
             ?.let { DesktopRoutingMode.fromKey(it) } ?: settings.routingMode
-        val effectiveDnsMode = activeProfile?.dnsModeOverride?.takeIf { it.isNotBlank() }
+        val effectiveDnsMode = effProf?.dnsModeOverride?.takeIf { it.isNotBlank() }
             ?.let { DesktopDnsEnhancedMode.fromKey(it) } ?: settings.dnsEnhancedMode
-        val effectiveGlobalGroup = activeProfile?.globalProxyOverride?.takeIf { it.isNotBlank() }
+        val effectiveGlobalGroup = effProf?.globalProxyOverride?.takeIf { it.isNotBlank() }
             ?: settings.globalSelectedGroup
 
         var yaml = rawYaml.replace("\r\n", "\n")
-        if (activeProfile != null && proxyPatches.isNotEmpty()) {
+        if (effProf != null && proxyPatches.isNotEmpty()) {
             yaml = DesktopStoreManager.applyProxyPatchesForProfile(
                 yaml = yaml,
                 patches = proxyPatches,
-                profileId = activeProfile.id,
-                profileName = activeProfile.name,
+                profileId = effProf.id,
+                profileName = effProf.name,
                 deviceName = settings.deviceName
             ).first
         }
-        // 0. Локальные приоритетные правила активного профиля (поверх глобальных правил, только в runtime)
-        if (activeProfile != null && activeProfile.overrideRulesYaml.isNotBlank()) {
-            yaml = mergeProfileOverrideRules(yaml, activeProfile.overrideRulesYaml).first
+        // 0. Переопределения прокси и приоритетные правила активного профиля (только в runtime)
+        if (effProf != null && effProf.overrideProxiesYaml.isNotBlank()) {
+            yaml = mergeProfileProxyOverrides(yaml, effProf.overrideProxiesYaml).first
+        }
+        if (effProf != null && effProf.overrideRulesYaml.isNotBlank()) {
+            yaml = mergeProfileOverrideRules(yaml, effProf.overrideRulesYaml).first
         }
         // 1. Обновляем mode, mixed-port, dns.listen (если порт занят) и DNS enhanced-mode (fake-ip / redir-host)
         val topMode = if (effectiveRoutingMode == DesktopRoutingMode.APPS_ONLY) "rule" else effectiveRoutingMode.key

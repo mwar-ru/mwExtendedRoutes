@@ -2378,6 +2378,7 @@ private fun AndroidTopStatusBar(
     checkingUpdate: Boolean,
     hasUpdate: Boolean,
     updateStatusText: String,
+    profilesEnabled: Boolean = false,
     onSelectProfile: (String) -> Unit,
     onOpenSettingsProfiles: () -> Unit,
     onCheckUpdateClick: () -> Unit,
@@ -2434,7 +2435,8 @@ private fun AndroidTopStatusBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            // Кликабельный переключатель профиля
+            // Кликабельный переключатель профиля (виден только если включена опция профилей)
+            if (profilesEnabled) {
             Box {
                 Row(
                     modifier = Modifier
@@ -2494,6 +2496,7 @@ private fun AndroidTopStatusBar(
                         }
                     )
                 }
+            }
             }
             // Кнопка версии + проверки обновлений
             Box {
@@ -2648,6 +2651,7 @@ private fun AndroidTopStatusBar(
                 fontSize = 9.5.sp,
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
@@ -4206,6 +4210,7 @@ private fun MwAppRoot(
                 checkingUpdate = checkingUpdate,
                 hasUpdate = updateInfo?.isNewer == true || downloadedApk != null,
                 updateStatusText = updateStatus,
+                profilesEnabled = syncConfig.profilesEnabled,
                 onSelectProfile = { profileId -> activateProfileAndReload(profileId) },
                 onOpenSettingsProfiles = {
                     settingsSubTab = 0
@@ -6418,6 +6423,8 @@ private fun DashboardTab(
     var editPwdttObfs by remember { mutableStateOf("audio") }
     var editPwdttTurnTcp by remember { mutableStateOf(false) }
     var editPwdttWorkers by remember { mutableStateOf("18") }
+    var editPwdttVkTeams by remember { mutableStateOf(false) }
+    var editPwdttTurnSni by remember { mutableStateOf("") }
 
     var pendingProxyLink by remember { mutableStateOf<ParsedProxyLink?>(null) }
     var pendingProxyName by remember { mutableStateOf("") }
@@ -6618,11 +6625,13 @@ private fun DashboardTab(
             password = parsed.password,
             hashes = hashesOverride,
             deviceId = if (existingIdx >= 0) pwdttProfiles[existingIdx].deviceId else UUID.randomUUID().toString(),
-            workers = parsed.workers,
+            workers = PwdttPrefs.normalizeWorkers(parsed.workers),
             obfsMode = if (existingIdx >= 0) pwdttProfiles[existingIdx].obfsMode else "audio",
             turnTcp = if (existingIdx >= 0) pwdttProfiles[existingIdx].turnTcp else false,
             enabled = true,
-            rawLink = rawLink
+            rawLink = rawLink,
+            vkTeams = if (existingIdx >= 0) pwdttProfiles[existingIdx].vkTeams else (parsed.vkTeams || hashesOverride.isEmpty()),
+            turnSni = if (existingIdx >= 0) pwdttProfiles[existingIdx].turnSni else parsed.turnSni
         )
         val nextList = if (existingIdx >= 0) {
             pwdttProfiles.toMutableList().apply { set(existingIdx, profile) }
@@ -6633,7 +6642,7 @@ private fun DashboardTab(
         PwdttPrefs.saveProfiles(context, nextList)
 
         val proxyYaml = ProxyLinkParser.buildSocks5ProxyYaml(cleanName, localPort, "127.0.0.1", true)
-        onAddProxyAndGroup(cleanName, groupName, proxyYaml, "PWDTT: $cleanName (:$localPort)")
+        onAddProxyAndGroup(cleanName, groupName, proxyYaml, "WDTT-Plus: $cleanName (:$localPort)")
         notifyServiceRestartPwdtt()
         unifiedLinkInput = ""
         unifiedProxyHint = if (state.running) {
@@ -6646,14 +6655,18 @@ private fun DashboardTab(
     fun handleUnifiedLinkSubmit(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
-        if (trimmed.startsWith("wdtt://", ignoreCase = true) || trimmed.startsWith("qwdtt://", ignoreCase = true)) {
+        if (
+            trimmed.startsWith("wdtt://", ignoreCase = true) ||
+            trimmed.startsWith("tarvis://", ignoreCase = true) ||
+            trimmed.startsWith("qwdtt://", ignoreCase = true)
+        ) {
             val parsed = PwdttPrefs.parseWdttLink(trimmed)
             if (parsed == null) {
-                unifiedProxyHint = "Неверный формат wdtt://. Ожидается wdtt://IP:DTLS:WG:PROXY:PASS:HASH или qwdtt://config?..."
+                unifiedProxyHint = "Неверный формат ссылки. Ожидается wdtt://connect?..., tarvis://connect?..., wdtt://IP:DTLS:WG:PROXY:PASS или qwdtt://config?..."
                 return
             }
             val isFirst = pwdttProfiles.isEmpty()
-            if (isFirst && parsed.hashes.isNotEmpty()) {
+            if (isFirst && (parsed.hashes.isNotEmpty() || parsed.vkTeams)) {
                 commitPwdttProfile(
                     parsed = parsed,
                     rawLink = trimmed,
@@ -6668,7 +6681,7 @@ private fun DashboardTab(
                     PwdttPrefs.DEFAULT_FIRST_PROXY_NAME
                 } else {
                     ProxyLinkParser.sanitizeProxyName(parsed.suggestedName)
-                        .ifEmpty { "PWDTT-${pwdttProfiles.size + 1}" }
+                        .ifEmpty { "WDTT-${pwdttProfiles.size + 1}" }
                 }
                 pendingWdttHashes = parsed.hashes.joinToString(", ")
             }
@@ -6697,9 +6710,11 @@ private fun DashboardTab(
     val nonPwdttYamlProxies = remember(yamlProxies, pwdttNamesLower) {
         yamlProxies.filterNot { entry ->
             entry.name.equals("ByeDPI", ignoreCase = true) ||
+                entry.name.equals("Zapret", ignoreCase = true) ||
                 entry.name.equals(TgWsSettings.PROXY_NAME, ignoreCase = true) ||
-                entry.name.lowercase() in pwdttNamesLower ||
-                (entry.name.equals("PWDTT", ignoreCase = true) && pwdttProfiles.isEmpty() && entry.serverSummary == "127.0.0.1:10808")
+                entry.name.equals("PWDTT", ignoreCase = true) ||
+                entry.name.equals("WDTT", ignoreCase = true) ||
+                entry.name.lowercase() in pwdttNamesLower
         }
     }
 
@@ -6814,34 +6829,54 @@ private fun DashboardTab(
         }
     }
 
-    fun pingSingleProxy(proxyName: String) {
-        if (!CoreState.state.value.running) {
-            unifiedProxyHint = "Запустите VPN, чтобы замерить пинг через mihomo"
-            return
+    suspend fun measureProxyDelay(proxyName: String): Int {
+        val running = CoreState.state.value.running
+        val yamlEntry = yamlProxies.firstOrNull { it.name.equals(proxyName, ignoreCase = true) }
+        val pwdttEntry = pwdttProfiles.firstOrNull { it.proxyName.equals(proxyName, ignoreCase = true) }
+        val isActiveInCore = running && (
+            yamlEntry?.enabled == true ||
+                pwdttEntry?.enabled == true ||
+                proxyName.equals("ByeDPI", ignoreCase = true) ||
+                proxyName.equals(TgWsSettings.PROXY_NAME, ignoreCase = true)
+            )
+        if (isActiveInCore) {
+            val viaCore = CoreBridge.testProxyDelay(proxyName)
+            if (viaCore > 0) return viaCore
         }
+        if (yamlEntry != null && yamlEntry.server.isNotBlank() && yamlEntry.port in 1..65535) {
+            return ProxyLinkParser.tcpPingHostPort(yamlEntry.server, yamlEntry.port, 2500)
+        }
+        if (pwdttEntry != null) {
+            val host = pwdttEntry.peerAddr.substringBefore(':').trim()
+            val port = pwdttEntry.peerAddr.substringAfter(':', "").toIntOrNull() ?: 443
+            if (host.isNotBlank() && port in 1..65535) {
+                return ProxyLinkParser.tcpPingHostPort(host, port, 2500)
+            }
+        }
+        return -1
+    }
+
+    fun pingSingleProxy(proxyName: String) {
         if (proxyName in pingingProxies) return
         scope.launch {
             pingingProxies = pingingProxies + proxyName
-            val ms = withContext(Dispatchers.IO) { CoreBridge.testProxyDelay(proxyName) }
+            val ms = withContext(Dispatchers.IO) { measureProxyDelay(proxyName) }
             proxyDelays = proxyDelays + (proxyName to ms)
             pingingProxies = pingingProxies - proxyName
         }
     }
 
     fun pingAllActiveProxies() {
-        if (!CoreState.state.value.running) {
-            unifiedProxyHint = "Запустите VPN, чтобы замерить пинг всех прокси"
-            return
-        }
         if (pingingAll) return
+        val running = CoreState.state.value.running
         val targets = buildList {
-            if (byeDpiEnabled) add("ByeDPI")
-            if (tgWsSettings.enabled) add(TgWsSettings.PROXY_NAME)
-            pwdttProfiles.filter { it.enabled }.forEach { add(it.proxyName) }
-            nonPwdttYamlProxies.filter { it.enabled }.forEach { add(it.name) }
+            if (running && byeDpiEnabled) add("ByeDPI")
+            if (running && tgWsSettings.enabled) add(TgWsSettings.PROXY_NAME)
+            pwdttProfiles.forEach { add(it.proxyName) }
+            nonPwdttYamlProxies.forEach { add(it.name) }
         }.distinct()
         if (targets.isEmpty()) {
-            unifiedProxyHint = "Нет включённых прокси для замера"
+            unifiedProxyHint = "Нет прокси для замера"
             return
         }
         scope.launch {
@@ -6850,9 +6885,9 @@ private fun DashboardTab(
             unifiedProxyHint = "Замер пинга (${targets.size} узлов)..."
             val results = withContext(Dispatchers.IO) {
                 coroutineScope {
-                    targets.chunked(4).flatMap { batch ->
+                    targets.chunked(6).flatMap { batch ->
                         batch.map { name ->
-                            async { name to CoreBridge.testProxyDelay(name) }
+                            async { name to measureProxyDelay(name) }
                         }.awaitAll()
                     }
                 }
@@ -6906,8 +6941,8 @@ private fun DashboardTab(
         }.take(6)
     }
 
-    val totalProxyItems = nonPwdttYamlProxies.size
-    val enabledProxyItems = nonPwdttYamlProxies.count { it.enabled }
+    val totalProxyItems = nonPwdttYamlProxies.size + pwdttProfiles.size
+    val enabledProxyItems = nonPwdttYamlProxies.count { it.enabled } + pwdttProfiles.count { it.enabled }
     val liveGroupsByName = remember(liveProxies.groups) {
         liveProxies.groups.associateBy { it.name }
     }
@@ -6999,7 +7034,7 @@ private fun DashboardTab(
             onMutateRulesYaml = onMutateRulesYaml
         )
 
-        // Компактная строка чипов встроенных модулей (ByeDPI, TG-WS, PWDTT) без лишней обёртки и заголовка
+        // Компактная строка чипов основных модулей (ByeDPI, TG-WS) — WDTT-Plus находится внутри «Прокси и подключения»
         val byeTesting = ByeDpiLiveTesterState.isBusy || state.byeDpiSmartAutoRunning
         val byeDotColor = when {
             byeTesting -> palette.warning
@@ -7014,9 +7049,6 @@ private fun DashboardTab(
         }
         val tgDotColor = if (tgWsSettings.enabled) palette.success else palette.textMuted
         val tgSubtitle = if (tgWsSettings.enabled) ":${tgWsSettings.port}" else "Выкл"
-        val activePwdttCount = pwdttProfiles.count { it.enabled }
-        val pwdttDotColor = if (activePwdttCount > 0) palette.success else palette.textMuted
-        val pwdttSubtitle = if (pwdttProfiles.isEmpty()) "Добавить" else "$activePwdttCount/${pwdttProfiles.size} вкл"
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -7024,8 +7056,7 @@ private fun DashboardTab(
         ) {
             listOf(
                 Triple("BYEDPI", "ByeDPI", Pair(byeDotColor, byeSubtitle)),
-                Triple("TG_WS", "TG-WS", Pair(tgDotColor, tgSubtitle)),
-                Triple("PWDTT", "PWDTT", Pair(pwdttDotColor, pwdttSubtitle))
+                Triple("TG_WS", "TG-WS", Pair(tgDotColor, tgSubtitle))
             ).forEach { (key, title, meta) ->
                 val (dotColor, sub) = meta
                 val isActiveChip = dotColor != palette.textMuted
@@ -7069,13 +7100,14 @@ private fun DashboardTab(
                         fontFamily = FontFamily.Monospace,
                         color = if (isActiveChip) dotColor else palette.textMuted,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
         }
 
-        // Раскрываемая inline-карточка «Прокси и группы» (свёрнута по умолчанию; внутри: 1. Прокси развёрнуты, 2. Группы свёрнуты)
+        // Раскрываемая inline-карточка «Прокси и подключения» с вкладками: Прокси | WDTT-Plus | Группы
         DashboardInlineProxiesCard(
             state = state,
             palette = palette,
@@ -7088,6 +7120,7 @@ private fun DashboardTab(
             activeProxyGroupPreview = activeProxyGroupPreview,
             detailedProxyGroups = detailedProxyGroups,
             nonPwdttYamlProxies = nonPwdttYamlProxies,
+            pwdttProfiles = pwdttProfiles,
             liveProxies = liveProxies,
             liveGroupsByName = liveGroupsByName,
             liveGroupsExpanded = liveGroupsExpanded,
@@ -7130,6 +7163,14 @@ private fun DashboardTab(
             },
             onScanQr = { showQrScanChoiceDialog = true },
             onSubmitLink = { handleUnifiedLinkSubmit(unifiedLinkInput) },
+            onSubmitDirectLink = { rawLink ->
+                val link = rawLink.trim().ifEmpty { readClipboardText().trim() }
+                if (link.isNotEmpty()) {
+                    handleUnifiedLinkSubmit(link)
+                } else {
+                    unifiedProxyHint = "Буфер обмена пуст"
+                }
+            },
             onAddManualProxy = {
                 proxyEditorOldName = null
                 proxyEditorQuickName = "MyProxy"
@@ -7185,6 +7226,25 @@ private fun DashboardTab(
             },
             onToggleProxy = { entry, checked ->
                 requestToggleProxy(entry.name, checked)
+            },
+            onEditPwdtt = { profile ->
+                editingPwdttProfile = profile
+                editPwdttHashes = profile.hashes.joinToString(", ")
+                editPwdttObfs = profile.obfsMode
+                editPwdttTurnTcp = profile.turnTcp
+                editPwdttWorkers = profile.workers.toString()
+                editPwdttVkTeams = profile.vkTeams
+                editPwdttTurnSni = profile.turnSni
+            },
+            onTogglePwdtt = { profile, checked ->
+                requestToggleProxy(profile.proxyName, checked) {
+                    val updated = pwdttProfiles.map {
+                        if (it.id == profile.id) it.copy(enabled = checked) else it
+                    }
+                    pwdttProfiles = updated
+                    PwdttPrefs.saveProfiles(context, updated)
+                    notifyServiceRestartPwdtt()
+                }
             },
             onHint = { unifiedProxyHint = it },
             onMutateRulesYaml = onMutateRulesYaml
@@ -7438,6 +7498,8 @@ private fun DashboardTab(
                                         editPwdttObfs = profile.obfsMode
                                         editPwdttTurnTcp = profile.turnTcp
                                         editPwdttWorkers = profile.workers.toString()
+                                        editPwdttVkTeams = profile.vkTeams
+                                        editPwdttTurnSni = profile.turnSni
                                     },
                                     onDelete = {
                                         val updated = pwdttProfiles.filterNot { it.id == profile.id }
@@ -7558,12 +7620,38 @@ private fun DashboardTab(
             editPwdttObfs = editPwdttObfs,
             editPwdttTurnTcp = editPwdttTurnTcp,
             editPwdttWorkers = editPwdttWorkers,
+            editPwdttVkTeams = editPwdttVkTeams,
+            editPwdttTurnSni = editPwdttTurnSni,
+            delayMs = proxyDelays[editingProfile.proxyName],
+            isTestingDelay = editingProfile.proxyName in pingingProxies,
             detailedProxyGroups = detailedProxyGroups,
             rulesYaml = rulesYaml,
             onHashesChange = { editPwdttHashes = it },
             onObfsChange = { editPwdttObfs = it },
             onTurnTcpChange = { editPwdttTurnTcp = it },
             onWorkersChange = { editPwdttWorkers = it },
+            onVkTeamsChange = { editPwdttVkTeams = it },
+            onTurnSniChange = { editPwdttTurnSni = it },
+            onPing = { pingSingleProxy(editingProfile.proxyName) },
+            onCopyLink = {
+                copyShareLinkToClipboard(editingProfile.proxyName, PwdttPrefs.buildShareLink(editingProfile))
+            },
+            onShowQr = {
+                qrSharePayload = editingProfile.proxyName to PwdttPrefs.buildShareLink(editingProfile)
+            },
+            onDelete = {
+                val updated = pwdttProfiles.filterNot { it.id == editingProfile.id }
+                pwdttProfiles = updated
+                PwdttPrefs.saveProfiles(context, updated)
+                notifyServiceRestartPwdtt()
+                onDeleteProxyAndGroup(
+                    editingProfile.proxyName,
+                    editingProfile.groupName,
+                    "Удалён WDTT-Plus: ${editingProfile.proxyName}"
+                )
+                editingPwdttProfile = null
+                unifiedProxyHint = "Профиль ${editingProfile.proxyName} удалён"
+            },
             onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
             onEditGroup = { grp -> openGroupEditorFor(grp) },
             onCreateGroup = { openNewGroupEditorForProxy(editingProfile.proxyName) },
@@ -7576,7 +7664,9 @@ private fun DashboardTab(
                             hashes = nextHashes,
                             obfsMode = editPwdttObfs,
                             turnTcp = editPwdttTurnTcp,
-                            workers = workersNum
+                            workers = PwdttPrefs.normalizeWorkers(workersNum),
+                            vkTeams = editPwdttVkTeams,
+                            turnSni = editPwdttTurnSni.trim()
                         )
                     } else p
                 }
@@ -7679,6 +7769,9 @@ private fun DashboardTab(
     }
 
     if (showProxyEditorModal) {
+        val currentEditorEntry = remember(yamlProxies, proxyEditorOldName) {
+            proxyEditorOldName?.let { target -> yamlProxies.firstOrNull { it.name.equals(target, ignoreCase = true) } }
+        }
         DashboardProxyEditorModal(
             palette = palette,
             proxyEditorOldName = proxyEditorOldName,
@@ -7689,6 +7782,8 @@ private fun DashboardTab(
             proxyEditorQuickType = proxyEditorQuickType,
             proxyEditorQuickServer = proxyEditorQuickServer,
             proxyEditorQuickPort = proxyEditorQuickPort,
+            delayMs = proxyEditorOldName?.let { proxyDelays[it] },
+            isTestingDelay = proxyEditorOldName != null && proxyEditorOldName in pingingProxies,
             detailedProxyGroups = detailedProxyGroups,
             rulesYaml = rulesYaml,
             onYamlChange = { proxyEditorYaml = it },
@@ -7700,6 +7795,17 @@ private fun DashboardTab(
                 proxyEditorQuickServer = qServer
                 proxyEditorQuickPort = qPort
                 proxyEditorYaml = builtYaml
+            },
+            onPingProxy = { pName -> pingSingleProxy(pName) },
+            onCopyLink = {
+                if (currentEditorEntry != null) {
+                    copyShareLinkToClipboard(currentEditorEntry.name, ProxyLinkParser.buildShareUri(currentEditorEntry))
+                }
+            },
+            onShowQr = {
+                if (currentEditorEntry != null) {
+                    qrSharePayload = currentEditorEntry.name to ProxyLinkParser.buildShareUri(currentEditorEntry)
+                }
             },
             onToggleGroup = { gName, en -> requestToggleProxyGroup(gName, en) },
             onEditGroup = { grp -> openGroupEditorFor(grp) },
@@ -7764,6 +7870,7 @@ private fun DashboardTab(
             groupEditorRawMode = groupEditorRawMode,
             yamlProxies = yamlProxies,
             detailedProxyGroups = detailedProxyGroups,
+            rulesYaml = rulesYaml,
             onNameChange = { groupEditorName = it },
             onTypeChange = { groupEditorType = it },
             onMembersChange = { groupEditorSelectedMembers = it },
@@ -7772,6 +7879,12 @@ private fun DashboardTab(
             onRawModeChange = { nextRaw, syncedYaml ->
                 groupEditorYaml = syncedYaml
                 groupEditorRawMode = nextRaw
+            },
+            onMutateRulesYaml = onMutateRulesYaml,
+            onDeleteGroup = { gName ->
+                onDeleteProxyGroupByName(gName)
+                showGroupEditorModal = false
+                unifiedProxyHint = "Группа $gName удалена"
             },
             onDismiss = { showGroupEditorModal = false },
             onSave = { effectiveGroupYaml, parsedGrpName ->
@@ -8109,6 +8222,8 @@ private fun DashboardTgWsRow(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
                             color = badgeColor,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(palette.surface)
@@ -8393,19 +8508,33 @@ private fun DashboardPwdttProfileRow(
     onToggleEnabled: (Boolean) -> Unit
 ) {
     val pwdttColor = ProxyColorPalette.colorFor(profile.proxyName, LocalProxyColors.current, palette.isDark)
+    val badgeText = when {
+        isTestingDelay -> "…"
+        delayMs == null -> "—"
+        delayMs < 0 -> "✕"
+        else -> "${delayMs}ms"
+    }
+    val badgeColor = when {
+        isTestingDelay -> palette.primary
+        delayMs == null -> palette.textMuted
+        delayMs < 0 -> palette.danger
+        delayMs < 180 -> palette.success
+        delayMs < 450 -> palette.warning
+        else -> palette.danger
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.editorBg, RoundedCornerShape(8.dp))
             .border(1.dp, if (profile.enabled) pwdttColor.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .padding(horizontal = 9.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
                     text = profile.proxyName,
@@ -8413,50 +8542,25 @@ private fun DashboardPwdttProfileRow(
                     fontWeight = FontWeight.SemiBold,
                     color = if (profile.enabled) pwdttColor else palette.textMuted,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Text(
-                    text = "PWDTT :${profile.localPort}",
-                    fontSize = 10.sp,
+                    text = "WDTT :${profile.localPort}",
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (profile.enabled) pwdttColor else palette.textMuted,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier
                         .background(if (profile.enabled) pwdttColor.copy(alpha = 0.14f) else palette.surface, RoundedCornerShape(4.dp))
                         .padding(horizontal = 5.dp, vertical = 1.dp)
                 )
-                if (profile.enabled) {
-                    val badgeText = when {
-                        isTestingDelay -> "…"
-                        delayMs == null -> "⚡"
-                        delayMs < 0 -> "✕"
-                        else -> "${delayMs}ms"
-                    }
-                    val badgeColor = when {
-                        isTestingDelay -> palette.primary
-                        delayMs == null -> palette.textMuted
-                        delayMs < 0 -> palette.danger
-                        delayMs < 180 -> palette.success
-                        delayMs < 450 -> palette.warning
-                        else -> palette.danger
-                    }
-                    Text(
-                        text = badgeText,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = badgeColor,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(palette.surface)
-                            .border(0.75.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
-                            .clickable(onClick = onPing)
-                            .padding(horizontal = 4.dp, vertical = 1.dp)
-                    )
-                }
             }
+            val modeMeta = if (profile.vkTeams || profile.hashes.isEmpty()) "VK Teams" else "${profile.hashes.size} хеш."
             Text(
                 text = (if (profile.enabled) "Вкл" else "Выкл (#)") +
-                    " · ${profile.groupName} · ${profile.peerAddr} · ${profile.hashes.size} хеш.",
+                    " · ${profile.peerAddr} · $modeMeta",
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 color = palette.textMuted,
@@ -8464,51 +8568,31 @@ private fun DashboardPwdttProfileRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Box(
+        Text(
+            text = badgeText,
+            fontSize = 9.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = badgeColor,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier
-                .size(26.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(5.dp))
                 .background(palette.surface)
-                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                .clickable(onClick = onCopyLink),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("📋", fontSize = 11.sp, color = palette.textPrimary)
-        }
+                .border(0.75.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(5.dp))
+                .clickable(onClick = onPing)
+                .padding(horizontal = 6.dp, vertical = 3.dp)
+        )
         Box(
             modifier = Modifier
-                .size(26.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(palette.surface)
-                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                .clickable(onClick = onShowQr),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("QR", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = palette.primary)
-        }
-        Box(
-            modifier = Modifier
-                .size(26.dp)
+                .size(28.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(palette.surface)
                 .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                 .clickable(onClick = onEdit),
             contentAlignment = Alignment.Center
         ) {
-            Text("⚙", fontSize = 12.sp, color = palette.primary)
-        }
-        if (proxiesBlockExpanded) {
-            Box(
-                modifier = Modifier
-                    .size(26.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                    .clickable(onClick = onDelete),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("✕", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.danger)
-            }
+            MwVectorIcon(kind = "settings", color = palette.primary, size = 14.dp)
         }
         Switch(
             checked = profile.enabled,
@@ -8532,19 +8616,33 @@ internal fun DashboardYamlProxyRow(
     onToggleEnabled: (Boolean) -> Unit
 ) {
     val proxyColor = ProxyColorPalette.colorFor(entry.name, LocalProxyColors.current, palette.isDark)
+    val badgeText = when {
+        isTestingDelay -> "…"
+        delayMs == null -> "—"
+        delayMs < 0 -> "✕"
+        else -> "${delayMs}ms"
+    }
+    val badgeColor = when {
+        isTestingDelay -> palette.primary
+        delayMs == null -> palette.textMuted
+        delayMs < 0 -> palette.danger
+        delayMs < 180 -> palette.success
+        delayMs < 450 -> palette.warning
+        else -> palette.danger
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.editorBg, RoundedCornerShape(8.dp))
             .border(1.dp, if (entry.enabled) proxyColor.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .padding(horizontal = 9.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
                     text = entry.name,
@@ -8552,13 +8650,16 @@ internal fun DashboardYamlProxyRow(
                     fontWeight = FontWeight.SemiBold,
                     color = if (entry.enabled) proxyColor else palette.textMuted,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Text(
                     text = entry.type.uppercase(),
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (entry.enabled) proxyColor else palette.textMuted,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier
                         .background(
                             if (entry.enabled) proxyColor.copy(alpha = 0.14f) else palette.surface,
@@ -8566,39 +8667,10 @@ internal fun DashboardYamlProxyRow(
                         )
                         .padding(horizontal = 5.dp, vertical = 1.dp)
                 )
-                if (entry.enabled) {
-                    val badgeText = when {
-                        isTestingDelay -> "…"
-                        delayMs == null -> "⚡"
-                        delayMs < 0 -> "✕"
-                        else -> "${delayMs}ms"
-                    }
-                    val badgeColor = when {
-                        isTestingDelay -> palette.primary
-                        delayMs == null -> palette.textMuted
-                        delayMs < 0 -> palette.danger
-                        delayMs < 180 -> palette.success
-                        delayMs < 450 -> palette.warning
-                        else -> palette.danger
-                    }
-                    Text(
-                        text = badgeText,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = badgeColor,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(palette.surface)
-                            .border(0.75.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
-                            .clickable(onClick = onPing)
-                            .padding(horizontal = 4.dp, vertical = 1.dp)
-                    )
-                }
             }
             Text(
                 text = buildString {
-                    append(if (entry.enabled) "Вкл" else "Выкл (# в конфиге)")
+                    append(if (entry.enabled) "Вкл" else "Выкл (#)")
                     if (entry.serverSummary.isNotEmpty()) {
                         append(" · ${entry.serverSummary}")
                     }
@@ -8610,51 +8682,31 @@ internal fun DashboardYamlProxyRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Box(
+        Text(
+            text = badgeText,
+            fontSize = 9.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = badgeColor,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier
-                .size(26.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(5.dp))
                 .background(palette.surface)
-                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                .clickable(onClick = onCopyLink),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("📋", fontSize = 11.sp, color = palette.textPrimary)
-        }
+                .border(0.75.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(5.dp))
+                .clickable(onClick = onPing)
+                .padding(horizontal = 6.dp, vertical = 3.dp)
+        )
         Box(
             modifier = Modifier
-                .size(26.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(palette.surface)
-                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                .clickable(onClick = onShowQr),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("QR", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = palette.primary)
-        }
-        Box(
-            modifier = Modifier
-                .size(26.dp)
+                .size(28.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(palette.surface)
                 .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                 .clickable(onClick = onEdit),
             contentAlignment = Alignment.Center
         ) {
-            Text("⚙", fontSize = 12.sp, color = palette.primary)
-        }
-        if (proxiesBlockExpanded) {
-            Box(
-                modifier = Modifier
-                    .size(26.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                    .clickable(onClick = onDelete),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("✕", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.danger)
-            }
+            MwVectorIcon(kind = "settings", color = palette.primary, size = 14.dp)
         }
         Switch(
             checked = entry.enabled,
@@ -9016,6 +9068,7 @@ private fun DashboardVpnRoutingCard(
                     fontFamily = FontFamily.Monospace,
                     color = palette.textSecondary,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -9219,7 +9272,8 @@ private fun DashboardVpnRoutingCard(
                                     },
                                     fontSize = 9.5.sp,
                                     color = palette.textMuted,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                             Text("▾", fontSize = 12.sp, color = palette.textSecondary)
@@ -9232,13 +9286,15 @@ private fun DashboardVpnRoutingCard(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        text = if (pingingAll) "⏳ Проверка пинга…" else "⚡ Проверить пинг всех",
+                                        text = if (pingingAll) "Проверка пинга…" else "Проверить пинг всех",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = palette.primary
+                                        color = palette.primary,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 },
-                                enabled = !pingingAll && state.running,
+                                enabled = !pingingAll,
                                 onClick = { onPingAll() }
                             )
                             HorizontalDivider(color = palette.divider)
@@ -9272,11 +9328,14 @@ private fun DashboardVpnRoutingCard(
                                                 }
                                             }
                                             if (dMs != null) {
+                                                Spacer(modifier = Modifier.width(8.dp))
                                                 Text(
                                                     text = if (dMs > 0) "${dMs} ms" else "✕",
                                                     fontSize = 10.sp,
                                                     fontFamily = FontFamily.Monospace,
-                                                    color = if (dMs > 0) palette.success else palette.danger
+                                                    color = if (dMs > 0) palette.success else palette.danger,
+                                                    maxLines = 1,
+                                                    softWrap = false
                                                 )
                                             }
                                         }
@@ -9352,7 +9411,14 @@ private fun DashboardVpnRoutingCard(
                                                     )
                                                     if (dMs != null && dMs > 0) {
                                                         Spacer(modifier = Modifier.width(8.dp))
-                                                        Text("${dMs} ms", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = palette.success)
+                                                        Text(
+                                                            text = "${dMs} ms",
+                                                            fontSize = 10.sp,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            color = palette.success,
+                                                            maxLines = 1,
+                                                            softWrap = false
+                                                        )
                                                     }
                                                 }
                                             },
@@ -11543,7 +11609,7 @@ private fun AndroidEmbeddedComponentsCard(
                 AndroidComponentVersionRow("mihomo", "Mihomo (libmwcore)", "1.19.35", "MetaCubeX/mihomo"),
                 AndroidComponentVersionRow("byedpi", "ByeDPI (libciadpi)", "0.17.3", "hufrea/byedpi"),
                 AndroidComponentVersionRow("tgws", "TG-WS Proxy", "1.12.0", "Flowseal/tg-ws-proxy"),
-                AndroidComponentVersionRow("pwdtt", "PWDTT (libpwdtt)", "1.6.0", "luminescq/PWDTT")
+                AndroidComponentVersionRow("pwdtt", "WDTT-Plus (TARVIS)", "22", "Ivan4537/WDTT-Plus")
             )
         )
     }
@@ -11682,6 +11748,7 @@ private fun DashboardInlineProxiesCard(
     activeProxyGroupPreview: List<String>,
     detailedProxyGroups: List<ProxyGroupYamlEntry>,
     nonPwdttYamlProxies: List<ProxyYamlEntry>,
+    pwdttProfiles: List<PwdttProfile>,
     liveProxies: LiveProxiesSnapshot,
     liveGroupsByName: Map<String, LiveProxyGroupInfo>,
     liveGroupsExpanded: Boolean,
@@ -11702,6 +11769,7 @@ private fun DashboardInlineProxiesCard(
     onPasteFromClipboard: () -> Unit,
     onScanQr: () -> Unit,
     onSubmitLink: () -> Unit,
+    onSubmitDirectLink: (String) -> Unit,
     onAddManualProxy: () -> Unit,
     onOpenGroupsManager: () -> Unit,
     onSelectLiveNode: (String, String) -> Unit,
@@ -11715,12 +11783,20 @@ private fun DashboardInlineProxiesCard(
     onEditProxy: (ProxyYamlEntry) -> Unit,
     onDeleteProxy: (ProxyYamlEntry) -> Unit,
     onToggleProxy: (ProxyYamlEntry, Boolean) -> Unit,
+    onEditPwdtt: (PwdttProfile) -> Unit,
+    onTogglePwdtt: (PwdttProfile, Boolean) -> Unit,
     onHint: (String) -> Unit,
     onMutateRulesYaml: (String, String) -> Unit
 ) {
-    val activeProxyNames = remember(nonPwdttYamlProxies) {
-        nonPwdttYamlProxies.filter { it.enabled }.map { it.name }
+    var activeSubTab by remember { mutableIntStateOf(0) } // 0 = Прокси, 1 = WDTT-Plus, 2 = Группы
+    var wdttQuickLink by remember { mutableStateOf("") }
+    val activeProxyNames = remember(nonPwdttYamlProxies, pwdttProfiles) {
+        nonPwdttYamlProxies.filter { it.enabled }.map { it.name } +
+            pwdttProfiles.filter { it.enabled }.map { it.proxyName }
     }
+    val enabledYamlCount = remember(nonPwdttYamlProxies) { nonPwdttYamlProxies.count { it.enabled } }
+    val enabledWdttCount = remember(pwdttProfiles) { pwdttProfiles.count { it.enabled } }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -11745,7 +11821,7 @@ private fun DashboardInlineProxiesCard(
                 ) {
                     MwVectorIcon(kind = "sliders", color = palette.primary, size = 13.dp)
                     Text(
-                        text = "Прокси и группы ($enabledProxyItems/$totalProxyItems)",
+                        text = "Прокси и подключения ($enabledProxyItems/$totalProxyItems)",
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary,
@@ -11758,7 +11834,7 @@ private fun DashboardInlineProxiesCard(
                         activeProxyNames.isNotEmpty() -> activeProxyNames.take(3).joinToString(", ") +
                             if (activeProxyNames.size > 3) " (+${activeProxyNames.size - 3})" else ""
                         activeProxyGroupPreview.isNotEmpty() -> activeProxyGroupPreview.take(3).joinToString(", ")
-                        else -> "Прокси: $enabledProxyItems · Групп: ${activeProxyGroupPreview.size}/${detailedProxyGroups.size}"
+                        else -> "Прокси: $enabledYamlCount · WDTT: $enabledWdttCount · Групп: ${activeProxyGroupPreview.size}/${detailedProxyGroups.size}"
                     }
                     Text(
                         text = previewText,
@@ -11792,7 +11868,9 @@ private fun DashboardInlineProxiesCard(
                     text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = palette.primary
+                    color = palette.primary,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -11804,9 +11882,12 @@ private fun DashboardInlineProxiesCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Прокси: $enabledProxyItems/$totalProxyItems · Групп: ${activeProxyGroupPreview.size}/${detailedProxyGroups.size}",
+                    text = "Все узлы: $enabledProxyItems/$totalProxyItems · Групп: ${activeProxyGroupPreview.size}/${detailedProxyGroups.size}",
                     fontSize = 10.5.sp,
-                    color = palette.textSecondary
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Row(
@@ -11821,10 +11902,12 @@ private fun DashboardInlineProxiesCard(
                     ) {
                         MwVectorIcon(kind = "bolt", color = palette.primary, size = 11.dp)
                         Text(
-                            text = if (pingingAll) "Пинг…" else "Пинг",
+                            text = if (pingingAll) "Пинг…" else "Пинг всех",
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = palette.textPrimary
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                     Box(
@@ -11839,7 +11922,9 @@ private fun DashboardInlineProxiesCard(
                             text = if (proxiesBlockExpanded) "Скрыть ▴" else "+ Добавить",
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = palette.primary
+                            color = palette.primary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -11859,7 +11944,44 @@ private fun DashboardInlineProxiesCard(
                 )
             }
 
-            if (state.running && liveProxies.groups.isNotEmpty()) {
+            // Сегментированная навигация внутри карточки: Прокси | WDTT-Plus | Группы
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.editorBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(
+                    Triple(0, "Прокси", "$enabledYamlCount/${nonPwdttYamlProxies.size}"),
+                    Triple(1, "WDTT-Plus", "$enabledWdttCount/${pwdttProfiles.size}"),
+                    Triple(2, "Группы", "${activeProxyGroupPreview.size}/${detailedProxyGroups.size}")
+                ).forEach { (idx, label, countText) ->
+                    val sel = activeSubTab == idx
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (sel) palette.primary else Color.Transparent)
+                            .clickable { activeSubTab = idx }
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "$label ($countText)",
+                            fontSize = 10.5.sp,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                            color = if (sel) palette.primaryContent else palette.textPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (state.running && liveProxies.groups.isNotEmpty() && activeSubTab == 2) {
                 LiveProxyGroupsCard(
                     palette = palette,
                     groups = liveProxies.groups,
@@ -11871,45 +11993,104 @@ private fun DashboardInlineProxiesCard(
                 )
             }
 
-            // 1. Сначала — отдельные прокси (по умолчанию развёрнуты)
-            if (nonPwdttYamlProxies.isNotEmpty()) {
-                DashboardStandaloneProxiesSection(
-                    palette = palette,
-                    expanded = proxiesStandaloneExpanded,
-                    proxiesBlockExpanded = true,
-                    nonPwdttYamlProxies = nonPwdttYamlProxies,
-                    proxyDelays = proxyDelays,
-                    pingingProxies = pingingProxies,
-                    onToggleExpanded = onToggleStandaloneExpanded,
-                    onPingProxy = onPingProxy,
-                    onCopyLink = onCopyProxyLink,
-                    onShowQr = onShowProxyQr,
-                    onEditProxy = onEditProxy,
-                    onDeleteProxy = onDeleteProxy,
-                    onToggleProxy = onToggleProxy
-                )
+            when (activeSubTab) {
+                0 -> {
+                    DashboardStandaloneProxiesSection(
+                        palette = palette,
+                        expanded = true,
+                        proxiesBlockExpanded = true,
+                        nonPwdttYamlProxies = nonPwdttYamlProxies,
+                        proxyDelays = proxyDelays,
+                        pingingProxies = pingingProxies,
+                        onToggleExpanded = onToggleStandaloneExpanded,
+                        onPingProxy = onPingProxy,
+                        onCopyLink = onCopyProxyLink,
+                        onShowQr = onShowProxyQr,
+                        onEditProxy = onEditProxy,
+                        onDeleteProxy = onDeleteProxy,
+                        onToggleProxy = onToggleProxy,
+                        embeddedInTabs = true
+                    )
+                }
+                1 -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = wdttQuickLink,
+                                onValueChange = { wdttQuickLink = it },
+                                placeholder = { Text("wdtt://connect?... или tarvis://...", fontSize = 10.5.sp) },
+                                singleLine = true,
+                                textStyle = TextStyle(fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = {
+                                    val link = wdttQuickLink.trim()
+                                    wdttQuickLink = ""
+                                    onSubmitDirectLink(link)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = if (wdttQuickLink.isBlank()) "Вставить" else "+ Доб.",
+                                    fontSize = 11.sp,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                        if (pwdttProfiles.isEmpty()) {
+                            Text(
+                                text = "Профили WDTT-Plus (TARVIS) ещё не добавлены. Вставьте ссылку wdtt:// или tarvis:// выше (VK Teams работает без хешей звонка).",
+                                fontSize = 11.sp,
+                                color = palette.textMuted
+                            )
+                        } else {
+                            pwdttProfiles.forEach { profile ->
+                                DashboardPwdttProfileRow(
+                                    profile = profile,
+                                    palette = palette,
+                                    proxiesBlockExpanded = true,
+                                    delayMs = proxyDelays[profile.proxyName],
+                                    isTestingDelay = profile.proxyName in pingingProxies,
+                                    onPing = { onPingProxy(profile.proxyName) },
+                                    onEdit = { onEditPwdtt(profile) },
+                                    onDelete = {},
+                                    onToggleEnabled = { checked -> onTogglePwdtt(profile, checked) }
+                                )
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    DashboardProxyGroupsSection(
+                        state = state,
+                        palette = palette,
+                        expanded = true,
+                        detailedProxyGroups = detailedProxyGroups,
+                        activeProxyGroupPreview = activeProxyGroupPreview,
+                        liveGroupsByName = liveGroupsByName,
+                        proxyDelays = proxyDelays,
+                        rulesYaml = rulesYaml,
+                        expandedRulesGroupName = expandedRulesGroupName,
+                        onToggleExpanded = onToggleGroupsExpanded,
+                        onExpandedRulesGroupChange = onExpandedRulesGroupChange,
+                        onCreateGroup = onCreateGroup,
+                        onEditGroup = onEditGroup,
+                        onToggleGroup = onToggleGroup,
+                        onRefreshLiveProxies = onRefreshLiveProxies,
+                        onHint = onHint,
+                        onMutateRulesYaml = onMutateRulesYaml,
+                        embeddedInTabs = true
+                    )
+                }
             }
-
-            // 2. Затем — прокси-группы (по умолчанию свёрнуты)
-            DashboardProxyGroupsSection(
-                state = state,
-                palette = palette,
-                expanded = proxiesGroupsExpanded,
-                detailedProxyGroups = detailedProxyGroups,
-                activeProxyGroupPreview = activeProxyGroupPreview,
-                liveGroupsByName = liveGroupsByName,
-                proxyDelays = proxyDelays,
-                rulesYaml = rulesYaml,
-                expandedRulesGroupName = expandedRulesGroupName,
-                onToggleExpanded = onToggleGroupsExpanded,
-                onExpandedRulesGroupChange = onExpandedRulesGroupChange,
-                onCreateGroup = onCreateGroup,
-                onEditGroup = onEditGroup,
-                onToggleGroup = onToggleGroup,
-                onRefreshLiveProxies = onRefreshLiveProxies,
-                onHint = onHint,
-                onMutateRulesYaml = onMutateRulesYaml
-            )
         }
     }
 }
@@ -12303,13 +12484,13 @@ private fun DashboardPendingWdttModal(
     }
     val parsedHashesList = PwdttPrefs.parseHashesInput(pendingWdttHashes)
     CompactModalDialog(
-        title = if (pendingWdttIsFirst) "Настройка PWDTT" else "Новое подключение PWDTT",
+        title = if (pendingWdttIsFirst) "Настройка WDTT-Plus (TARVIS)" else "Новое подключение WDTT-Plus",
         palette = palette,
         onDismiss = onDismiss,
         footer = {
             TextButton(onClick = onDismiss) { Text("Отмена") }
             Button(
-                enabled = previewName.isNotEmpty() && parsedHashesList.isNotEmpty(),
+                enabled = previewName.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
                 onClick = { onConfirm(previewName, parsedHashesList) }
             ) {
@@ -12330,7 +12511,7 @@ private fun DashboardPendingWdttModal(
                     onValueChange = onNameChange,
                     singleLine = true,
                     label = { Text("Имя прокси", fontSize = 12.sp) },
-                    placeholder = { Text("Например: PWDTT-2", fontSize = 12.sp) },
+                    placeholder = { Text("Например: WDTT-2", fontSize = 12.sp) },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -12343,8 +12524,8 @@ private fun DashboardPendingWdttModal(
             OutlinedTextField(
                 value = pendingWdttHashes,
                 onValueChange = onHashesChange,
-                label = { Text("VK-хеши или ссылки звонков (через запятую)", fontSize = 11.sp) },
-                placeholder = { Text("https://vk.com/call/join/...", fontSize = 11.sp) },
+                label = { Text("VK-хеши звонков (необязательно для VK Teams)", fontSize = 11.sp) },
+                placeholder = { Text("Оставьте пустым для VK Teams или вставьте хеши", fontSize = 11.sp) },
                 minLines = 1,
                 maxLines = 3,
                 textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
@@ -12352,9 +12533,9 @@ private fun DashboardPendingWdttModal(
             )
             if (parsedHashesList.isEmpty()) {
                 Text(
-                    text = "Для подключения через VK TURN нужен хотя бы один хеш звонка.",
+                    text = "Без хешей будет включён гостевой режим VK Teams (WDTT-Plus).",
                     fontSize = 11.sp,
-                    color = palette.danger
+                    color = palette.textSecondary
                 )
             }
         }
@@ -12369,12 +12550,22 @@ private fun DashboardEditPwdttModal(
     editPwdttObfs: String,
     editPwdttTurnTcp: Boolean,
     editPwdttWorkers: String,
+    editPwdttVkTeams: Boolean,
+    editPwdttTurnSni: String,
+    delayMs: Int?,
+    isTestingDelay: Boolean,
     detailedProxyGroups: List<ProxyGroupYamlEntry>,
     rulesYaml: String,
     onHashesChange: (String) -> Unit,
     onObfsChange: (String) -> Unit,
     onTurnTcpChange: (Boolean) -> Unit,
     onWorkersChange: (String) -> Unit,
+    onVkTeamsChange: (Boolean) -> Unit,
+    onTurnSniChange: (String) -> Unit,
+    onPing: () -> Unit,
+    onCopyLink: () -> Unit,
+    onShowQr: () -> Unit,
+    onDelete: () -> Unit,
     onToggleGroup: (String, Boolean) -> Unit,
     onEditGroup: (ProxyGroupYamlEntry) -> Unit,
     onCreateGroup: () -> Unit,
@@ -12383,18 +12574,27 @@ private fun DashboardEditPwdttModal(
     onSave: (nextHashes: List<String>, workersNum: Int) -> Unit
 ) {
     val nextHashes = PwdttPrefs.parseHashesInput(editPwdttHashes)
+    val pingLabel = when {
+        isTestingDelay -> "Пинг…"
+        delayMs == null -> "Пинг"
+        delayMs < 0 -> "Нет ответа"
+        else -> "Пинг ${delayMs}ms"
+    }
     CompactModalDialog(
-        title = "PWDTT: ${editingProfile.proxyName}",
+        title = "WDTT-Plus: ${editingProfile.proxyName}",
         palette = palette,
-        fillHeightFraction = 0.86f,
+        fillHeightFraction = 0.88f,
         onDismiss = onDismiss,
         footer = {
+            TextButton(onClick = onDelete) {
+                Text("Удалить", fontSize = 12.sp, color = palette.danger)
+            }
             TextButton(onClick = onDismiss) { Text("Отмена") }
             Button(
-                enabled = nextHashes.isNotEmpty(),
+                enabled = editPwdttVkTeams || nextHashes.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
                 onClick = {
-                    val workersNum = editPwdttWorkers.toIntOrNull()?.coerceIn(9, 108) ?: 18
+                    val workersNum = PwdttPrefs.normalizeWorkers(editPwdttWorkers.toIntOrNull() ?: 18)
                     onSave(nextHashes, workersNum)
                 }
             ) {
@@ -12414,42 +12614,65 @@ private fun DashboardEditPwdttModal(
                 fontFamily = FontFamily.Monospace,
                 color = palette.textMuted
             )
+            // Все быстрые действия (Пинг, Ссылка, QR) внутри шестерёнки
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onPing,
+                    enabled = !isTestingDelay,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1.1f).height(32.dp)
+                ) {
+                    Text(pingLabel, fontSize = 10.5.sp, color = palette.primary, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = onCopyLink,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(32.dp)
+                ) {
+                    Text("Ссылка", fontSize = 10.5.sp, color = palette.textPrimary, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = onShowQr,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(0.75f).height(32.dp)
+                ) {
+                    Text("QR", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.primary, maxLines = 1, softWrap = false)
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onVkTeamsChange(!editPwdttVkTeams) }
+            ) {
+                Checkbox(
+                    checked = editPwdttVkTeams,
+                    onCheckedChange = onVkTeamsChange,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("VK Teams (гостевой режим без хешей)", fontSize = 12.sp, color = palette.textPrimary)
+            }
             OutlinedTextField(
                 value = editPwdttHashes,
                 onValueChange = onHashesChange,
-                label = { Text("VK-хеши звонков (1..4, через запятую)", fontSize = 11.sp) },
+                label = { Text("VK-хеши звонков (если без VK Teams)", fontSize = 11.sp) },
                 minLines = 2,
                 maxLines = 4,
                 textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
                 modifier = Modifier.fillMaxWidth()
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf("audio" to "Audio (DTLS)", "video" to "Video (DTLS)").forEach { (modeKey, modeLabel) ->
-                    val selected = editPwdttObfs == modeKey
-                    OutlinedButton(
-                        onClick = { onObfsChange(modeKey) },
-                        colors = if (selected) {
-                            ButtonDefaults.outlinedButtonColors(containerColor = palette.primarySoftBg)
-                        } else {
-                            ButtonDefaults.outlinedButtonColors()
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
-                    ) {
-                        Text(
-                            modeLabel,
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) palette.primary else palette.textPrimary
-                        )
-                    }
-                }
-            }
+            OutlinedTextField(
+                value = editPwdttTurnSni,
+                onValueChange = onTurnSniChange,
+                singleLine = true,
+                label = { Text("TURN SNI (опционально, например calls.vk.com)", fontSize = 10.5.sp) },
+                textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                modifier = Modifier.fillMaxWidth()
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -12467,15 +12690,15 @@ private fun DashboardEditPwdttModal(
                         modifier = Modifier.size(22.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("TURN TCP", fontSize = 12.sp, color = palette.textPrimary)
+                    Text("TURN TCP/TLS", fontSize = 12.sp, color = palette.textPrimary)
                 }
                 OutlinedTextField(
                     value = editPwdttWorkers,
                     onValueChange = { onWorkersChange(it.filter { ch -> ch.isDigit() }.take(3)) },
                     singleLine = true,
-                    label = { Text("Воркеры", fontSize = 10.sp) },
+                    label = { Text("Ворк. (9–108)", fontSize = 10.sp) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.width(96.dp)
+                    modifier = Modifier.width(106.dp)
                 )
             }
             LinkedProxyGroupsPanel(
@@ -12509,12 +12732,17 @@ private fun DashboardProxyEditorModal(
     proxyEditorQuickType: String,
     proxyEditorQuickServer: String,
     proxyEditorQuickPort: String,
+    delayMs: Int? = null,
+    isTestingDelay: Boolean = false,
     detailedProxyGroups: List<ProxyGroupYamlEntry>,
     rulesYaml: String,
     onYamlChange: (String) -> Unit,
     onEnabledChange: (Boolean) -> Unit,
     onAutoGroupChange: (Boolean) -> Unit,
     onQuickFieldsChange: (name: String, type: String, server: String, port: String, builtYaml: String) -> Unit,
+    onPingProxy: (String) -> Unit = {},
+    onCopyLink: () -> Unit = {},
+    onShowQr: () -> Unit = {},
     onToggleGroup: (String, Boolean) -> Unit,
     onEditGroup: (ProxyGroupYamlEntry) -> Unit,
     onCreateGroup: (String) -> Unit,
@@ -12525,8 +12753,14 @@ private fun DashboardProxyEditorModal(
 ) {
     val isCreating = proxyEditorOldName == null
     val extractedName = ProxyLinkParser.extractFirstNameFromYamlBlock(proxyEditorYaml)
+    val pingLabel = when {
+        isTestingDelay -> "Пинг…"
+        delayMs == null -> "Пинг"
+        delayMs < 0 -> "Нет ответа"
+        else -> "Пинг ${delayMs}ms"
+    }
     CompactModalDialog(
-        title = if (isCreating) "Создать прокси вручную" else "Редактировать: $proxyEditorOldName",
+        title = if (isCreating) "Создать прокси вручную" else "Настройки прокси: $proxyEditorOldName",
         palette = palette,
         fillHeightFraction = if (isCreating) null else 0.88f,
         onDismiss = onDismiss,
@@ -12559,6 +12793,35 @@ private fun DashboardProxyEditorModal(
             },
             verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
+            if (!isCreating && proxyEditorOldName != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onPingProxy(proxyEditorOldName) },
+                        enabled = !isTestingDelay,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1.1f).height(32.dp)
+                    ) {
+                        Text(pingLabel, fontSize = 10.5.sp, color = palette.primary, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onCopyLink,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(32.dp)
+                    ) {
+                        Text("Ссылка", fontSize = 10.5.sp, color = palette.textPrimary, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onShowQr,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(0.75f).height(32.dp)
+                    ) {
+                        Text("QR", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.primary, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
             if (isCreating) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -12823,18 +13086,7 @@ private fun DashboardGroupsManagerModal(
                                 .clickable { onEditGroup(grp) },
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("⚙", fontSize = 13.sp, color = palette.primary)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(palette.surface)
-                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-                                .clickable { onDeleteGroup(grp.name) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("✕", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                            MwVectorIcon(kind = "settings", color = palette.primary, size = 14.dp)
                         }
                         Switch(
                             checked = grp.enabled,
@@ -12859,12 +13111,15 @@ private fun DashboardGroupEditorModal(
     groupEditorRawMode: Boolean,
     yamlProxies: List<ProxyYamlEntry>,
     detailedProxyGroups: List<ProxyGroupYamlEntry>,
+    rulesYaml: String = "",
     onNameChange: (String) -> Unit,
     onTypeChange: (String) -> Unit,
     onMembersChange: (List<String>) -> Unit,
     onYamlChange: (String) -> Unit,
     onEnabledChange: (Boolean) -> Unit,
     onRawModeChange: (nextRaw: Boolean, syncedYaml: String) -> Unit,
+    onMutateRulesYaml: (String, String) -> Unit = { _, _ -> },
+    onDeleteGroup: (String) -> Unit = {},
     onDismiss: () -> Unit,
     onSave: (effectiveGroupYaml: String, parsedGrpName: String) -> Unit
 ) {
@@ -12893,6 +13148,7 @@ private fun DashboardGroupEditorModal(
     CompactModalDialog(
         title = if (isNewGroup) "Новая proxy-group" else "Группа: $groupEditorOldName",
         palette = palette,
+        fillHeightFraction = if (isNewGroup) null else 0.86f,
         onDismiss = onDismiss,
         headerAction = {
             OutlinedButton(
@@ -12908,6 +13164,11 @@ private fun DashboardGroupEditorModal(
             }
         },
         footer = {
+            if (!isNewGroup && groupEditorOldName != null) {
+                TextButton(onClick = { onDeleteGroup(groupEditorOldName) }) {
+                    Text("Удалить", fontSize = 12.sp, color = palette.danger)
+                }
+            }
             TextButton(onClick = onDismiss) { Text("Отмена") }
             Button(
                 enabled = parsedGrpName.isNotEmpty(),
@@ -13033,6 +13294,16 @@ private fun DashboardGroupEditorModal(
                         }
                     }
                 }
+            }
+            if (!isNewGroup && groupEditorOldName != null && rulesYaml.isNotBlank()) {
+                HorizontalDivider(color = palette.divider)
+                ConnectionRulesPanel(
+                    proxyName = parsedGrpName.ifEmpty { groupEditorOldName },
+                    detailedProxyGroups = detailedProxyGroups,
+                    rulesYaml = rulesYaml,
+                    palette = palette,
+                    onMutateRulesYaml = onMutateRulesYaml
+                )
             }
         }
     }

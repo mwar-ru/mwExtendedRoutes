@@ -469,7 +469,7 @@ class DesktopAppController {
         if (targetSettings.trafficMode != DesktopTrafficMode.TUN) return
         val targetYaml = appliedConfigYaml ?: configYaml
         val extraProcs = if (enableBypass) currentDesktopProcessNames() else emptySet()
-        val activeProf = profiles.firstOrNull { it.id == targetSettings.activeProfileId }
+        val activeProf = if (targetSettings.profilesEnabled) profiles.firstOrNull { it.id == targetSettings.activeProfileId } else null
         val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
             rawYaml = targetYaml,
             settings = targetSettings,
@@ -1700,14 +1700,15 @@ class DesktopAppController {
             append("|mp=").append(s.mixedPort)
             append("|bd=").append(s.byeDpiEnabled).append(":").append(s.dpiActiveEngine).append(":").append(s.byeDpiPort)
             append("|tg=").append(s.tgWsEnabled).append(":").append(s.tgWsPort).append(":").append(s.tgWsDcIps)
-            append("|pw=").append(s.pwdttEnabled).append(":").append(s.pwdttPort).append(":").append(s.pwdttLink).append(":").append(s.pwdttWorkers).append(":").append(s.pwdttObfsMode).append(":").append(s.pwdttTurnTcp)
-            val activeProf = profiles.firstOrNull { it.id == s.activeProfileId }
+            append("|pw=").append(s.pwdttEnabled).append(":").append(s.pwdttPort).append(":").append(s.pwdttLink).append(":").append(s.pwdttWorkers).append(":").append(s.pwdttVkTeams).append(":").append(s.pwdttTurnTcp).append(":").append(s.pwdttTurnSni)
+            val activeProf = if (s.profilesEnabled) profiles.firstOrNull { it.id == s.activeProfileId } else null
             if (activeProf != null) {
                 append("|prof=").append(activeProf.id)
                     .append(":").append(activeProf.routingModeOverride)
                     .append(":").append(activeProf.dnsModeOverride)
                     .append(":").append(activeProf.globalProxyOverride)
                     .append(":").append(activeProf.overrideRulesYaml)
+                    .append(":").append(activeProf.overrideProxiesYaml)
             }
         }
         return sha256Text(raw)
@@ -1726,10 +1727,13 @@ class DesktopAppController {
         if (s.pwdttEnabled) appendLine("# PWDTT: :${s.pwdttPort}")
     }
 
-    private fun activeProfileName(): String =
+    private fun activeProfileName(): String = if (settings.profilesEnabled) {
         profiles.firstOrNull { it.id == settings.activeProfileId }?.name
             ?: profiles.firstOrNull()?.name
-            ?: "Профиль ${settings.deviceName}"
+            ?: settings.deviceName
+    } else {
+        settings.deviceName
+    }
 
     private fun isRevertedToPendingBaseline(
         targetSettings: DesktopSettings = settings,
@@ -1995,8 +1999,9 @@ class DesktopAppController {
             prevS.pwdttPort != nextS.pwdttPort ||
             prevS.pwdttLink != nextS.pwdttLink ||
             prevS.pwdttWorkers != nextS.pwdttWorkers ||
-            prevS.pwdttObfsMode != nextS.pwdttObfsMode ||
-            prevS.pwdttTurnTcp != nextS.pwdttTurnTcp
+            prevS.pwdttVkTeams != nextS.pwdttVkTeams ||
+            prevS.pwdttTurnTcp != nextS.pwdttTurnTcp ||
+            prevS.pwdttTurnSni != nextS.pwdttTurnSni
         ) return true
         return DesktopYamlHelper.extractStructuralCoreFingerprint(prevYaml) !=
             DesktopYamlHelper.extractStructuralCoreFingerprint(nextYaml)
@@ -2062,7 +2067,7 @@ class DesktopAppController {
         controllerScope.launch(Dispatchers.IO) {
             synchronized(coreLifecycleLock) {
                 if (!running) return@synchronized
-                val activeProf = profiles.firstOrNull { it.id == targetSettings.activeProfileId }
+                val activeProf = if (targetSettings.profilesEnabled) profiles.firstOrNull { it.id == targetSettings.activeProfileId } else null
                 val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
                     rawYaml = targetYaml,
                     settings = targetSettings,
@@ -2511,9 +2516,13 @@ class DesktopAppController {
     }
 
     fun recordLocalSyncHistory(forSettings: DesktopSettings = settings) {
-        val activeProfName = profiles.firstOrNull { it.id == forSettings.activeProfileId }?.name
-            ?: profiles.firstOrNull()?.name
-            ?: "Профиль ${forSettings.deviceName}"
+        val activeProfName = if (forSettings.profilesEnabled) {
+            profiles.firstOrNull { it.id == forSettings.activeProfileId }?.name
+                ?: profiles.firstOrNull()?.name
+                ?: forSettings.deviceName
+        } else {
+            forSettings.deviceName
+        }
         syncHistory = DesktopStoreManager.recordSyncHistoryModification(
             profileName = activeProfName,
             deviceName = forSettings.deviceName
@@ -2632,13 +2641,16 @@ class DesktopAppController {
         overrideRulesYaml: String,
         routingModeOverride: String,
         dnsModeOverride: String,
-        globalProxyOverride: String
+        globalProxyOverride: String,
+        overrideProxiesYaml: String = ""
     ) {
         val cleanRules = overrideRulesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+        val cleanProxies = overrideProxiesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
         val updated = profiles.map { p ->
             if (p.id == profileId) {
                 p.copy(
                     overrideRulesYaml = cleanRules,
+                    overrideProxiesYaml = cleanProxies,
                     routingModeOverride = routingModeOverride.trim(),
                     dnsModeOverride = dnsModeOverride.trim(),
                     globalProxyOverride = globalProxyOverride.trim(),
@@ -2648,9 +2660,10 @@ class DesktopAppController {
         }
         profiles = updated
         DesktopStoreManager.saveProfiles(updated)
+        maybeWriteAutoSyncFile(settings, configYaml)
         val targetName = updated.firstOrNull { it.id == profileId }?.name ?: profileId
-        addLog("INFO", "Profile", "Сохранены локальные правила/настройки профиля «$targetName»")
-        if (running && settings.activeProfileId == profileId) {
+        addLog("INFO", "Profile", "Сохранены локальные правила/прокси-переопределения профиля «$targetName»")
+        if (running && settings.profilesEnabled && settings.activeProfileId == profileId) {
             controllerScope.launch(Dispatchers.IO) { reloadIfRunning() }
         }
     }
@@ -2771,11 +2784,20 @@ class DesktopAppController {
         syncHistory = DesktopStoreManager.loadSyncHistory()
         val (extSettings, extYaml) = parsed
         val resolvedExtYaml = extYaml ?: configYaml
+        val refreshedProfiles = DesktopStoreManager.loadProfiles(resolvedExtYaml)
+        val prevActiveProf = profiles.firstOrNull { it.id == settings.activeProfileId }
+        val nextActiveProf = refreshedProfiles.firstOrNull { it.id == settings.activeProfileId }
+        if (refreshedProfiles != profiles) {
+            profiles = refreshedProfiles
+        }
         if (resolvedExtYaml == configYaml && extSettings.routingMode == settings.routingMode &&
             extSettings.byeDpiArgs == settings.byeDpiArgs && extSettings.byeDpiSni == settings.byeDpiSni
         ) {
             lastSyncedFileHash = fileHash
             lastSyncedLocalFingerprint = computeRuntimeFingerprint()
+            if (running && settings.profilesEnabled && prevActiveProf != nextActiveProf) {
+                controllerScope.launch(Dispatchers.IO) { reloadIfRunning() }
+            }
             return
         }
 
@@ -2906,7 +2928,7 @@ class DesktopAppController {
         activeDnsPort = effDnsPort
 
         val appliedFp = computeRuntimeFingerprint(s, configYaml)
-        val activeProf = profiles.firstOrNull { it.id == s.activeProfileId }
+        val activeProf = if (s.profilesEnabled) profiles.firstOrNull { it.id == s.activeProfileId } else null
         val runtimeYaml = DesktopYamlHelper.buildRuntimeYaml(
             rawYaml = configYaml,
             settings = s,
@@ -3805,6 +3827,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (s.profilesEnabled) {
                                 Box(modifier = Modifier.weight(1f, fill = false)) {
                                     Box(
                                         modifier = Modifier
@@ -3856,6 +3879,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                             }
                                         )
                                     }
+                                }
                                 }
                                 Spacer(modifier = Modifier.weight(1f))
                                 Box(
@@ -3936,6 +3960,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                     fontSize = 10.sp,
                                     fontFamily = DesktopMonoFont,
                                     maxLines = 1,
+                                    softWrap = false,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
@@ -4279,10 +4304,12 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                         fontSize = 10.sp,
                                         fontFamily = DesktopMonoFont,
                                         color = palette.textSecondary,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
-                                // Быстрый переключатель профиля прямо из сайдбара
+                                // Быстрый переключатель профиля прямо из сайдбара (виден только если включена опция профилей)
+                                if (s.profilesEnabled) {
                                 Box(modifier = Modifier.fillMaxWidth()) {
                                     Row(
                                         modifier = Modifier
@@ -4339,6 +4366,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                                             }
                                         )
                                     }
+                                }
                                 }
                                 if (activeConnNames.isNotEmpty()) {
                                     FlowRow(
@@ -5014,16 +5042,48 @@ private fun DesktopDashboardRoutingCard(
     }
 
     fun pingAllServers() {
-        if (pingingAll || !controller.running) return
+        if (pingingAll) return
         pingingAll = true
         scope.launch(Dispatchers.IO) {
             try {
-                val names = serverOptions.map { it.first }.filterNot { it.equals("DIRECT", ignoreCase = true) }
-                val updated = controller.proxyDelays.toMutableMap()
-                names.forEach { n ->
-                    updated[n] = controller.coreClient.testProxyDelay(n)
+                val allYamlProxies = DesktopYamlHelper.parseProxyEntries(controller.configYaml)
+                    .filterNot { p ->
+                        p.name.equals("ByeDPI", ignoreCase = true) ||
+                            p.name.equals(ZapretManager.PROXY_NAME, ignoreCase = true) ||
+                            p.name.equals(DesktopPwdttManager.PROXY_NAME, ignoreCase = true) ||
+                            p.name.equals("DIRECT", ignoreCase = true)
+                    }
+                val activeGroupsToPing = if (controller.running) {
+                    serverOptions.map { it.first }
+                        .filterNot { n ->
+                            n.equals("DIRECT", ignoreCase = true) ||
+                                allYamlProxies.any { it.name.equals(n, ignoreCase = true) }
+                        }
+                } else emptyList()
+
+                val results = java.util.concurrent.ConcurrentHashMap<String, Int>()
+                val jobs = allYamlProxies.map { p ->
+                    async(Dispatchers.IO) {
+                        val ms = if (controller.running && !p.commented) {
+                            val apiMs = controller.coreClient.testProxyDelay(p.name)
+                            if (apiMs > 0) apiMs else DesktopYamlHelper.tcpPingHostPort(p.server, p.port)
+                        } else {
+                            DesktopYamlHelper.tcpPingHostPort(p.server, p.port)
+                        }
+                        results[p.name] = ms
+                        controller.proxyDelays = controller.proxyDelays + (p.name to ms)
+                    }
+                } + activeGroupsToPing.map { gName ->
+                    async(Dispatchers.IO) {
+                        val ms = controller.coreClient.testProxyDelay(gName)
+                        results[gName] = ms
+                        controller.proxyDelays = controller.proxyDelays + (gName to ms)
+                    }
                 }
-                controller.proxyDelays = updated
+                jobs.forEach { it.await() }
+                if (results.isNotEmpty()) {
+                    controller.proxyDelays = controller.proxyDelays + results
+                }
             } finally {
                 pingingAll = false
             }
@@ -5294,7 +5354,8 @@ private fun DesktopDashboardRoutingCard(
                             fontSize = 10.5.sp,
                             fontFamily = DesktopMonoFont,
                             color = palette.textSecondary,
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -5684,7 +5745,8 @@ private fun DesktopDashboardRoutingCard(
                                 },
                                 fontSize = 9.5.sp,
                                 color = palette.textMuted,
-                                maxLines = 1
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                         Text("▾", fontSize = 13.sp, color = palette.textSecondary)
@@ -5700,10 +5762,12 @@ private fun DesktopDashboardRoutingCard(
                                     text = if (pingingAll) "Проверка пинга…" else "Проверить пинг всех",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = palette.primary
+                                    color = palette.primary,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             },
-                            enabled = !pingingAll && controller.running,
+                            enabled = !pingingAll,
                             onClick = { pingAllServers() }
                         )
                         HorizontalDivider(color = palette.divider)
@@ -5715,7 +5779,7 @@ private fun DesktopDashboardRoutingCard(
                                 text = {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Row(
@@ -5733,7 +5797,7 @@ private fun DesktopDashboardRoutingCard(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
-                                                Text(srvKind, fontSize = 9.5.sp, color = palette.textMuted)
+                                                Text(srvKind, fontSize = 9.5.sp, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                         }
                                         if (dMs != null) {
@@ -5741,7 +5805,9 @@ private fun DesktopDashboardRoutingCard(
                                                 text = if (dMs > 0) "${dMs} ms" else "✕",
                                                 fontSize = 10.5.sp,
                                                 fontFamily = DesktopMonoFont,
-                                                color = if (dMs > 0) palette.success else palette.danger
+                                                color = if (dMs > 0) palette.success else palette.danger,
+                                                maxLines = 1,
+                                                softWrap = false
                                             )
                                         }
                                     }
@@ -5810,11 +5876,21 @@ private fun DesktopDashboardRoutingCard(
                                                 text = if (isCur) "✓ $candidate" else candidate,
                                                 fontSize = 12.sp,
                                                 fontWeight = if (isCur) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (isCur) palette.primary else palette.textPrimary
+                                                color = if (isCur) palette.primary else palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
                                             )
                                             if (dMs != null && dMs > 0) {
                                                 Spacer(modifier = Modifier.width(8.dp))
-                                                Text("${dMs} ms", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.success)
+                                                Text(
+                                                    text = "${dMs} ms",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = palette.success,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
                                             }
                                         }
                                     },
@@ -5858,13 +5934,6 @@ private fun DesktopDashboardRoutingCard(
             controller.tgWsRunning -> ":${s.tgWsPort}"
             else -> "Ожид."
         }
-        val modPwdttActive = s.pwdttEnabled
-        val modPwdttSub = when {
-            !modPwdttActive -> "Выкл"
-            controller.pwdttManager.isRunning -> ":${s.pwdttPort}"
-            else -> "Настроен"
-        }
-
         @Composable
         fun InlineModuleChip(
             title: String,
@@ -5910,6 +5979,7 @@ private fun DesktopDashboardRoutingCard(
                     fontFamily = DesktopMonoFont,
                     color = if (enabled || warning) accent else palette.textMuted,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
@@ -5917,6 +5987,8 @@ private fun DesktopDashboardRoutingCard(
             }
         }
 
+        // Главный блок модулей: только TUN/Прокси (на компактном), ByeDPI/Zapret и TG-WS.
+        // WDTT-Plus (PWDTT) находится строго в блоке «Прокси и подключения» (единообразно с Android).
         HorizontalDivider(color = palette.divider)
         if (isCompact) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -5943,24 +6015,14 @@ private fun DesktopDashboardRoutingCard(
                         }
                     )
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    InlineModuleChip(
-                        title = "TG-WS",
-                        sub = modTgSub,
-                        enabled = modTgActive,
-                        live = controller.tgWsRunning,
-                        modifier = Modifier.weight(1f),
-                        onClick = { controller.activeHomeModuleModal = "TG_WS" }
-                    )
-                    InlineModuleChip(
-                        title = "PWDTT",
-                        sub = modPwdttSub,
-                        enabled = modPwdttActive,
-                        live = controller.pwdttManager.isRunning,
-                        modifier = Modifier.weight(1f),
-                        onClick = { controller.activeHomeModuleModal = "PWDTT" }
-                    )
-                }
+                InlineModuleChip(
+                    title = "TG-WS",
+                    sub = modTgSub,
+                    enabled = modTgActive,
+                    live = controller.tgWsRunning,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { controller.activeHomeModuleModal = "TG_WS" }
+                )
             }
         } else {
             Row(
@@ -5986,14 +6048,6 @@ private fun DesktopDashboardRoutingCard(
                     live = controller.tgWsRunning,
                     modifier = Modifier.weight(1f),
                     onClick = { controller.activeHomeModuleModal = "TG_WS" }
-                )
-                InlineModuleChip(
-                    title = "PWDTT",
-                    sub = modPwdttSub,
-                    enabled = modPwdttActive,
-                    live = controller.pwdttManager.isRunning,
-                    modifier = Modifier.weight(1f),
-                    onClick = { controller.activeHomeModuleModal = "PWDTT" }
                 )
             }
         }
@@ -6657,12 +6711,17 @@ private fun DesktopDashboardProxiesCard(
     val scope = rememberCoroutineScope()
     var proxyUriInput by remember { mutableStateOf("") }
     var proxyImportFeedback by remember { mutableStateOf("") }
-    var expandedRulesForTarget by remember { mutableStateOf<String?>(null) }
     var newRuleType by remember { mutableStateOf("DOMAIN-SUFFIX") }
     var newRuleValue by remember { mutableStateOf("") }
     var pingingAll by remember { mutableStateOf(false) }
+    var pingingSingleName by remember { mutableStateOf<String?>(null) }
+    // Чистая навигация внутри «Прокси и подключения»: 0 = Прокси, 1 = WDTT-Plus, 2 = Группы
+    var activeSectionTab by remember { mutableStateOf(0) }
+    var proxyFilterQuery by remember { mutableStateOf("") }
 
-    // Модальные окна редактирования YAML-блоков, QR-шаринга и перенаправления правил
+    // Модальные окна настроек прокси/группы (по шестерёнке ⚙), YAML-блоков, QR и перенаправления правил
+    var settingsProxyEntry by remember { mutableStateOf<DesktopProxyEntry?>(null) }
+    var settingsGroupEntry by remember { mutableStateOf<DesktopProxyGroupEntry?>(null) }
     var editingProxyEntry by remember { mutableStateOf<DesktopProxyEntry?>(null) }
     var editingProxyYamlText by remember { mutableStateOf("") }
     var qrShareProxyPayload by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -6688,8 +6747,14 @@ private fun DesktopDashboardProxiesCard(
     var pendingRestoreBackup by remember { mutableStateOf<DesktopRuleRedirectBackup?>(null) }
     var restoreBackupRuleCount by remember { mutableStateOf(0) }
 
+    // Исключаем встроенные ByeDPI/Zapret и PWDTT из списка обычных YAML-прокси (единообразно с Android)
     val parsedProxies = remember(controller.configYaml) {
-        DesktopYamlHelper.parseProxyEntries(controller.configYaml)
+        DesktopYamlHelper.parseProxyEntries(controller.configYaml).filterNot { p ->
+            p.name.equals("ByeDPI", ignoreCase = true) ||
+                p.name.equals(ZapretManager.PROXY_NAME, ignoreCase = true) ||
+                p.name.equals(DesktopPwdttManager.PROXY_NAME, ignoreCase = true) ||
+                p.name.equals("WDTT", ignoreCase = true)
+        }
     }
     val parsedGroups = remember(controller.configYaml) {
         DesktopYamlHelper.parseProxyGroupEntries(controller.configYaml)
@@ -6702,6 +6767,12 @@ private fun DesktopDashboardProxiesCard(
     }
     val activeGroups = remember(parsedGroups) { parsedGroups.filter { !it.commented } }
     val activeProxies = remember(parsedProxies) { parsedProxies.filter { !it.commented } }
+    val filteredProxies = remember(parsedProxies, proxyFilterQuery) {
+        val q = proxyFilterQuery.trim()
+        if (q.isEmpty()) parsedProxies else parsedProxies.filter {
+            it.name.contains(q, true) || it.server.contains(q, true) || it.type.contains(q, true)
+        }
+    }
     val activeGroupPreviewItems = remember(activeGroups, liveGroupsByName) {
         activeGroups.take(4).map { g ->
             val liveNow = liveGroupsByName[g.name.lowercase()]?.now?.takeIf { it.isNotBlank() }
@@ -6709,11 +6780,9 @@ private fun DesktopDashboardProxiesCard(
         }
     }
     val activeGroupOverflowSuffix = if (activeGroups.size > 4) " (+${activeGroups.size - 4})" else ""
-    val activeProxiesPreviewItems = remember(activeProxies, s) {
+    val activeProxiesPreviewItems = remember(activeProxies, s.pwdttEnabled) {
         buildList {
-            if (s.byeDpiEnabled) add(if (s.isZapretActiveStrategy) "Zapret" else "ByeDPI")
-            if (s.tgWsEnabled) add("TG-WS")
-            if (s.pwdttEnabled) add("PWDTT")
+            if (s.pwdttEnabled) add("WDTT-Plus")
             activeProxies.forEach { p ->
                 if (none { it.equals(p.name, ignoreCase = true) }) add(p.name)
             }
@@ -6723,6 +6792,47 @@ private fun DesktopDashboardProxiesCard(
     val activeProxiesOverflowSuffix = if (activeProxiesPreviewItems.size > 5) " (+${activeProxiesPreviewItems.size - 5})" else ""
     val homeProxyColors = LocalDesktopProxyColors.current
     val isCompact = LocalCompactMode.current
+
+    fun pingSingleEntry(p: DesktopProxyEntry) {
+        if (pingingSingleName == p.name) return
+        pingingSingleName = p.name
+        scope.launch(Dispatchers.IO) {
+            try {
+                val ms = if (controller.running && !p.commented) {
+                    val apiMs = controller.coreClient.testProxyDelay(p.name)
+                    if (apiMs > 0) apiMs else DesktopYamlHelper.tcpPingHostPort(p.server, p.port)
+                } else {
+                    DesktopYamlHelper.tcpPingHostPort(p.server, p.port)
+                }
+                controller.proxyDelays = controller.proxyDelays + (p.name to ms)
+            } finally {
+                if (pingingSingleName == p.name) pingingSingleName = null
+            }
+        }
+    }
+
+    fun pingAllProxiesParallel() {
+        if (pingingAll) return
+        pingingAll = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                val jobs = parsedProxies.map { p ->
+                    async(Dispatchers.IO) {
+                        val ms = if (controller.running && !p.commented) {
+                            val apiMs = controller.coreClient.testProxyDelay(p.name)
+                            if (apiMs > 0) apiMs else DesktopYamlHelper.tcpPingHostPort(p.server, p.port)
+                        } else {
+                            DesktopYamlHelper.tcpPingHostPort(p.server, p.port)
+                        }
+                        controller.proxyDelays = controller.proxyDelays + (p.name to ms)
+                    }
+                }
+                jobs.forEach { it.await() }
+            } finally {
+                pingingAll = false
+            }
+        }
+    }
 
     fun applyDesktopGroupToggle(
         groupName: String,
@@ -6962,7 +7072,7 @@ private fun DesktopDashboardProxiesCard(
             .padding(if (isCompact) 11.dp else 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Шапка блока «Прокси и подключения» с информативным цветным превью при сворачивании
+        // Шапка блока «Прокси и подключения»
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -6974,32 +7084,15 @@ private fun DesktopDashboardProxiesCard(
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Прокси и подключения · Групп: ${activeGroups.size}/${parsedGroups.size} · Прокси: ${activeProxies.size}/${parsedProxies.size}",
+                    text = "Прокси и подключения · Прокси: ${activeProxies.size}/${parsedProxies.size} · Групп: ${activeGroups.size}/${parsedGroups.size}",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
-                Text(
-                    text = DesktopProxyColorPalette.buildColoredSummary(
-                        prefix = "Группы: ",
-                        entries = activeGroupPreviewItems,
-                        colorMap = homeProxyColors,
-                        isDark = palette.isDark,
-                        prefixColor = palette.textMuted,
-                        sepColor = palette.textMuted,
-                        separator = ", ",
-                        suffix = activeGroupOverflowSuffix,
-                        emptyText = "нет активных групп"
-                    ),
-                    fontSize = 11.sp,
-                    fontFamily = DesktopMonoFont,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
                 if (!controller.homeProxiesCardExpanded) {
                     Text(
                         text = DesktopProxyColorPalette.buildColoredSummary(
-                            prefix = "Подключения: ",
+                            prefix = "Активные: ",
                             entries = activeProxiesVisibleItems,
                             colorMap = homeProxyColors,
                             isDark = palette.isDark,
@@ -7007,7 +7100,25 @@ private fun DesktopDashboardProxiesCard(
                             sepColor = palette.textMuted,
                             separator = ", ",
                             suffix = activeProxiesOverflowSuffix,
-                            emptyText = "нет активных подключений"
+                            emptyText = "нет активных прокси"
+                        ),
+                        fontSize = 11.sp,
+                        fontFamily = DesktopMonoFont,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    Text(
+                        text = DesktopProxyColorPalette.buildColoredSummary(
+                            prefix = "Группы: ",
+                            entries = activeGroupPreviewItems,
+                            colorMap = homeProxyColors,
+                            isDark = palette.isDark,
+                            prefixColor = palette.textMuted,
+                            sepColor = palette.textMuted,
+                            separator = ", ",
+                            suffix = activeGroupOverflowSuffix,
+                            emptyText = "нет активных групп"
                         ),
                         fontSize = 11.sp,
                         fontFamily = DesktopMonoFont,
@@ -7020,22 +7131,17 @@ private fun DesktopDashboardProxiesCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                if (controller.homeProxiesCardExpanded && controller.running) {
+                if (controller.homeProxiesCardExpanded && parsedProxies.isNotEmpty()) {
                     OutlinedButton(
                         enabled = !pingingAll,
-                        onClick = {
-                            scope.launch(Dispatchers.IO) {
-                                pingingAll = true
-                                val newDelays = controller.proxyDelays.toMutableMap()
-                                activeProxies.forEach { p ->
-                                    newDelays[p.name] = controller.coreClient.testProxyDelay(p.name)
-                                    controller.proxyDelays = newDelays.toMap()
-                                }
-                                pingingAll = false
-                            }
-                        }
+                        onClick = { pingAllProxiesParallel() }
                     ) {
-                        Text(if (pingingAll) "Пинг..." else "Пинг всех", fontSize = 11.sp)
+                        Text(
+                            text = if (pingingAll) "Пинг…" else "Пинг всех",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
                 OutlinedButton(
@@ -7050,20 +7156,27 @@ private fun DesktopDashboardProxiesCard(
                     border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.65f))
                 ) {
                     Text(
-                        text = if (controller.homeProxiesCardExpanded && controller.homeAddProxyExpanded) "Скрыть доб. ▴" else "+ Доб.",
+                        text = if (controller.homeProxiesCardExpanded && controller.homeAddProxyExpanded) "Скрыть ▴" else "+ Доб.",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = palette.primary
+                        color = palette.primary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
                 OutlinedButton(onClick = { controller.homeProxiesCardExpanded = !controller.homeProxiesCardExpanded }) {
-                    Text(if (controller.homeProxiesCardExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 11.sp)
+                    Text(
+                        text = if (controller.homeProxiesCardExpanded) "Свернуть ▴" else "Развернуть ▾",
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
 
         if (controller.homeProxiesCardExpanded) {
-            // Сворачиваемая форма добавления прокси / YAML-блока / новой группы
+            // Сворачиваемая форма добавления прокси / WDTT-Plus / YAML-блока / новой группы
             if (controller.homeAddProxyExpanded) {
                 Column(
                     modifier = Modifier
@@ -7075,21 +7188,31 @@ private fun DesktopDashboardProxiesCard(
                 ) {
                     val addProxyAction = {
                         val raw = proxyUriInput.trim()
-                        if (raw.startsWith("wdtt://", true) || raw.startsWith("qwdtt://", true)) {
-                            val next = s.copy(pwdttLink = raw, pwdttEnabled = true)
+                        if (raw.startsWith("wdtt://", true) || raw.startsWith("tarvis://", true) || raw.startsWith("qwdtt://", true)) {
+                            val parsedWdtt = DesktopPwdttManager.parseWdttLink(raw)
+                            val next = s.copy(
+                                pwdttLink = raw,
+                                pwdttEnabled = true,
+                                pwdttWorkers = parsedWdtt?.workers ?: DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers),
+                                pwdttVkTeams = parsedWdtt?.vkTeams ?: s.pwdttVkTeams,
+                                pwdttTurnTcp = parsedWdtt?.turnTcp ?: s.pwdttTurnTcp,
+                                pwdttTurnSni = parsedWdtt?.turnSni?.ifBlank { s.pwdttTurnSni } ?: s.pwdttTurnSni
+                            )
                             controller.updateSettings(next)
                             proxyUriInput = ""
-                            proxyImportFeedback = "Добавлен профиль PWDTT (127.0.0.1:${next.pwdttPort})"
+                            activeSectionTab = 1
+                            proxyImportFeedback = "Добавлен профиль WDTT-Plus (127.0.0.1:${next.pwdttPort})"
                             if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                         } else {
                             val res = DesktopYamlHelper.appendProxyFromUri(controller.configYaml, raw)
                             if (res != null) {
                                 controller.saveConfigYaml(res.first, "Добавлен прокси ${res.second}")
                                 proxyUriInput = ""
+                                activeSectionTab = 0
                                 proxyImportFeedback = "Добавлен прокси «${res.second}» в proxies и группу Proxy-${res.second}"
                                 if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                             } else {
-                                proxyImportFeedback = "Не удалось распознать ссылку (поддерживаются vless, vmess, hy2, trojan, tuic, ss, wg/awg, socks5, http, wdtt)"
+                                proxyImportFeedback = "Не удалось распознать ссылку (vless, vmess, hy2, trojan, tuic, ss, wg/awg, socks5, http, wdtt/tarvis)"
                             }
                         }
                     }
@@ -7098,7 +7221,7 @@ private fun DesktopDashboardProxiesCard(
                             OutlinedTextField(
                                 value = proxyUriInput,
                                 onValueChange = { proxyUriInput = it },
-                                label = { Text("Ссылка прокси (vless://, vmess://, hy2://, trojan://, tuic://, wg://, awg://...)", fontSize = 10.sp) },
+                                label = { Text("Ссылка прокси или wdtt:// / tarvis://", fontSize = 10.sp) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -7115,7 +7238,7 @@ private fun DesktopDashboardProxiesCard(
                             OutlinedTextField(
                                 value = proxyUriInput,
                                 onValueChange = { proxyUriInput = it },
-                                label = { Text("Ссылка прокси (vless://, vmess://, hy2://, trojan://, tuic://, ss://, wg://, awg://, socks5://, wdtt://)", fontSize = 10.sp) },
+                                label = { Text("Ссылка прокси (vless://, vmess://, hy2://, trojan://, tuic://, wg://, awg://, wdtt://, tarvis://)", fontSize = 10.sp) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
@@ -7147,532 +7270,282 @@ private fun DesktopDashboardProxiesCard(
                 }
             }
 
-            // 1. Встроенный сворачиваемый блок «Отдельные прокси из конфига (proxies)» — ПЕРВЫЙ, развёрнут по умолчанию!
-            Column(
+            // Чистые вкладки навигации: Прокси | WDTT-Plus | Группы
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.editorBg, RoundedCornerShape(10.dp))
-                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(palette.editorBg)
+                    .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { controller.homeProxiesListExpanded = !controller.homeProxiesListExpanded }
-                        .padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Отдельные прокси из конфига (${activeProxies.size}/${parsedProxies.size})",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
-                        )
-                        if (!controller.homeProxiesListExpanded) {
-                            Text(
-                                text = DesktopProxyColorPalette.buildColoredSummary(
-                                    entries = activeProxies.take(5).map { it.name },
-                                    colorMap = homeProxyColors,
-                                    isDark = palette.isDark,
-                                    prefixColor = palette.textMuted,
-                                    sepColor = palette.textMuted,
-                                    separator = ", ",
-                                    suffix = if (activeProxies.size > 5) " (+${activeProxies.size - 5})" else "",
-                                    emptyText = "Нет активных прокси"
-                                ),
-                                fontSize = 11.sp,
-                                fontFamily = DesktopMonoFont,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                val tabs = listOf(
+                    Triple(0, "Прокси (${activeProxies.size}/${parsedProxies.size})", activeProxies.isNotEmpty()),
+                    Triple(1, if (controller.pwdttManager.isRunning) "WDTT-Plus · ВКЛ" else if (s.pwdttEnabled) "WDTT-Plus" else "WDTT-Plus", s.pwdttEnabled),
+                    Triple(2, "Группы (${activeGroups.size}/${parsedGroups.size})", activeGroups.isNotEmpty())
+                )
+                tabs.forEach { (idx, title, highlightDot) ->
+                    val selected = activeSectionTab == idx
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (selected) palette.primary else Color.Transparent)
+                            .clickable { activeSectionTab = idx }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (idx == 1 && (s.pwdttEnabled || controller.pwdttManager.isRunning)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            selected -> palette.primaryContent
+                                            controller.pwdttManager.isRunning -> palette.success
+                                            else -> palette.primary
+                                        }
+                                    )
                             )
+                            Spacer(Modifier.width(5.dp))
                         }
-                    }
-                    OutlinedButton(onClick = { controller.homeProxiesListExpanded = !controller.homeProxiesListExpanded }) {
-                        Text(if (controller.homeProxiesListExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.sp)
+                        Text(
+                            text = title,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) palette.primaryContent else if (highlightDot) palette.textPrimary else palette.textSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
+            }
 
-                if (controller.homeProxiesListExpanded) {
-                    if (parsedProxies.isEmpty()) {
-                        Text("Секция proxies пуста. Добавьте прокси по ссылке или YAML-блоком выше.", fontSize = 11.sp, color = palette.textMuted)
-                    } else {
-                        val proxyColorsList = LocalDesktopProxyColors.current
-                        parsedProxies.forEach { p ->
-                            val pColor = DesktopProxyColorPalette.colorFor(p.name, proxyColorsList, palette.isDark)
-                            val delayMs = controller.proxyDelays[p.name]
-                            val rulesForProxy = remember(controller.configYaml, p.name) {
-                                DesktopYamlHelper.extractRulesForTarget(controller.configYaml, p.name)
-                            }
+            if (proxyImportFeedback.isNotBlank() && !controller.homeAddProxyExpanded) {
+                Text(proxyImportFeedback, fontSize = 11.sp, color = palette.primary)
+            }
+
+            // Вкладка 0: Прокси из конфига (минималистичные строки: только пинг + шестерёнка ⚙ + Switch)
+            if (activeSectionTab == 0) {
+                if (parsedProxies.size >= 6) {
+                    OutlinedTextField(
+                        value = proxyFilterQuery,
+                        onValueChange = { proxyFilterQuery = it },
+                        label = { Text("Поиск прокси по имени, серверу или типу", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (filteredProxies.isEmpty()) {
+                    Text(
+                        text = if (parsedProxies.isEmpty()) {
+                            "Секция proxies пуста. Нажмите «+ Доб.», чтобы добавить прокси по ссылке или YAML-блоком."
+                        } else {
+                            "По фильтру «$proxyFilterQuery» прокси не найдены."
+                        },
+                        fontSize = 11.sp,
+                        color = palette.textMuted
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        filteredProxies.forEach { p ->
                             val memberOfGroups = remember(parsedGroups, p.name) {
                                 parsedGroups.filter { g -> g.proxies.any { it.equals(p.name, ignoreCase = true) } }.map { it.name }
                             }
-                            val targetKey = "proxy::${p.name}"
-                            val rulesOpen = expandedRulesForTarget == targetKey
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.surface, RoundedCornerShape(8.dp))
-                                    .border(1.dp, if (!p.commented) pColor.copy(alpha = 0.6f) else palette.border, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                                        ) {
-                                            Text(
-                                                text = p.name,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (p.commented) palette.textMuted else pColor
-                                            )
-                                            if (delayMs != null) {
-                                                Text(
-                                                    text = if (delayMs > 0) "${delayMs} ms" else "timeout",
-                                                    fontSize = 10.sp,
-                                                    fontFamily = DesktopMonoFont,
-                                                    color = if (delayMs in 1..350) palette.success else if (delayMs > 350) palette.warning else palette.danger
-                                                )
-                                            }
-                                            if (memberOfGroups.isNotEmpty()) {
-                                                Text(
-                                                    text = DesktopProxyColorPalette.buildColoredSummary(
-                                                        prefix = "Группы: ",
-                                                        entries = memberOfGroups,
-                                                        colorMap = proxyColorsList,
-                                                        isDark = palette.isDark,
-                                                        prefixColor = palette.textMuted,
-                                                        sepColor = palette.textMuted,
-                                                        separator = ", "
-                                                    ),
-                                                    fontSize = 10.sp,
-                                                    fontFamily = DesktopMonoFont,
-                                                    modifier = Modifier
-                                                        .background(palette.editorBg, RoundedCornerShape(4.dp))
-                                                        .border(1.dp, palette.border, RoundedCornerShape(4.dp))
-                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                                )
-                                            }
-                                        }
-                                        Text(
-                                            text = "${p.type.uppercase()} · ${p.server}:${p.port}",
-                                            fontSize = 10.sp,
-                                            fontFamily = DesktopMonoFont,
-                                            color = palette.textMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    if (!isCompact) {
-                                        if (controller.running && !p.commented) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        val ms = controller.coreClient.testProxyDelay(p.name)
-                                                        controller.proxyDelays = controller.proxyDelays + (p.name to ms)
-                                                    }
-                                                }
-                                            ) { Text("ms", fontSize = 10.sp) }
-                                        }
-                                        OutlinedButton(
-                                            onClick = {
-                                                val uri = DesktopYamlHelper.buildProxyShareUri(p)
-                                                runCatching {
-                                                    val sel = java.awt.datatransfer.StringSelection(uri)
-                                                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
-                                                }
-                                                proxyImportFeedback = "Ссылка скопирована: ${p.name}"
-                                            }
-                                        ) { Text("Ссылка", fontSize = 10.sp) }
-                                        OutlinedButton(
-                                            onClick = {
-                                                val uri = DesktopYamlHelper.buildProxyShareUri(p)
-                                                qrShareProxyPayload = p.name to uri
-                                            }
-                                        ) { Text("QR", fontSize = 10.sp) }
-                                        OutlinedButton(
-                                            onClick = {
-                                                editingProxyEntry = p
-                                                editingProxyYamlText = p.rawBlock
-                                            }
-                                        ) { Text("YAML", fontSize = 10.sp) }
-                                        OutlinedButton(
-                                            onClick = { expandedRulesForTarget = if (rulesOpen) null else targetKey }
-                                        ) { Text("Правила (${rulesForProxy.size}) ${if (rulesOpen) "▴" else "▾"}", fontSize = 10.sp) }
-                                        TextButton(
-                                            onClick = {
-                                                val updated = DesktopYamlHelper.deleteProxyByName(controller.configYaml, p.name)
-                                                controller.saveConfigYaml(updated, "Удалён прокси ${p.name}")
-                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                            }
-                                        ) { Text("✕", fontSize = 11.sp, color = palette.danger) }
-                                    }
-                                    Switch(
-                                        checked = !p.commented,
-                                        onCheckedChange = { en ->
-                                            requestToggleDesktopProxy(p.name, en)
-                                        }
-                                    )
-                                }
-                                if (isCompact) {
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        if (controller.running && !p.commented) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        val ms = controller.coreClient.testProxyDelay(p.name)
-                                                        controller.proxyDelays = controller.proxyDelays + (p.name to ms)
-                                                    }
-                                                }
-                                            ) { Text("ms", fontSize = 10.sp) }
-                                        }
-                                        OutlinedButton(
-                                            onClick = {
-                                                val uri = DesktopYamlHelper.buildProxyShareUri(p)
-                                                runCatching {
-                                                    val sel = java.awt.datatransfer.StringSelection(uri)
-                                                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
-                                                }
-                                                proxyImportFeedback = "Ссылка скопирована: ${p.name}"
-                                            }
-                                        ) { Text("Ссылка", fontSize = 10.sp) }
-                                        OutlinedButton(
-                                            onClick = {
-                                                val uri = DesktopYamlHelper.buildProxyShareUri(p)
-                                                qrShareProxyPayload = p.name to uri
-                                            }
-                                        ) { Text("QR", fontSize = 10.sp) }
-                                        OutlinedButton(
-                                            onClick = {
-                                                editingProxyEntry = p
-                                                editingProxyYamlText = p.rawBlock
-                                            }
-                                        ) { Text("YAML", fontSize = 10.sp) }
-                                        OutlinedButton(
-                                            onClick = { expandedRulesForTarget = if (rulesOpen) null else targetKey }
-                                        ) { Text("Правила (${rulesForProxy.size}) ${if (rulesOpen) "▴" else "▾"}", fontSize = 10.sp) }
-                                        TextButton(
-                                            onClick = {
-                                                val updated = DesktopYamlHelper.deleteProxyByName(controller.configYaml, p.name)
-                                                controller.saveConfigYaml(updated, "Удалён прокси ${p.name}")
-                                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                            }
-                                        ) { Text("Удалить", fontSize = 10.sp, color = palette.danger) }
-                                    }
-                                }
-
-                                if (rulesOpen) {
-                                    DesktopTargetRulesInlinePanel(
-                                        targetName = p.name,
-                                        rules = rulesForProxy,
-                                        newRuleType = newRuleType,
-                                        newRuleValue = newRuleValue,
-                                        palette = palette,
-                                        onNewRuleTypeChange = { newRuleType = it },
-                                        onNewRuleValueChange = { newRuleValue = it },
-                                        onToggleRule = { r, en ->
-                                            val updated = DesktopYamlHelper.toggleRuleLineCommented(controller.configYaml, r.rawLine, en)
-                                            controller.saveConfigYaml(updated, if (en) "Включено правило ${r.value}" else "Отключено правило ${r.value}")
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                        },
-                                        onEditRuleTarget = { editingRuleForTarget = it },
-                                        onDeleteRule = { r ->
-                                            val updated = DesktopYamlHelper.removeRuleLine(controller.configYaml, r.rawLine)
-                                            controller.saveConfigYaml(updated, "Удалено правило ${r.value}")
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                        },
-                                        onAddRule = {
-                                            val updated = DesktopYamlHelper.addRuleForTarget(controller.configYaml, newRuleType, newRuleValue, p.name)
-                                            controller.saveConfigYaml(updated, "Правило ${newRuleValue} → ${p.name}")
-                                            newRuleValue = ""
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                        }
-                                    )
-                                }
-                            }
+                            DesktopProxyItemRow(
+                                entry = p,
+                                delayMs = controller.proxyDelays[p.name],
+                                pingingThis = pingingSingleName == p.name,
+                                memberOfGroups = memberOfGroups,
+                                palette = palette,
+                                onPingClick = { pingSingleEntry(p) },
+                                onOpenSettings = { settingsProxyEntry = p },
+                                onToggleEnabled = { en -> requestToggleDesktopProxy(p.name, en) }
+                            )
                         }
                     }
                 }
             }
 
-            // 2. Встроенный сворачиваемый блок «Группы прокси (proxy-groups)» — ВТОРОЙ, свёрнут по умолчанию!
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.editorBg, RoundedCornerShape(10.dp))
-                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            // Вкладка 1: WDTT-Plus (TARVIS — строго внутри блока «Прокси и подключения»)
+            if (activeSectionTab == 1) {
+                DesktopDashboardPwdttCard(controller, palette, initialExpanded = true)
+            }
+
+            // Вкладка 2: Группы прокси (proxy-groups)
+            if (activeSectionTab == 2) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { controller.homeGroupsBlockExpanded = !controller.homeGroupsBlockExpanded }
-                        .padding(vertical = 2.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Группы прокси (${activeGroups.size}/${parsedGroups.size})",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
-                        )
-                        if (!controller.homeGroupsBlockExpanded) {
-                            Text(
-                                text = DesktopProxyColorPalette.buildColoredSummary(
-                                    entries = activeGroupPreviewItems,
-                                    colorMap = homeProxyColors,
-                                    isDark = palette.isDark,
-                                    prefixColor = palette.textMuted,
-                                    sepColor = palette.textMuted,
-                                    separator = ", ",
-                                    suffix = activeGroupOverflowSuffix,
-                                    emptyText = "нет активных групп"
-                                ),
-                                fontSize = 11.sp,
-                                fontFamily = DesktopMonoFont,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                    Text(
+                        text = if (controller.running) {
+                            "Нажмите на узел внутри группы для переключения на лету"
                         } else {
-                            Text(
-                                text = if (controller.running) {
-                                    "Нажмите на узел внутри группы для переключения на лету · управляйте правилами каждой группы ниже"
-                                } else {
-                                    "Группы из секции proxy-groups · просмотр участников, включение/выключение и правила маршрутизации"
-                                },
-                                fontSize = 10.sp,
-                                color = palette.textMuted
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (controller.homeGroupsBlockExpanded) {
-                            OutlinedButton(onClick = {
-                                editingGroupYamlName = ""
-                                editingGroupYamlBlock = "  - name: \"New-Group\"\n    type: select\n    proxies:\n      - DIRECT"
-                            }) {
-                                Text("+ Группа", fontSize = 10.sp)
-                            }
-                        }
-                        OutlinedButton(onClick = { controller.homeGroupsBlockExpanded = !controller.homeGroupsBlockExpanded }) {
-                            Text(if (controller.homeGroupsBlockExpanded) "Свернуть ▴" else "Развернуть ▾", fontSize = 10.sp)
-                        }
+                            "Группы маршрутизации из proxy-groups"
+                        },
+                        fontSize = 11.sp,
+                        color = palette.textMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(onClick = {
+                        editingGroupYamlName = ""
+                        editingGroupYamlBlock = "  - name: \"New-Group\"\n    type: select\n    proxies:\n      - DIRECT"
+                    }) {
+                        Text("+ Группа", fontSize = 11.sp, maxLines = 1, softWrap = false)
                     }
                 }
-
-                if (controller.homeGroupsBlockExpanded) {
-                    if (parsedGroups.isEmpty()) {
-                        Text(
-                            "Секция proxy-groups пуста. Нажмите «+ Группа», чтобы создать группу маршрутизации.",
-                            fontSize = 11.sp,
-                            color = palette.textMuted
-                        )
-                    } else {
-                        val proxyColors = LocalDesktopProxyColors.current
+                if (parsedGroups.isEmpty()) {
+                    Text(
+                        "Секция proxy-groups пуста. Нажмите «+ Группа», чтобы создать группу маршрутизации.",
+                        fontSize = 11.sp,
+                        color = palette.textMuted
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         parsedGroups.forEach { grp ->
-                            val grpColor = DesktopProxyColorPalette.colorFor(grp.name, proxyColors, palette.isDark)
                             val liveGrp = liveGroupsByName[grp.name.lowercase()]
-                            val rulesForGroup = remember(controller.configYaml, grp.name) {
-                                DesktopYamlHelper.extractRulesForTarget(controller.configYaml, grp.name)
+                            val rulesCount = remember(controller.configYaml, grp.name) {
+                                DesktopYamlHelper.extractRulesForTarget(controller.configYaml, grp.name).size
                             }
-                            val targetKey = "group::${grp.name}"
-                            val rulesOpen = expandedRulesForTarget == targetKey
-                            val membersList = liveGrp?.all?.takeIf { it.isNotEmpty() } ?: grp.proxies
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.surface, RoundedCornerShape(8.dp))
-                                    .border(
-                                        1.dp,
-                                        if (!grp.commented) grpColor.copy(alpha = 0.65f) else palette.border,
-                                        RoundedCornerShape(8.dp)
-                                    )
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                                        ) {
-                                            Text(
-                                                text = grp.name,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (grp.commented) palette.textMuted else grpColor
-                                            )
-                                            Text(
-                                                text = grp.type,
-                                                fontSize = 10.sp,
-                                                fontFamily = DesktopMonoFont,
-                                                color = palette.textSecondary,
-                                                modifier = Modifier
-                                                    .background(palette.editorBg, RoundedCornerShape(4.dp))
-                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
-                                            )
-                                            if (liveGrp != null && liveGrp.now.isNotBlank()) {
-                                                val nowColor = DesktopProxyColorPalette.colorFor(liveGrp.now, proxyColors, palette.isDark)
-                                                Text(
-                                                    text = "→ ${liveGrp.now}",
-                                                    fontSize = 10.sp,
-                                                    fontFamily = DesktopMonoFont,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = nowColor,
-                                                    modifier = Modifier
-                                                        .background(nowColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
-                                                        .border(1.dp, nowColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
-                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                                )
-                                            }
-                                        }
-                                        Text(
-                                            text = "Узлов: ${membersList.size} · Правил: ${rulesForGroup.count { !it.commented }}/${rulesForGroup.size}",
-                                            fontSize = 10.sp,
-                                            fontFamily = DesktopMonoFont,
-                                            color = palette.textMuted
-                                        )
-                                    }
-                                    if (!isCompact) {
-                                        OutlinedButton(onClick = {
-                                            editingGroupYamlName = grp.name
-                                            editingGroupYamlBlock = grp.rawBlock
-                                        }) { Text("YAML", fontSize = 10.sp) }
-                                        OutlinedButton(onClick = {
-                                            expandedRulesForTarget = if (rulesOpen) null else targetKey
-                                        }) { Text("Правила (${rulesForGroup.size}) ${if (rulesOpen) "▴" else "▾"}", fontSize = 10.sp) }
-                                        TextButton(onClick = {
-                                            deletingGroupTarget = grp.name
-                                            groupRedirectChoice = "DIRECT"
-                                        }) { Text("✕", fontSize = 11.sp, color = palette.danger) }
-                                    }
-                                    Switch(
-                                        checked = !grp.commented,
-                                        onCheckedChange = { en ->
-                                            requestToggleDesktopGroup(grp.name, en)
-                                        }
-                                    )
-                                }
-                                if (isCompact) {
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        OutlinedButton(onClick = {
-                                            editingGroupYamlName = grp.name
-                                            editingGroupYamlBlock = grp.rawBlock
-                                        }) { Text("YAML", fontSize = 10.sp) }
-                                        OutlinedButton(onClick = {
-                                            expandedRulesForTarget = if (rulesOpen) null else targetKey
-                                        }) { Text("Правила (${rulesForGroup.size}) ${if (rulesOpen) "▴" else "▾"}", fontSize = 10.sp) }
-                                        TextButton(onClick = {
-                                            deletingGroupTarget = grp.name
-                                            groupRedirectChoice = "DIRECT"
-                                        }) { Text("Удалить", fontSize = 10.sp, color = palette.danger) }
-                                    }
-                                }
-
-                                // Участники группы (с живым переключением на лету при запущенном ядре)
-                                if (membersList.isNotEmpty() && !grp.commented) {
-                                    FlowRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        membersList.forEach { candidate ->
-                                            val isCurrent = liveGrp?.now == candidate
-                                            val candColor = DesktopProxyColorPalette.colorFor(candidate, proxyColors, palette.isDark)
-                                            val delayMs = controller.proxyDelays[candidate]
-                                            val canSelectLive = controller.running && liveGrp != null
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(5.dp))
-                                                    .background(if (isCurrent) candColor else candColor.copy(alpha = 0.10f))
-                                                    .border(
-                                                        1.dp,
-                                                        if (isCurrent) candColor else candColor.copy(alpha = 0.45f),
-                                                        RoundedCornerShape(5.dp)
-                                                    )
-                                                    .then(
-                                                        if (canSelectLive) {
-                                                            Modifier.clickable {
-                                                                scope.launch(Dispatchers.IO) {
-                                                                    if (controller.coreClient.selectProxyInGroup(grp.name, candidate)) {
-                                                                        controller.liveProxyGroups = controller.coreClient.getProxyGroupsLive()
-                                                                    }
-                                                                }
-                                                            }
-                                                        } else Modifier
-                                                    )
-                                                    .padding(horizontal = 7.dp, vertical = 3.dp)
-                                            ) {
-                                                Text(
-                                                    text = candidate + (delayMs?.takeIf { it > 0 }?.let { " (${it}ms)" } ?: ""),
-                                                    fontSize = 10.sp,
-                                                    fontFamily = DesktopMonoFont,
-                                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                                                    color = if (isCurrent) Color.White else candColor
-                                                )
-                                            }
+                            DesktopProxyGroupItemCard(
+                                group = grp,
+                                liveGroup = liveGrp,
+                                rulesCount = rulesCount,
+                                proxyDelays = controller.proxyDelays,
+                                coreRunning = controller.running,
+                                palette = palette,
+                                onSelectLiveCandidate = { candidate ->
+                                    scope.launch(Dispatchers.IO) {
+                                        if (controller.coreClient.selectProxyInGroup(grp.name, candidate)) {
+                                            controller.liveProxyGroups = controller.coreClient.getProxyGroupsLive()
                                         }
                                     }
-                                }
-
-                                if (rulesOpen) {
-                                    DesktopTargetRulesInlinePanel(
-                                        targetName = grp.name,
-                                        rules = rulesForGroup,
-                                        newRuleType = newRuleType,
-                                        newRuleValue = newRuleValue,
-                                        palette = palette,
-                                        onNewRuleTypeChange = { newRuleType = it },
-                                        onNewRuleValueChange = { newRuleValue = it },
-                                        onToggleRule = { r, en ->
-                                            val updated = DesktopYamlHelper.toggleRuleLineCommented(controller.configYaml, r.rawLine, en)
-                                            controller.saveConfigYaml(updated, if (en) "Включено правило ${r.value}" else "Отключено правило ${r.value}")
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                        },
-                                        onEditRuleTarget = { editingRuleForTarget = it },
-                                        onDeleteRule = { r ->
-                                            val updated = DesktopYamlHelper.removeRuleLine(controller.configYaml, r.rawLine)
-                                            controller.saveConfigYaml(updated, "Удалено правило ${r.value}")
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                        },
-                                        onAddRule = {
-                                            val updated = DesktopYamlHelper.addRuleForTarget(controller.configYaml, newRuleType, newRuleValue, grp.name)
-                                            controller.saveConfigYaml(updated, "Правило ${newRuleValue} → ${grp.name}")
-                                            newRuleValue = ""
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                        }
-                                    )
-                                }
-                            }
+                                },
+                                onOpenSettings = { settingsGroupEntry = grp },
+                                onToggleEnabled = { en -> requestToggleDesktopGroup(grp.name, en) }
+                            )
                         }
                     }
                 }
             }
         }
+    }
+
+    // Модальное окно настроек конкретного прокси (по шестерёнке ⚙): Пинг, Ссылка, QR, YAML, Правила, Удалить
+    settingsProxyEntry?.let { curP ->
+        val freshProxy = parsedProxies.firstOrNull { it.name.equals(curP.name, ignoreCase = true) } ?: curP
+        val rulesForProxy = remember(controller.configYaml, freshProxy.name) {
+            DesktopYamlHelper.extractRulesForTarget(controller.configYaml, freshProxy.name)
+        }
+        val memberOfGroups = remember(parsedGroups, freshProxy.name) {
+            parsedGroups.filter { g -> g.proxies.any { it.equals(freshProxy.name, ignoreCase = true) } }.map { it.name }
+        }
+        DesktopProxySettingsModal(
+            entry = freshProxy,
+            delayMs = controller.proxyDelays[freshProxy.name],
+            pinging = pingingSingleName == freshProxy.name,
+            memberOfGroups = memberOfGroups,
+            rules = rulesForProxy,
+            newRuleType = newRuleType,
+            newRuleValue = newRuleValue,
+            palette = palette,
+            onDismiss = { settingsProxyEntry = null },
+            onPing = { pingSingleEntry(freshProxy) },
+            onCopyLink = {
+                val uri = DesktopYamlHelper.buildProxyShareUri(freshProxy)
+                runCatching {
+                    val sel = java.awt.datatransfer.StringSelection(uri)
+                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                }
+                proxyImportFeedback = "Ссылка скопирована: ${freshProxy.name}"
+            },
+            onShowQr = {
+                val uri = DesktopYamlHelper.buildProxyShareUri(freshProxy)
+                settingsProxyEntry = null
+                qrShareProxyPayload = freshProxy.name to uri
+            },
+            onEditYaml = {
+                settingsProxyEntry = null
+                editingProxyEntry = freshProxy
+                editingProxyYamlText = freshProxy.rawBlock
+            },
+            onDelete = {
+                settingsProxyEntry = null
+                val updated = DesktopYamlHelper.deleteProxyByName(controller.configYaml, freshProxy.name)
+                controller.saveConfigYaml(updated, "Удалён прокси ${freshProxy.name}")
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            },
+            onNewRuleTypeChange = { newRuleType = it },
+            onNewRuleValueChange = { newRuleValue = it },
+            onToggleRule = { r, en ->
+                val updated = DesktopYamlHelper.toggleRuleLineCommented(controller.configYaml, r.rawLine, en)
+                controller.saveConfigYaml(updated, if (en) "Включено правило ${r.value}" else "Отключено правило ${r.value}")
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            },
+            onEditRuleTarget = { editingRuleForTarget = it },
+            onDeleteRule = { r ->
+                val updated = DesktopYamlHelper.removeRuleLine(controller.configYaml, r.rawLine)
+                controller.saveConfigYaml(updated, "Удалено правило ${r.value}")
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            },
+            onAddRule = {
+                val updated = DesktopYamlHelper.addRuleForTarget(controller.configYaml, newRuleType, newRuleValue, freshProxy.name)
+                controller.saveConfigYaml(updated, "Правило ${newRuleValue} → ${freshProxy.name}")
+                newRuleValue = ""
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            }
+        )
+    }
+
+    // Модальное окно настроек прокси-группы (по шестерёнке ⚙): YAML, Правила, Удалить
+    settingsGroupEntry?.let { curG ->
+        val freshGroup = parsedGroups.firstOrNull { it.name.equals(curG.name, ignoreCase = true) } ?: curG
+        val rulesForGroup = remember(controller.configYaml, freshGroup.name) {
+            DesktopYamlHelper.extractRulesForTarget(controller.configYaml, freshGroup.name)
+        }
+        DesktopProxyGroupSettingsModal(
+            group = freshGroup,
+            rules = rulesForGroup,
+            newRuleType = newRuleType,
+            newRuleValue = newRuleValue,
+            palette = palette,
+            onDismiss = { settingsGroupEntry = null },
+            onEditYaml = {
+                settingsGroupEntry = null
+                editingGroupYamlName = freshGroup.name
+                editingGroupYamlBlock = freshGroup.rawBlock
+            },
+            onDelete = {
+                settingsGroupEntry = null
+                deletingGroupTarget = freshGroup.name
+                groupRedirectChoice = "DIRECT"
+            },
+            onNewRuleTypeChange = { newRuleType = it },
+            onNewRuleValueChange = { newRuleValue = it },
+            onToggleRule = { r, en ->
+                val updated = DesktopYamlHelper.toggleRuleLineCommented(controller.configYaml, r.rawLine, en)
+                controller.saveConfigYaml(updated, if (en) "Включено правило ${r.value}" else "Отключено правило ${r.value}")
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            },
+            onEditRuleTarget = { editingRuleForTarget = it },
+            onDeleteRule = { r ->
+                val updated = DesktopYamlHelper.removeRuleLine(controller.configYaml, r.rawLine)
+                controller.saveConfigYaml(updated, "Удалено правило ${r.value}")
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            },
+            onAddRule = {
+                val updated = DesktopYamlHelper.addRuleForTarget(controller.configYaml, newRuleType, newRuleValue, freshGroup.name)
+                controller.saveConfigYaml(updated, "Правило ${newRuleValue} → ${freshGroup.name}")
+                newRuleValue = ""
+                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            }
+        )
     }
 
     qrShareProxyPayload?.let { (shareName, shareLink) ->
@@ -8569,7 +8442,7 @@ private fun DesktopDashboardByeDpiCard(
                     )
                     Text(
                         text = if (s.isZapretActiveStrategy) {
-                            "[Zapret v${zapretVersionInfo.installedVersion}] ${s.zapretStrategy.removeSuffix(".bat")}"
+                            "[Zapret ${ZapretManager.formatVersionTag(zapretVersionInfo.installedVersion)}] ${s.zapretStrategy.removeSuffix(".bat")}"
                         } else {
                             "[ByeDPI :${s.byeDpiPort}] $activePresetTitle"
                         },
@@ -8730,8 +8603,8 @@ private fun DesktopDashboardByeDpiCard(
                 }
                 OutlinedButton(onClick = { showZapretFolderPanel = !showZapretFolderPanel }) {
                     Text(
-                        if (showZapretFolderPanel) "⚙ Zapret v${zapretVersionInfo.installedVersion} ▴"
-                        else "⚙ Папка Zapret (v${zapretVersionInfo.installedVersion}) ▾",
+                        if (showZapretFolderPanel) "⚙ Zapret (${ZapretManager.formatVersionTag(zapretVersionInfo.installedVersion)}) ▴"
+                        else "⚙ Папка Zapret (${ZapretManager.formatVersionTag(zapretVersionInfo.installedVersion)}) ▾",
                         fontSize = 11.sp
                     )
                 }
@@ -11042,6 +10915,421 @@ private fun DesktopSniSummaryCard(
 }
 
 @Composable
+private fun DesktopProxyItemRow(
+    entry: DesktopProxyEntry,
+    delayMs: Int?,
+    pingingThis: Boolean,
+    memberOfGroups: List<String>,
+    palette: DesktopPalette,
+    onPingClick: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit
+) {
+    val proxyColorsList = LocalDesktopProxyColors.current
+    val pColor = DesktopProxyColorPalette.colorFor(entry.name, proxyColorsList, palette.isDark)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.editorBg, RoundedCornerShape(9.dp))
+            .border(1.dp, if (!entry.commented) pColor.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(9.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(if (entry.commented) palette.textMuted.copy(alpha = 0.45f) else pColor)
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = entry.name,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (entry.commented) palette.textMuted else pColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            val grpSuffix = if (memberOfGroups.isNotEmpty()) " · " + memberOfGroups.joinToString(", ") else ""
+            Text(
+                text = "${entry.type.uppercase()} · ${entry.server}:${entry.port}$grpSuffix",
+                fontSize = 10.sp,
+                fontFamily = DesktopMonoFont,
+                color = palette.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        // Пинг — строго без переноса строк (нажатие перепроверяет этот прокси, даже если он выключен)
+        val pingBg = when {
+            pingingThis -> palette.primarySoftBg
+            delayMs == null -> palette.surface
+            delayMs in 1..350 -> palette.success.copy(alpha = 0.14f)
+            delayMs > 350 -> palette.warning.copy(alpha = 0.14f)
+            else -> palette.danger.copy(alpha = 0.14f)
+        }
+        val pingColor = when {
+            pingingThis -> palette.primary
+            delayMs == null -> palette.textMuted
+            delayMs in 1..350 -> palette.success
+            delayMs > 350 -> palette.warning
+            else -> palette.danger
+        }
+        val pingLabel = when {
+            pingingThis -> "…"
+            delayMs == null -> "пинг"
+            delayMs > 0 -> "${delayMs} ms"
+            else -> "timeout"
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(pingBg)
+                .border(1.dp, pingColor.copy(alpha = 0.40f), RoundedCornerShape(6.dp))
+                .clickable(enabled = !pingingThis, onClick = onPingClick)
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = pingLabel,
+                fontSize = 10.5.sp,
+                fontFamily = DesktopMonoFont,
+                fontWeight = FontWeight.SemiBold,
+                color = pingColor,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+        // Единственная кнопка действий у прокси — шестерёнка (все остальные действия внутри неё)
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                .clickable(onClick = onOpenSettings),
+            contentAlignment = Alignment.Center
+        ) {
+            DesktopVectorIcon(kind = "settings", color = palette.textPrimary, size = 14.dp)
+        }
+        Switch(
+            checked = !entry.commented,
+            onCheckedChange = onToggleEnabled
+        )
+    }
+}
+
+@Composable
+private fun DesktopProxySettingsModal(
+    entry: DesktopProxyEntry,
+    delayMs: Int?,
+    pinging: Boolean,
+    memberOfGroups: List<String>,
+    rules: List<DesktopTargetRuleItem>,
+    newRuleType: String,
+    newRuleValue: String,
+    palette: DesktopPalette,
+    onDismiss: () -> Unit,
+    onPing: () -> Unit,
+    onCopyLink: () -> Unit,
+    onShowQr: () -> Unit,
+    onEditYaml: () -> Unit,
+    onDelete: () -> Unit,
+    onNewRuleTypeChange: (String) -> Unit,
+    onNewRuleValueChange: (String) -> Unit,
+    onToggleRule: (DesktopTargetRuleItem, Boolean) -> Unit,
+    onEditRuleTarget: (DesktopTargetRuleItem) -> Unit,
+    onDeleteRule: (DesktopTargetRuleItem) -> Unit,
+    onAddRule: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Прокси: ${entry.name}", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "${entry.type.uppercase()} · ${entry.server}:${entry.port}" +
+                        (if (entry.commented) " · выключен" else " · активен"),
+                    fontSize = 11.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.textMuted
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 460.dp, max = 640.dp)
+                    .heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (memberOfGroups.isNotEmpty()) {
+                    Text(
+                        text = "Входит в группы: ${memberOfGroups.joinToString(", ")}",
+                        fontSize = 11.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textSecondary
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(enabled = !pinging, onClick = onPing) {
+                        val pingText = when {
+                            pinging -> "Пинг…"
+                            delayMs != null && delayMs > 0 -> "Пинг (${delayMs} ms)"
+                            delayMs != null -> "Пинг (timeout)"
+                            else -> "Проверить пинг"
+                        }
+                        Text(pingText, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(onClick = onCopyLink) {
+                        Text("Скопировать ссылку", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(onClick = onShowQr) {
+                        Text("QR-код", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(onClick = onEditYaml) {
+                        Text("Редактировать YAML", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onDelete,
+                        border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.55f))
+                    ) {
+                        Text("Удалить прокси", fontSize = 11.sp, color = palette.danger, maxLines = 1, softWrap = false)
+                    }
+                }
+                HorizontalDivider(color = palette.divider)
+                DesktopTargetRulesInlinePanel(
+                    targetName = entry.name,
+                    rules = rules,
+                    newRuleType = newRuleType,
+                    newRuleValue = newRuleValue,
+                    palette = palette,
+                    onNewRuleTypeChange = onNewRuleTypeChange,
+                    onNewRuleValueChange = onNewRuleValueChange,
+                    onToggleRule = onToggleRule,
+                    onEditRuleTarget = onEditRuleTarget,
+                    onDeleteRule = onDeleteRule,
+                    onAddRule = onAddRule
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Закрыть", fontSize = 11.sp) }
+        }
+    )
+}
+
+@Composable
+private fun DesktopProxyGroupItemCard(
+    group: DesktopProxyGroupEntry,
+    liveGroup: DesktopProxyGroup?,
+    rulesCount: Int,
+    proxyDelays: Map<String, Int>,
+    coreRunning: Boolean,
+    palette: DesktopPalette,
+    onSelectLiveCandidate: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit
+) {
+    val proxyColors = LocalDesktopProxyColors.current
+    val grpColor = DesktopProxyColorPalette.colorFor(group.name, proxyColors, palette.isDark)
+    val membersList = liveGroup?.all?.takeIf { it.isNotEmpty() } ?: group.proxies
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.editorBg, RoundedCornerShape(9.dp))
+            .border(
+                1.dp,
+                if (!group.commented) grpColor.copy(alpha = 0.60f) else palette.border,
+                RoundedCornerShape(9.dp)
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = group.name,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (group.commented) palette.textMuted else grpColor
+                    )
+                    Text(
+                        text = group.type,
+                        fontSize = 10.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .background(palette.surface, RoundedCornerShape(4.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                    if (liveGroup != null && liveGroup.now.isNotBlank()) {
+                        val nowColor = DesktopProxyColorPalette.colorFor(liveGroup.now, proxyColors, palette.isDark)
+                        Text(
+                            text = "→ ${liveGroup.now}",
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            fontWeight = FontWeight.SemiBold,
+                            color = nowColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .background(nowColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                                .border(1.dp, nowColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = "Узлов: ${membersList.size} · Правил: $rulesCount",
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.textMuted
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                    .clickable(onClick = onOpenSettings),
+                contentAlignment = Alignment.Center
+            ) {
+                DesktopVectorIcon(kind = "settings", color = palette.textPrimary, size = 14.dp)
+            }
+            Switch(
+                checked = !group.commented,
+                onCheckedChange = onToggleEnabled
+            )
+        }
+        if (membersList.isNotEmpty() && !group.commented) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                membersList.forEach { candidate ->
+                    val isCurrent = liveGroup?.now == candidate
+                    val candColor = DesktopProxyColorPalette.colorFor(candidate, proxyColors, palette.isDark)
+                    val delayMs = proxyDelays[candidate]
+                    val canSelectLive = coreRunning && liveGroup != null
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (isCurrent) candColor else candColor.copy(alpha = 0.10f))
+                            .border(
+                                1.dp,
+                                if (isCurrent) candColor else candColor.copy(alpha = 0.45f),
+                                RoundedCornerShape(5.dp)
+                            )
+                            .then(if (canSelectLive) Modifier.clickable { onSelectLiveCandidate(candidate) } else Modifier)
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = candidate + (delayMs?.takeIf { it > 0 }?.let { " (${it}ms)" } ?: ""),
+                            fontSize = 10.sp,
+                            fontFamily = DesktopMonoFont,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isCurrent) Color.White else candColor,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopProxyGroupSettingsModal(
+    group: DesktopProxyGroupEntry,
+    rules: List<DesktopTargetRuleItem>,
+    newRuleType: String,
+    newRuleValue: String,
+    palette: DesktopPalette,
+    onDismiss: () -> Unit,
+    onEditYaml: () -> Unit,
+    onDelete: () -> Unit,
+    onNewRuleTypeChange: (String) -> Unit,
+    onNewRuleValueChange: (String) -> Unit,
+    onToggleRule: (DesktopTargetRuleItem, Boolean) -> Unit,
+    onEditRuleTarget: (DesktopTargetRuleItem) -> Unit,
+    onDeleteRule: (DesktopTargetRuleItem) -> Unit,
+    onAddRule: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Группа: ${group.name}", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "${group.type} · узлов: ${group.proxies.size}",
+                    fontSize = 11.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.textMuted
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 460.dp, max = 640.dp)
+                    .heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onEditYaml) {
+                        Text("Редактировать YAML", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onDelete,
+                        border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.55f))
+                    ) {
+                        Text("Удалить группу", fontSize = 11.sp, color = palette.danger, maxLines = 1, softWrap = false)
+                    }
+                }
+                HorizontalDivider(color = palette.divider)
+                DesktopTargetRulesInlinePanel(
+                    targetName = group.name,
+                    rules = rules,
+                    newRuleType = newRuleType,
+                    newRuleValue = newRuleValue,
+                    palette = palette,
+                    onNewRuleTypeChange = onNewRuleTypeChange,
+                    onNewRuleValueChange = onNewRuleValueChange,
+                    onToggleRule = onToggleRule,
+                    onEditRuleTarget = onEditRuleTarget,
+                    onDeleteRule = onDeleteRule,
+                    onAddRule = onAddRule
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Закрыть", fontSize = 11.sp) }
+        }
+    )
+}
+
+@Composable
 private fun DesktopDashboardPwdttCard(
     controller: DesktopAppController,
     palette: DesktopPalette,
@@ -11053,7 +11341,8 @@ private fun DesktopDashboardPwdttCard(
     var pwdttExpanded by remember(initialExpanded) { mutableStateOf(initialExpanded) }
     var linkInput by remember(s.pwdttLink) { mutableStateOf(s.pwdttLink) }
     var portInput by remember(s.pwdttPort) { mutableStateOf(s.pwdttPort.toString()) }
-    var workersInput by remember(s.pwdttWorkers) { mutableStateOf(s.pwdttWorkers.toString()) }
+    var workersInput by remember(s.pwdttWorkers) { mutableStateOf(DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers).toString()) }
+    var turnSniInput by remember(s.pwdttTurnSni) { mutableStateOf(s.pwdttTurnSni) }
     var newPwdttRuleType by remember { mutableStateOf("DOMAIN-SUFFIX") }
     var newPwdttRuleValue by remember { mutableStateOf("") }
     var showPwdttQrDialog by remember { mutableStateOf(false) }
@@ -11063,7 +11352,7 @@ private fun DesktopDashboardPwdttCard(
         DesktopYamlHelper.extractRulesForTarget(controller.configYaml, DesktopPwdttManager.PROXY_NAME)
     }
 
-    // 4. PWDTT (VK Calls TURN туннель wdtt:// / qwdtt://) — всегда отображается во «Встроенных подключениях», как на Android
+    // WDTT-Plus (TARVIS · Ivan4537/WDTT-Plus) — внутри блока «Прокси и подключения»
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -11078,31 +11367,27 @@ private fun DesktopDashboardPwdttCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("PWDTT (VK Calls TURN · 127.0.0.1:${s.pwdttPort})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                Text("WDTT-Plus (TARVIS · 127.0.0.1:${s.pwdttPort})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                val modeSub = if (s.pwdttVkTeams) "VK Teams" else "VK Calls"
                 Text(
-                    text = controller.pwdttManager.statusText + (if (s.pwdttLink.isBlank()) " · укажите ссылку wdtt://" else " · w:${s.pwdttWorkers} · ${s.pwdttObfsMode}"),
+                    text = controller.pwdttManager.statusText + (if (s.pwdttLink.isBlank()) " · укажите ссылку wdtt:// или tarvis://" else " · w:${DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers)} · $modeSub"),
                     fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
                     color = if (controller.pwdttManager.isRunning) palette.success else palette.textMuted,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            if (!isCompact) {
-                if (s.pwdttLink.isNotBlank()) {
-                    OutlinedButton(onClick = {
-                        runCatching {
-                            val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
-                            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
-                        }
-                        pwdttShareHint = "Ссылка PWDTT скопирована"
-                    }) { Text("📋 Ссылка", fontSize = 10.sp) }
-                    OutlinedButton(onClick = { showPwdttQrDialog = true }) {
-                        Text("📱 QR", fontSize = 10.sp)
+            if (!isCompact && s.pwdttLink.isNotBlank()) {
+                OutlinedButton(onClick = {
+                    runCatching {
+                        val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
+                        java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
                     }
-                }
-                OutlinedButton(onClick = { pwdttExpanded = !pwdttExpanded }) {
-                    Text(if (pwdttExpanded) "Скрыть ▴" else "Настройки (${pwdttRules.size}) ▾", fontSize = 11.sp)
+                    pwdttShareHint = "Ссылка WDTT-Plus скопирована"
+                }) { Text("Ссылка", fontSize = 10.sp, maxLines = 1, softWrap = false) }
+                OutlinedButton(onClick = { showPwdttQrDialog = true }) {
+                    Text("QR", fontSize = 10.sp, maxLines = 1, softWrap = false)
                 }
             }
             Switch(
@@ -11114,25 +11399,17 @@ private fun DesktopDashboardPwdttCard(
                 }
             )
         }
-        if (isCompact) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (s.pwdttLink.isNotBlank()) {
-                    OutlinedButton(onClick = {
-                        runCatching {
-                            val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
-                            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
-                        }
-                        pwdttShareHint = "Ссылка PWDTT скопирована"
-                    }) { Text("📋 Ссылка", fontSize = 10.sp) }
-                    OutlinedButton(onClick = { showPwdttQrDialog = true }) {
-                        Text("📱 QR", fontSize = 10.sp)
+        if (isCompact && s.pwdttLink.isNotBlank()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = {
+                    runCatching {
+                        val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
+                        java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
                     }
-                }
-                OutlinedButton(onClick = { pwdttExpanded = !pwdttExpanded }) {
-                    Text(if (pwdttExpanded) "Скрыть настройки PWDTT ▴" else "Настройки PWDTT (${pwdttRules.size}) ▾", fontSize = 11.sp)
+                    pwdttShareHint = "Ссылка WDTT-Plus скопирована"
+                }) { Text("Ссылка", fontSize = 10.sp, maxLines = 1, softWrap = false) }
+                OutlinedButton(onClick = { showPwdttQrDialog = true }) {
+                    Text("QR", fontSize = 10.sp, maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -11144,11 +11421,13 @@ private fun DesktopDashboardPwdttCard(
             HorizontalDivider(color = palette.divider)
             val savePwdttAction = {
                 val nextPort = portInput.toIntOrNull()?.coerceIn(1024, 65535) ?: s.pwdttPort
-                val nextWorkers = workersInput.toIntOrNull()?.coerceIn(1, 8) ?: s.pwdttWorkers
+                val nextWorkers = DesktopPwdttManager.normalizeWorkers(workersInput.toIntOrNull() ?: s.pwdttWorkers)
+                workersInput = nextWorkers.toString()
                 val next = s.copy(
                     pwdttLink = linkInput.trim(),
                     pwdttPort = nextPort,
-                    pwdttWorkers = nextWorkers
+                    pwdttWorkers = nextWorkers,
+                    pwdttTurnSni = turnSniInput.trim()
                 )
                 controller.updateSettings(next)
                 if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
@@ -11156,7 +11435,7 @@ private fun DesktopDashboardPwdttCard(
             OutlinedTextField(
                 value = linkInput,
                 onValueChange = { linkInput = it },
-                label = { Text("Ссылка wdtt:// или qwdtt://", fontSize = 10.sp) },
+                label = { Text("Ссылка wdtt://connect?... или tarvis://connect?...", fontSize = 10.sp) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -11173,27 +11452,30 @@ private fun DesktopDashboardPwdttCard(
                 )
                 OutlinedTextField(
                     value = workersInput,
-                    onValueChange = { workersInput = it.filter { ch -> ch.isDigit() } },
-                    label = { Text("Потоки (1-8)", fontSize = 10.sp) },
+                    onValueChange = { workersInput = it.filter { ch -> ch.isDigit() }.take(3) },
+                    label = { Text("Воркеры (9–108)", fontSize = 10.sp) },
                     singleLine = true,
-                    modifier = Modifier.width(105.dp)
+                    modifier = Modifier.width(115.dp)
                 )
-                listOf("video" to "Obfs: video", "audio" to "Obfs: audio").forEach { (modeKey, modeLabel) ->
-                    val act = s.pwdttObfsMode.equals(modeKey, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterVertically)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (act) palette.primary else palette.surface)
-                            .border(1.dp, if (act) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                            .clickable {
-                                controller.updateSettings(s.copy(pwdttObfsMode = modeKey))
-                                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                            }
-                            .padding(horizontal = 9.dp, vertical = 5.dp)
-                    ) {
-                        Text(modeLabel, fontSize = 11.sp, color = if (act) palette.primaryContent else palette.textPrimary)
-                    }
+                OutlinedTextField(
+                    value = turnSniInput,
+                    onValueChange = { turnSniInput = it },
+                    label = { Text("TURN SNI (опц.)", fontSize = 10.sp) },
+                    singleLine = true,
+                    modifier = Modifier.width(160.dp)
+                )
+                Row(
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = s.pwdttVkTeams,
+                        onCheckedChange = { vt ->
+                            controller.updateSettings(s.copy(pwdttVkTeams = vt))
+                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                        }
+                    )
+                    Text("VK Teams (без хешей)", fontSize = 11.sp, color = palette.textPrimary)
                 }
                 Row(
                     modifier = Modifier.align(Alignment.CenterVertically),
@@ -11206,12 +11488,12 @@ private fun DesktopDashboardPwdttCard(
                             if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                         }
                     )
-                    Text("TURN TCP", fontSize = 11.sp, color = palette.textPrimary)
+                    Text("TURN TCP/TLS", fontSize = 11.sp, color = palette.textPrimary)
                 }
                 Button(
                     onClick = { savePwdttAction() },
                     modifier = Modifier.align(Alignment.CenterVertically)
-                ) { Text("Применить PWDTT", fontSize = 11.sp) }
+                ) { Text("Применить", fontSize = 11.sp) }
             }
 
             // Правила маршрутизации через PWDTT
@@ -17908,7 +18190,7 @@ private fun DesktopSettingsTab(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             listOf(
-                0 to (if (isCompact) "Профили и синк" else "Профили и синхронизация"),
+                0 to (if (controller.settings.profilesEnabled) (if (isCompact) "Профили и синк" else "Профили и синхронизация") else (if (isCompact) "Синхронизация" else "Устройство и синхронизация")),
                 1 to (if (isCompact) "Подписки и Geo" else "Подписки и Geo-базы"),
                 2 to (if (isCompact) "Система и тема" else "Система и оформление")
             ).forEach { (idx, title) ->
@@ -17947,6 +18229,61 @@ private fun DesktopSettingsProfilesSection(
     val scope = rememberCoroutineScope()
     var newProfileName by remember { mutableStateOf("") }
 
+                // Опция включения профилей и локальных правил устройств (по умолчанию выключена)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surface, RoundedCornerShape(12.dp))
+                        .border(1.dp, if (s.profilesEnabled) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(12.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Профили и локальные правила устройств",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = if (s.profilesEnabled) {
+                                    "Включены: для каждого профиля можно задавать свои приоритетные правила, патчи прокси, режим и DNS поверх общего YAML."
+                                } else {
+                                    "Выключено по умолчанию: используется единый общий конфиг. Имя устройства «${s.deviceName}» фиксируется только в истории версий."
+                                },
+                                fontSize = 11.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                        Switch(
+                            checked = s.profilesEnabled,
+                            onCheckedChange = { enabled ->
+                                controller.updateSettings(
+                                    s.copy(profilesEnabled = enabled),
+                                    save = true,
+                                    writeSync = false,
+                                    recordChange = false
+                                )
+                                controller.addLog(
+                                    "INFO",
+                                    "Profile",
+                                    if (enabled) "Профили и локальные правила устройств включены" else "Профили выключены — используется единый общий конфиг"
+                                )
+                                if (controller.running) {
+                                    scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                }
+                            }
+                        )
+                    }
+                }
+
+                if (!s.profilesEnabled) return
+
                 // Управление профилями (создание, переключение, дублирование, удаление)
                 Column(
                     modifier = Modifier
@@ -17958,7 +18295,7 @@ private fun DesktopSettingsProfilesSection(
                 ) {
                     Text("Коллекция профилей (${controller.profiles.size})", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Text(
-                        text = "Единый базовый YAML используется для всех профилей. Индивидуальные правила и настройки профиля задаются в отдельном локальном блоке ниже и имеют приоритет выше глобальных.",
+                        text = "Единый базовый YAML используется для всех профилей. Индивидуальные правила и переопределения прокси задаются в блоке ниже и применяются только на нужном профиле.",
                         fontSize = 11.sp,
                         color = palette.textMuted
                     )
@@ -18019,8 +18356,14 @@ private fun DesktopSettingsProfilesSection(
                         val ovRulesCount = remember(prof.overrideRulesYaml) {
                             DesktopYamlHelper.countProfileOverrideRules(prof.overrideRulesYaml)
                         }
+                        val ovProxiesCount = remember(prof.overrideProxiesYaml) {
+                            DesktopYamlHelper.countProfileProxyOverrides(prof.overrideProxiesYaml)
+                        }
                         val metaSubLine = buildString {
-                            if (ovRulesCount > 0) append("Правил профиля: $ovRulesCount") else append("Общий YAML")
+                            val ovParts = mutableListOf<String>()
+                            if (ovRulesCount > 0) ovParts.add("Правил: $ovRulesCount")
+                            if (ovProxiesCount > 0) ovParts.add("Прокси: $ovProxiesCount")
+                            if (ovParts.isEmpty()) append("Общий YAML") else append(ovParts.joinToString(" · "))
                             if (prof.routingModeOverride.isNotBlank()) append(" · ${DesktopRoutingMode.fromKey(prof.routingModeOverride).label}")
                             if (prof.dnsModeOverride.isNotBlank()) append(" · DNS: ${prof.dnsModeOverride}")
                             if (prof.deviceNames.isNotEmpty()) append(" · ★ ${prof.deviceNames.joinToString(", ")}")
@@ -18212,166 +18555,262 @@ private fun DesktopSettingsProfilesSection(
                     }
                 }
 
-                // Отдельный блок локальных переопределений активного профиля (правила с приоритетом выше глобальных)
-                val activeDesktopProf = controller.profiles.firstOrNull { it.id == s.activeProfileId }
-                    ?: controller.profiles.firstOrNull()
-                if (activeDesktopProf != null) {
-                    var profRulesInput by remember(activeDesktopProf.id, activeDesktopProf.overrideRulesYaml) {
-                        mutableStateOf(activeDesktopProf.overrideRulesYaml)
-                    }
-                    var profModeOv by remember(activeDesktopProf.id, activeDesktopProf.routingModeOverride) {
-                        mutableStateOf(activeDesktopProf.routingModeOverride)
-                    }
-                    var profDnsOv by remember(activeDesktopProf.id, activeDesktopProf.dnsModeOverride) {
-                        mutableStateOf(activeDesktopProf.dnsModeOverride)
-                    }
-                    var profProxyOv by remember(activeDesktopProf.id, activeDesktopProf.globalProxyOverride) {
-                        mutableStateOf(activeDesktopProf.globalProxyOverride)
-                    }
-                    val profRulesCnt = remember(profRulesInput) { DesktopYamlHelper.countProfileOverrideRules(profRulesInput) }
-                    val profOvDirty = profRulesInput.trimEnd() != activeDesktopProf.overrideRulesYaml.trimEnd() ||
-                        profModeOv.trim() != activeDesktopProf.routingModeOverride.trim() ||
-                        profDnsOv.trim() != activeDesktopProf.dnsModeOverride.trim() ||
-                        profProxyOv.trim() != activeDesktopProf.globalProxyOverride.trim()
+                // Отдельный блок локальных переопределений профиля (правила + патчи параметров прокси + режим/DNS)
+                if (controller.profiles.isNotEmpty()) {
+                    DesktopProfileOverridesEditorCard(controller, palette)
+                }
+}
 
-                    Column(
+@Composable
+private fun DesktopProfileOverridesEditorCard(
+    controller: DesktopAppController,
+    palette: DesktopPalette
+) {
+    val s = controller.settings
+    var selectedProfId by remember(s.activeProfileId, controller.profiles.size) {
+        mutableStateOf(
+            controller.profiles.firstOrNull { it.id == s.activeProfileId }?.id
+                ?: controller.profiles.firstOrNull()?.id.orEmpty()
+        )
+    }
+    val targetProf = controller.profiles.firstOrNull { it.id == selectedProfId }
+        ?: controller.profiles.firstOrNull { it.id == s.activeProfileId }
+        ?: controller.profiles.firstOrNull()
+        ?: return
+
+    var profRulesInput by remember(targetProf.id, targetProf.overrideRulesYaml) {
+        mutableStateOf(targetProf.overrideRulesYaml)
+    }
+    var profProxiesInput by remember(targetProf.id, targetProf.overrideProxiesYaml) {
+        mutableStateOf(targetProf.overrideProxiesYaml)
+    }
+    var profModeOv by remember(targetProf.id, targetProf.routingModeOverride) {
+        mutableStateOf(targetProf.routingModeOverride)
+    }
+    var profDnsOv by remember(targetProf.id, targetProf.dnsModeOverride) {
+        mutableStateOf(targetProf.dnsModeOverride)
+    }
+    var profProxyOv by remember(targetProf.id, targetProf.globalProxyOverride) {
+        mutableStateOf(targetProf.globalProxyOverride)
+    }
+    val profRulesCnt = remember(profRulesInput) { DesktopYamlHelper.countProfileOverrideRules(profRulesInput) }
+    val profProxiesCnt = remember(profProxiesInput) { DesktopYamlHelper.countProfileProxyOverrides(profProxiesInput) }
+    val profOvDirty = profRulesInput.trimEnd() != targetProf.overrideRulesYaml.trimEnd() ||
+        profProxiesInput.trimEnd() != targetProf.overrideProxiesYaml.trimEnd() ||
+        profModeOv.trim() != targetProf.routingModeOverride.trim() ||
+        profDnsOv.trim() != targetProf.dnsModeOverride.trim() ||
+        profProxyOv.trim() != targetProf.globalProxyOverride.trim()
+
+    val firstProxyName = remember(controller.configYaml) {
+        DesktopYamlHelper.parseProxyEntries(controller.configYaml).firstOrNull { !it.commented }?.name ?: "Proxy-Name"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(12.dp))
+            .border(
+                1.dp,
+                if (profRulesCnt > 0 || profProxiesCnt > 0 || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border,
+                RoundedCornerShape(12.dp)
+            )
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Переопределения профиля «${targetProf.name}»",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "Не меняют общий базовый YAML и работают ТОЛЬКО на устройстве с выбранным этим профилем. Синхронизируются между устройствами в общем JSON.",
+                    fontSize = 10.5.sp,
+                    color = palette.textMuted
+                )
+            }
+            if (profRulesCnt > 0 || profProxiesCnt > 0) {
+                Text(
+                    text = listOfNotNull(
+                        if (profRulesCnt > 0) "$profRulesCnt прав." else null,
+                        if (profProxiesCnt > 0) "$profProxiesCnt прокси" else null
+                    ).joinToString(" · "),
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.primary,
+                    modifier = Modifier
+                        .background(palette.primarySoftBg, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        if (controller.profiles.size > 1) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                controller.profiles.forEach { p ->
+                    val sel = p.id == targetProf.id
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(12.dp))
-                            .border(
-                                1.dp,
-                                if (profRulesCnt > 0 || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border,
-                                RoundedCornerShape(12.dp)
-                            )
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(9.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (sel) palette.primary else palette.editorBg)
+                            .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .clickable { selectedProfId = p.id }
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Локальные правила и переопределения профиля «${activeDesktopProf.name}»",
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = "Хранятся локально и НЕ меняют общий базовый YAML. Правила ниже применяются поверх глобальных (приоритет выше).",
-                                    fontSize = 10.5.sp,
-                                    color = palette.textMuted
-                                )
-                            }
-                            if (profRulesCnt > 0) {
-                                Text(
-                                    text = "$profRulesCnt прав.",
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.primary,
-                                    modifier = Modifier
-                                        .background(palette.primarySoftBg, RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 7.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = profRulesInput,
-                            onValueChange = { profRulesInput = it },
-                            label = { Text("Приоритетные правила профиля (по одному в строке)", fontSize = 10.5.sp) },
-                            placeholder = {
-                                Text(
-                                    "DOMAIN-SUFFIX,example.com,DIRECT\nIP-CIDR,10.0.0.0/8,Proxy-Name,no-resolve",
-                                    fontSize = 10.5.sp,
-                                    fontFamily = DesktopMonoFont
-                                )
-                            },
-                            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
-                            minLines = 3,
-                            maxLines = 8,
-                            modifier = Modifier.fillMaxWidth()
+                        Text(
+                            text = if (p.id == s.activeProfileId) "${p.name} ★" else p.name,
+                            fontSize = 11.sp,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (sel) palette.primaryContent else palette.textPrimary
                         )
+                    }
+                }
+            }
+        }
 
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+        OutlinedTextField(
+            value = profRulesInput,
+            onValueChange = { profRulesInput = it },
+            label = { Text("Приоритетные правила профиля (по одному в строке)", fontSize = 10.5.sp) },
+            placeholder = {
+                Text(
+                    "DOMAIN-SUFFIX,example.com,DIRECT\nIP-CIDR,10.0.0.0/8,Proxy-Name,no-resolve",
+                    fontSize = 10.5.sp,
+                    fontFamily = DesktopMonoFont
+                )
+            },
+            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+            minLines = 3,
+            maxLines = 8,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Переопределения параметров прокси (YAML, по name: меняет поля или добавляет прокси):", fontSize = 10.5.sp, color = palette.textSecondary)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.primarySoftBg)
+                    .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .clickable {
+                        val snippet = "- name: $firstProxyName\n  server: 1.2.3.4\n  port: 443"
+                        profProxiesInput = if (profProxiesInput.isBlank()) snippet else profProxiesInput.trimEnd() + "\n" + snippet
+                    }
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Text("+ Шаблон прокси", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+            }
+        }
+
+        OutlinedTextField(
+            value = profProxiesInput,
+            onValueChange = { profProxiesInput = it },
+            label = { Text("Патчи прокси для этого профиля", fontSize = 10.5.sp) },
+            placeholder = {
+                Text(
+                    "- name: $firstProxyName\n  server: alt.host.com\n  port: 8443",
+                    fontSize = 10.5.sp,
+                    fontFamily = DesktopMonoFont
+                )
+            },
+            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+            minLines = 3,
+            maxLines = 8,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Режим работы для профиля:", fontSize = 10.5.sp, color = palette.textSecondary)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    (listOf("" to "Как в базе") + DesktopRoutingMode.entries.map { it.key to it.label }).forEach { (k, lbl) ->
+                        val sel = profModeOv.equals(k, ignoreCase = true)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (sel) palette.primary else palette.editorBg)
+                                .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable { profModeOv = k }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("Режим работы для профиля:", fontSize = 10.5.sp, color = palette.textSecondary)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    (listOf("" to "Как в базе") + DesktopRoutingMode.entries.map { it.key to it.label }).forEach { (k, lbl) ->
-                                        val sel = profModeOv.equals(k, ignoreCase = true)
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(if (sel) palette.primary else palette.editorBg)
-                                                .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                                .clickable { profModeOv = k }
-                                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                        ) {
-                                            Text(lbl, fontSize = 10.5.sp, color = if (sel) palette.primaryContent else palette.textPrimary)
-                                        }
-                                    }
-                                }
-                            }
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("DNS для профиля:", fontSize = 10.5.sp, color = palette.textSecondary)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    listOf("" to "Как в базе", "fake-ip" to "fake-ip", "redir-host" to "redir-host").forEach { (k, lbl) ->
-                                        val sel = profDnsOv.equals(k, ignoreCase = true)
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(if (sel) palette.primary else palette.editorBg)
-                                                .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                                .clickable { profDnsOv = k }
-                                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                        ) {
-                                            Text(lbl, fontSize = 10.5.sp, color = if (sel) palette.primaryContent else palette.textPrimary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = profProxyOv,
-                            onValueChange = { profProxyOv = it },
-                            singleLine = true,
-                            label = { Text("Прокси для «Весь трафик» (пусто = как в базе)", fontSize = 10.5.sp) },
-                            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Button(
-                                enabled = profOvDirty,
-                                onClick = {
-                                    controller.updateProfileOverrides(
-                                        profileId = activeDesktopProf.id,
-                                        overrideRulesYaml = profRulesInput,
-                                        routingModeOverride = profModeOv,
-                                        dnsModeOverride = profDnsOv,
-                                        globalProxyOverride = profProxyOv
-                                    )
-                                }
-                            ) { Text("Сохранить настройки профиля", fontSize = 11.5.sp) }
-                            if (profRulesInput.isNotBlank() || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank()) {
-                                OutlinedButton(
-                                    onClick = {
-                                        profRulesInput = ""
-                                        profModeOv = ""
-                                        profDnsOv = ""
-                                        profProxyOv = ""
-                                        controller.updateProfileOverrides(activeDesktopProf.id, "", "", "", "")
-                                    }
-                                ) { Text("Сбросить переопределения", fontSize = 11.sp) }
-                            }
+                            Text(lbl, fontSize = 10.5.sp, color = if (sel) palette.primaryContent else palette.textPrimary)
                         }
                     }
                 }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("DNS для профиля:", fontSize = 10.5.sp, color = palette.textSecondary)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    listOf("" to "Как в базе", "fake-ip" to "fake-ip", "redir-host" to "redir-host").forEach { (k, lbl) ->
+                        val sel = profDnsOv.equals(k, ignoreCase = true)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (sel) palette.primary else palette.editorBg)
+                                .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable { profDnsOv = k }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(lbl, fontSize = 10.5.sp, color = if (sel) palette.primaryContent else palette.textPrimary)
+                        }
+                    }
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = profProxyOv,
+            onValueChange = { profProxyOv = it },
+            singleLine = true,
+            label = { Text("Прокси для «Весь трафик» (пусто = как в базе)", fontSize = 10.5.sp) },
+            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                enabled = profOvDirty,
+                onClick = {
+                    controller.updateProfileOverrides(
+                        profileId = targetProf.id,
+                        overrideRulesYaml = profRulesInput,
+                        routingModeOverride = profModeOv,
+                        dnsModeOverride = profDnsOv,
+                        globalProxyOverride = profProxyOv,
+                        overrideProxiesYaml = profProxiesInput
+                    )
+                }
+            ) { Text("Сохранить настройки профиля", fontSize = 11.5.sp) }
+            if (profRulesInput.isNotBlank() || profProxiesInput.isNotBlank() || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank()) {
+                OutlinedButton(
+                    onClick = {
+                        profRulesInput = ""
+                        profProxiesInput = ""
+                        profModeOv = ""
+                        profDnsOv = ""
+                        profProxyOv = ""
+                        controller.updateProfileOverrides(targetProf.id, "", "", "", "", "")
+                    }
+                ) { Text("Сбросить переопределения", fontSize = 11.sp) }
+            }
+        }
+    }
 }
 
 @Composable

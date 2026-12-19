@@ -1012,6 +1012,8 @@ internal fun DashboardByeDpiConnectionCard(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
                             color = badgeColor,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(palette.surface)
@@ -1064,7 +1066,7 @@ internal fun DashboardByeDpiConnectionCard(
                     .clickable { actions.onToggleBlockExpanded(!ui.byeDpiBlockExpanded) },
                 contentAlignment = Alignment.Center
             ) {
-                Text("⚙", fontSize = 13.sp, color = palette.primary)
+                MwVectorIcon(kind = "settings", color = palette.primary, size = 14.dp)
             }
             Switch(
                 checked = ui.byeDpiEnabled,
@@ -4315,75 +4317,107 @@ internal fun DashboardProxyGroupsSection(
     onToggleGroup: (String, Boolean) -> Unit,
     onRefreshLiveProxies: () -> Unit,
     onHint: (String) -> Unit,
-    onMutateRulesYaml: (String, String) -> Unit
+    onMutateRulesYaml: (String, String) -> Unit,
+    embeddedInTabs: Boolean = false
 ) {
     val scope = rememberCoroutineScope()
+    val showContent = embeddedInTabs || expanded
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.editorBg, RoundedCornerShape(8.dp))
-            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 9.dp, vertical = 7.dp),
+            .then(
+                if (embeddedInTabs) Modifier else Modifier
+                    .background(palette.editorBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp)
+            ),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onToggleExpanded(!expanded) },
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (embeddedInTabs) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = "Группы прокси (${activeProxyGroupPreview.size}/${detailedProxyGroups.size})",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary
+                    text = "Активных групп: ${activeProxyGroupPreview.size}/${detailedProxyGroups.size}",
+                    fontSize = 11.sp,
+                    color = palette.textMuted,
+                    modifier = Modifier.weight(1f)
                 )
-                if (!expanded) {
-                    val grpHeaderColors = LocalProxyColors.current
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        .clickable { onCreateGroup() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text("+ Группа", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1, softWrap = false)
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleExpanded(!expanded) },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = ProxyColorPalette.buildColoredSummary(
-                            entries = activeProxyGroupPreview,
-                            colorMap = grpHeaderColors,
-                            isDark = palette.isDark,
-                            prefixColor = palette.textSecondary,
-                            sepColor = palette.textMuted,
-                            separator = " · ",
-                            emptyText = "Нет активных групп — раскройте для настройки"
-                        ),
+                        text = "Группы прокси (${activeProxyGroupPreview.size}/${detailedProxyGroups.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    if (!expanded) {
+                        val grpHeaderColors = LocalProxyColors.current
+                        Text(
+                            text = ProxyColorPalette.buildColoredSummary(
+                                entries = activeProxyGroupPreview,
+                                colorMap = grpHeaderColors,
+                                isDark = palette.isDark,
+                                prefixColor = palette.textSecondary,
+                                sepColor = palette.textMuted,
+                                separator = " · ",
+                                emptyText = "Нет активных групп — раскройте для настройки"
+                            ),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                            .clickable { onCreateGroup() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text("+ Группа", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1, softWrap = false)
+                    }
+                    Text(
+                        text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(palette.surface)
-                        .border(1.dp, palette.border, RoundedCornerShape(5.dp))
-                        .clickable { onCreateGroup() }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Text("+ Группа", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
-                }
-                Text(
-                    text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.primary
-                )
-            }
         }
 
-        if (expanded) {
-            HorizontalDivider(color = palette.divider)
+        if (showContent) {
+            if (!embeddedInTabs) HorizontalDivider(color = palette.divider)
             if (detailedProxyGroups.isEmpty()) {
                 Text(
                     text = "Группы (proxy-groups) не найдены в конфиге.",
@@ -4402,13 +4436,13 @@ internal fun DashboardProxyGroupsSection(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(7.dp))
+                            .background(if (embeddedInTabs) palette.editorBg else palette.surface, RoundedCornerShape(8.dp))
                             .border(
                                 1.dp,
                                 if (isRulesExpanded) grpColor else if (grp.enabled) grpColor.copy(alpha = 0.55f) else palette.border.copy(alpha = 0.7f),
-                                RoundedCornerShape(7.dp)
+                                RoundedCornerShape(8.dp)
                             )
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                            .padding(horizontal = 9.dp, vertical = 7.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Row(
@@ -4427,13 +4461,16 @@ internal fun DashboardProxyGroupsSection(
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (grp.enabled) grpColor else palette.textMuted,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     Text(
                                         text = grp.type.ifBlank { "select" },
                                         fontSize = 9.sp,
                                         fontFamily = FontFamily.Monospace,
                                         color = grpColor,
+                                        maxLines = 1,
+                                        softWrap = false,
                                         modifier = Modifier
                                             .background(grpColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
                                             .padding(horizontal = 4.dp, vertical = 1.dp)
@@ -4454,7 +4491,8 @@ internal fun DashboardProxyGroupsSection(
                                         prefixColor = palette.textMuted,
                                         sepColor = palette.textMuted,
                                         separator = " · ",
-                                        suffix = if (grp.members.size > 4) " (+${grp.members.size - 4})" else ""
+                                        suffix = (if (grp.members.size > 4) " (+${grp.members.size - 4})" else "") +
+                                            if (grpRulesCount > 0) " · правил: $grpRulesCount" else ""
                                     ),
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
@@ -4464,31 +4502,14 @@ internal fun DashboardProxyGroupsSection(
                             }
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(if (isRulesExpanded) palette.primary else palette.editorBg)
-                                    .border(1.dp, if (isRulesExpanded) palette.primary else palette.border, RoundedCornerShape(5.dp))
-                                    .clickable {
-                                        onExpandedRulesGroupChange(if (isRulesExpanded) null else grp.name)
-                                    }
-                                    .padding(horizontal = 6.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    text = "Правила ($grpRulesCount)",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isRulesExpanded) palette.primaryContent else palette.textPrimary
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(palette.editorBg)
-                                    .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
                                     .clickable { onEditGroup(grp) },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("✎", fontSize = 11.sp, color = palette.textPrimary)
+                                MwVectorIcon(kind = "settings", color = palette.primary, size = 14.dp)
                             }
                             Switch(
                                 checked = grp.enabled,
@@ -4537,7 +4558,8 @@ internal fun DashboardProxyGroupsSection(
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = if (isActiveNode) FontWeight.Bold else FontWeight.Medium,
                                             color = if (isActiveNode) Color.White else nodeColor,
-                                            maxLines = 1
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
                                 }
@@ -4575,75 +4597,92 @@ internal fun DashboardStandaloneProxiesSection(
     onShowQr: (ProxyYamlEntry) -> Unit = {},
     onEditProxy: (ProxyYamlEntry) -> Unit,
     onDeleteProxy: (ProxyYamlEntry) -> Unit,
-    onToggleProxy: (ProxyYamlEntry, Boolean) -> Unit
+    onToggleProxy: (ProxyYamlEntry, Boolean) -> Unit,
+    embeddedInTabs: Boolean = false
 ) {
     val activeStandalone = remember(nonPwdttYamlProxies) {
         nonPwdttYamlProxies.filter { it.enabled }
     }
+    val showList = embeddedInTabs || expanded
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.editorBg, RoundedCornerShape(8.dp))
-            .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 9.dp, vertical = 7.dp),
+            .then(
+                if (embeddedInTabs) Modifier else Modifier
+                    .background(palette.editorBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp)
+            ),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onToggleExpanded(!expanded) },
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Отдельные прокси (${activeStandalone.size}/${nonPwdttYamlProxies.size})",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary
-                )
-                if (!expanded) {
-                    val standaloneHeaderColors = LocalProxyColors.current
+        if (!embeddedInTabs) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleExpanded(!expanded) },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = ProxyColorPalette.buildColoredSummary(
-                            entries = activeStandalone.map { "${it.name} (${it.type})" },
-                            colorMap = standaloneHeaderColors,
-                            isDark = palette.isDark,
-                            prefixColor = palette.textSecondary,
-                            sepColor = palette.textMuted,
-                            separator = " · ",
-                            emptyText = "Нет активных отдельных прокси"
-                        ),
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        text = "Отдельные прокси (${activeStandalone.size}/${nonPwdttYamlProxies.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    if (!expanded) {
+                        val standaloneHeaderColors = LocalProxyColors.current
+                        Text(
+                            text = ProxyColorPalette.buildColoredSummary(
+                                entries = activeStandalone.map { "${it.name} (${it.type})" },
+                                colorMap = standaloneHeaderColors,
+                                isDark = palette.isDark,
+                                prefixColor = palette.textSecondary,
+                                sepColor = palette.textMuted,
+                                separator = " · ",
+                                emptyText = "Нет активных отдельных прокси"
+                            ),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Text(
+                    text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+        if (showList) {
+            if (!embeddedInTabs) HorizontalDivider(color = palette.divider)
+            if (nonPwdttYamlProxies.isEmpty()) {
+                Text(
+                    text = "Прокси не найдены. Нажмите «+ Добавить», чтобы импортировать ссылку или QR.",
+                    fontSize = 11.sp,
+                    color = palette.textMuted
+                )
+            } else {
+                nonPwdttYamlProxies.forEach { entry ->
+                    DashboardYamlProxyRow(
+                        entry = entry,
+                        palette = palette,
+                        proxiesBlockExpanded = proxiesBlockExpanded,
+                        delayMs = proxyDelays[entry.name],
+                        isTestingDelay = entry.name in pingingProxies,
+                        onPing = { onPingProxy(entry.name) },
+                        onCopyLink = { onCopyLink(entry) },
+                        onShowQr = { onShowQr(entry) },
+                        onEdit = { onEditProxy(entry) },
+                        onDelete = { onDeleteProxy(entry) },
+                        onToggleEnabled = { checked -> onToggleProxy(entry, checked) }
                     )
                 }
-            }
-            Text(
-                text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.primary
-            )
-        }
-        if (expanded) {
-            HorizontalDivider(color = palette.divider)
-            nonPwdttYamlProxies.forEach { entry ->
-                DashboardYamlProxyRow(
-                    entry = entry,
-                    palette = palette,
-                    proxiesBlockExpanded = proxiesBlockExpanded,
-                    delayMs = proxyDelays[entry.name],
-                    isTestingDelay = entry.name in pingingProxies,
-                    onPing = { onPingProxy(entry.name) },
-                    onCopyLink = { onCopyLink(entry) },
-                    onShowQr = { onShowQr(entry) },
-                    onEdit = { onEditProxy(entry) },
-                    onDelete = { onDeleteProxy(entry) },
-                    onToggleEnabled = { checked -> onToggleProxy(entry, checked) }
-                )
             }
         }
     }

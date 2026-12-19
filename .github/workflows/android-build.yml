@@ -67,7 +67,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: app/src/main/jniLibs
-          key: android-native-v1-${{ hashFiles('core-go/**', 'scripts/build-core.sh', 'scripts/build-byedpi.sh', 'scripts/build-pwdtt.sh') }}
+          key: android-native-v2-${{ hashFiles('core-go/**', 'scripts/build-core.sh', 'scripts/build-byedpi.sh', 'scripts/build-pwdtt.sh') }}
 
       - name: Setup Go (latest stable)
         if: steps.android_native_cache.outputs.cache-hit != 'true'
@@ -167,7 +167,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: desktop/runtime-bin/windows-x64
-          key: win-native-v2-${{ hashFiles('core-go/**', 'pwdtt-android/**', 'scripts/build-desktop-windows.ps1') }}
+          key: win-native-v3-${{ hashFiles('core-go/**', 'pwdtt-android/**', 'scripts/build-desktop-windows.ps1') }}
 
       - name: Setup Go (latest stable)
         if: steps.win_native_cache.outputs.cache-hit != 'true'
@@ -195,7 +195,7 @@ jobs:
           if ("${{ github.ref }}" -like "refs/tags/v*") {
             $env:DESKTOP_VERSION_NAME = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            $env:DESKTOP_VERSION_NAME = "0.9.15"
+            $env:DESKTOP_VERSION_NAME = "0.9.16"
           }
           ./scripts/ci-run.ps1 -StepName "Compose Desktop (Windows x64)" -Command "gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none '-Pkotlin.incremental=false' '-Pkotlin.compiler.execution.strategy=in-process'"
 
@@ -206,11 +206,104 @@ jobs:
           if (-not (Test-Path $DistRoot)) {
             $DistRoot = (Get-ChildItem "desktop\build\compose\binaries\main\app" -Directory | Select-Object -First 1).FullName
           }
+          $Ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}" } else { "v0.9.16" }
+          $CleanVer = $Ver.TrimStart("v", "V")
+          # jpackage на Windows не допускает major=0 и записывает 1.x.y в PE VersionInfo; возвращаем реальную 0.x.y в метаданных exe
+          $ExePath = Join-Path $DistRoot "mwExtendedRoutes.exe"
+          if ((Test-Path $ExePath) -and ($CleanVer -match '^0\.(\d+)\.(\d+)')) {
+            $MinPart = [int]$Matches[1]
+            $PatPart = [int]$Matches[2]
+            $FakeVer = "1.$MinPart.$PatPart"
+            $RealVer = "0.$MinPart.$PatPart"
+            try {
+              $CsCode = '
+                using System;
+                using System.Runtime.InteropServices;
+                using System.Text;
+
+                public static class MwPeVerPatcher {
+                    private delegate bool EnumResLangProc(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, ushort wIDLanguage, IntPtr lParam);
+                    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+                    private static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
+                    [DllImport("kernel32.dll", SetLastError = true)]
+                    private static extern bool FreeLibrary(IntPtr hModule);
+                    [DllImport("kernel32.dll", SetLastError = true)]
+                    private static extern bool EnumResourceLanguages(IntPtr hModule, IntPtr lpType, IntPtr lpName, EnumResLangProc lpEnumFunc, IntPtr lParam);
+                    [DllImport("kernel32.dll", SetLastError = true)]
+                    private static extern IntPtr FindResourceEx(IntPtr hModule, IntPtr lpType, IntPtr lpName, ushort wLanguage);
+                    [DllImport("kernel32.dll", SetLastError = true)]
+                    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+                    [DllImport("kernel32.dll", SetLastError = true)]
+                    private static extern IntPtr LockResource(IntPtr hResData);
+                    [DllImport("kernel32.dll", SetLastError = true)]
+                    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+                    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+                    private static extern IntPtr BeginUpdateResource(string pFileName, bool bDeleteExistingResources);
+                    [DllImport("kernel32.dll", SetLastError = true)]
+                    private static extern bool UpdateResource(IntPtr hUpdate, IntPtr lpType, IntPtr lpName, ushort wLanguage, byte[] lpData, uint cbData);
+                    [DllImport("kernel32.dll", SetLastError = true)]
+                    private static extern bool EndUpdateResource(IntPtr hUpdate, bool fDiscard);
+
+                    public static bool PatchVersion(string exePath, string fakeVer, string realVer, ushort newMajor) {
+                        IntPtr hMod = LoadLibraryEx(exePath, IntPtr.Zero, 0x00000002u);
+                        if (hMod == IntPtr.Zero) return false;
+                        ushort langId = 0x0409;
+                        byte[] data = null;
+                        try {
+                            EnumResourceLanguages(hMod, (IntPtr)16, (IntPtr)1, (m, t, n, lang, lp) => { langId = lang; return false; }, IntPtr.Zero);
+                            IntPtr hRes = FindResourceEx(hMod, (IntPtr)16, (IntPtr)1, langId);
+                            if (hRes == IntPtr.Zero) return false;
+                            uint sz = SizeofResource(hMod, hRes);
+                            IntPtr hLoad = LoadResource(hMod, hRes);
+                            IntPtr pData = LockResource(hLoad);
+                            if (sz == 0 || pData == IntPtr.Zero) return false;
+                            data = new byte[sz];
+                            Marshal.Copy(pData, data, 0, (int)sz);
+                        } finally {
+                            FreeLibrary(hMod);
+                        }
+                        for (int i = 0; i <= data.Length - 52; i++) {
+                            if (data[i] == 0xBD && data[i + 1] == 0x04 && data[i + 2] == 0xEF && data[i + 3] == 0xFE) {
+                                data[i + 10] = (byte)(newMajor & 0xFF);
+                                data[i + 11] = (byte)((newMajor >> 8) & 0xFF);
+                                data[i + 18] = (byte)(newMajor & 0xFF);
+                                data[i + 19] = (byte)((newMajor >> 8) & 0xFF);
+                                break;
+                            }
+                        }
+                        byte[] oldB = Encoding.Unicode.GetBytes(fakeVer);
+                        byte[] newB = Encoding.Unicode.GetBytes(realVer);
+                        if (oldB.Length == newB.Length && oldB.Length > 0) {
+                            for (int i = 0; i <= data.Length - oldB.Length; i++) {
+                                bool match = true;
+                                for (int j = 0; j < oldB.Length; j++) {
+                                    if (data[i + j] != oldB[j]) { match = false; break; }
+                                }
+                                if (match) {
+                                    Array.Copy(newB, 0, data, i, newB.Length);
+                                    i += oldB.Length - 1;
+                                }
+                            }
+                        }
+                        IntPtr hUpd = BeginUpdateResource(exePath, false);
+                        if (hUpd == IntPtr.Zero) return false;
+                        bool ok = UpdateResource(hUpd, (IntPtr)16, (IntPtr)1, langId, data, (uint)data.Length);
+                        return EndUpdateResource(hUpd, !ok) && ok;
+                    }
+                }
+              '
+              Add-Type -TypeDefinition $CsCode
+              $Patched = [MwPeVerPatcher]::PatchVersion((Resolve-Path $ExePath).Path, $FakeVer, $RealVer, 0)
+              $Vi = (Get-Item $ExePath).VersionInfo
+              Write-Host "PE VersionInfo patch=$Patched -> FileVersion=$($Vi.FileVersion), ProductVersion=$($Vi.ProductVersion)"
+            } catch {
+              Write-Warning "PE VersionInfo patch skipped: $($_.Exception.Message)"
+            }
+          }
           New-Item -ItemType Directory -Force -Path (Join-Path $DistRoot "bin"), (Join-Path $DistRoot "zapret") | Out-Null
           Copy-Item -Force -Recurse "desktop\runtime-bin\windows-x64\bin\*" (Join-Path $DistRoot "bin")
           Copy-Item -Force -Recurse "desktop\runtime-bin\windows-x64\zapret\*" (Join-Path $DistRoot "zapret")
           New-Item -ItemType Directory -Force -Path "dist-windows" | Out-Null
-          $Ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}" } else { "v0.9.15" }
           $ZipPath = "dist-windows\mwExtendedRoutes-windows-x64-$Ver.zip"
           Compress-Archive -Path "$DistRoot\*" -DestinationPath $ZipPath -Force
           Get-ChildItem "dist-windows"
@@ -243,7 +336,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: desktop/runtime-bin/linux-x64
-          key: linux-native-v2-${{ hashFiles('core-go/**', 'pwdtt-android/**', 'scripts/build-desktop-linux.sh') }}
+          key: linux-native-v3-${{ hashFiles('core-go/**', 'pwdtt-android/**', 'scripts/build-desktop-linux.sh') }}
 
       - name: Setup Go (latest stable)
         if: steps.linux_native_cache.outputs.cache-hit != 'true'
@@ -270,7 +363,7 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             export DESKTOP_VERSION_NAME="${GITHUB_REF_NAME#v}"
           else
-            export DESKTOP_VERSION_NAME="0.9.15"
+            export DESKTOP_VERSION_NAME="0.9.16"
           fi
           chmod +x scripts/ci-run.sh
           ./scripts/ci-run.sh "Compose Desktop (Linux x64)" gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none -Pkotlin.incremental=false -Pkotlin.compiler.execution.strategy=in-process
@@ -284,7 +377,7 @@ jobs:
           cp -af desktop/src/main/resources/icon-256.png "$DIST_ROOT/mwextendedroutes.png" 2>/dev/null || true
           mkdir -p dist-linux
           VER="${GITHUB_REF_NAME}"
-          [[ "$VER" == v* ]] || VER="v0.9.15"
+          [[ "$VER" == v* ]] || VER="v0.9.16"
           tar -czf "dist-linux/mwExtendedRoutes-linux-x64-${VER}.tar.gz" -C "$(dirname "$DIST_ROOT")" "$(basename "$DIST_ROOT")"
           ls -lh dist-linux/
 

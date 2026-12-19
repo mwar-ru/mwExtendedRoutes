@@ -592,7 +592,9 @@ internal fun NetworkTopologyView(
                                     text = "↓ ${MihomoMonitor.formatSpeed(exit.downSpeed)} · ↑ ${MihomoMonitor.formatSpeed(exit.upSpeed)}",
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = palette.textSecondary
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                                 if (exit.topHosts.isNotEmpty()) {
                                     Text(
@@ -808,7 +810,9 @@ internal fun NetworkTopologyView(
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
-                                color = palette.primary
+                                color = palette.primary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                         if (conn.active) {
@@ -2763,7 +2767,9 @@ internal fun NetworkUsageView(
                         text = "↓ ${MihomoMonitor.formatSpeed(monitor.downSpeed)}   ↑ ${MihomoMonitor.formatSpeed(monitor.upSpeed)}",
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = palette.primary
+                        color = palette.primary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                     Text(
                         text = "⏱ Сессия: ${MihomoMonitor.formatTimeWindow(windowSinceMs, nowMs)}",

@@ -18,7 +18,7 @@ go build -tags "with_gvisor" -trimpath -ldflags "-s -w -buildid= -X github.com/m
 Pop-Location
 
 $ByedpiVer = "0.17.3"
-$PwdttVer = "1.6.0"
+$PwdttVer = "22"
 $TmpDir = Join-Path $env:TEMP ("mw_build_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
@@ -62,59 +62,23 @@ try {
         }
     }
 
-    Write-Host "[3/5] Building pwdtt.exe (luminescq/PWDTT + wireguard-go netstack) for windows/amd64..."
-    $PwdttDir = Join-Path $TmpDir "pwdtt"
-    $PwdttCliDir = Join-Path $TmpDir "pwdtt-cli"
-    git clone --depth 1 https://github.com/luminescq/PWDTT.git $PwdttDir
+    Write-Host "[3/5] Building pwdtt.exe (Ivan4537/WDTT-Plus go_client) for windows/amd64..."
+    $PwdttDir = Join-Path $TmpDir "wdtt-plus"
+    git clone --depth 1 https://github.com/Ivan4537/WDTT-Plus.git $PwdttDir
     try {
-        $PwdttRelMeta = Invoke-RestMethod -Uri "https://api.github.com/repos/luminescq/PWDTT/releases/latest" -UseBasicParsing
+        $PwdttRelMeta = Invoke-RestMethod -Uri "https://api.github.com/repos/Ivan4537/WDTT-Plus/releases/latest" -UseBasicParsing
         if ($PwdttRelMeta.tag_name) { $PwdttVer = $PwdttRelMeta.tag_name.ToString().Trim().TrimStart('v', 'V') }
     } catch {
-        $RemoteTag = (git ls-remote --tags --refs --sort=-v:refname https://github.com/luminescq/PWDTT.git 2>$null | Select-Object -First 1)
+        $RemoteTag = (git ls-remote --tags --refs --sort=-v:refname https://github.com/Ivan4537/WDTT-Plus.git 2>$null | Select-Object -First 1)
         if ($RemoteTag -and $RemoteTag -match "refs/tags/(.+)$") {
             $PwdttVer = $Matches[1].Trim().TrimStart('v', 'V')
-        } else {
-            $PwdttTagOut = (git -C $PwdttDir describe --tags --abbrev=0 2>$null)
-            if ($PwdttTagOut) { $PwdttVer = $PwdttTagOut.Trim().TrimStart('v', 'V') }
         }
     }
-    New-Item -ItemType Directory -Force -Path $PwdttCliDir | Out-Null
-    Copy-Item -Force (Join-Path $RootDir "pwdtt-android\main.go") (Join-Path $PwdttCliDir "main.go")
-
-    $WgVer = "latest"
-    $RootGoMod = Join-Path $PwdttDir "go.mod"
-    if (Test-Path $RootGoMod) {
-        $WgLine = Select-String -Path $RootGoMod -Pattern "golang\.zx2c4\.com/wireguard\s+(\S+)" | Select-Object -First 1
-        if ($WgLine -and $WgLine.Matches.Count -gt 0) {
-            $WgVer = $WgLine.Matches[0].Groups[1].Value
-        }
-    }
-    $GoVer = "1.24"
-    $CoreGoMod = Join-Path $PwdttDir "core\go.mod"
-    if (Test-Path $CoreGoMod) {
-        $GoLine = Select-String -Path $CoreGoMod -Pattern "^go\s+(\S+)" | Select-Object -First 1
-        if ($GoLine -and $GoLine.Matches.Count -gt 0) {
-            $GoVer = $GoLine.Matches[0].Groups[1].Value
-        }
-    }
-    $CliGoModContent = @"
-module pwdtt-android
-
-go $GoVer
-
-require wg-turn-client v0.0.0-00010101000000-000000000000
-
-replace wg-turn-client => ../pwdtt/core
-"@
-    Set-Content -Path (Join-Path $PwdttCliDir "go.mod") -Value $CliGoModContent -Encoding UTF8
-
-    Push-Location $PwdttCliDir
-    go get "golang.zx2c4.com/wireguard@$WgVer"
-    go mod tidy
+    Push-Location (Join-Path $PwdttDir "go_client")
     $env:CGO_ENABLED = "0"
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
-    go build -trimpath -ldflags "-checklinkname=0 -s -w -buildid=" -o (Join-Path $BinDir "pwdtt.exe") .
+    go build -buildvcs=false -trimpath -ldflags "-checklinkname=0 -s -w -buildid=" -o (Join-Path $BinDir "pwdtt.exe") .
     Pop-Location
 
     $CleanMihomoVer = $MihomoVer.TrimStart('v', 'V')

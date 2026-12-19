@@ -51,8 +51,9 @@ data class AppProfile(
     val byeDpiArgs: String = ByeDpiSettings.DEFAULT_ARGS,
     val byeDpiSni: String = ByeDpiSettings.DEFAULT_FAKE_SNI,
     val updatedAtMs: Long = System.currentTimeMillis(),
-    // Локальные переопределения профиля (хранятся локально, не ломают единый базовый YAML, имеют приоритет выше глобальных правил)
+    // Переопределения профиля (применяются только на этом профиле/устройстве в рантайме, не меняют единый базовый YAML)
     val overrideRulesYaml: String = "",
+    val overrideProxiesYaml: String = "",
     val routingModeOverride: String = "",
     val dnsModeOverride: String = "",
     val globalProxyOverride: String = ""
@@ -117,7 +118,8 @@ data class SyncConfig(
     val autoSwitchByNetwork: Boolean,
     val lastSyncMs: Long,
     val lastSyncStatus: String,
-    val lastSyncError: String = ""
+    val lastSyncError: String = "",
+    val profilesEnabled: Boolean = false
 )
 
 data class AndroidSyncConflict(
@@ -157,6 +159,7 @@ object ProfileStore {
     private const val KEY_LAST_SYNCED_FILE_HASH = "last_synced_file_hash"
     private const val KEY_LAST_SYNCED_LOCAL_FP = "last_synced_local_fp"
     private const val KEY_AUTO_SWITCH_NETWORK = "auto_switch_by_network"
+    private const val KEY_PROFILES_ENABLED = "profiles_enabled"
     private const val KEY_LAST_SYNC_MS = "last_sync_ms"
     private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
     private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
@@ -295,7 +298,8 @@ object ProfileStore {
             autoSwitchByNetwork = sp.getBoolean(KEY_AUTO_SWITCH_NETWORK, false),
             lastSyncMs = sp.getLong(KEY_LAST_SYNC_MS, 0L),
             lastSyncStatus = sp.getString(KEY_LAST_SYNC_STATUS, "").orEmpty(),
-            lastSyncError = sp.getString(KEY_LAST_SYNC_ERROR, "").orEmpty()
+            lastSyncError = sp.getString(KEY_LAST_SYNC_ERROR, "").orEmpty(),
+            profilesEnabled = sp.getBoolean(KEY_PROFILES_ENABLED, false)
         )
     }
 
@@ -401,6 +405,11 @@ object ProfileStore {
 
     fun setAutoSwitchByNetwork(context: Context, enabled: Boolean): SyncConfig {
         prefs(context).edit().putBoolean(KEY_AUTO_SWITCH_NETWORK, enabled).apply()
+        return loadSyncConfig(context)
+    }
+
+    fun setProfilesEnabled(context: Context, enabled: Boolean): SyncConfig {
+        prefs(context).edit().putBoolean(KEY_PROFILES_ENABLED, enabled).commit()
         return loadSyncConfig(context)
     }
 
@@ -714,9 +723,13 @@ object ProfileStore {
         } else {
             col.deviceBindings
         }
-        val activeProfName = updatedProfiles.firstOrNull { it.id == sync.activeProfileId }?.name
-            ?: updatedProfiles.firstOrNull()?.name
-            ?: "Профиль ${sync.deviceName}"
+        val activeProfName = if (sync.profilesEnabled) {
+            updatedProfiles.firstOrNull { it.id == sync.activeProfileId }?.name
+                ?: updatedProfiles.firstOrNull()?.name
+                ?: sync.deviceName
+        } else {
+            sync.deviceName
+        }
         val nextHistory = if (bumpTimestamp || triggerAutoSync) {
             prependSyncHistoryEntry(col.syncHistory, activeProfName, sync.deviceName, now)
         } else {
@@ -867,22 +880,30 @@ object ProfileStore {
             ?: resolveProfileForDevice(col, sync.deviceName, sync.activeProfileId)
     }
 
+    fun getActiveProfileIfEnabled(context: Context): AppProfile? {
+        if (!loadSyncConfig(context).profilesEnabled) return null
+        return getActiveProfile(context)
+    }
+
     fun updateProfileOverrides(
         context: Context,
         profileId: String,
         overrideRulesYaml: String,
         routingModeOverride: String,
         dnsModeOverride: String,
-        globalProxyOverride: String
+        globalProxyOverride: String,
+        overrideProxiesYaml: String = ""
     ): ProfileCollection {
         val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
         val (col, _) = ensureInitialized(context, currentParts)
         val now = System.currentTimeMillis()
         val cleanRules = overrideRulesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+        val cleanProxies = overrideProxiesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
         val updated = col.profiles.map { p ->
             if (p.id == profileId) {
                 p.copy(
                     overrideRulesYaml = cleanRules,
+                    overrideProxiesYaml = cleanProxies,
                     routingModeOverride = routingModeOverride.trim(),
                     dnsModeOverride = dnsModeOverride.trim(),
                     globalProxyOverride = globalProxyOverride.trim(),
@@ -891,8 +912,10 @@ object ProfileStore {
             } else p
         }
         val next = col.copy(profiles = updated, updatedAtMs = now)
-        // Локальные переопределения профиля сохраняются локально и НЕ трогают единый базовый YAML / sync.
+        // Сохраняем в профилях и синхронизируем в общий JSON-бандл (единый sharedConfigYaml не затрагивается,
+        // а переопределения применяются в рантайме ТОЛЬКО на устройстве с выбранным этим профилем).
         saveCollection(context, next)
+        maybeAutoWriteSharedFile(context)
         return next
     }
 
@@ -992,9 +1015,13 @@ object ProfileStore {
             bumpTimestamp = bumpTimestamp
         )
         val sync = loadSyncConfig(context)
-        val activeProfName = col0.profiles.firstOrNull { it.id == sync.activeProfileId }?.name
-            ?: col0.profiles.firstOrNull()?.name
-            ?: "Профиль ${sync.deviceName}"
+        val activeProfName = if (sync.profilesEnabled) {
+            col0.profiles.firstOrNull { it.id == sync.activeProfileId }?.name
+                ?: col0.profiles.firstOrNull()?.name
+                ?: sync.deviceName
+        } else {
+            sync.deviceName
+        }
         val diskHistory = runCatching {
             if (sync.syncUri.isNotBlank()) {
                 readFromTarget(context, sync.syncUri).getOrNull()?.let { raw ->
@@ -1136,13 +1163,24 @@ object ProfileStore {
                     if (prev == null) {
                         byId[inc.id] = inc
                     } else if (inc.updatedAtMs >= prev.updatedAtMs) {
-                        // Локальные переопределения профиля хранятся локально и не затираются внешней синхронизацией
-                        byId[inc.id] = inc.copy(
-                            overrideRulesYaml = prev.overrideRulesYaml.ifBlank { inc.overrideRulesYaml },
-                            routingModeOverride = prev.routingModeOverride.ifBlank { inc.routingModeOverride },
-                            dnsModeOverride = prev.dnsModeOverride.ifBlank { inc.dnsModeOverride },
-                            globalProxyOverride = prev.globalProxyOverride.ifBlank { inc.globalProxyOverride }
-                        )
+                        // Если входящий профиль свежее — принимаем его переопределения (если они есть в новом формате),
+                        // иначе сохраняем локальные переопределения устройства.
+                        val incHasAnyOv = inc.overrideRulesYaml.isNotBlank() ||
+                            inc.overrideProxiesYaml.isNotBlank() ||
+                            inc.routingModeOverride.isNotBlank() ||
+                            inc.dnsModeOverride.isNotBlank() ||
+                            inc.globalProxyOverride.isNotBlank()
+                        byId[inc.id] = if (incHasAnyOv) {
+                            inc
+                        } else {
+                            inc.copy(
+                                overrideRulesYaml = prev.overrideRulesYaml,
+                                overrideProxiesYaml = prev.overrideProxiesYaml,
+                                routingModeOverride = prev.routingModeOverride,
+                                dnsModeOverride = prev.dnsModeOverride,
+                                globalProxyOverride = prev.globalProxyOverride
+                            )
+                        }
                     }
                 }
                 byId.values.toList()
@@ -1639,12 +1677,48 @@ object ProfileStore {
 
     fun mergeExternalSyncHistoryOnly(context: Context, rawJson: String): ProfileCollection? = runCatching {
         val root = JSONObject(rawJson)
-        val incoming = parseCollectionJson(root).syncHistory
-        if (incoming.isEmpty()) return@runCatching loadCollection(context)
+        val incomingCol = parseCollectionJson(root)
         val local = loadCollection(context) ?: return@runCatching null
-        val merged = mergeSyncHistoryLists(local.syncHistory, incoming)
-        if (merged != local.syncHistory) {
-            val updated = local.copy(syncHistory = merged)
+        val mergedHistory = mergeSyncHistoryLists(local.syncHistory, incomingCol.syncHistory)
+        var profilesChanged = false
+        val byId = linkedMapOf<String, AppProfile>()
+        local.profiles.forEach { byId[it.id] = it }
+        incomingCol.profiles.forEach { inc ->
+            val prev = byId[inc.id]
+            if (prev == null) {
+                byId[inc.id] = inc
+                profilesChanged = true
+            } else if (inc.updatedAtMs > prev.updatedAtMs) {
+                val incHasAnyOv = inc.overrideRulesYaml.isNotBlank() ||
+                    inc.overrideProxiesYaml.isNotBlank() ||
+                    inc.routingModeOverride.isNotBlank() ||
+                    inc.dnsModeOverride.isNotBlank() ||
+                    inc.globalProxyOverride.isNotBlank()
+                if (incHasAnyOv && (
+                        inc.overrideRulesYaml != prev.overrideRulesYaml ||
+                        inc.overrideProxiesYaml != prev.overrideProxiesYaml ||
+                        inc.routingModeOverride != prev.routingModeOverride ||
+                        inc.dnsModeOverride != prev.dnsModeOverride ||
+                        inc.globalProxyOverride != prev.globalProxyOverride
+                    )
+                ) {
+                    byId[inc.id] = prev.copy(
+                        overrideRulesYaml = inc.overrideRulesYaml,
+                        overrideProxiesYaml = inc.overrideProxiesYaml,
+                        routingModeOverride = inc.routingModeOverride,
+                        dnsModeOverride = inc.dnsModeOverride,
+                        globalProxyOverride = inc.globalProxyOverride,
+                        updatedAtMs = inc.updatedAtMs
+                    )
+                    profilesChanged = true
+                }
+            }
+        }
+        if (mergedHistory != local.syncHistory || profilesChanged) {
+            val updated = local.copy(
+                profiles = byId.values.toList(),
+                syncHistory = mergedHistory
+            )
             saveCollection(context, updated)
             updated
         } else {
@@ -1685,6 +1759,7 @@ object ProfileStore {
                     put("byeDpiSni", p.byeDpiSni)
                     put("updatedAtMs", p.updatedAtMs)
                     if (p.overrideRulesYaml.isNotBlank()) put("overrideRulesYaml", p.overrideRulesYaml)
+                    if (p.overrideProxiesYaml.isNotBlank()) put("overrideProxiesYaml", p.overrideProxiesYaml)
                     if (p.routingModeOverride.isNotBlank()) put("routingModeOverride", p.routingModeOverride)
                     if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
                     if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
@@ -1743,6 +1818,7 @@ object ProfileStore {
                     byeDpiSni = o.optString("byeDpiSni").ifBlank { ByeDpiSettings.DEFAULT_FAKE_SNI },
                     updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis()),
                     overrideRulesYaml = o.optString("overrideRulesYaml", ""),
+                    overrideProxiesYaml = o.optString("overrideProxiesYaml", ""),
                     routingModeOverride = o.optString("routingModeOverride", ""),
                     dnsModeOverride = o.optString("dnsModeOverride", ""),
                     globalProxyOverride = o.optString("globalProxyOverride", "")

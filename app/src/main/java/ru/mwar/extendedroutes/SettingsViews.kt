@@ -698,7 +698,7 @@ internal fun SettingsTab(
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            val tabs = listOf("Профили", "Подписки", "Система")
+            val tabs = listOf(if (syncConfig.profilesEnabled) "Профили" else "Синхр.", "Подписки", "Система")
             tabs.forEachIndexed { idx, label ->
                 val selected = settingsSubTab == idx
                 Box(
@@ -822,6 +822,24 @@ internal fun SettingsTab(
                         }
                     }
 
+                    // 1.5. Опция включения профилей и локальных правил устройств (по умолчанию выключена)
+                    ProfilesFeatureToggleCard(
+                        enabled = syncConfig.profilesEnabled,
+                        deviceName = syncConfig.deviceName,
+                        palette = palette,
+                        onToggle = { enabled ->
+                            val updated = ProfileStore.setProfilesEnabled(context, enabled)
+                            onCollectionChanged(collection, updated)
+                            onActivateProfile(updated.activeProfileId)
+                            syncMessage = if (enabled) {
+                                "Профили и локальные правила устройств включены"
+                            } else {
+                                "Профили выключены — используется единый общий конфиг"
+                            }
+                        }
+                    )
+
+                    if (syncConfig.profilesEnabled) {
                     // 2. Карточка «Профили и авто-переключение по сети»
                     Column(
                         modifier = Modifier
@@ -947,13 +965,15 @@ internal fun SettingsTab(
                                         val overrideRulesCnt = remember(profile.overrideRulesYaml) {
                                             ru.mwar.extendedroutes.data.ProxyLinkParser.countProfileOverrideRules(profile.overrideRulesYaml)
                                         }
+                                        val overrideProxiesCnt = remember(profile.overrideProxiesYaml) {
+                                            ru.mwar.extendedroutes.data.ProxyLinkParser.countProfileProxyOverrides(profile.overrideProxiesYaml)
+                                        }
                                         Text(
                                             text = buildString {
-                                                if (overrideRulesCnt > 0) {
-                                                    append("Правил профиля: $overrideRulesCnt")
-                                                } else {
-                                                    append("Общий YAML")
-                                                }
+                                                val parts = mutableListOf<String>()
+                                                if (overrideRulesCnt > 0) parts.add("Правил: $overrideRulesCnt")
+                                                if (overrideProxiesCnt > 0) parts.add("Прокси: $overrideProxiesCnt")
+                                                if (parts.isEmpty()) append("Общий YAML") else append(parts.joinToString(" · "))
                                                 if (profile.routingModeOverride.isNotBlank()) {
                                                     append(" · ")
                                                     append(ru.mwar.extendedroutes.data.RoutingMode.fromKey(profile.routingModeOverride).label)
@@ -977,7 +997,7 @@ internal fun SettingsTab(
                                             },
                                             fontSize = 10.sp,
                                             fontFamily = FontFamily.Monospace,
-                                            color = if (overrideRulesCnt > 0 || profile.routingModeOverride.isNotBlank() || profile.dnsModeOverride.isNotBlank()) palette.primary else palette.textMuted,
+                                            color = if (overrideRulesCnt > 0 || overrideProxiesCnt > 0 || profile.routingModeOverride.isNotBlank() || profile.dnsModeOverride.isNotBlank()) palette.primary else palette.textMuted,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -1052,27 +1072,32 @@ internal fun SettingsTab(
                         }
                     }
 
-                    // 2.5. Отдельный блок локальных переопределений активного профиля (приоритет выше глобальных правил)
-                    val activeProfileObj = collection.profiles.firstOrNull { it.id == syncConfig.activeProfileId }
-                        ?: collection.profiles.firstOrNull()
-                    if (activeProfileObj != null) {
+                    // 2.5. Отдельный блок локальных переопределений профиля (приоритет выше глобальных правил + патчи прокси)
+                    if (collection.profiles.isNotEmpty()) {
                         ProfileOverridesEditorCard(
-                            profile = activeProfileObj,
+                            profiles = collection.profiles,
+                            activeProfileId = syncConfig.activeProfileId,
+                            proxiesYaml = proxiesYaml,
                             palette = palette,
-                            onSaveOverrides = { rulesText, modeOv, dnsOv, proxyOv ->
+                            onSaveOverrides = { targetProfileId, rulesText, proxiesOverrideText, modeOv, dnsOv, proxyOv ->
+                                val targetName = collection.profiles.firstOrNull { it.id == targetProfileId }?.name ?: "Профиль"
                                 val nextCol = ProfileStore.updateProfileOverrides(
                                     context = context,
-                                    profileId = activeProfileObj.id,
+                                    profileId = targetProfileId,
                                     overrideRulesYaml = rulesText,
                                     routingModeOverride = modeOv,
                                     dnsModeOverride = dnsOv,
-                                    globalProxyOverride = proxyOv
+                                    globalProxyOverride = proxyOv,
+                                    overrideProxiesYaml = proxiesOverrideText
                                 )
                                 onCollectionChanged(nextCol, ProfileStore.loadSyncConfig(context))
-                                onActivateProfile(activeProfileObj.id)
-                                syncMessage = "Локальные правила и переопределения профиля «${activeProfileObj.name}» сохранены"
+                                if (targetProfileId == syncConfig.activeProfileId) {
+                                    onActivateProfile(targetProfileId)
+                                }
+                                syncMessage = "Локальные правила и переопределения профиля «$targetName» сохранены"
                             }
                         )
+                    }
                     }
 
                     // 3. Карточка «Синхронизация и экспорт JSON» (единый JSON-файл)
@@ -2913,14 +2938,80 @@ private fun launchViewUriIntent(context: Context, uri: Uri, mimeType: String, ti
     throw (lastErr ?: IllegalStateException("Нет приложения для открытия файла"))
 }
 
+@Composable
+private fun ProfilesFeatureToggleCard(
+    enabled: Boolean,
+    deviceName: String,
+    palette: MwPalette,
+    onToggle: (Boolean) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(12.dp))
+            .border(1.dp, if (enabled) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Профили и локальные правила устройств",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = if (enabled) {
+                        "Включены: каждое устройство может переопределять правила, прокси и режим поверх общего конфига."
+                    } else {
+                        "Выключено по умолчанию: используется единый конфиг. Имя «$deviceName» фиксируется только в истории версий."
+                    },
+                    fontSize = 10.5.sp,
+                    color = palette.textSecondary
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProfileOverridesEditorCard(
-    profile: AppProfile,
+    profiles: List<AppProfile>,
+    activeProfileId: String,
+    proxiesYaml: String,
     palette: MwPalette,
-    onSaveOverrides: (overrideRulesYaml: String, routingModeOverride: String, dnsModeOverride: String, globalProxyOverride: String) -> Unit
+    onSaveOverrides: (
+        profileId: String,
+        overrideRulesYaml: String,
+        overrideProxiesYaml: String,
+        routingModeOverride: String,
+        dnsModeOverride: String,
+        globalProxyOverride: String
+    ) -> Unit
 ) {
+    var selectedProfileId by remember(activeProfileId, profiles.size) {
+        mutableStateOf(
+            profiles.firstOrNull { it.id == activeProfileId }?.id
+                ?: profiles.firstOrNull()?.id.orEmpty()
+        )
+    }
+    val profile = profiles.firstOrNull { it.id == selectedProfileId }
+        ?: profiles.firstOrNull { it.id == activeProfileId }
+        ?: profiles.firstOrNull()
+        ?: return
+
     var rulesInput by remember(profile.id, profile.overrideRulesYaml) { mutableStateOf(profile.overrideRulesYaml) }
+    var proxiesOverrideInput by remember(profile.id, profile.overrideProxiesYaml) { mutableStateOf(profile.overrideProxiesYaml) }
     var modeOverride by remember(profile.id, profile.routingModeOverride) { mutableStateOf(profile.routingModeOverride) }
     var dnsOverride by remember(profile.id, profile.dnsModeOverride) { mutableStateOf(profile.dnsModeOverride) }
     var proxyOverride by remember(profile.id, profile.globalProxyOverride) { mutableStateOf(profile.globalProxyOverride) }
@@ -2928,16 +3019,25 @@ private fun ProfileOverridesEditorCard(
     val rulesCount = remember(rulesInput) {
         ru.mwar.extendedroutes.data.ProxyLinkParser.countProfileOverrideRules(rulesInput)
     }
+    val proxiesCount = remember(proxiesOverrideInput) {
+        ru.mwar.extendedroutes.data.ProxyLinkParser.countProfileProxyOverrides(proxiesOverrideInput)
+    }
     val hasChanges = rulesInput.trimEnd() != profile.overrideRulesYaml.trimEnd() ||
+        proxiesOverrideInput.trimEnd() != profile.overrideProxiesYaml.trimEnd() ||
         modeOverride.trim() != profile.routingModeOverride.trim() ||
         dnsOverride.trim() != profile.dnsModeOverride.trim() ||
         proxyOverride.trim() != profile.globalProxyOverride.trim()
+
+    val firstProxyName = remember(proxiesYaml) {
+        ru.mwar.extendedroutes.data.ProxyLinkParser.extractProxiesFromYaml(proxiesYaml)
+            .firstOrNull { it.enabled }?.name ?: "Proxy-Name"
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.surface, RoundedCornerShape(12.dp))
-            .border(1.dp, if (rulesCount > 0 || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(12.dp))
+            .border(1.dp, if (rulesCount > 0 || proxiesCount > 0 || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(12.dp))
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -2948,20 +3048,23 @@ private fun ProfileOverridesEditorCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Правила и настройки профиля «${profile.name}»",
+                    text = "Переопределения профиля «${profile.name}»",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary
                 )
                 Text(
-                    text = "Хранятся локально и НЕ меняют единый базовый YAML. Правила ниже применяются поверх глобальных (приоритет выше).",
+                    text = "Не меняют единый базовый YAML и действуют только когда выбран этот профиль. Синхронизируются между устройствами в общем JSON.",
                     fontSize = 10.sp,
                     color = palette.textMuted
                 )
             }
-            if (rulesCount > 0) {
+            if (rulesCount > 0 || proxiesCount > 0) {
                 Text(
-                    text = "$rulesCount прав.",
+                    text = listOfNotNull(
+                        if (rulesCount > 0) "$rulesCount прав." else null,
+                        if (proxiesCount > 0) "$proxiesCount прокси" else null
+                    ).joinToString(" · "),
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.primary,
@@ -2972,13 +3075,77 @@ private fun ProfileOverridesEditorCard(
             }
         }
 
+        if (profiles.size > 1) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                profiles.forEach { p ->
+                    val sel = p.id == profile.id
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (sel) palette.primary else palette.editorBg)
+                            .border(1.dp, if (sel) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .clickable { selectedProfileId = p.id }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (p.id == activeProfileId) "${p.name} ★" else p.name,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (sel) Color.White else palette.textPrimary
+                        )
+                    }
+                }
+            }
+        }
+
         OutlinedTextField(
             value = rulesInput,
             onValueChange = { rulesInput = it },
-            label = { Text("Локальные правила профиля (по одному в строке)", fontSize = 10.5.sp) },
+            label = { Text("Приоритетные правила профиля (по одному в строке)", fontSize = 10.5.sp) },
             placeholder = {
                 Text(
                     "DOMAIN-SUFFIX,example.com,DIRECT\nIP-CIDR,10.0.0.0/8,Proxy-Name,no-resolve",
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            },
+            textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
+            minLines = 3,
+            maxLines = 7,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Переопределения параметров прокси (YAML)", fontSize = 10.5.sp, color = palette.textSecondary)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.primarySoftBg)
+                    .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .clickable {
+                        val snippet = "- name: $firstProxyName\n  server: 1.2.3.4\n  port: 443"
+                        proxiesOverrideInput = if (proxiesOverrideInput.isBlank()) snippet else proxiesOverrideInput.trimEnd() + "\n" + snippet
+                    }
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text("+ Шаблон прокси", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+            }
+        }
+
+        OutlinedTextField(
+            value = proxiesOverrideInput,
+            onValueChange = { proxiesOverrideInput = it },
+            label = { Text("Патчи прокси (по name: меняет поля или добавляет прокси)", fontSize = 10.5.sp) },
+            placeholder = {
+                Text(
+                    "- name: $firstProxyName\n  server: alt.host.com\n  port: 8443",
                     fontSize = 10.5.sp,
                     fontFamily = FontFamily.Monospace
                 )
@@ -3046,21 +3213,22 @@ private fun ProfileOverridesEditorCard(
         ) {
             Button(
                 enabled = hasChanges,
-                onClick = { onSaveOverrides(rulesInput, modeOverride, dnsOverride, proxyOverride) },
+                onClick = { onSaveOverrides(profile.id, rulesInput, proxiesOverrideInput, modeOverride, dnsOverride, proxyOverride) },
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 modifier = Modifier.weight(1f).height(34.dp)
             ) {
                 Text("Сохранить настройки профиля", fontSize = 11.sp, color = Color.White)
             }
-            if (rulesInput.isNotBlank() || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank()) {
+            if (rulesInput.isNotBlank() || proxiesOverrideInput.isNotBlank() || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank()) {
                 OutlinedButton(
                     onClick = {
                         rulesInput = ""
+                        proxiesOverrideInput = ""
                         modeOverride = ""
                         dnsOverride = ""
                         proxyOverride = ""
-                        onSaveOverrides("", "", "", "")
+                        onSaveOverrides(profile.id, "", "", "", "", "")
                     },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier.height(34.dp)

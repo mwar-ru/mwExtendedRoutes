@@ -1,13 +1,16 @@
 package ru.mwar.extendedroutes.service
 
 import android.content.Context
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import ru.mwar.extendedroutes.data.CoreState
 import java.io.File
+import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLDecoder
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -17,7 +20,9 @@ data class ParsedWdttLink(
     val peerAddr: String,
     val password: String,
     val hashes: List<String>,
-    val workers: Int
+    val workers: Int,
+    val vkTeams: Boolean = false,
+    val turnSni: String = ""
 )
 
 data class PwdttProfile(
@@ -29,20 +34,39 @@ data class PwdttProfile(
     val password: String,
     val hashes: List<String>,
     val deviceId: String = UUID.randomUUID().toString(),
-    val workers: Int = 18,
+    val workers: Int = 24,
     val obfsMode: String = "audio",
     val turnTcp: Boolean = false,
     val enabled: Boolean = true,
-    val rawLink: String = ""
+    val rawLink: String = "",
+    val vkTeams: Boolean = false,
+    val turnSni: String = ""
 )
 
 object PwdttPrefs {
     private const val PREF_NAME = "mw_pwdtt_prefs"
     private const val KEY_PROFILES = "pwdtt_profiles_json"
+    private const val KEY_TEAMS_KEY = "wdtt_teams_key_b64url"
     const val DEFAULT_FIRST_PROXY_NAME = "PWDTT"
     const val DEFAULT_FIRST_GROUP_NAME = "Proxy-PWDTT"
     const val DEFAULT_FIRST_PORT = 10808
     private const val BYEDPI_RESERVED_PORT = 10809
+
+    fun getOrCreateTeamsKey(context: Context): String {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_TEAMS_KEY, null).orEmpty().trim()
+        if (existing.length >= 40) return existing
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        val encoded = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        prefs.edit().putString(KEY_TEAMS_KEY, encoded).apply()
+        return encoded
+    }
+
+    fun normalizeWorkers(raw: Int): Int {
+        val clamped = raw.coerceIn(9, 108)
+        return ((clamped / 9) * 9).coerceAtLeast(9)
+    }
 
     fun loadProfiles(context: Context): List<PwdttProfile> {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -81,11 +105,13 @@ object PwdttPrefs {
                         hashes = hashes,
                         deviceId = obj.optString("deviceId", UUID.randomUUID().toString())
                             .ifBlank { UUID.randomUUID().toString() },
-                        workers = obj.optInt("workers", 18).coerceIn(9, 108),
+                        workers = normalizeWorkers(obj.optInt("workers", 24)),
                         obfsMode = if (obj.optString("obfsMode", "audio") == "video") "video" else "audio",
                         turnTcp = obj.optBoolean("turnTcp", false),
                         enabled = obj.optBoolean("enabled", true),
-                        rawLink = obj.optString("rawLink", "")
+                        rawLink = obj.optString("rawLink", ""),
+                        vkTeams = obj.optBoolean("vkTeams", hashes.isEmpty()),
+                        turnSni = obj.optString("turnSni", "").trim()
                     )
                 )
             }
@@ -108,11 +134,13 @@ object PwdttPrefs {
                     put("password", p.password)
                     put("hashes", hashesArr)
                     put("deviceId", p.deviceId)
-                    put("workers", p.workers)
+                    put("workers", normalizeWorkers(p.workers))
                     put("obfsMode", p.obfsMode)
                     put("turnTcp", p.turnTcp)
                     put("enabled", p.enabled)
                     put("rawLink", p.rawLink)
+                    put("vkTeams", p.vkTeams)
+                    put("turnSni", p.turnSni)
                 }
             )
         }
@@ -157,22 +185,27 @@ object PwdttPrefs {
     }
 
     /**
-     * Точный парсер ссылок luminescq/PWDTT:
-     * 1) wdtt://<IP>:<DTLS_PORT>:<WG_PORT>:<PROXY_PORT>:<PASSWORD>[:<HASH1>,<HASH2>,...][#name]
-     * 2) qwdtt://config?name=X&peer=IP:PORT&hashes=H1,H2&workers=N&port=PORT&pass=SECRET
+     * Универсальный парсер ссылок Ivan4537/WDTT-Plus (TARVIS) + обратная совместимость:
+     * 1) wdtt://connect?v=1&host=IP&dtls=PORT&wg=PORT&local=PORT&password=PASS&hashes=H1,H2&name=X&max_workers=N
+     * 2) tarvis://connect?...
+     * 3) wdtt://<IP>:<DTLS_PORT>:<WG_PORT>:<PROXY_PORT>:<PASSWORD>[:<HASH1>,<HASH2>,...][#name]
+     * 4) qwdtt://config?name=X&peer=IP:PORT&hashes=H1,H2&workers=N&port=PORT&pass=SECRET
      */
     fun parseWdttLink(raw: String): ParsedWdttLink? {
         val trimmed = raw.trim()
         return when {
+            trimmed.startsWith("wdtt://connect?", ignoreCase = true) ||
+                trimmed.startsWith("tarvis://connect?", ignoreCase = true) -> parseWdttPlusConnect(trimmed)
             trimmed.startsWith("qwdtt://config?", ignoreCase = true) -> parseQwdttConfig(trimmed)
-            trimmed.startsWith("wdtt://", ignoreCase = true) -> parseLegacyWdtt(trimmed)
+            trimmed.startsWith("wdtt://", ignoreCase = true) ||
+                trimmed.startsWith("tarvis://", ignoreCase = true) -> parseLegacyWdtt(trimmed)
             else -> null
         }
     }
 
-    private fun parseQwdttConfig(raw: String): ParsedWdttLink? {
+    private fun parseQueryMap(raw: String): Map<String, String> {
         val query = raw.substringAfter('?', "")
-        if (query.isBlank()) return null
+        if (query.isBlank()) return emptyMap()
         val params = mutableMapOf<String, String>()
         query.split('&').forEach { pair ->
             if (pair.isBlank()) return@forEach
@@ -183,23 +216,56 @@ object PwdttPrefs {
                 params[k] = v
             }
         }
-        val peer = params["peer"].orEmpty().trim()
-        val pass = params["pass"].orEmpty().trim()
+        return params
+    }
+
+    private fun parseWdttPlusConnect(raw: String): ParsedWdttLink? {
+        val params = parseQueryMap(raw)
+        val host = params["host"].orEmpty().trim()
+        val dtls = params["dtls"]?.trim()?.toIntOrNull()
+        val peer = params["peer"].orEmpty().trim().ifEmpty {
+            if (host.isNotEmpty() && dtls != null) "$host:$dtls" else ""
+        }
+        val pass = params["password"].orEmpty().ifEmpty { params["pass"].orEmpty() }.trim()
         if (peer.isEmpty() || pass.isEmpty()) return null
         val name = params["name"].orEmpty().trim()
         val hashes = parseHashesInput(params["hashes"].orEmpty())
-        val workers = params["workers"]?.trim()?.toIntOrNull()?.takeIf { it in 9..108 } ?: 18
+        val rawWorkers = params["max_workers"]?.trim()?.toIntOrNull()
+            ?: params["workers"]?.trim()?.toIntOrNull()
+            ?: 24
+        val vkTeams = params["vk_teams"].equals("true", true) || params["teams"].equals("1", true) || hashes.isEmpty()
+        val turnSni = params["sni"].orEmpty().ifEmpty { params["turn_sni"].orEmpty() }.trim()
         return ParsedWdttLink(
             suggestedName = name,
             peerAddr = peer,
             password = pass,
             hashes = hashes,
-            workers = workers
+            workers = normalizeWorkers(rawWorkers),
+            vkTeams = vkTeams,
+            turnSni = turnSni
+        )
+    }
+
+    private fun parseQwdttConfig(raw: String): ParsedWdttLink? {
+        val params = parseQueryMap(raw)
+        val peer = params["peer"].orEmpty().trim()
+        val pass = params["pass"].orEmpty().ifEmpty { params["password"].orEmpty() }.trim()
+        if (peer.isEmpty() || pass.isEmpty()) return null
+        val name = params["name"].orEmpty().trim()
+        val hashes = parseHashesInput(params["hashes"].orEmpty())
+        val workers = normalizeWorkers(params["workers"]?.trim()?.toIntOrNull() ?: 24)
+        return ParsedWdttLink(
+            suggestedName = name,
+            peerAddr = peer,
+            password = pass,
+            hashes = hashes,
+            workers = workers,
+            vkTeams = hashes.isEmpty()
         )
     }
 
     private fun parseLegacyWdtt(raw: String): ParsedWdttLink? {
-        val stripped = raw.substring(7).trim()
+        val stripped = raw.substringAfter("://").trim()
         val parts = stripped.split(':')
         if (parts.size < 5) return null
         val ip = parts[0].trim()
@@ -229,7 +295,8 @@ object PwdttPrefs {
             peerAddr = "$ip:$dtlsPort",
             password = password,
             hashes = hashes,
-            workers = 18
+            workers = 24,
+            vkTeams = hashes.isEmpty()
         )
     }
 
@@ -243,21 +310,27 @@ object PwdttPrefs {
             parsedRaw.peerAddr == profile.peerAddr &&
             parsedRaw.password == profile.password &&
             parsedRaw.hashes == profile.hashes &&
-            parsedRaw.workers == profile.workers
+            parsedRaw.workers == normalizeWorkers(profile.workers)
         ) {
             return raw
         }
         fun enc(v: String): String = runCatching {
             java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20")
         }.getOrDefault(v)
-        val params = mutableListOf<String>()
+        val hostPart = profile.peerAddr.substringBeforeLast(':').trim()
+        val dtlsPart = profile.peerAddr.substringAfterLast(':', "56000").trim()
+        val params = mutableListOf(
+            "v=1",
+            "host=${enc(hostPart)}",
+            "dtls=${enc(dtlsPart)}",
+            "wg=51820",
+            "local=${profile.localPort}",
+            "password=${enc(profile.password)}",
+            "hashes=${enc(profile.hashes.joinToString(","))}"
+        )
         if (profile.proxyName.isNotBlank()) params.add("name=${enc(profile.proxyName)}")
-        params.add("peer=${enc(profile.peerAddr)}")
-        if (profile.hashes.isNotEmpty()) params.add("hashes=${enc(profile.hashes.joinToString(","))}")
-        params.add("workers=${profile.workers}")
-        params.add("port=${profile.localPort}")
-        params.add("pass=${enc(profile.password)}")
-        return "qwdtt://config?" + params.joinToString("&")
+        params.add("max_workers=${normalizeWorkers(profile.workers)}")
+        return "wdtt://connect?" + params.joinToString("&")
     }
 }
 
@@ -266,6 +339,7 @@ class PwdttManager(private val context: Context) {
     private data class RunningProc(
         val profile: PwdttProfile,
         val process: Process,
+        val stdinWriter: OutputStreamWriter?,
         val logThread: Thread
     )
 
@@ -294,9 +368,9 @@ class PwdttManager(private val context: Context) {
 
         val bin = resolveBinary()
         if (bin == null) {
-            CoreState.appendLog("WARN", "PWDTT", "Бинарник libpwdtt.so не найден в nativeLibraryDir")
+            CoreState.appendLog("WARN", "WDTT-Plus", "Бинарник libpwdtt.so не найден в nativeLibraryDir")
             CoreState.setPwdttState(false, "libpwdtt.so не найден")
-            CoreState.reportErrorBanner("PWDTT", "Бинарник libpwdtt.so не найден")
+            CoreState.reportErrorBanner("WDTT-Plus", "Бинарник libpwdtt.so не найден")
             return 0
         }
 
@@ -305,27 +379,31 @@ class PwdttManager(private val context: Context) {
         val startedLabels = mutableListOf<String>()
 
         for (profile in activeProfiles) {
-            if (profile.hashes.isEmpty()) {
-                val msg = "Профиль ${profile.proxyName}: не заданы VK-хеши звонка"
-                CoreState.appendLog("WARN", "PWDTT", msg)
-                CoreState.reportErrorBanner("PWDTT · ${profile.proxyName}", "Не заданы VK-хеши звонка (ссылка wdtt://)")
-                reportedError = true
-                continue
-            }
+            val useVkTeams = profile.vkTeams || profile.hashes.isEmpty()
+            val workers = PwdttPrefs.normalizeWorkers(profile.workers)
             val listenAddr = "127.0.0.1:${profile.localPort}"
             val cmd = mutableListOf(
                 bin.absolutePath,
-                "-name", profile.proxyName,
                 "-peer", profile.peerAddr,
-                "-password", profile.password,
-                "-hashes", profile.hashes.joinToString(","),
-                "-socks", listenAddr,
+                "-startup-config-stdin=true",
+                "-mode", "socks5",
+                "-socks-listen", listenAddr,
+                "-socks-udp=true",
+                "-listen", "127.0.0.1:0",
+                "-n", workers.toString(),
                 "-device-id", profile.deviceId,
-                "-workers", profile.workers.toString(),
-                "-obfs", profile.obfsMode
+                "-captcha-mode", "auto",
+                "-fingerprint", "android",
+                "-turn-stream-first=${profile.turnTcp}"
             )
-            if (profile.turnTcp) {
-                cmd.add("-turn-tcp")
+            if (profile.turnSni.isNotBlank()) {
+                cmd.add("-turn-sni")
+                cmd.add(profile.turnSni.trim())
+            }
+            if (useVkTeams) {
+                cmd.add("-vk-teams=true")
+            } else if (profile.hashes.size > 1) {
+                cmd.add("-hash-fallback=true")
             }
 
             runCatching {
@@ -333,6 +411,25 @@ class PwdttManager(private val context: Context) {
                     .directory(context.filesDir)
                     .redirectErrorStream(true)
                 val proc = pb.start()
+
+                // Передаём секреты запуска (хеши, пароль, хранилище VK Teams) по официальному контракту WDTT-Plus через stdin
+                val secretsJson = JSONObject().apply {
+                    put("vk_hashes", if (useVkTeams) "" else profile.hashes.joinToString(","))
+                    put("connection_password", profile.password)
+                    if (useVkTeams) {
+                        val storeFile = File(context.filesDir, "wdtt_teams_${profile.id}.dat")
+                        put("teams_store", storeFile.absolutePath)
+                        put("teams_key", PwdttPrefs.getOrCreateTeamsKey(context))
+                    }
+                }
+                val encodedSecrets = Base64.encodeToString(
+                    secretsJson.toString().toByteArray(Charsets.UTF_8),
+                    Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+                )
+                val stdinWriter = OutputStreamWriter(proc.outputStream, Charsets.UTF_8)
+                stdinWriter.write("START_CONFIG|$encodedSecrets\n")
+                stdinWriter.flush()
+
                 val lastErrorLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
                 val lastOutputLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
                 val readerThread = Thread {
@@ -343,18 +440,20 @@ class PwdttManager(private val context: Context) {
                                 if (trimmed.isNotEmpty()) {
                                     lastOutputLine.set(trimmed)
                                     val isErr = trimmed.contains("[ERROR]") ||
+                                        trimmed.contains("PROXY_ERROR") ||
+                                        trimmed.contains("SERVER_REJECTED") ||
                                         trimmed.contains("fatal", ignoreCase = true) ||
                                         trimmed.contains("panic", ignoreCase = true) ||
                                         trimmed.contains("address already in use", ignoreCase = true)
                                     if (isErr) {
-                                        lastErrorLine.set(trimmed.removePrefix("[ERROR]").trim())
+                                        lastErrorLine.set(trimmed)
                                     }
                                     val lvl = when {
                                         isErr -> "ERROR"
                                         trimmed.contains("[WARN]") -> "WARN"
                                         else -> "INFO"
                                     }
-                                    CoreState.appendLog(lvl, "PWDTT", trimmed)
+                                    CoreState.appendLog(lvl, "WDTT-Plus", "[${profile.proxyName}] $trimmed")
                                 }
                             }
                         }
@@ -362,22 +461,22 @@ class PwdttManager(private val context: Context) {
                     }
                 }.apply {
                     isDaemon = true
-                    name = "pwdtt-log-${profile.proxyName}"
+                    name = "wdtt-plus-log-${profile.proxyName}"
                     start()
                 }
 
                 var portReady = false
-                for (attempt in 0 until 12) {
+                for (attempt in 0 until 10) {
                     if (!proc.isAlive) break
                     if (probePort("127.0.0.1", profile.localPort)) {
                         portReady = true
                         break
                     }
-                    runCatching { Thread.sleep(50) }
+                    runCatching { Thread.sleep(60) }
                 }
 
                 if (!proc.isAlive) {
-                    runCatching { readerThread.join(100) }
+                    runCatching { readerThread.join(120) }
                     val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
                     val detail = lastErrorLine.get() ?: lastOutputLine.get()
                     val reason = if (!detail.isNullOrBlank()) {
@@ -385,23 +484,24 @@ class PwdttManager(private val context: Context) {
                     } else {
                         "Процесс завершился сразу (код $exitCode)"
                     }
-                    CoreState.appendLog("ERROR", "PWDTT", "Процесс ${profile.proxyName} не запустился: $reason")
-                    CoreState.reportErrorBanner("PWDTT · ${profile.proxyName}", reason)
+                    CoreState.appendLog("ERROR", "WDTT-Plus", "Процесс ${profile.proxyName} не запустился: $reason")
+                    CoreState.reportErrorBanner("WDTT-Plus · ${profile.proxyName}", reason)
                     reportedError = true
                 } else {
-                    running[profile.id] = RunningProc(profile, proc, readerThread)
+                    running[profile.id] = RunningProc(profile, proc, stdinWriter, readerThread)
                     startedCount++
                     startedLabels.add("${profile.proxyName}:${profile.localPort}")
+                    val modeTag = if (useVkTeams) "VK Teams" else "VK хеши (${profile.hashes.size})"
                     CoreState.appendLog(
                         "INFO",
-                        "PWDTT",
-                        "Запущен ${profile.proxyName} -> 127.0.0.1:${profile.localPort} (peer=${profile.peerAddr}, ready=$portReady)"
+                        "WDTT-Plus",
+                        "Запущен ${profile.proxyName} -> 127.0.0.1:${profile.localPort} (peer=${profile.peerAddr}, $modeTag, w=$workers, ready=$portReady)"
                     )
                 }
             }.onFailure { t ->
                 val errText = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-                CoreState.appendLog("ERROR", "PWDTT", "Сбой запуска ${profile.proxyName}: $errText")
-                CoreState.reportErrorBanner("PWDTT · ${profile.proxyName}", errText)
+                CoreState.appendLog("ERROR", "WDTT-Plus", "Сбой запуска ${profile.proxyName}: $errText")
+                CoreState.reportErrorBanner("WDTT-Plus · ${profile.proxyName}", errText)
                 reportedError = true
             }
         }
@@ -411,7 +511,7 @@ class PwdttManager(private val context: Context) {
         } else {
             CoreState.setPwdttState(false, "Ошибка запуска")
             if (!reportedError) {
-                CoreState.reportErrorBanner("PWDTT", "Не удалось запустить туннель PWDTT")
+                CoreState.reportErrorBanner("WDTT-Plus", "Не удалось запустить туннель WDTT-Plus")
             }
         }
         return startedCount
@@ -423,10 +523,19 @@ class PwdttManager(private val context: Context) {
         running.clear()
         for (item in entries) {
             runCatching {
-                item.process.destroy()
-                if (!item.process.waitFor(350, TimeUnit.MILLISECONDS)) {
-                    item.process.destroyForcibly()
-                    item.process.waitFor(200, TimeUnit.MILLISECONDS)
+                item.stdinWriter?.let { w ->
+                    w.write("STOP\n")
+                    w.flush()
+                    w.close()
+                }
+            }
+            runCatching {
+                if (!item.process.waitFor(450, TimeUnit.MILLISECONDS)) {
+                    item.process.destroy()
+                    if (!item.process.waitFor(350, TimeUnit.MILLISECONDS)) {
+                        item.process.destroyForcibly()
+                        item.process.waitFor(200, TimeUnit.MILLISECONDS)
+                    }
                 }
             }
             for (attempt in 0 until 6) {
@@ -436,7 +545,7 @@ class PwdttManager(private val context: Context) {
             item.logThread.interrupt()
         }
         if (entries.isNotEmpty() && !silent) {
-            CoreState.appendLog("INFO", "PWDTT", "Остановлено туннелей PWDTT: ${entries.size}")
+            CoreState.appendLog("INFO", "WDTT-Plus", "Остановлено туннелей WDTT-Plus: ${entries.size}")
         }
         CoreState.setPwdttState(false, "Остановлен")
     }

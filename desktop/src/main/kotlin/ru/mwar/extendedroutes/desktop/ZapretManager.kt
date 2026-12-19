@@ -10,6 +10,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 data class ZapretVersionInfo(
@@ -50,6 +51,15 @@ class ZapretManager {
         const val PROXY_NAME = "Zapret"
         const val RECOMMENDED_VERSION = "2.0.0"
         const val VERSION_FILE_NAME = "zapret.version"
+
+        fun formatVersionTag(version: String): String {
+            val clean = version.trim().removePrefix("v").removePrefix("V").trim()
+            return when {
+                clean.isNotEmpty() && clean[0].isDigit() -> "v$clean"
+                clean.equals("не установлен", ignoreCase = true) || clean.isEmpty() -> "не установлен"
+                else -> "версия не определена"
+            }
+        }
         const val REPO_OWNER = "Flowseal"
         const val REPO_NAME = "zapret-discord-youtube"
 
@@ -313,18 +323,38 @@ class ZapretManager {
         return child ?: dir
     }
 
+    private fun cleanupStrayBackupDirs(dir: File) {
+        runCatching {
+            if (!dir.exists() || !dir.isDirectory) return
+            dir.listFiles { f -> f.isDirectory && f.name.startsWith("mw_zapret_bak_", ignoreCase = true) }
+                ?.forEach { bak -> runCatching { bak.deleteRecursively() } }
+        }
+    }
+
     fun readInstalledVersion(dir: File): String {
+        cleanupStrayBackupDirs(dir)
         val eff = resolveEffectiveDir(dir)
+        if (eff != dir) cleanupStrayBackupDirs(eff)
         val candidates = listOf(File(eff, VERSION_FILE_NAME), File(dir, VERSION_FILE_NAME))
         for (vf in candidates) {
             if (vf.exists()) {
                 val txt = runCatching { vf.readText(Charsets.UTF_8).trim() }.getOrDefault("")
-                if (txt.isNotEmpty()) return txt
+                    .removePrefix("v").removePrefix("V").trim()
+                if (txt.isNotEmpty() && txt[0].isDigit()) return txt
             }
         }
-        val m = Regex("zapret-discord-youtube-([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)", RegexOption.IGNORE_CASE).find(eff.name)
+        val serviceBat = File(eff, "service.bat")
+        if (serviceBat.exists()) {
+            val batVer = runCatching {
+                val content = serviceBat.readText(Charsets.UTF_8)
+                Regex("LOCAL_VERSION[ \t]*=[ \t]*([0-9][0-9A-Za-z._-]*)", RegexOption.IGNORE_CASE)
+                    .find(content)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            }.getOrDefault("")
+            if (batVer.isNotEmpty()) return batVer
+        }
+        val m = Regex("zapret-discord-youtube-([0-9]+\\.[0-9]+(?:\\.[0-9A-Za-z-]+)?)", RegexOption.IGNORE_CASE).find(eff.name)
         if (m != null) return m.groupValues[1]
-        return if (eff.exists() && listStrategies(eff).isNotEmpty()) "неизвестна" else "не установлен"
+        return if (eff.exists() && listStrategies(eff).isNotEmpty()) "версия не определена" else "не установлен"
     }
 
     fun listStrategies(dir: File): List<ZapretStrategyItem> {
@@ -577,7 +607,7 @@ class ZapretManager {
             statusText = if (settings.byeDpiEnabled) {
                 "Неактивен (выбрана стратегия ByeDPI)"
             } else {
-                "Отключён (v${readInstalledVersion(eff)})"
+                "Отключён (${formatVersionTag(readInstalledVersion(eff))})"
             }
             return false
         }
@@ -973,68 +1003,243 @@ class ZapretManager {
         )
     }
 
+    private fun resolveZipAssetUrl(version: String): String {
+        val fallback = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/$version/zapret-discord-youtube-$version.zip"
+        return runCatching {
+            val apiUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/tags/$version"
+            val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 10000
+                readTimeout = 12000
+                setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
+                setRequestProperty("Accept", "application/vnd.github+json")
+            }
+            if (conn.responseCode in 200..299) {
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                conn.disconnect()
+                val arr = JSONObject(body).optJSONArray("assets")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val a = arr.optJSONObject(i) ?: continue
+                        val name = a.optString("name", "")
+                        val dl = a.optString("browser_download_url", "")
+                        if (name.endsWith(".zip", ignoreCase = true) && dl.isNotBlank()) {
+                            return@runCatching dl
+                        }
+                    }
+                }
+            } else {
+                conn.disconnect()
+            }
+            fallback
+        }.getOrDefault(fallback)
+    }
+
+    private fun downloadZipReliably(url: String, destFile: File, onProgress: (String) -> Unit) {
+        var lastError: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                if (destFile.exists()) destFile.delete()
+                var currentUrl = url
+                var conn: HttpURLConnection? = null
+                for (hop in 0..8) {
+                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 15000
+                        readTimeout = 45000
+                        setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
+                        setRequestProperty("Accept", "application/octet-stream, */*")
+                    }
+                    val code = c.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val loc = c.getHeaderField("Location")
+                        c.disconnect()
+                        if (loc.isNullOrBlank()) error("Пустой редирект при загрузке Zapret")
+                        currentUrl = URL(URL(currentUrl), loc).toString()
+                        continue
+                    }
+                    conn = c
+                    break
+                }
+                val activeConn = conn ?: error("Слишком много редиректов при загрузке Zapret")
+                try {
+                    if (activeConn.responseCode !in 200..299) {
+                        error("HTTP ${activeConn.responseCode}")
+                    }
+                    val expectedLen = activeConn.contentLengthLong
+                    var downloaded = 0L
+                    var lastReportMs = 0L
+                    activeConn.inputStream.use { input ->
+                        FileOutputStream(destFile).use { output ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastReportMs > 300L) {
+                                    lastReportMs = now
+                                    val kb = downloaded / 1024L
+                                    if (expectedLen > 0L) {
+                                        val totalKb = expectedLen / 1024L
+                                        onProgress("Загрузка Zapret: $kb / $totalKb КБ...")
+                                    } else {
+                                        onProgress("Загрузка Zapret: $kb КБ...")
+                                    }
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+                    if (expectedLen > 0L && downloaded < expectedLen) {
+                        error("Архив скачан не полностью ($downloaded / $expectedLen байт)")
+                    }
+                    if (downloaded < 64L * 1024L) {
+                        error("Повреждённый архив Zapret ($downloaded байт)")
+                    }
+                    return
+                } finally {
+                    activeConn.disconnect()
+                }
+            } catch (t: Throwable) {
+                lastError = t
+                if (attempt < 3) {
+                    onProgress("Повтор загрузки Zapret (попытка ${attempt + 1}/3)...")
+                    runCatching { Thread.sleep(900L * attempt) }
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Не удалось скачать архив Zapret")
+    }
+
     // Скачивает и распаковывает выбранную версию (рекомендуемую 2.0.0 или latest) в целевую папку zapret,
     // сохраняя пользовательские списки (user / mw-rules-hosts.txt) и обновляя zapret.version.
     fun installOrUpdate(dir: File, targetVersion: String?, onProgress: (String) -> Unit): Result<String> = runCatching {
         stop(silent = true)
+        if (DesktopPlatform.isWindows) {
+            // Останавливаем возможные висящие winws/WinDivert, чтобы не блокировались bin/winws2.exe и WinDivert64.sys
+            runCatching {
+                ProcessBuilder("taskkill", "/F", "/IM", "winws.exe", "/IM", "winws2.exe")
+                    .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            if (DesktopPlatform.isAdmin) {
+                listOf("WinDivert", "WinDivert14").forEach { svc ->
+                    runCatching {
+                        ProcessBuilder("sc", "stop", svc)
+                            .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+            }
+            runCatching { Thread.sleep(350) }
+        }
+        cleanupStrayBackupDirs(dir)
+
         val version = if (targetVersion.isNullOrBlank() || targetVersion == "latest") {
             onProgress("Поиск последней версии $REPO_OWNER/$REPO_NAME...")
             val info = checkLatestVersion(dir)
             info.latestVersion.ifBlank { RECOMMENDED_VERSION }
         } else {
-            targetVersion.removePrefix("v")
+            targetVersion.removePrefix("v").removePrefix("V").trim()
         }
 
-        // Резервируем пользовательские списки
+        // Резервируем пользовательские списки (из корня и возможной вложенной папки)
+        val effOld = resolveEffectiveDir(dir)
         val preserved = mutableMapOf<String, ByteArray>()
-        val listsDir = File(dir, "lists")
-        if (listsDir.exists()) {
-            listsDir.listFiles()?.filter { it.isFile && (it.name.contains("user") || it.name == "mw-rules-hosts.txt") }?.forEach {
-                preserved[it.name] = it.readBytes()
+        listOf(File(dir, "lists"), File(effOld, "lists")).distinctBy { it.absolutePath }.forEach { listsDir ->
+            if (listsDir.exists()) {
+                listsDir.listFiles()?.filter { it.isFile && (it.name.contains("user") || it.name == "mw-rules-hosts.txt") }?.forEach {
+                    if (!preserved.containsKey(it.name)) {
+                        preserved[it.name] = it.readBytes()
+                    }
+                }
             }
         }
 
-        val zipUrl = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/$version/zapret-discord-youtube-$version.zip"
-        onProgress("Загрузка zapret v$version...")
+        val zipUrl = resolveZipAssetUrl(version)
+        onProgress("Загрузка Zapret v$version...")
         val tmpZip = File.createTempFile("zapret-$version-", ".zip")
+        val tmpStage = File(tmpZip.parentFile, "mw_zapret_stage_${System.currentTimeMillis()}")
         try {
-            val conn = (URL(zipUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 12000
-                readTimeout = 30000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
-            }
-            if (conn.responseCode !in 200..299) {
-                error("Не удалось скачать v$version (HTTP ${conn.responseCode})")
-            }
-            conn.inputStream.use { input ->
-                FileOutputStream(tmpZip).use { output -> input.copyTo(output) }
-            }
-            conn.disconnect()
+            downloadZipReliably(zipUrl, tmpZip, onProgress)
 
-            onProgress("Распаковка в ${dir.absolutePath}...")
+            onProgress("Проверка и распаковка архива v$version...")
+            tmpStage.mkdirs()
+            val stageRoot = tmpStage.canonicalFile
+            var stagedFilesCount = 0
+            ZipFile(tmpZip).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val normalized = entry.name.replace('\\', '/').trimStart('/')
+                    if (normalized.isEmpty()) continue
+                    val parts = normalized.split('/').filter { it.isNotEmpty() }
+                    val cleanParts = if (parts.size > 1 && parts[0].startsWith("zapret-discord-youtube", ignoreCase = true)) {
+                        parts.drop(1)
+                    } else if (parts.size == 1 && parts[0].startsWith("zapret-discord-youtube", ignoreCase = true) && entry.isDirectory) {
+                        emptyList()
+                    } else {
+                        parts
+                    }
+                    if (cleanParts.isEmpty() || cleanParts.any { it == ".." }) continue
+                    val relPath = cleanParts.joinToString(File.separator)
+                    val stageDest = File(stageRoot, relPath).canonicalFile
+                    if (!stageDest.path.startsWith(stageRoot.path)) continue
+                    if (entry.isDirectory) {
+                        stageDest.mkdirs()
+                    } else {
+                        stageDest.parentFile?.mkdirs()
+                        zf.getInputStream(entry).use { zin ->
+                            FileOutputStream(stageDest).use { out -> zin.copyTo(out) }
+                        }
+                        stagedFilesCount++
+                    }
+                }
+            }
+            if (stagedFilesCount < 10) {
+                error("Архив Zapret v$version распакован не полностью (файлов: $stagedFilesCount)")
+            }
+
+            onProgress("Установка $stagedFilesCount файлов в ${dir.absolutePath}...")
             dir.mkdirs()
             val canonicalRoot = dir.canonicalFile
-            ZipInputStream(tmpZip.inputStream()).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    val cleanName = entry.name.removePrefix("/").let { n ->
-                        val parts = n.split('/')
-                        if (parts.size > 1 && parts[0].startsWith("zapret-discord-youtube")) parts.drop(1).joinToString("/") else n
-                    }
-                    if (cleanName.isNotEmpty()) {
-                        val dest = File(dir, cleanName).canonicalFile
-                        if (dest.path.startsWith(canonicalRoot.path)) {
-                            if (entry.isDirectory) {
-                                dest.mkdirs()
-                            } else {
-                                dest.parentFile?.mkdirs()
-                                FileOutputStream(dest).use { out -> zis.copyTo(out) }
+            var copiedCount = 0
+            var skippedLocked = 0
+            stageRoot.walkTopDown().forEach { srcFile ->
+                if (srcFile == stageRoot) return@forEach
+                val rel = srcFile.relativeTo(stageRoot).path
+                val dest = File(canonicalRoot, rel).canonicalFile
+                if (!dest.path.startsWith(canonicalRoot.path)) return@forEach
+                if (srcFile.isDirectory) {
+                    dest.mkdirs()
+                } else {
+                    dest.parentFile?.mkdirs()
+                    var wrote = false
+                    var lastCopyErr: Throwable? = null
+                    for (retry in 1..3) {
+                        try {
+                            srcFile.inputStream().use { inp ->
+                                FileOutputStream(dest).use { out -> inp.copyTo(out) }
                             }
+                            wrote = true
+                            break
+                        } catch (e: Throwable) {
+                            lastCopyErr = e
+                            Thread.sleep(250L * retry)
                         }
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
+                    if (wrote) {
+                        copiedCount++
+                    } else {
+                        val isDriver = dest.name.endsWith(".sys", ignoreCase = true) || dest.name.endsWith(".dll", ignoreCase = true)
+                        if (isDriver && dest.exists() && dest.length() == srcFile.length()) {
+                            skippedLocked++
+                        } else if (isDriver && dest.exists()) {
+                            skippedLocked++
+                        } else {
+                            throw lastCopyErr ?: IllegalStateException("Не удалось записать ${dest.name}")
+                        }
+                    }
                 }
             }
 
@@ -1044,11 +1249,14 @@ class ZapretManager {
                 preserved.forEach { (name, bytes) -> File(targetLists, name).writeBytes(bytes) }
             }
 
+            cleanupStrayBackupDirs(dir)
             File(dir, VERSION_FILE_NAME).writeText(version + "\n", Charsets.UTF_8)
-            onProgress("Zapret v$version установлен")
+            val lockNote = if (skippedLocked > 0) " (занятые драйверы сохранены: $skippedLocked)" else ""
+            onProgress("Zapret v$version установлен ($copiedCount файлов)$lockNote")
             version
         } finally {
             tmpZip.delete()
+            runCatching { tmpStage.deleteRecursively() }
         }
     }
 

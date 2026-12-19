@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.15"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.16"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -746,9 +746,11 @@ data class DesktopSettings(
     val pwdttEnabled: Boolean = false,
     val pwdttPort: Int = 10808,
     val pwdttLink: String = "",
-    val pwdttWorkers: Int = 2,
+    val pwdttWorkers: Int = 18,
     val pwdttObfsMode: String = "video",
     val pwdttTurnTcp: Boolean = false,
+    val pwdttVkTeams: Boolean = false,
+    val pwdttTurnSni: String = "",
     val deviceName: String = runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop"),
     val lanBypassEnabled: Boolean = true,
     val minimizeToTray: Boolean = true,
@@ -772,7 +774,8 @@ data class DesktopSettings(
     val geoLastUpdatedMs: Long = 0L,
     val renderApi: String = "AUTO",
     val minimalUiMode: Boolean = false,
-    val minimalModeMigratedV0911: Boolean = false
+    val minimalModeMigratedV0911: Boolean = false,
+    val profilesEnabled: Boolean = false
 ) {
     val isZapretActiveStrategy: Boolean
         get() = dpiActiveEngine.equals("ZAPRET", ignoreCase = true)
@@ -1171,9 +1174,11 @@ object DesktopSettingsStore {
                 pwdttEnabled = j.optBoolean("pwdttEnabled", false),
                 pwdttPort = j.optInt("pwdttPort", 10808).coerceIn(1024, 65535),
                 pwdttLink = j.optString("pwdttLink", ""),
-                pwdttWorkers = j.optInt("pwdttWorkers", 2).coerceIn(1, 8),
+                pwdttWorkers = DesktopPwdttManager.normalizeWorkers(j.optInt("pwdttWorkers", 18)),
                 pwdttObfsMode = j.optString("pwdttObfsMode", "video").ifBlank { "video" },
                 pwdttTurnTcp = j.optBoolean("pwdttTurnTcp", false),
+                pwdttVkTeams = j.optBoolean("pwdttVkTeams", false),
+                pwdttTurnSni = j.optString("pwdttTurnSni", ""),
                 deviceName = j.optString("deviceName", DesktopSettings().deviceName),
                 lanBypassEnabled = j.optBoolean("lanBypassEnabled", true),
                 minimizeToTray = j.optBoolean("minimizeToTray", true),
@@ -1201,7 +1206,8 @@ object DesktopSettingsStore {
                     it in setOf("AUTO", "DIRECT3D", "OPENGL", "SOFTWARE_FAST")
                 } ?: "AUTO",
                 minimalUiMode = resolvedMinimalUiMode,
-                minimalModeMigratedV0911 = true
+                minimalModeMigratedV0911 = true,
+                profilesEnabled = j.optBoolean("profilesEnabled", false)
             )
             if (!alreadyMigratedV0911) {
                 runCatching { save(loadedSettings) }
@@ -1263,9 +1269,11 @@ object DesktopSettingsStore {
             put("pwdttEnabled", s.pwdttEnabled)
             put("pwdttPort", s.pwdttPort)
             put("pwdttLink", s.pwdttLink)
-            put("pwdttWorkers", s.pwdttWorkers)
+            put("pwdttWorkers", DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers))
             put("pwdttObfsMode", s.pwdttObfsMode)
             put("pwdttTurnTcp", s.pwdttTurnTcp)
+            put("pwdttVkTeams", s.pwdttVkTeams)
+            put("pwdttTurnSni", s.pwdttTurnSni)
             put("deviceName", s.deviceName)
             put("lanBypassEnabled", s.lanBypassEnabled)
             put("minimizeToTray", s.minimizeToTray)
@@ -1290,6 +1298,7 @@ object DesktopSettingsStore {
             put("renderApi", s.renderApi)
             put("minimalUiMode", s.minimalUiMode)
             put("minimalModeMigratedV0911", s.minimalModeMigratedV0911)
+            put("profilesEnabled", s.profilesEnabled)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
     }
@@ -1331,9 +1340,14 @@ object DesktopSettingsStore {
             val devName = settings.deviceName.trim().ifEmpty { DesktopSettings.defaultDeviceName() }
             listOf(DesktopProfileEntry(settings.activeProfileId, "Профиль $devName", configYaml))
         }
-        val activeProfileName = allProfiles.firstOrNull { it.id == settings.activeProfileId }?.name
-            ?: allProfiles.firstOrNull()?.name
-            ?: "Профиль ${settings.deviceName.trim().ifEmpty { DesktopSettings.defaultDeviceName() }}"
+        val devNameClean = settings.deviceName.trim().ifEmpty { DesktopSettings.defaultDeviceName() }
+        val activeProfileName = if (settings.profilesEnabled) {
+            allProfiles.firstOrNull { it.id == settings.activeProfileId }?.name
+                ?: allProfiles.firstOrNull()?.name
+                ?: devNameClean
+        } else {
+            devNameClean
+        }
         val diskHistory = runCatching {
             val p = settings.autoSyncFilePath.trim()
             if (p.isNotEmpty() && File(p).isFile) {
@@ -1368,6 +1382,11 @@ object DesktopSettingsStore {
                 put("byeDpiArgs", settings.byeDpiArgs)
                 put("byeDpiSni", settings.byeDpiSni)
                 put("updatedAtMs", p.updatedAt)
+                if (p.overrideRulesYaml.isNotBlank()) put("overrideRulesYaml", p.overrideRulesYaml)
+                if (p.overrideProxiesYaml.isNotBlank()) put("overrideProxiesYaml", p.overrideProxiesYaml)
+                if (p.routingModeOverride.isNotBlank()) put("routingModeOverride", p.routingModeOverride)
+                if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
+                if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
             })
         }
         val bindingsObj = JSONObject().put(settings.deviceName, settings.activeProfileId)
@@ -1471,6 +1490,78 @@ object DesktopSettingsStore {
             val incoming = DesktopStoreManager.parseProxyPatchesArray(arr)
             if (incoming.isNotEmpty()) {
                 DesktopStoreManager.mergeAndSaveProxyPatches(incoming)
+            }
+        }
+        // Подхватываем профили и их переопределения (правила/прокси/режим/DNS) из общего JSON v1
+        if (profiles != null && profiles.length() > 0) {
+            runCatching {
+                val fallbackYaml = root.optString("sharedConfigYaml", "").trim()
+                    .ifBlank { runCatching { DesktopDirs.configFile.readText(Charsets.UTF_8) }.getOrDefault("") }
+                val localProfiles = DesktopStoreManager.loadProfiles(fallbackYaml)
+                val byId = linkedMapOf<String, DesktopProfileEntry>()
+                localProfiles.forEach { byId[it.id] = it }
+                for (i in 0 until profiles.length()) {
+                    val o = profiles.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").trim().ifBlank { continue }
+                    val name = o.optString("name", "Профиль #${i + 1}").trim().ifBlank { "Профиль #${i + 1}" }
+                    val devArr = o.optJSONArray("deviceNames")
+                    val devs = if (devArr != null) {
+                        (0 until devArr.length()).mapNotNull { devArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+                    } else emptyList()
+                    val ssidArr = o.optJSONArray("wifiSsids")
+                    val ssids = if (ssidArr != null) {
+                        (0 until ssidArr.length()).mapNotNull { ssidArr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+                    } else emptyList()
+                    val incUpdatedAt = o.optLong("updatedAtMs", o.optLong("updatedAt", System.currentTimeMillis()))
+                    val incOvRules = o.optString("overrideRulesYaml", "")
+                    val incOvProxies = o.optString("overrideProxiesYaml", "")
+                    val incModeOv = o.optString("routingModeOverride", "")
+                    val incDnsOv = o.optString("dnsModeOverride", "")
+                    val incGlobalProxyOv = o.optString("globalProxyOverride", "")
+                    val incYaml = o.optString("configYaml", "").trim().ifBlank {
+                        val p1 = o.optString("baseYaml", "").trim()
+                        val p2 = o.optString("proxiesYaml", "").trim()
+                        val p3 = o.optString("rulesYaml", "").trim()
+                        if (p1.isNotEmpty() || p2.isNotEmpty() || p3.isNotEmpty()) {
+                            DesktopYamlHelper.mergeYaml3Parts(p1, p2, p3)
+                        } else fallbackYaml
+                    }
+                    val incEntry = DesktopProfileEntry(
+                        id = id,
+                        name = name,
+                        configYaml = incYaml,
+                        updatedAt = incUpdatedAt,
+                        deviceNames = devs,
+                        networkTrigger = o.optString("networkTrigger", "any").ifBlank { "any" },
+                        wifiSsids = ssids,
+                        overrideRulesYaml = incOvRules,
+                        overrideProxiesYaml = incOvProxies,
+                        routingModeOverride = incModeOv,
+                        dnsModeOverride = incDnsOv,
+                        globalProxyOverride = incGlobalProxyOv
+                    )
+                    val prev = byId[id]
+                    if (prev == null) {
+                        byId[id] = incEntry
+                    } else if (incUpdatedAt >= prev.updatedAt) {
+                        val incHasAnyOv = incOvRules.isNotBlank() || incOvProxies.isNotBlank() ||
+                            incModeOv.isNotBlank() || incDnsOv.isNotBlank() || incGlobalProxyOv.isNotBlank()
+                        byId[id] = if (incHasAnyOv) {
+                            incEntry
+                        } else {
+                            incEntry.copy(
+                                overrideRulesYaml = prev.overrideRulesYaml,
+                                overrideProxiesYaml = prev.overrideProxiesYaml,
+                                routingModeOverride = prev.routingModeOverride,
+                                dnsModeOverride = prev.dnsModeOverride,
+                                globalProxyOverride = prev.globalProxyOverride
+                            )
+                        }
+                    }
+                }
+                if (byId.isNotEmpty()) {
+                    DesktopStoreManager.saveProfiles(byId.values.toList())
+                }
             }
         }
         val extras = root.optJSONObject("backupExtras")

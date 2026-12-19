@@ -177,6 +177,18 @@ object ProxyLinkParser {
         val fragment: String
     )
 
+    fun tcpPingHostPort(host: String, port: Int, timeoutMs: Int = 2500): Int {
+        val cleanHost = host.trim().trim('[', ']')
+        if (cleanHost.isEmpty() || port !in 1..65535) return -1
+        return runCatching {
+            val start = System.nanoTime()
+            java.net.Socket().use { sock ->
+                sock.connect(java.net.InetSocketAddress(cleanHost, port), timeoutMs.coerceIn(500, 6000))
+            }
+            ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+        }.getOrDefault(-1)
+    }
+
     fun sanitizeProxyName(raw: String): String {
         return raw.trim()
             .replace("\"", "")
@@ -2441,6 +2453,338 @@ object ProxyLinkParser {
         }
         return out.joinToString("\n") to overrideEntries.size
     }
+
+    private data class ProfileProxyOverrideSpec(
+        val name: String,
+        val fields: LinkedHashMap<String, List<String>>
+    )
+
+    private fun splitTopLevelFlowPairs(inner: String): List<String> {
+        val parts = mutableListOf<String>()
+        val cur = StringBuilder()
+        var depthBrace = 0
+        var depthBracket = 0
+        var inSingle = false
+        var inDouble = false
+        for (ch in inner) {
+            when {
+                ch == '\'' && !inDouble -> { inSingle = !inSingle; cur.append(ch) }
+                ch == '"' && !inSingle -> { inDouble = !inDouble; cur.append(ch) }
+                !inSingle && !inDouble && ch == '{' -> { depthBrace++; cur.append(ch) }
+                !inSingle && !inDouble && ch == '}' -> { if (depthBrace > 0) depthBrace--; cur.append(ch) }
+                !inSingle && !inDouble && ch == '[' -> { depthBracket++; cur.append(ch) }
+                !inSingle && !inDouble && ch == ']' -> { if (depthBracket > 0) depthBracket--; cur.append(ch) }
+                !inSingle && !inDouble && depthBrace == 0 && depthBracket == 0 && ch == ',' -> {
+                    val s = cur.toString().trim()
+                    if (s.isNotEmpty()) parts.add(s)
+                    cur.setLength(0)
+                }
+                else -> cur.append(ch)
+            }
+        }
+        val tail = cur.toString().trim()
+        if (tail.isNotEmpty()) parts.add(tail)
+        return parts
+    }
+
+    private fun parseProfileProxyOverrideSpecs(overrideProxiesYaml: String): List<ProfileProxyOverrideSpec> {
+        if (overrideProxiesYaml.isBlank()) return emptyList()
+        val rawLines = overrideProxiesYaml.replace("\r\n", "\n").replace("\r", "\n").lines()
+        val rawBlocks = mutableListOf<MutableList<String>>()
+        var curBlock: MutableList<String>? = null
+        var itemIndent = -1
+        for (line in rawLines) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            if (curBlock == null && t.equals("proxies:", ignoreCase = true)) continue
+            val lead = line.takeWhile { it == ' ' || it == '\t' }.length
+            if (t.startsWith("- ") && (curBlock == null || lead <= itemIndent)) {
+                itemIndent = lead
+                curBlock = mutableListOf(line)
+                rawBlocks.add(curBlock)
+            } else if (curBlock != null) {
+                curBlock.add(line)
+            }
+        }
+        val out = mutableListOf<ProfileProxyOverrideSpec>()
+        for (block in rawBlocks) {
+            val firstTrim = block.first().trim()
+            val fields = linkedMapOf<String, List<String>>()
+            var name = ""
+            if (firstTrim.startsWith("-") && firstTrim.contains("{") && firstTrim.contains("}")) {
+                val inner = firstTrim.substringAfter("{").substringBeforeLast("}")
+                for (pair in splitTopLevelFlowPairs(inner)) {
+                    val cIdx = pair.indexOf(':')
+                    if (cIdx <= 0) continue
+                    val k = pair.substring(0, cIdx).trim()
+                    val v = pair.substring(cIdx + 1).trim()
+                    val kl = k.lowercase(java.util.Locale.US)
+                    if (kl == "name") {
+                        name = v.trim().trim('"', '\'')
+                    } else if (kl.isNotEmpty()) {
+                        fields[kl] = listOf("$k: $v")
+                    }
+                }
+            } else {
+                val expanded = mutableListOf<Pair<Int, String>>()
+                val baseLead = block.first().takeWhile { it == ' ' || it == '\t' }.length
+                val firstAfterDash = firstTrim.removePrefix("-").trim()
+                if (firstAfterDash.isNotEmpty()) {
+                    expanded.add((baseLead + 2) to firstAfterDash)
+                }
+                for (idx in 1 until block.size) {
+                    val l = block[idx]
+                    val lt = l.trim()
+                    if (lt.isEmpty() || lt.startsWith("#")) continue
+                    val ind = l.takeWhile { it == ' ' || it == '\t' }.length
+                    expanded.add(ind to lt)
+                }
+                val topFieldIndent = expanded.firstOrNull()?.first ?: (baseLead + 2)
+                var i = 0
+                while (i < expanded.size) {
+                    val (ind, text) = expanded[i]
+                    val cIdx = text.indexOf(':')
+                    if (cIdx <= 0) {
+                        i++
+                        continue
+                    }
+                    val k = text.substring(0, cIdx).trim()
+                    val kl = k.lowercase(java.util.Locale.US)
+                    val v = text.substring(cIdx + 1).trim()
+                    val collected = mutableListOf<String>()
+                    collected.add(if (v.isEmpty()) "$k:" else "$k: $v")
+                    var j = i + 1
+                    while (j < expanded.size && expanded[j].first > ind) {
+                        val relSpaces = (expanded[j].first - ind).coerceAtLeast(2)
+                        collected.add(" ".repeat(relSpaces) + expanded[j].second)
+                        j++
+                    }
+                    if (kl == "name") {
+                        name = v.substringBefore(" #").trim().trim('"', '\'')
+                    } else if (ind <= topFieldIndent && kl.isNotEmpty()) {
+                        fields[kl] = collected
+                    }
+                    i = j
+                }
+            }
+            if (name.isNotBlank() && fields.isNotEmpty()) {
+                out.add(ProfileProxyOverrideSpec(name = name, fields = fields))
+            }
+        }
+        return out
+    }
+
+    /**
+     * Подсчёт блоков переопределения прокси в профиле.
+     */
+    fun countProfileProxyOverrides(overrideProxiesYaml: String): Int =
+        parseProfileProxyOverrideSpecs(overrideProxiesYaml).size
+
+    private fun extractProxyItemName(itemLines: List<String>): String {
+        for (line in itemLines) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            if (t.startsWith("-") && t.contains("{") && t.contains("}")) {
+                val inner = t.substringAfter("{").substringBeforeLast("}")
+                for (pair in splitTopLevelFlowPairs(inner)) {
+                    val cIdx = pair.indexOf(':')
+                    if (cIdx <= 0) continue
+                    if (pair.substring(0, cIdx).trim().equals("name", ignoreCase = true)) {
+                        return pair.substring(cIdx + 1).trim().trim('"', '\'')
+                    }
+                }
+                return ""
+            }
+            val cleaned = if (t.startsWith("- ")) t.removePrefix("- ").trim() else t
+            val cIdx = cleaned.indexOf(':')
+            if (cIdx > 0 && cleaned.substring(0, cIdx).trim().equals("name", ignoreCase = true)) {
+                return cleaned.substring(cIdx + 1).substringBefore(" #").trim().trim('"', '\'')
+            }
+        }
+        return ""
+    }
+
+    private fun applyProxyOverrideToItemLines(
+        itemLines: List<String>,
+        spec: ProfileProxyOverrideSpec
+    ): List<String> {
+        if (itemLines.isEmpty()) return itemLines
+        val firstLine = itemLines.first()
+        val firstTrim = firstLine.trim()
+        val itemLeadSpaces = firstLine.takeWhile { it == ' ' || it == '\t' }.length
+        val itemIndent = " ".repeat(itemLeadSpaces)
+        val fieldIndent = " ".repeat(itemLeadSpaces + 2)
+
+        // Если прокси записан в одну строку flow-форматом (- {name: ..., server: ...}), аккуратно разворачиваем в block-формат
+        val normalizedBlock: List<String> = if (firstTrim.startsWith("-") && firstTrim.contains("{") && firstTrim.contains("}")) {
+            val inner = firstTrim.substringAfter("{").substringBeforeLast("}")
+            val pairs = splitTopLevelFlowPairs(inner)
+            val expanded = mutableListOf<String>()
+            pairs.forEachIndexed { idx, p ->
+                expanded.add(if (idx == 0) "${itemIndent}- $p" else "${fieldIndent}$p")
+            }
+            if (expanded.isEmpty()) itemLines else expanded
+        } else {
+            itemLines
+        }
+
+        val remaining = LinkedHashMap<String, List<String>>(spec.fields)
+        val out = mutableListOf<String>()
+        var idx = 0
+        while (idx < normalizedBlock.size) {
+            val line = normalizedBlock[idx]
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) {
+                out.add(line)
+                idx++
+                continue
+            }
+            val isDashLine = idx == 0 && t.startsWith("- ")
+            val lead = line.takeWhile { it == ' ' || it == '\t' }.length
+            val effIndent = if (isDashLine) lead + 2 else lead
+            val body = if (isDashLine) t.removePrefix("- ").trim() else t
+            val cIdx = body.indexOf(':')
+            val keyLower = if (cIdx > 0) body.substring(0, cIdx).trim().lowercase(java.util.Locale.US) else ""
+            if (keyLower.isNotEmpty() && keyLower != "name" && remaining.containsKey(keyLower)) {
+                val repl = remaining.remove(keyLower)!!
+                repl.forEachIndexed { rIdx, rLine ->
+                    if (isDashLine && rIdx == 0) {
+                        out.add("${itemIndent}- $rLine")
+                    } else {
+                        out.add("${fieldIndent}$rLine")
+                    }
+                }
+                idx++
+                while (idx < normalizedBlock.size) {
+                    val nt = normalizedBlock[idx].trim()
+                    if (nt.isEmpty() || nt.startsWith("#")) break
+                    val nLead = normalizedBlock[idx].takeWhile { it == ' ' || it == '\t' }.length
+                    if (nLead > effIndent) {
+                        idx++
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                out.add(line)
+                idx++
+            }
+        }
+        for ((_, extraLines) in remaining) {
+            for (rLine in extraLines) {
+                out.add("${fieldIndent}$rLine")
+            }
+        }
+        return out
+    }
+
+    /**
+     * Применяет локальные переопределения параметров прокси профиля поверх единого базового YAML только в рантайме:
+     * - если прокси с таким именем есть в proxies:, заменяет/добавляет указанные поля (server, port, sni, reality-opts и т.п.);
+     * - если такого имени нет, но в блоке заданы type и server, добавляет прокси только для этого устройства.
+     */
+    fun mergeProfileProxyOverrides(baseYaml: String, overrideProxiesYaml: String): Pair<String, Int> {
+        val specs = parseProfileProxyOverrideSpecs(overrideProxiesYaml)
+        if (specs.isEmpty()) return baseYaml to 0
+        val specByName = linkedMapOf<String, ProfileProxyOverrideSpec>()
+        for (s in specs) {
+            specByName[s.name.lowercase(java.util.Locale.US)] = s
+        }
+        val matchedKeys = mutableSetOf<String>()
+        var appliedCount = 0
+
+        val lines = baseYaml.replace("\r\n", "\n").split('\n')
+        var proxiesHeaderIdx = -1
+        var proxiesEndIdx = lines.size
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                if (proxiesHeaderIdx < 0 && t.startsWith("proxies:")) {
+                    proxiesHeaderIdx = i
+                } else if (proxiesHeaderIdx >= 0) {
+                    proxiesEndIdx = i
+                    break
+                }
+            }
+        }
+
+        fun formatStandaloneSpec(spec: ProfileProxyOverrideSpec): List<String> {
+            val safeName = if (spec.name.any { it == ':' || it == '#' || it == ',' }) "\"${spec.name.replace("\"", "")}\"" else spec.name
+            val res = mutableListOf("  - name: $safeName")
+            for ((_, fl) in spec.fields) {
+                for (l in fl) res.add("    $l")
+            }
+            return res
+        }
+
+        val out = ArrayList<String>(lines.size + specs.size * 6)
+        if (proxiesHeaderIdx < 0) {
+            out.addAll(lines)
+            val additions = specs.filter { it.fields.containsKey("type") && it.fields.containsKey("server") }
+            if (additions.isNotEmpty()) {
+                out.add("proxies:")
+                for (sp in additions) {
+                    out.addAll(formatStandaloneSpec(sp))
+                    appliedCount++
+                }
+            }
+            return out.joinToString("\n") to appliedCount
+        }
+
+        for (i in 0..proxiesHeaderIdx) out.add(lines[i])
+
+        // Парсим элементы внутри секции proxies:
+        val sectionLines = lines.subList(proxiesHeaderIdx + 1, proxiesEndIdx)
+        var baseItemIndent = -1
+        var i = 0
+        while (i < sectionLines.size) {
+            val line = sectionLines[i]
+            val t = line.trim()
+            val lead = line.takeWhile { it == ' ' || it == '\t' }.length
+            val isItemStart = t.startsWith("- ") && (baseItemIndent < 0 || lead <= baseItemIndent)
+            if (!isItemStart) {
+                out.add(line)
+                i++
+                continue
+            }
+            if (baseItemIndent < 0) baseItemIndent = lead
+            val itemLines = mutableListOf(line)
+            i++
+            while (i < sectionLines.size) {
+                val nl = sectionLines[i]
+                val nt = nl.trim()
+                val nLead = nl.takeWhile { it == ' ' || it == '\t' }.length
+                if (nt.startsWith("- ") && nLead <= baseItemIndent) break
+                itemLines.add(nl)
+                i++
+            }
+            val pName = extractProxyItemName(itemLines)
+            val key = pName.lowercase(java.util.Locale.US)
+            val spec = if (key.isNotEmpty()) specByName[key] else null
+            if (spec != null) {
+                out.addAll(applyProxyOverrideToItemLines(itemLines, spec))
+                matchedKeys.add(key)
+                appliedCount++
+            } else {
+                out.addAll(itemLines)
+            }
+        }
+
+        // Добавляем автономные прокси устройства (если указаны type + server и такого имени ещё не было)
+        for (spec in specs) {
+            val key = spec.name.lowercase(java.util.Locale.US)
+            if (key !in matchedKeys && spec.fields.containsKey("type") && spec.fields.containsKey("server")) {
+                out.addAll(formatStandaloneSpec(spec))
+                appliedCount++
+            }
+        }
+
+        for (k in proxiesEndIdx until lines.size) out.add(lines[k])
+        return out.joinToString("\n") to appliedCount
+    }
+
 
     /**
      * Надёжный парсер URI без java.net.URI (не падает на кириллице, пробелах, скобках и не портит '+' в Base64-ключах).

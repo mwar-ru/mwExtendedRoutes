@@ -96,7 +96,7 @@ class MwVpnService : VpnService() {
 
     private fun maybeAutoSwitchProfileOnNetwork(isWifi: Boolean, netLabel: String) {
         val sync = ProfileStore.loadSyncConfig(this)
-        if (!sync.autoSwitchByNetwork) return
+        if (!sync.profilesEnabled || !sync.autoSwitchByNetwork) return
         val col = ProfileStore.loadCollection(this) ?: return
         val target = ProfileStore.resolveProfileForDeviceAndNetwork(col, sync.deviceName, isWifi) ?: return
         if (target.id == sync.activeProfileId) return
@@ -734,7 +734,7 @@ class MwVpnService : VpnService() {
         globalSelectedAppsOnly: Boolean = false,
         globalProxyChain: List<String> = emptyList()
     ): Pair<String, String> {
-        val activeProf = runCatching { ProfileStore.getActiveProfile(this) }.getOrNull()
+        val activeProf = runCatching { ProfileStore.getActiveProfileIfEnabled(this) }.getOrNull()
         val effectiveMode = activeProf?.routingModeOverride?.takeIf { it.isNotBlank() }
             ?.let { RoutingMode.fromKey(it) } ?: mode
         val effectiveDnsMode = activeProf?.dnsModeOverride?.takeIf { it.isNotBlank() }
@@ -743,10 +743,18 @@ class MwVpnService : VpnService() {
 
         val dnsAdjustedYaml = applyDnsEnhancedModeToYaml(rawYaml, effectiveDnsMode)
         val tgPreparedYaml = TgWsManager.ensureInjectedInRuntimeYaml(dnsAdjustedYaml, TgWsPrefs.load(this))
-        val (preparedYaml, profileRuleOverrideCount) = if (activeProf != null && activeProf.overrideRulesYaml.isNotBlank()) {
-            ProxyLinkParser.mergeProfileOverrideRules(tgPreparedYaml, activeProf.overrideRulesYaml)
+        val (proxyPatchedYaml, profileProxyOverrideCount) = if (activeProf != null && activeProf.overrideProxiesYaml.isNotBlank()) {
+            ProxyLinkParser.mergeProfileProxyOverrides(tgPreparedYaml, activeProf.overrideProxiesYaml)
         } else {
             tgPreparedYaml to 0
+        }
+        if (profileProxyOverrideCount > 0) {
+            CoreState.appendLog("INFO", "Profile", "Применены переопределения прокси профиля «${activeProf?.name.orEmpty()}»: $profileProxyOverrideCount")
+        }
+        val (preparedYaml, profileRuleOverrideCount) = if (activeProf != null && activeProf.overrideRulesYaml.isNotBlank()) {
+            ProxyLinkParser.mergeProfileOverrideRules(proxyPatchedYaml, activeProf.overrideRulesYaml)
+        } else {
+            proxyPatchedYaml to 0
         }
         if (profileRuleOverrideCount > 0) {
             CoreState.appendLog("INFO", "Profile", "Применены локальные правила профиля «${activeProf?.name.orEmpty()}»: $profileRuleOverrideCount (приоритет выше глобальных)")

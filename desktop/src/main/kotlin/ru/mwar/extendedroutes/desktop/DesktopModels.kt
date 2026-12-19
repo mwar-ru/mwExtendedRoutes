@@ -1502,7 +1502,8 @@ object DesktopSettingsStore {
                 localProfiles.forEach { byId[it.id] = it }
                 for (i in 0 until profiles.length()) {
                     val o = profiles.optJSONObject(i) ?: continue
-                    val id = o.optString("id", "").trim().ifBlank { continue }
+                    val id = o.optString("id", "").trim()
+                    if (id.isBlank()) continue
                     val name = o.optString("name", "Профиль #${i + 1}").trim().ifBlank { "Профиль #${i + 1}" }
                     val devArr = o.optJSONArray("deviceNames")
                     val devs = if (devArr != null) {

@@ -11124,10 +11124,11 @@ private fun DesktopProxySettingsModal(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DesktopProxyGroupItemCard(
     group: DesktopProxyGroupEntry,
-    liveGroup: DesktopProxyGroup?,
+    liveGroup: DesktopProxyGroupLive?,
     rulesCount: Int,
     proxyDelays: Map<String, Int>,
     coreRunning: Boolean,

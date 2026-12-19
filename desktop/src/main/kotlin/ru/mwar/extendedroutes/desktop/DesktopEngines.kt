@@ -902,7 +902,7 @@ object DesktopUpdateManager {
                 Version=1.0
                 Name=mwExtendedRoutes
                 GenericName=Proxy & DPI Router
-                Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + PWDTT
+                Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + WDTT
                 Exec="${binCandidate.absolutePath}"
                 TryExec=${binCandidate.absolutePath}
                 Path=${targetAppDir.absolutePath}
@@ -2811,7 +2811,7 @@ data class DesktopParsedWdttLink(
 
 class DesktopPwdttManager {
     companion object {
-        const val PROXY_NAME = "PWDTT"
+        const val PROXY_NAME = "WDTT"
         const val DEFAULT_WORKERS = 18
 
         fun normalizeWorkers(raw: Int): Int {
@@ -2863,7 +2863,7 @@ class DesktopPwdttManager {
             val afterScheme = bodyNoFrag.substringAfter("://")
 
             // Официальный формат Ivan4537/WDTT-Plus (TARVIS): wdtt://connect?v=1&host=...&dtls=...&password=...&hashes=...
-            // а также qwdtt://config?... и tarvis://connect?...
+            // Поддерживаем также склеенный параметр без «&» перед hashes= (например: password=PaSsW0RDhashes=)
             if (afterScheme.contains('?')) {
                 val q = parseQueryParams(afterScheme.substringAfter('?'))
                 val host = (q["host"] ?: q["server"] ?: q["ip"] ?: "").trim()
@@ -2875,12 +2875,29 @@ class DesktopPwdttManager {
                 }
                 val finalPort = (q["dtls"] ?: q["port"] ?: q["peer_port"] ?: peerRaw.substringAfterLast(':', "")).toIntOrNull()
                     ?.takeIf { it in 1..65535 } ?: 56000
-                val password = (q["password"] ?: q["pass"] ?: q["key"] ?: "").trim()
-                val hashes = parseHashesInput(q["hashes"] ?: q["hash"] ?: q["vk_hashes"] ?: "")
+                var password = (q["password"] ?: q["pass"] ?: q["key"] ?: "").trim()
+                var hashesRaw = (q["hashes"] ?: q["hash"] ?: q["vk_hashes"] ?: "").trim()
+                if (hashesRaw.isEmpty()) {
+                    val gluedIdx = password.indexOf("hashes=", ignoreCase = true)
+                    if (gluedIdx >= 0) {
+                        hashesRaw = password.substring(gluedIdx + "hashes=".length).trim()
+                        password = password.substring(0, gluedIdx).trim()
+                    } else {
+                        val gluedSingle = password.indexOf("hash=", ignoreCase = true)
+                        if (gluedSingle >= 0) {
+                            hashesRaw = password.substring(gluedSingle + "hash=".length).trim()
+                            password = password.substring(0, gluedSingle).trim()
+                        }
+                    }
+                }
+                val hashes = parseHashesInput(hashesRaw)
                 val workers = normalizeWorkers((q["max_workers"] ?: q["workers"] ?: q["n"] ?: "").toIntOrNull() ?: DEFAULT_WORKERS)
-                val vkTeams = (q["vk_teams"] ?: q["teams"] ?: "").equals("true", true) ||
-                    (q["vk_teams"] ?: q["teams"] ?: "") == "1" ||
-                    hashes.isEmpty()
+                val explicitTeams = (q["vk_teams"] ?: q["teams"] ?: "").trim()
+                val vkTeams = when {
+                    explicitTeams.equals("false", true) || explicitTeams == "0" -> hashes.isEmpty()
+                    explicitTeams.equals("true", true) || explicitTeams == "1" -> true
+                    else -> hashes.isEmpty()
+                }
                 val turnTcp = (q["turn_tcp"] ?: q["turn_stream_first"] ?: q["tcp"] ?: "").let { it.equals("true", true) || it == "1" }
                 val turnSni = (q["turn_sni"] ?: q["sni"] ?: "").trim()
                 val name = (q["name"] ?: q["label"] ?: fragName).trim()
@@ -2950,15 +2967,21 @@ class DesktopPwdttManager {
             return runCatching {
                 val script =
                     "\$routes = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric; " +
-                    "foreach (\$r in \$routes) { " +
-                    "  \$a = Get-NetAdapter -InterfaceIndex \$r.InterfaceIndex -ErrorAction SilentlyContinue; " +
-                    "  if (\$null -eq \$a) { continue }; " +
-                    "  \$txt = (\$a.Name + ' ' + \$a.InterfaceDescription).ToLower(); " +
-                    "  if (\$txt -match 'wintun|mihomo|mwar|wireguard|tailscale|zerotier|tap-windows|openvpn|loopback|vethernet|hyper-v|vpn') { continue }; " +
-                    "  \$dns = (Get-DnsClientServerAddress -InterfaceIndex \$r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { \$_ -and \$_ -notmatch '^127\\.' -and \$_ -notmatch '^198\\.18\\.' } | Select-Object -First 1; " +
-                    "  if (-not \$dns) { \$dns = '77.88.8.8' }; " +
-                    "  Write-Output (\$r.InterfaceIndex.ToString() + '|' + \$dns); break " +
-                    "}"
+                    "\$picked = \$null; " +
+                    "foreach (\$strict in @(\$true, \$false)) { " +
+                    "  foreach (\$r in \$routes) { " +
+                    "    \$a = Get-NetAdapter -InterfaceIndex \$r.InterfaceIndex -ErrorAction SilentlyContinue; " +
+                    "    if (\$null -eq \$a) { continue }; " +
+                    "    \$txt = (\$a.Name + ' ' + \$a.InterfaceDescription).ToLower(); " +
+                    "    if (\$txt -match 'wintun|mihomo|mwar|loopback') { continue }; " +
+                    "    if (\$strict -and \$txt -match 'wireguard|tailscale|zerotier|tap-windows|openvpn|vethernet|hyper-v|vpn') { continue }; " +
+                    "    \$dns = (Get-DnsClientServerAddress -InterfaceIndex \$r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { \$_ -and \$_ -match '^\\d+\\.\\d+\\.\\d+\\.\\d+$' -and \$_ -notmatch '^127\\.' -and \$_ -notmatch '^198\\.18\\.' -and \$_ -ne '0.0.0.0' } | Select-Object -First 1; " +
+                    "    if (-not \$dns) { \$dns = '77.88.8.8' }; " +
+                    "    \$picked = (\$r.InterfaceIndex.ToString() + '|' + \$dns); break " +
+                    "  }; " +
+                    "  if (\$picked) { break } " +
+                    "}; " +
+                    "if (\$picked) { Write-Output \$picked }"
                 val p = ProcessBuilder(
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
                     "-Command", script
@@ -2971,6 +2994,47 @@ class DesktopPwdttManager {
                 if (idx in 1..0xffffff) idx to dns else null
             }.getOrNull()
         }
+
+        private fun translateRuntimeError(line: String, port: Int): String? {
+            return when {
+                line.startsWith("SERVER_REJECTED_V1|") -> {
+                    when (line.substringAfter("SERVER_REJECTED_V1|").trim()) {
+                        "wrong_password" -> "Неверный пароль сервера"
+                        "expired" -> "Срок действия ключа истёк"
+                        "device_mismatch" -> "Ключ привязан к другому устройству"
+                        "deactivated" -> "Доступ деактивирован на сервере"
+                        "server_storage" -> "Ошибка хранилища на сервере"
+                        else -> "Сервер отклонил подключение"
+                    }
+                }
+                line.startsWith("RUNTIME_ERROR_V1|") -> {
+                    when (line.substringAfter("RUNTIME_ERROR_V1|").trim()) {
+                        "underlay" -> "Не найден физический сетевой адаптер Windows"
+                        "proxy_port" -> "Порт 127.0.0.1:$port уже занят"
+                        "server_dns" -> "Не удалось определить IP сервера"
+                        "server_address" -> "Некорректный адрес сервера"
+                        "transport_socket" -> "Ошибка локального UDP-сокета"
+                        else -> "Ошибка запуска (${line.substringAfter("RUNTIME_ERROR_V1|").trim()})"
+                    }
+                }
+                line.startsWith("PROXY_ERROR|") -> {
+                    val tail = line.substringAfter("PROXY_ERROR|").trim()
+                    if (tail.startsWith("port_in_use")) "Порт 127.0.0.1:$port уже занят"
+                    else "Ошибка SOCKS5-прокси ($tail)"
+                }
+                line.startsWith("VK_ACCOUNT_V1|") -> {
+                    when (line.substringAfter("VK_ACCOUNT_V1|").trim()) {
+                        "ANON_BLOCKED" -> "VK отклонил анонимный вход по хешу (используйте режим «Без аккаунта»)"
+                        "CALL_UNAVAILABLE" -> "Ссылка VK-звонка недействительна"
+                        "CALL_FULL" -> "VK-звонок переполнен"
+                        else -> "Ошибка VK (${line.substringAfter("VK_ACCOUNT_V1|").trim()})"
+                    }
+                }
+                line.startsWith("USER_INTERACTION_REQUIRED_V1|") -> "Требуется прохождение капчи (включите режим «Без аккаунта · VK Teams»)"
+                line.contains("[ERROR]") || line.contains("[ФАТАЛ]") || line.contains("FATAL", true) || line.contains("panic:", true) -> line.take(140)
+                else -> null
+            }
+        }
     }
 
     private var proc: Process? = null
@@ -2982,36 +3046,54 @@ class DesktopPwdttManager {
         private set
 
     @Synchronized
-    fun startIfActive(settings: DesktopSettings, onLog: (String, String) -> Unit = { _, _ -> }): Boolean {
+    fun startIfActive(
+        settings: DesktopSettings,
+        onLog: (String, String) -> Unit = { _, _ -> },
+        onStatusChange: (Boolean, String) -> Unit = { _, _ -> }
+    ): Boolean {
         if (!settings.pwdttEnabled || settings.pwdttLink.isBlank()) {
-            stop()
+            stop(onStatusChange)
             statusText = "Отключён"
+            onStatusChange(false, statusText)
             return false
         }
         val parsed = parseWdttLink(settings.pwdttLink.trim())
         if (parsed == null) {
-            stop()
+            stop(onStatusChange)
             statusText = "Неверная ссылка wdtt:// или tarvis://"
+            onStatusChange(false, statusText)
             onLog("WARN", "WDTT-Plus: не удалось разобрать ссылку — ожидается wdtt://connect?... или tarvis://connect?...")
             return false
         }
+        if (parsed.password.isBlank()) {
+            stop(onStatusChange)
+            statusText = "В ссылке не указан пароль"
+            onStatusChange(false, statusText)
+            onLog("WARN", "WDTT-Plus: в ссылке отсутствует параметр password")
+            return false
+        }
         val workers = normalizeWorkers(settings.pwdttWorkers)
-        val useVkTeams = settings.pwdttVkTeams || parsed.vkTeams || parsed.hashes.isEmpty()
+        // По умолчанию всегда работаем в режиме «Без аккаунта» (VK Teams), как в TARVIS;
+        // режим VK-хешей включается только если пользователь явно выключил VK Teams И в ссылке есть хеши.
+        val useVkTeams = settings.pwdttVkTeams || parsed.hashes.isEmpty()
         val useTurnTcp = settings.pwdttTurnTcp || parsed.turnTcp
         val turnSni = settings.pwdttTurnSni.trim().ifBlank { parsed.turnSni }
         val sig = "${settings.pwdttPort}|${settings.pwdttLink.trim()}|$workers|$useVkTeams|$useTurnTcp|$turnSni"
         if (proc?.isAlive == true && activeSignature == sig) {
+            onStatusChange(isRunning, statusText)
             return true
         }
-        stop()
+        stop(onStatusChange)
         val bin = DesktopDirs.resolveBin("pwdtt")
         if (!bin.exists()) {
-            statusText = "pwdtt не найден"
+            statusText = "Бинарник WDTT-Plus не найден"
+            onStatusChange(false, statusText)
             onLog("WARN", "WDTT-Plus: бинарник не найден (${bin.absolutePath})")
             return false
         }
         if (!DesktopPlatform.isWindows) bin.setExecutable(true)
         return try {
+            DesktopDirs.dataDir.mkdirs()
             val cmd = mutableListOf(
                 bin.absolutePath,
                 "-peer", parsed.peerAddr,
@@ -3031,8 +3113,7 @@ class DesktopPwdttManager {
             }
             if (useVkTeams) {
                 cmd += "-vk-teams=true"
-            }
-            if (parsed.hashes.isNotEmpty()) {
+            } else if (parsed.hashes.size > 1) {
                 cmd += "-hash-fallback=true"
             }
             if (DesktopPlatform.isWindows) {
@@ -3045,15 +3126,23 @@ class DesktopPwdttManager {
                 }
             }
 
-            val teamsStoreFile = File(DesktopDirs.dataDir, "wdtt_teams_store.json")
+            val teamsStoreFile = File(DesktopDirs.dataDir, "wdtt_teams_store.dat")
+            // ВАЖНО: в Ivan4537/WDTT-Plus go_client поле vk_hashes имеет тип string (через запятую), а НЕ JSON-массив!
             val startPayload = JSONObject().apply {
-                put("vk_hashes", JSONArray(parsed.hashes))
+                put("vk_hashes", if (useVkTeams) "" else parsed.hashes.joinToString(","))
                 put("connection_password", parsed.password)
-                put("teams_store", teamsStoreFile.absolutePath)
-                put("teams_key", getOrCreateTeamsKey())
+                if (useVkTeams) {
+                    put("teams_store", teamsStoreFile.absolutePath)
+                    put("teams_key", getOrCreateTeamsKey())
+                }
             }.toString()
             val startB64 = java.util.Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(startPayload.toByteArray(Charsets.UTF_8))
+
+            val modeTag = buildString {
+                if (useVkTeams) append("Без аккаунта · VK Teams") else append("${parsed.hashes.size} хеш.")
+                if (useTurnTcp) append(" · TCP")
+            }
 
             val p = ProcessBuilder(cmd)
                 .directory(DesktopDirs.dataDir)
@@ -3065,31 +3154,78 @@ class DesktopPwdttManager {
             writer.write("START_CONFIG|$startB64\n")
             writer.flush()
 
-            var lastOutLine = ""
-            Thread {
-                runCatching {
+            val lastErrorRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val lastNonBannerRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val proxyReadyRef = java.util.concurrent.atomic.AtomicBoolean(false)
+
+            val readerThread = Thread {
+                try {
                     p.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
                             val t = line!!.trim()
                             if (t.isEmpty()) continue
-                            lastOutLine = t
+                            val isBanner = t.startsWith("WDTT_RUNTIME_V1|")
+                            if (!isBanner) {
+                                lastNonBannerRef.set(t)
+                            }
+                            val translatedErr = translateRuntimeError(t, settings.pwdttPort)
+                            if (translatedErr != null) {
+                                lastErrorRef.set(translatedErr)
+                                if (proc === p) {
+                                    statusText = "Ошибка: $translatedErr"
+                                    onStatusChange(isRunning, statusText)
+                                }
+                            } else if (t.startsWith("PROXY_READY|")) {
+                                proxyReadyRef.set(true)
+                                if (proc === p) {
+                                    isRunning = true
+                                    statusText = "Активен 127.0.0.1:${settings.pwdttPort} (w:$workers · $modeTag)"
+                                    onStatusChange(true, statusText)
+                                }
+                            } else if (t.startsWith("[CONNECTION] READY") && !proxyReadyRef.get() && proc === p) {
+                                statusText = "Подключён 127.0.0.1:${settings.pwdttPort} (w:$workers · $modeTag)"
+                                onStatusChange(true, statusText)
+                            }
                             val lvl = when {
-                                t.contains("ERROR", true) || t.contains("FATAL", true) || t.contains("unavailable", true) -> "WARN"
+                                translatedErr != null -> "WARN"
+                                t.contains("[WARN]") -> "WARN"
                                 else -> "INFO"
                             }
                             onLog(lvl, t.take(260))
                         }
                     }
+                } catch (_: Throwable) {
+                } finally {
+                    if (proc === p && !p.isAlive) {
+                        val exitCode = runCatching { p.exitValue() }.getOrDefault(-1)
+                        val errMsg = lastErrorRef.get()
+                        isRunning = false
+                        statusText = if (!errMsg.isNullOrBlank()) {
+                            "Ошибка: $errMsg"
+                        } else {
+                            "Остановлен (код $exitCode)"
+                        }
+                        onStatusChange(false, statusText)
+                    }
                 }
-            }.apply { isDaemon = true; name = "wdtt-plus-log-reader" }.start()
+            }.apply { isDaemon = true; name = "wdtt-plus-log-reader"; start() }
 
-            Thread.sleep(280)
+            for (attempt in 0 until 10) {
+                if (!p.isAlive || proxyReadyRef.get()) break
+                runCatching { Thread.sleep(55) }
+            }
             if (!p.isAlive) {
+                runCatching { readerThread.join(140) }
                 runCatching { writer.close() }
-                val reason = lastOutLine.ifBlank { "exit=${runCatching { p.exitValue() }.getOrDefault(-1)}" }
-                statusText = "Ошибка запуска: ${reason.take(80)}"
-                onLog("ERROR", "WDTT-Plus завершился сразу после старта: $reason")
+                val exitCode = runCatching { p.exitValue() }.getOrDefault(-1)
+                val reason = lastErrorRef.get()
+                    ?: lastNonBannerRef.get()?.take(120)
+                    ?: "процесс завершился сразу после запуска (код $exitCode)"
+                isRunning = false
+                statusText = "Ошибка запуска: $reason"
+                onStatusChange(false, statusText)
+                onLog("ERROR", "WDTT-Plus завершился сразу после старта: $reason (exit=$exitCode)")
                 return false
             }
 
@@ -3097,22 +3233,25 @@ class DesktopPwdttManager {
             stdinWriter = writer
             activeSignature = sig
             isRunning = true
-            val modeTag = buildString {
-                if (useVkTeams) append("VK Teams") else append("${parsed.hashes.size} хеш.")
-                if (useTurnTcp) append(" · TCP")
+            statusText = if (proxyReadyRef.get()) {
+                "Активен 127.0.0.1:${settings.pwdttPort} (w:$workers · $modeTag)"
+            } else {
+                "Подключение 127.0.0.1:${settings.pwdttPort} (w:$workers · $modeTag)..."
             }
-            statusText = "Активен 127.0.0.1:${settings.pwdttPort} (w:$workers · $modeTag)"
+            onStatusChange(true, statusText)
             onLog("INFO", "WDTT-Plus (TARVIS) запущен на 127.0.0.1:${settings.pwdttPort} -> ${parsed.peerAddr} (w=$workers, $modeTag)")
             true
         } catch (t: Throwable) {
+            isRunning = false
             statusText = "Ошибка: ${t.message}"
+            onStatusChange(false, statusText)
             onLog("ERROR", "WDTT-Plus ошибка запуска: ${t.message}")
             false
         }
     }
 
     @Synchronized
-    fun stop() {
+    fun stop(onStatusChange: (Boolean, String) -> Unit = { _, _ -> }) {
         val w = stdinWriter
         val p = proc
         stdinWriter = null
@@ -3132,6 +3271,7 @@ class DesktopPwdttManager {
             runCatching { if (p.isAlive) p.destroyForcibly() }
         }
         statusText = "Остановлен"
+        onStatusChange(false, statusText)
     }
 }
 
@@ -5258,6 +5398,89 @@ object DesktopYamlHelper {
         return out.joinToString("\n")
     }
 
+    /**
+     * Полностью очищает устаревшие следы PWDTT и авто-групп Proxy-PWDTT / Proxy-WDTT из YAML:
+     * - удаляет группы Proxy-PWDTT и Proxy-WDTT (даже если они закомментированы);
+     * - перенаправляет правила с Proxy-PWDTT / Proxy-WDTT / PWDTT на WDTT;
+     * - удаляет закомментированный прокси PWDTT (и комментарий-заголовок прямо над ним);
+     * - активный прокси PWDTT переименовывает в WDTT (или удаляет дубликат, если WDTT уже есть);
+     * - очищает/обновляет ссылки «- "PWDTT"» внутри остальных proxy-groups.
+     */
+    fun cleanupLegacyPwdttFromYaml(yaml: String): String {
+        var cur = yaml.replace("\r\n", "\n")
+        // 1. Удаляем Proxy-PWDTT и Proxy-WDTT (включая закомментированные) и перенаправляем правила -> WDTT
+        listOf("Proxy-PWDTT", "Proxy-WDTT").forEach { legacyGroup ->
+            cur = deleteProxyGroupByName(cur, legacyGroup, redirectTarget = DesktopPwdttManager.PROXY_NAME)
+        }
+        // 2. Обрабатываем прокси PWDTT в секции proxies:
+        val lines = cur.lines()
+        val proxySpans = findSectionItemSpans(lines, "proxies")
+        val hasWdtt = proxySpans.any { it.name.equals(DesktopPwdttManager.PROXY_NAME, ignoreCase = true) }
+        val pwdttSpan = proxySpans.firstOrNull { it.name.equals("PWDTT", ignoreCase = true) }
+        if (pwdttSpan != null) {
+            if (pwdttSpan.commented || hasWdtt) {
+                var cutStart = pwdttSpan.startIdx
+                if (cutStart > 0 && lines[cutStart - 1].trim().startsWith("#") && lines[cutStart - 1].contains("PWDTT", ignoreCase = true)) {
+                    cutStart--
+                }
+                val out = ArrayList<String>(lines.size)
+                out.addAll(lines.subList(0, cutStart))
+                out.addAll(lines.subList(pwdttSpan.endExclusive, lines.size))
+                cur = out.joinToString("\n")
+            } else {
+                val out = lines.toMutableList()
+                val hdr = out[pwdttSpan.startIdx]
+                out[pwdttSpan.startIdx] = hdr.replace(Regex("(?i)PWDTT"), DesktopPwdttManager.PROXY_NAME)
+                if (pwdttSpan.startIdx > 0 && out[pwdttSpan.startIdx - 1].trim().startsWith("#") && out[pwdttSpan.startIdx - 1].contains("PWDTT", ignoreCase = true)) {
+                    out[pwdttSpan.startIdx - 1] = out[pwdttSpan.startIdx - 1].replace(Regex("(?i)PWDTT"), DesktopPwdttManager.PROXY_NAME)
+                }
+                cur = out.joinToString("\n")
+            }
+        }
+        // 3. Перенаправляем правила, указывающие напрямую на PWDTT -> WDTT
+        cur = redirectActiveRulesForTarget(cur, "PWDTT", DesktopPwdttManager.PROXY_NAME).first
+        // 4. Убираем/обновляем упоминания - "PWDTT" внутри списков участников proxy-groups:
+        val wdttActiveNow = parseProxyEntries(cur).any { it.name.equals(DesktopPwdttManager.PROXY_NAME, ignoreCase = true) && !it.commented }
+        val gLines = cur.lines()
+        val cleanedLines = ArrayList<String>(gLines.size)
+        var inGroups = false
+        val pwdttMemberRx = Regex("""^\s*(?:#\s*)?-\s*["']?PWDTT["']?\s*(#.*)?$""", RegexOption.IGNORE_CASE)
+        for (line in gLines) {
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                inGroups = t.startsWith("proxy-groups:")
+            }
+            if (inGroups && pwdttMemberRx.matches(line)) {
+                if (wdttActiveNow && !t.startsWith("#")) {
+                    cleanedLines.add(line.replace(Regex("(?i)PWDTT"), DesktopPwdttManager.PROXY_NAME))
+                }
+                // Если WDTT не активен или строка закомментирована — удаляем устаревшую ссылку на PWDTT
+                continue
+            }
+            cleanedLines.add(line)
+        }
+        return cleanedLines.joinToString("\n")
+    }
+
+    /**
+     * Синхронизирует встроенный прокси WDTT в пользовательском config.yaml (без создания proxy-group):
+     * - всегда вычищает устаревшие PWDTT / Proxy-PWDTT / Proxy-WDTT;
+     * - при enabled=true добавляет/раскомментирует и обновляет порт прокси "WDTT";
+     * - при enabled=false комментирует прокси "WDTT" (если он присутствует).
+     */
+    fun syncWdttProxyInConfig(yaml: String, enabled: Boolean, port: Int): String {
+        var cur = cleanupLegacyPwdttFromYaml(yaml)
+        val wdttBlock = "  - name: \"${DesktopPwdttManager.PROXY_NAME}\"\n    type: socks5\n    server: 127.0.0.1\n    port: $port\n    udp: true"
+        cur = if (enabled) {
+            // Удаляем старый (в том числе закомментированный) блок WDTT перед вставкой, чтобы не плодить дубликаты
+            val withoutOld = deleteProxyByName(cur, DesktopPwdttManager.PROXY_NAME)
+            upsertProxyDefinition(withoutOld, DesktopPwdttManager.PROXY_NAME, wdttBlock)
+        } else {
+            toggleProxyCommented(cur, DesktopPwdttManager.PROXY_NAME, false)
+        }
+        return normalizeYaml(cur)
+    }
+
     fun insertRawProxyBlock(yaml: String, name: String, block: String): String {
         var updated = ensureProxyPresent(yaml, name, block)
         val lines = updated.split("\n").toMutableList()
@@ -6934,7 +7157,7 @@ object DesktopYamlHelper {
         val effectiveGlobalGroup = effProf?.globalProxyOverride?.takeIf { it.isNotBlank() }
             ?: settings.globalSelectedGroup
 
-        var yaml = rawYaml.replace("\r\n", "\n")
+        var yaml = cleanupLegacyPwdttFromYaml(rawYaml.replace("\r\n", "\n"))
         if (effProf != null && proxyPatches.isNotEmpty()) {
             yaml = DesktopStoreManager.applyProxyPatchesForProfile(
                 yaml = yaml,
@@ -7002,7 +7225,7 @@ object DesktopYamlHelper {
             )
         }
         if (settings.pwdttEnabled && settings.pwdttLink.isNotBlank()) {
-            yaml = ensureProxyPresent(
+            yaml = upsertProxyDefinition(
                 yaml, DesktopPwdttManager.PROXY_NAME,
                 "  - name: \"${DesktopPwdttManager.PROXY_NAME}\"\n    type: socks5\n    server: 127.0.0.1\n    port: ${settings.pwdttPort}\n    udp: true"
             )
@@ -7631,7 +7854,7 @@ object DesktopYamlHelper {
         val definedProxies = LinkedHashSet<String>()
         val definedGroups = LinkedHashSet<String>()
         val seenNames = HashMap<String, Int>()
-        val builtins = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "ByeDPI", "Zapret", "TG-WS", "PWDTT")
+        val builtins = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "ByeDPI", "Zapret", "TG-WS", "WDTT")
 
         var section = ""
         var matchLineIdx = -1
@@ -8153,10 +8376,10 @@ object DesktopAnonymizedSimulator {
         val proxyEntries = DesktopYamlHelper.parseProxyEntries(yaml)
         val activeProxyNames = linkedSetOf<String>()
         val seenActiveProxies = linkedSetOf<String>()
-        val allKnownProxyNames = linkedSetOf("ByeDPI", "TG-WS-Proxy", "PWDTT")
+        val allKnownProxyNames = linkedSetOf("ByeDPI", "TG-WS-Proxy", "WDTT")
         if (settings.byeDpiEnabled) activeProxyNames.add("ByeDPI")
         if (settings.tgWsEnabled) activeProxyNames.add("TG-WS-Proxy")
-        if (settings.pwdttEnabled) activeProxyNames.add("PWDTT")
+        if (settings.pwdttEnabled) activeProxyNames.add("WDTT")
 
         val proxyDialerRefs = mutableListOf<Pair<String, String>>()
         var activeProxyIdx = 0

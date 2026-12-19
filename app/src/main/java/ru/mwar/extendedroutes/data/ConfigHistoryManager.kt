@@ -148,12 +148,19 @@ object ConfigHistoryManager {
         val mergedFile = File(filesDir, MwVpnService.CONFIG_FILE_NAME)
 
         if (baseFile.exists() && proxiesFile.exists() && rulesFile.exists()) {
+            val rawProxies = proxiesFile.readText()
+            val rawRules = rulesFile.readText()
+            val (cleanProxies, cleanRules) = ProxyLinkParser.cleanupLegacyPwdtt(rawProxies, rawRules)
             val parts = ConfigParts(
                 base = baseFile.readText(),
-                proxies = proxiesFile.readText(),
-                rules = rulesFile.readText()
+                proxies = cleanProxies,
+                rules = cleanRules
             )
-            if (!mergedFile.exists()) {
+            if (cleanProxies != rawProxies || cleanRules != rawRules) {
+                proxiesFile.writeText(cleanProxies)
+                rulesFile.writeText(cleanRules)
+                mergedFile.writeText(parts.combineToConfigYaml())
+            } else if (!mergedFile.exists()) {
                 mergedFile.writeText(parts.combineToConfigYaml())
             }
             if (listVersions(filesDir).isEmpty()) {

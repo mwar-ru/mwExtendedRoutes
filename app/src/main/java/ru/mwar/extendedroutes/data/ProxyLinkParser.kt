@@ -1429,6 +1429,7 @@ object ProxyLinkParser {
      * Удаляет proxy-group из раздела «3. Группы и правила».
      */
     fun deleteProxyGroupFromRulesYaml(rulesYaml: String, groupName: String): String {
+        if (groupName.isBlank()) return rulesYaml
         val lines = rulesYaml.replace("\r\n", "\n").split("\n").toMutableList()
         val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxy-groups:", groupName)
         if (startIdx < 0) return rulesYaml
@@ -1436,6 +1437,75 @@ object ProxyLinkParser {
         updated.addAll(lines.subList(0, startIdx))
         updated.addAll(lines.subList(endIdx, lines.size))
         return updated.joinToString("\n")
+    }
+
+    /**
+     * Автоматически очищает устаревшие записи PWDTT и авто-группы Proxy-PWDTT / Proxy-WDTT:
+     * - удаляет группы Proxy-PWDTT и Proxy-WDTT из rulesYaml (включая закомментированные) и перенаправляет правила -> WDTT;
+     * - удаляет закомментированный прокси PWDTT из proxiesYaml (включая заголовок-комментарий);
+     * - активный прокси PWDTT переименовывает в WDTT (или удаляет дубликат, если WDTT уже присутствует);
+     * - удаляет/обновляет ссылки «- "PWDTT"» внутри остальных proxy-groups.
+     */
+    fun cleanupLegacyPwdtt(proxiesYaml: String, rulesYaml: String): Pair<String, String> {
+        var curProxies = proxiesYaml.replace("\r\n", "\n")
+        var curRules = rulesYaml.replace("\r\n", "\n")
+
+        // 1. Удаляем Proxy-PWDTT и Proxy-WDTT (даже если закомментированы) и перенаправляем правила -> WDTT
+        listOf("Proxy-PWDTT", "Proxy-WDTT").forEach { legacyGroup ->
+            curRules = deleteProxyGroupFromRulesYaml(curRules, legacyGroup)
+            curRules = redirectActiveRulesForGroup(curRules, legacyGroup, "WDTT").first
+        }
+
+        // 2. Обрабатываем прокси PWDTT в proxiesYaml
+        val entries = extractProxiesFromYaml(curProxies)
+        val hasWdtt = entries.any { it.name.equals("WDTT", ignoreCase = true) }
+        val pwdttEntry = entries.firstOrNull { it.name.equals("PWDTT", ignoreCase = true) }
+        if (pwdttEntry != null) {
+            val lines = curProxies.split("\n")
+            val (startIdx, endIdx) = findSectionItemBlockRange(lines, "proxies:", "PWDTT")
+            if (startIdx >= 0) {
+                if (!pwdttEntry.enabled || hasWdtt) {
+                    var cutStart = startIdx
+                    if (cutStart > 0 && lines[cutStart - 1].trim().startsWith("#") && lines[cutStart - 1].contains("PWDTT", ignoreCase = true)) {
+                        cutStart--
+                    }
+                    val out = ArrayList<String>(lines.size)
+                    out.addAll(lines.subList(0, cutStart))
+                    out.addAll(lines.subList(endIdx, lines.size))
+                    curProxies = out.joinToString("\n")
+                } else {
+                    val out = lines.toMutableList()
+                    out[startIdx] = out[startIdx].replace(Regex("(?i)PWDTT"), "WDTT")
+                    if (startIdx > 0 && out[startIdx - 1].trim().startsWith("#") && out[startIdx - 1].contains("PWDTT", ignoreCase = true)) {
+                        out[startIdx - 1] = out[startIdx - 1].replace(Regex("(?i)PWDTT"), "WDTT")
+                    }
+                    curProxies = out.joinToString("\n")
+                }
+            }
+        }
+
+        // 3. Перенаправляем правила PWDTT -> WDTT и очищаем списки участников proxy-groups
+        curRules = redirectActiveRulesForGroup(curRules, "PWDTT", "WDTT").first
+        val wdttActive = extractProxiesFromYaml(curProxies).any { it.name.equals("WDTT", ignoreCase = true) && it.enabled }
+        val rLines = curRules.split("\n")
+        val cleanedRules = ArrayList<String>(rLines.size)
+        var inGroups = false
+        val pwdttMemberRx = Regex("""^\s*(?:#\s*)?-\s*["']?PWDTT["']?\s*(#.*)?$""", RegexOption.IGNORE_CASE)
+        for (line in rLines) {
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                inGroups = t.startsWith("proxy-groups:")
+            }
+            if (inGroups && pwdttMemberRx.matches(line)) {
+                if (wdttActive && !t.startsWith("#")) {
+                    cleanedRules.add(line.replace(Regex("(?i)PWDTT"), "WDTT"))
+                }
+                continue
+            }
+            cleanedRules.add(line)
+        }
+        curRules = cleanedRules.joinToString("\n")
+        return curProxies to curRules
     }
 
     private fun findProxyBlockRange(lines: List<String>, proxyName: String): Pair<Int, Int> =
@@ -2302,7 +2372,7 @@ object ProxyLinkParser {
                                 errorMessage = "Цепочка прокси: узел #${hopIdx + 1} «$hopName» не найден среди активных прокси/групп"
                             )
                         if (concrete.server == "127.0.0.1" || concrete.server.equals("localhost", ignoreCase = true)) {
-                            warnings.add("Узел #${hopIdx + 1} «$hopName» локальный (127.0.0.1) — локальные ByeDPI/PWDTT работают только первым звеном цепочки")
+                            warnings.add("Узел #${hopIdx + 1} «$hopName» локальный (127.0.0.1) — локальные ByeDPI/WDTT работают только первым звеном цепочки")
                         }
                         val baseChainName = "Цепочка · " + hops.take(hopIdx + 1).joinToString(" » ")
                         val syntheticName = if (baseChainName in proxyByName || baseChainName in groupByName) "$baseChainName #$chainCounter" else baseChainName

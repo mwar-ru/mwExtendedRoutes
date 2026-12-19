@@ -18,7 +18,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.16"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.17"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -557,7 +557,7 @@ object DesktopLinuxMenuIntegration {
                 appendLine("Version=1.0")
                 appendLine("Name=mwExtendedRoutes")
                 appendLine("GenericName=Proxy & DPI Router")
-                appendLine("Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + PWDTT")
+                appendLine("Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + WDTT")
                 appendLine("Exec=\"$escapedExe\"")
                 appendLine("TryExec=${exe.absolutePath}")
                 appendLine("Path=${DesktopDirs.appDir.absolutePath}")
@@ -749,7 +749,7 @@ data class DesktopSettings(
     val pwdttWorkers: Int = 18,
     val pwdttObfsMode: String = "video",
     val pwdttTurnTcp: Boolean = false,
-    val pwdttVkTeams: Boolean = false,
+    val pwdttVkTeams: Boolean = true,
     val pwdttTurnSni: String = "",
     val deviceName: String = runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop"),
     val lanBypassEnabled: Boolean = true,
@@ -1177,7 +1177,7 @@ object DesktopSettingsStore {
                 pwdttWorkers = DesktopPwdttManager.normalizeWorkers(j.optInt("pwdttWorkers", 18)),
                 pwdttObfsMode = j.optString("pwdttObfsMode", "video").ifBlank { "video" },
                 pwdttTurnTcp = j.optBoolean("pwdttTurnTcp", false),
-                pwdttVkTeams = j.optBoolean("pwdttVkTeams", false),
+                pwdttVkTeams = j.optBoolean("pwdttVkTeams", true),
                 pwdttTurnSni = j.optString("pwdttTurnSni", ""),
                 deviceName = j.optString("deviceName", DesktopSettings().deviceName),
                 lanBypassEnabled = j.optBoolean("lanBypassEnabled", true),
@@ -1652,7 +1652,7 @@ object DesktopSettingsStore {
 
 object DesktopConfigAnonymizer {
     private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")
-    private val LOCAL_ENGINE_NAMES = setOf("ByeDPI", "TG-WS", "PWDTT")
+    private val LOCAL_ENGINE_NAMES = setOf("ByeDPI", "TG-WS", "WDTT")
     private val PUBLIC_DNS_IPS = setOf(
         "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9",
         "149.112.112.112", "77.88.8.8", "77.88.8.1", "223.5.5.5", "114.114.114.114"
@@ -2728,12 +2728,7 @@ proxies:
   # через кнопку «Подключить в Telegram» (tg://socks?server=127.0.0.1&port=10810) и не требует прописывания в YAML.
   # Если вы также используете его в правилах mihomo (режим TUN), узел подставляется в runtime-конфиг автоматически.
 
-  # Встроенный PWDTT (VK Calls TURN)
-  # - name: "PWDTT"
-  #   type: socks5
-  #   server: 127.0.0.1
-  #   port: 10808
-  #   udp: true
+  # Встроенный WDTT-Plus (TARVIS) добавляется автоматически при включении в блоке «Прокси и подключения» как прокси "WDTT" (без создания proxy-group).
 
 # ----------------
 # Группы прокси и правила маршрутизации

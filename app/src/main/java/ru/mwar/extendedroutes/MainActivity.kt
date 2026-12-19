@@ -587,7 +587,7 @@ private fun ProxyChainPickerDialog(
                     }
                     if (hasLocalLaterHop) {
                         Text(
-                            text = "Локальные ByeDPI / PWDTT работают только 1-м звеном цепочки.",
+                            text = "Локальные ByeDPI / WDTT работают только 1-м звеном цепочки.",
                             fontSize = 10.sp,
                             color = palette.warning
                         )
@@ -3892,7 +3892,7 @@ private fun MwAppRoot(
 
         val builtinsSkip = setOf(
             "DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "COMPATIBLE",
-            "BYEDPI", "ZAPRET", "TG-WS", "TG-WS-PROXY", "PWDTT"
+            "BYEDPI", "ZAPRET", "TG-WS", "TG-WS-PROXY", "WDTT", "PWDTT"
         )
         var byeDpiCoveredByGroup = false
         var pwdttCoveredByGroup = false
@@ -3964,7 +3964,7 @@ private fun MwAppRoot(
                     byeDpiDirectInRules = true
                     return@forEach
                 }
-                if (upper == "PWDTT") {
+                if (upper == "WDTT" || upper == "PWDTT") {
                     pwdttDirectInRules = true
                     return@forEach
                 }
@@ -3976,7 +3976,7 @@ private fun MwAppRoot(
                     if (grp.members.any { it.equals("ByeDPI", true) }) {
                         byeDpiCoveredByGroup = true
                     }
-                    if (grp.members.any { it.equals("PWDTT", true) }) {
+                    if (grp.members.any { it.equals("WDTT", true) }) {
                         pwdttCoveredByGroup = true
                     }
                 } else {
@@ -3991,7 +3991,7 @@ private fun MwAppRoot(
             addUnique("ByeDPI")
         }
         if (coreState.pwdttRunning && (pwdttDirectInRules || !pwdttCoveredByGroup)) {
-            addUnique("PWDTT")
+            addUnique(PwdttPrefs.DEFAULT_FIRST_PROXY_NAME)
         }
         result.take(6)
     }
@@ -4551,16 +4551,24 @@ private fun MwAppRoot(
                         }
                     },
                     onAddProxyAndGroup = { proxyName, groupName, proxyYamlBlock, logNote ->
-                        val updatedProxies = ProxyLinkParser.upsertProxyInProxiesYaml(
+                        val (cleanProxies, cleanRules) = ProxyLinkParser.cleanupLegacyPwdtt(
                             proxiesField.text,
+                            rulesField.text
+                        )
+                        val updatedProxies = ProxyLinkParser.upsertProxyInProxiesYaml(
+                            cleanProxies,
                             proxyName,
                             proxyYamlBlock
                         )
-                        val updatedRules = ProxyLinkParser.upsertProxyGroupInRulesYaml(
-                            rulesField.text,
-                            groupName,
-                            proxyName
-                        )
+                        val updatedRules = if (groupName.isNotBlank()) {
+                            ProxyLinkParser.upsertProxyGroupInRulesYaml(
+                                cleanRules,
+                                groupName,
+                                proxyName
+                            )
+                        } else {
+                            cleanRules
+                        }
                         val updatedParts = ConfigParts(
                             base = baseField.text,
                             proxies = updatedProxies,
@@ -6603,11 +6611,8 @@ private fun DashboardTab(
             unifiedProxyHint = "Укажите имя прокси"
             return
         }
-        val groupName = if (isFirstStandard) {
-            PwdttPrefs.DEFAULT_FIRST_GROUP_NAME
-        } else {
-            "Proxy-$cleanName"
-        }
+        // Для WDTT отдельная proxy-group НЕ создаётся (прокси используется напрямую под именем WDTT)
+        val groupName = ""
         val existingIdx = pwdttProfiles.indexOfFirst { it.proxyName.equals(cleanName, ignoreCase = true) }
         val localPort = if (existingIdx >= 0) {
             pwdttProfiles[existingIdx].localPort
@@ -6642,13 +6647,13 @@ private fun DashboardTab(
         PwdttPrefs.saveProfiles(context, nextList)
 
         val proxyYaml = ProxyLinkParser.buildSocks5ProxyYaml(cleanName, localPort, "127.0.0.1", true)
-        onAddProxyAndGroup(cleanName, groupName, proxyYaml, "WDTT-Plus: $cleanName (:$localPort)")
+        onAddProxyAndGroup(cleanName, "", proxyYaml, "WDTT: $cleanName (:$localPort)")
         notifyServiceRestartPwdtt()
         unifiedLinkInput = ""
         unifiedProxyHint = if (state.running) {
-            "Добавлен $cleanName (127.0.0.1:$localPort → $groupName) — перезапустите VPN для применения"
+            "Добавлен прокси $cleanName (127.0.0.1:$localPort) — перезапустите VPN для применения"
         } else {
-            "Добавлен $cleanName (127.0.0.1:$localPort → $groupName)"
+            "Добавлен прокси $cleanName (127.0.0.1:$localPort)"
         }
     }
 
@@ -6930,7 +6935,7 @@ private fun DashboardTab(
             list.putIfAbsent("ByeDPI", "DPI-обход")
         }
         pwdttProfiles.filter { it.enabled }.forEach { pw ->
-            list.putIfAbsent(pw.proxyName, "PWDTT")
+            list.putIfAbsent(pw.proxyName, "WDTT")
         }
         list.putIfAbsent("DIRECT", "напрямую")
         list.entries.map { it.key to it.value }
@@ -7428,10 +7433,10 @@ private fun DashboardTab(
                     }
                 }
             }
-            "PWDTT" -> {
+            "WDTT", "PWDTT" -> {
                 var pwdttQuickLink by remember { mutableStateOf("") }
                 CompactModalDialog(
-                    title = "PWDTT · VK TURN туннели",
+                    title = "WDTT · VK Teams / TURN",
                     palette = palette,
                     fillHeightFraction = 0.80f,
                     onDismiss = { onActiveModuleModalChange(null) },
@@ -7473,7 +7478,7 @@ private fun DashboardTab(
                         }
                         if (pwdttProfiles.isEmpty()) {
                             Text(
-                                text = "Профили PWDTT (VK TURN) ещё не добавлены. Вставьте ссылку wdtt:// выше или отсканируйте QR через «+ Доб.» в блоке прокси.",
+                                text = "Профили WDTT (TARVIS) ещё не добавлены. Вставьте ссылку wdtt:// или tarvis:// выше или отсканируйте QR через «+ Доб.» в блоке прокси.",
                                 fontSize = 11.5.sp,
                                 color = palette.textSecondary
                             )
@@ -7508,8 +7513,8 @@ private fun DashboardTab(
                                         notifyServiceRestartPwdtt()
                                         onDeleteProxyAndGroup(
                                             profile.proxyName,
-                                            profile.groupName,
-                                            "Удалён PWDTT: ${profile.proxyName}"
+                                            "",
+                                            "Удалён WDTT: ${profile.proxyName}"
                                         )
                                         unifiedProxyHint = "Профиль ${profile.proxyName} удалён"
                                     },
@@ -7542,7 +7547,7 @@ private fun DashboardTab(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Поддерживаются QR-коды Mihomo (vless://, vmess://, hy2://, trojan://, ss://, tuic://, wg://, awg://, socks5://) и PWDTT (wdtt://, qwdtt://).",
+                    text = "Поддерживаются QR-коды Mihomo (vless://, vmess://, hy2://, trojan://, ss://, tuic://, wg://, awg://, socks5://) и WDTT (wdtt://, tarvis://, qwdtt://).",
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )
@@ -7551,7 +7556,7 @@ private fun DashboardTab(
                         showQrScanChoiceDialog = false
                         val opts = com.journeyapps.barcodescanner.ScanOptions().apply {
                             setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
-                            setPrompt("Наведите камеру на QR-код прокси (Mihomo / PWDTT)")
+                            setPrompt("Наведите камеру на QR-код прокси (Mihomo / WDTT)")
                             setBeepEnabled(false)
                             setOrientationLocked(false)
                         }
@@ -9666,7 +9671,7 @@ private fun DashboardVpnRoutingCard(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         Text(
-                            text = "• Цепочка (dialer-proxy) — трафик идёт каскадом последовательно: сначала через 1-й прокси, затем внутри него через 2-й и далее (удобно для ByeDPI/PWDTT → VLESS/WG).",
+                            text = "• Цепочка (dialer-proxy) — трафик идёт каскадом последовательно: сначала через 1-й прокси, затем внутри него через 2-й и далее (удобно для ByeDPI/WDTT → VLESS/WG).",
                             fontSize = 12.sp,
                             color = palette.textPrimary
                         )
@@ -9959,11 +9964,11 @@ private fun DashboardVpnRoutingCard(
                         } else {
                             val hasLocalLaterHop = activeGlobalChain.drop(1).any { h ->
                                 val low = h.lowercase()
-                                low.contains("byedpi") || low.contains("pwdtt")
+                                low.contains("byedpi") || low.contains("wdtt")
                             }
                             if (hasLocalLaterHop) {
                                 Text(
-                                    text = "Локальные прокси (ByeDPI / PWDTT) работают только 1-м звеном цепочки.",
+                                    text = "Локальные прокси (ByeDPI / WDTT) работают только 1-м звеном цепочки.",
                                     fontSize = 10.sp,
                                     color = palette.warning
                                 )
@@ -12467,13 +12472,6 @@ private fun DashboardPendingWdttModal(
     } else {
         ProxyLinkParser.sanitizeProxyName(pendingWdttName)
     }
-    val previewGroup = if (pendingWdttIsFirst) {
-        PwdttPrefs.DEFAULT_FIRST_GROUP_NAME
-    } else if (previewName.isNotEmpty()) {
-        "Proxy-$previewName"
-    } else {
-        "Proxy-..."
-    }
     val previewPort = if (pendingWdttIsFirst) {
         PwdttPrefs.DEFAULT_FIRST_PORT
     } else {
@@ -12484,7 +12482,7 @@ private fun DashboardPendingWdttModal(
     }
     val parsedHashesList = PwdttPrefs.parseHashesInput(pendingWdttHashes)
     CompactModalDialog(
-        title = if (pendingWdttIsFirst) "Настройка WDTT-Plus (TARVIS)" else "Новое подключение WDTT-Plus",
+        title = if (pendingWdttIsFirst) "Настройка WDTT (TARVIS)" else "Новое подключение WDTT",
         palette = palette,
         onDismiss = onDismiss,
         footer = {
@@ -12516,7 +12514,7 @@ private fun DashboardPendingWdttModal(
                 )
             }
             Text(
-                text = "Прокси: ${previewName.ifEmpty { "..." }} · Группа: $previewGroup · 127.0.0.1:$previewPort",
+                text = "Прокси: ${previewName.ifEmpty { "..." }} · 127.0.0.1:$previewPort (без proxy-group)",
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 color = palette.primary

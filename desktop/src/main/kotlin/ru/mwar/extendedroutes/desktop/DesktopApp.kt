@@ -388,6 +388,8 @@ class DesktopAppController {
     val zapretManager = ZapretManager()
     val tgWsManager = DesktopTgWsManager(coreClient)
     val pwdttManager = DesktopPwdttManager()
+    var pwdttRunning by mutableStateOf(false)
+    var pwdttStatusText by mutableStateOf("Отключён")
 
     init {
         DesktopUpdateManager.bindCoreClient(coreClient)
@@ -775,7 +777,7 @@ class DesktopAppController {
             SystemProxyHelper.disable()
             stopTgWsNow()
             stopZapretNow()
-            pwdttManager.stop()
+            stopPwdttNow()
             byeDpiManager.stop()
             byeDpiRunning = false
             coreClient.stopCore()
@@ -1043,7 +1045,7 @@ class DesktopAppController {
     var homeProxiesListExpanded by mutableStateOf(true)
     var homeAddProxyExpanded by mutableStateOf(false)
     var homeBuiltinCardExpanded by mutableStateOf(true)
-    var activeHomeModuleModal by mutableStateOf<String?>(null) // null | "DPI" | "TG_WS" | "PWDTT"
+    var activeHomeModuleModal by mutableStateOf<String?>(null) // null | "DPI" | "TG_WS" | "WDTT"
     var routesSubTab by mutableIntStateOf(0) // 0: Приложения, 1: Конфиг (YAML)
     var homeByeDpiExpanded by mutableStateOf(false)
     var homeStrategiesExpanded by mutableStateOf(false)
@@ -1724,7 +1726,7 @@ class DesktopAppController {
         if (s.appsOnlyBlacklist) appendLine("# Режим списка приложений: Исключения (${s.appsOnlyBlacklistProcesses.size})")
         if (s.byeDpiEnabled) appendLine("# DPI: ${if (s.isZapretActiveStrategy) "Zapret (${s.zapretStrategy})" else "ByeDPI (${s.byeDpiSni})"}")
         if (s.tgWsEnabled) appendLine("# TG-WS: :${s.tgWsPort}")
-        if (s.pwdttEnabled) appendLine("# PWDTT: :${s.pwdttPort}")
+        if (s.pwdttEnabled) appendLine("# WDTT: :${s.pwdttPort}")
     }
 
     private fun activeProfileName(): String = if (settings.profilesEnabled) {
@@ -2316,7 +2318,7 @@ class DesktopAppController {
 
         val builtinsSkip = setOf(
             "DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "COMPATIBLE",
-            "BYEDPI", "ZAPRET", "TG-WS", "TG-WS-PROXY", "PWDTT"
+            "BYEDPI", "ZAPRET", "TG-WS", "TG-WS-PROXY", "WDTT", "PWDTT"
         )
         var byeDpiCoveredByGroup = false
         var pwdttCoveredByGroup = false
@@ -2366,7 +2368,7 @@ class DesktopAppController {
                     byeDpiDirectInRules = true
                     return@forEach
                 }
-                if (upper == "PWDTT") {
+                if (upper == "WDTT" || upper == "PWDTT") {
                     pwdttDirectInRules = true
                     return@forEach
                 }
@@ -2383,7 +2385,7 @@ class DesktopAppController {
                         if (liveNowUpper == "BYEDPI" || grp.proxies.any { it.equals("ByeDPI", true) }) {
                             byeDpiCoveredByGroup = true
                         }
-                        if (liveNowUpper == "PWDTT" || grp.proxies.any { it.equals("PWDTT", true) }) {
+                        if (liveNowUpper == "WDTT" || grp.proxies.any { it.equals("WDTT", true) }) {
                             pwdttCoveredByGroup = true
                         }
                     }
@@ -2399,8 +2401,8 @@ class DesktopAppController {
         if (byeDpiRunning && (byeDpiDirectInRules || !byeDpiCoveredByGroup)) {
             addUnique("ByeDPI")
         }
-        if (pwdttManager.isRunning && (pwdttDirectInRules || !pwdttCoveredByGroup)) {
-            addUnique("PWDTT")
+        if ((pwdttRunning || pwdttManager.isRunning) && (pwdttDirectInRules || !pwdttCoveredByGroup)) {
+            addUnique(DesktopPwdttManager.PROXY_NAME)
         }
 
         return result.toList()
@@ -2500,13 +2502,60 @@ class DesktopAppController {
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
+    fun syncPwdttEngine(targetSettings: DesktopSettings = settings): Boolean {
+        val ok = pwdttManager.startIfActive(
+            settings = targetSettings,
+            onLog = { lvl, m -> addLog(lvl, "WDTT", m) },
+            onStatusChange = { r, st ->
+                pwdttRunning = r
+                pwdttStatusText = st
+            }
+        )
+        pwdttRunning = pwdttManager.isRunning
+        pwdttStatusText = pwdttManager.statusText
+        return ok
+    }
+
+    fun stopPwdttNow() {
+        pwdttManager.stop { r, st ->
+            pwdttRunning = r
+            pwdttStatusText = st
+        }
+        pwdttRunning = false
+        pwdttStatusText = pwdttManager.statusText
+    }
+
+    fun applyWdttSettings(next: DesktopSettings, label: String = "Настройки WDTT") {
+        val wdttActiveInYaml = next.pwdttEnabled && next.pwdttLink.isNotBlank()
+        val updatedYaml = DesktopYamlHelper.syncWdttProxyInConfig(configYaml, wdttActiveInYaml, next.pwdttPort)
+        updateSettings(next)
+        if (updatedYaml != DesktopYamlHelper.normalizeYaml(configYaml)) {
+            saveConfigYaml(updatedYaml, label)
+        }
+        if (running) {
+            if (wdttActiveInYaml) {
+                syncPwdttEngine(next)
+            } else {
+                stopPwdttNow()
+            }
+            reloadIfRunning()
+        } else if (!wdttActiveInYaml) {
+            stopPwdttNow()
+        }
+    }
+
     private fun loadOrCreateConfig(): String {
         val f = DesktopDirs.configFile
         if (!f.exists()) {
             f.writeText(DesktopYamlHelper.normalizeYaml(DefaultDesktopConfig.defaultYaml), Charsets.UTF_8)
             DesktopStoreManager.saveActiveVersionId(DesktopStoreManager.REFERENCE_VERSION_ID)
         }
-        return DesktopYamlHelper.normalizeYaml(f.readText(Charsets.UTF_8))
+        val raw = DesktopYamlHelper.normalizeYaml(f.readText(Charsets.UTF_8))
+        val cleaned = DesktopYamlHelper.normalizeYaml(DesktopYamlHelper.cleanupLegacyPwdttFromYaml(raw))
+        if (cleaned != raw) {
+            runCatching { f.writeText(cleaned, Charsets.UTF_8) }
+        }
+        return cleaned
     }
 
     fun addLog(level: String, tag: String, msg: String) {
@@ -2941,7 +2990,7 @@ class DesktopAppController {
 
         // Запускаем вспомогательные движки ТОЛЬКО если явно включены (взаимоисключающий запуск ByeDPI vs Zapret)
         syncDpiEngine(s, forceStartByeDpi = true)
-        pwdttManager.startIfActive(s) { lvl, m -> addLog(lvl, "PWDTT", m) }
+        syncPwdttEngine(s)
 
         fun findStartupListenerError(newLogs: List<DesktopLogEntry>): DesktopLogEntry? {
             return newLogs.firstOrNull {
@@ -3127,7 +3176,7 @@ class DesktopAppController {
         if (!settings.byeDpiEnabled || !settings.isZapretActiveStrategy) {
             stopZapretNow()
         }
-        pwdttManager.stop()
+        stopPwdttNow()
         byeDpiManager.stop()
         byeDpiRunning = false
         byeDpiStatus = if (settings.byeDpiEnabled && !settings.isZapretActiveStrategy) {
@@ -3175,7 +3224,7 @@ class DesktopAppController {
         SystemProxyHelper.disable()
         stopTgWsNow()
         stopZapretNow()
-        pwdttManager.stop()
+        stopPwdttNow()
         byeDpiManager.stop()
         byeDpiRunning = false
         coreClient.stopCore()
@@ -3541,7 +3590,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
 
     val activeConnNames = remember(
         controller.running, controller.zapretRunning, controller.byeDpiRunning,
-        controller.tgWsRunning, controller.pwdttManager.isRunning,
+        controller.tgWsRunning, controller.pwdttRunning,
         controller.liveProxyGroups, controller.configYaml, controller.appliedConfigYaml,
         controller.settings, controller.appliedSettings
     ) {
@@ -4801,12 +4850,19 @@ private fun DesktopDashboardTab(
                                     modifier = Modifier.weight(1f),
                                     onClick = {
                                         val raw = linkInput.trim()
-                                        if (raw.startsWith("wdtt://", true) || raw.startsWith("qwdtt://", true)) {
-                                            val next = s.copy(pwdttLink = raw, pwdttEnabled = true)
-                                            controller.updateSettings(next)
+                                        if (raw.startsWith("wdtt://", true) || raw.startsWith("tarvis://", true) || raw.startsWith("qwdtt://", true)) {
+                                            val parsedWdtt = DesktopPwdttManager.parseWdttLink(raw)
+                                            val next = s.copy(
+                                                pwdttLink = raw,
+                                                pwdttEnabled = true,
+                                                pwdttWorkers = parsedWdtt?.workers ?: DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers),
+                                                pwdttVkTeams = parsedWdtt?.vkTeams ?: true,
+                                                pwdttTurnTcp = parsedWdtt?.turnTcp ?: s.pwdttTurnTcp,
+                                                pwdttTurnSni = parsedWdtt?.turnSni?.ifBlank { s.pwdttTurnSni } ?: s.pwdttTurnSni
+                                            )
                                             linkInput = ""
-                                            linkFeedback = "Добавлен PWDTT (127.0.0.1:${next.pwdttPort})"
-                                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                            linkFeedback = "Добавлен прокси WDTT (127.0.0.1:${next.pwdttPort})"
+                                            scope.launch(Dispatchers.IO) { controller.applyWdttSettings(next, "Включён WDTT (:${next.pwdttPort})") }
                                         } else {
                                             val res = DesktopYamlHelper.appendProxyFromUri(controller.configYaml, raw)
                                             if (res != null) {
@@ -4884,7 +4940,7 @@ private fun DesktopDashboardTab(
                 val modalTitle = when (modalKind) {
                     "DPI" -> if (DesktopPlatform.isWindows || DesktopPlatform.isLinux) "Обход DPI: ByeDPI и Zapret" else "Обход DPI: ByeDPI"
                     "TG_WS" -> "TG-WS-Proxy для Telegram"
-                    "PWDTT" -> "PWDTT — VK Calls TURN туннель"
+                    "WDTT", "PWDTT" -> "WDTT (TARVIS) — VK Teams / TURN туннель"
                     else -> "Настройки модуля"
                 }
                 Dialog(
@@ -4935,7 +4991,7 @@ private fun DesktopDashboardTab(
                                 when (modalKind) {
                                     "DPI" -> DesktopDashboardByeDpiCard(controller, palette)
                                     "TG_WS" -> DesktopDashboardTgWsCard(controller, palette, initialExpanded = true)
-                                    "PWDTT" -> DesktopDashboardPwdttCard(controller, palette, initialExpanded = true)
+                                    "WDTT", "PWDTT" -> DesktopDashboardPwdttCard(controller, palette, initialExpanded = true)
                                 }
                             }
                         }
@@ -4992,7 +5048,7 @@ private fun DesktopDashboardRoutingCard(
             out.putIfAbsent("ByeDPI", if (s.isZapretActiveStrategy) "Zapret" else "DPI-обход")
         }
         if (s.pwdttEnabled && s.pwdttLink.isNotBlank()) {
-            out.putIfAbsent(DesktopPwdttManager.PROXY_NAME, "PWDTT")
+            out.putIfAbsent(DesktopPwdttManager.PROXY_NAME, "WDTT")
         }
         out.putIfAbsent("DIRECT", "напрямую")
         out.entries.map { it.key to it.value }
@@ -6782,7 +6838,7 @@ private fun DesktopDashboardProxiesCard(
     val activeGroupOverflowSuffix = if (activeGroups.size > 4) " (+${activeGroups.size - 4})" else ""
     val activeProxiesPreviewItems = remember(activeProxies, s.pwdttEnabled) {
         buildList {
-            if (s.pwdttEnabled) add("WDTT-Plus")
+            if (s.pwdttEnabled) add("WDTT")
             activeProxies.forEach { p ->
                 if (none { it.equals(p.name, ignoreCase = true) }) add(p.name)
             }
@@ -7194,15 +7250,14 @@ private fun DesktopDashboardProxiesCard(
                                 pwdttLink = raw,
                                 pwdttEnabled = true,
                                 pwdttWorkers = parsedWdtt?.workers ?: DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers),
-                                pwdttVkTeams = parsedWdtt?.vkTeams ?: s.pwdttVkTeams,
+                                pwdttVkTeams = parsedWdtt?.vkTeams ?: true,
                                 pwdttTurnTcp = parsedWdtt?.turnTcp ?: s.pwdttTurnTcp,
                                 pwdttTurnSni = parsedWdtt?.turnSni?.ifBlank { s.pwdttTurnSni } ?: s.pwdttTurnSni
                             )
-                            controller.updateSettings(next)
                             proxyUriInput = ""
                             activeSectionTab = 1
-                            proxyImportFeedback = "Добавлен профиль WDTT-Plus (127.0.0.1:${next.pwdttPort})"
-                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                            proxyImportFeedback = "Добавлен прокси WDTT (127.0.0.1:${next.pwdttPort})"
+                            scope.launch(Dispatchers.IO) { controller.applyWdttSettings(next, "Включён WDTT (:${next.pwdttPort})") }
                         } else {
                             val res = DesktopYamlHelper.appendProxyFromUri(controller.configYaml, raw)
                             if (res != null) {
@@ -7282,7 +7337,7 @@ private fun DesktopDashboardProxiesCard(
             ) {
                 val tabs = listOf(
                     Triple(0, "Прокси (${activeProxies.size}/${parsedProxies.size})", activeProxies.isNotEmpty()),
-                    Triple(1, if (controller.pwdttManager.isRunning) "WDTT-Plus · ВКЛ" else if (s.pwdttEnabled) "WDTT-Plus" else "WDTT-Plus", s.pwdttEnabled),
+                    Triple(1, if (controller.pwdttRunning) "WDTT · ВКЛ" else "WDTT", s.pwdttEnabled),
                     Triple(2, "Группы (${activeGroups.size}/${parsedGroups.size})", activeGroups.isNotEmpty())
                 )
                 tabs.forEach { (idx, title, highlightDot) ->
@@ -7297,7 +7352,7 @@ private fun DesktopDashboardProxiesCard(
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (idx == 1 && (s.pwdttEnabled || controller.pwdttManager.isRunning)) {
+                        if (idx == 1 && (s.pwdttEnabled || controller.pwdttRunning)) {
                             Box(
                                 modifier = Modifier
                                     .size(6.dp)
@@ -7305,7 +7360,7 @@ private fun DesktopDashboardProxiesCard(
                                     .background(
                                         when {
                                             selected -> palette.primaryContent
-                                            controller.pwdttManager.isRunning -> palette.success
+                                            controller.pwdttRunning -> palette.success
                                             else -> palette.primary
                                         }
                                     )
@@ -11368,13 +11423,17 @@ private fun DesktopDashboardPwdttCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("WDTT-Plus (TARVIS · 127.0.0.1:${s.pwdttPort})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                val modeSub = if (s.pwdttVkTeams) "VK Teams" else "VK Calls"
+                Text("WDTT (TARVIS · 127.0.0.1:${s.pwdttPort})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                val modeSub = if (s.pwdttVkTeams) "Без аккаунта · VK Teams" else "VK хеши"
                 Text(
-                    text = controller.pwdttManager.statusText + (if (s.pwdttLink.isBlank()) " · укажите ссылку wdtt:// или tarvis://" else " · w:${DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers)} · $modeSub"),
+                    text = controller.pwdttStatusText + (if (s.pwdttLink.isBlank()) " · вставьте ссылку wdtt:// или tarvis://" else " · w:${DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers)} · $modeSub"),
                     fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
-                    color = if (controller.pwdttManager.isRunning) palette.success else palette.textMuted,
+                    color = when {
+                        controller.pwdttRunning -> palette.success
+                        controller.pwdttStatusText.startsWith("Ошибка", true) -> palette.danger
+                        else -> palette.textMuted
+                    },
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -11385,7 +11444,7 @@ private fun DesktopDashboardPwdttCard(
                         val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
                         java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
                     }
-                    pwdttShareHint = "Ссылка WDTT-Plus скопирована"
+                    pwdttShareHint = "Ссылка WDTT скопирована"
                 }) { Text("Ссылка", fontSize = 10.sp, maxLines = 1, softWrap = false) }
                 OutlinedButton(onClick = { showPwdttQrDialog = true }) {
                     Text("QR", fontSize = 10.sp, maxLines = 1, softWrap = false)
@@ -11395,8 +11454,9 @@ private fun DesktopDashboardPwdttCard(
                 checked = s.pwdttEnabled,
                 onCheckedChange = { checked ->
                     val next = s.copy(pwdttEnabled = checked)
-                    controller.updateSettings(next)
-                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                    scope.launch(Dispatchers.IO) {
+                        controller.applyWdttSettings(next, if (checked) "Включён WDTT" else "Отключён WDTT")
+                    }
                 }
             )
         }
@@ -11407,7 +11467,7 @@ private fun DesktopDashboardPwdttCard(
                         val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
                         java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
                     }
-                    pwdttShareHint = "Ссылка WDTT-Plus скопирована"
+                    pwdttShareHint = "Ссылка WDTT скопирована"
                 }) { Text("Ссылка", fontSize = 10.sp, maxLines = 1, softWrap = false) }
                 OutlinedButton(onClick = { showPwdttQrDialog = true }) {
                     Text("QR", fontSize = 10.sp, maxLines = 1, softWrap = false)
@@ -11421,17 +11481,20 @@ private fun DesktopDashboardPwdttCard(
         if (pwdttExpanded) {
             HorizontalDivider(color = palette.divider)
             val savePwdttAction = {
+                val cleanLink = linkInput.trim()
+                val parsed = DesktopPwdttManager.parseWdttLink(cleanLink)
                 val nextPort = portInput.toIntOrNull()?.coerceIn(1024, 65535) ?: s.pwdttPort
-                val nextWorkers = DesktopPwdttManager.normalizeWorkers(workersInput.toIntOrNull() ?: s.pwdttWorkers)
+                val nextWorkers = DesktopPwdttManager.normalizeWorkers(workersInput.toIntOrNull() ?: parsed?.workers ?: s.pwdttWorkers)
                 workersInput = nextWorkers.toString()
                 val next = s.copy(
-                    pwdttLink = linkInput.trim(),
+                    pwdttLink = cleanLink,
                     pwdttPort = nextPort,
                     pwdttWorkers = nextWorkers,
                     pwdttTurnSni = turnSniInput.trim()
                 )
-                controller.updateSettings(next)
-                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                scope.launch(Dispatchers.IO) {
+                    controller.applyWdttSettings(next, "Обновлены настройки WDTT (:$nextPort)")
+                }
             }
             OutlinedTextField(
                 value = linkInput,
@@ -11472,11 +11535,13 @@ private fun DesktopDashboardPwdttCard(
                     Checkbox(
                         checked = s.pwdttVkTeams,
                         onCheckedChange = { vt ->
-                            controller.updateSettings(s.copy(pwdttVkTeams = vt))
-                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                            val next = s.copy(pwdttVkTeams = vt)
+                            scope.launch(Dispatchers.IO) {
+                                controller.applyWdttSettings(next, if (vt) "WDTT: режим Без аккаунта (VK Teams)" else "WDTT: режим VK хешей")
+                            }
                         }
                     )
-                    Text("VK Teams (без хешей)", fontSize = 11.sp, color = palette.textPrimary)
+                    Text("Без аккаунта (VK Teams)", fontSize = 11.sp, color = palette.textPrimary)
                 }
                 Row(
                     modifier = Modifier.align(Alignment.CenterVertically),
@@ -11485,8 +11550,10 @@ private fun DesktopDashboardPwdttCard(
                     Checkbox(
                         checked = s.pwdttTurnTcp,
                         onCheckedChange = { tcp ->
-                            controller.updateSettings(s.copy(pwdttTurnTcp = tcp))
-                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                            val next = s.copy(pwdttTurnTcp = tcp)
+                            scope.launch(Dispatchers.IO) {
+                                controller.applyWdttSettings(next, "WDTT: TURN TCP/TLS")
+                            }
                         }
                     )
                     Text("TURN TCP/TLS", fontSize = 11.sp, color = palette.textPrimary)
@@ -11497,8 +11564,8 @@ private fun DesktopDashboardPwdttCard(
                 ) { Text("Применить", fontSize = 11.sp) }
             }
 
-            // Правила маршрутизации через PWDTT
-            Text("Правила для PWDTT (${pwdttRules.size}):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+            // Правила маршрутизации через WDTT
+            Text("Правила для WDTT (${pwdttRules.size}):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
             pwdttRules.forEach { r ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -11522,7 +11589,7 @@ private fun DesktopDashboardPwdttCard(
                     )
                     TextButton(onClick = {
                         val updated = DesktopYamlHelper.removeRuleLine(controller.configYaml, r.rawLine)
-                        controller.saveConfigYaml(updated, "Удалено правило PWDTT ${r.value}")
+                        controller.saveConfigYaml(updated, "Удалено правило WDTT ${r.value}")
                         if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                     }) { Text("✕", fontSize = 10.sp, color = palette.danger) }
                 }
@@ -11545,7 +11612,7 @@ private fun DesktopDashboardPwdttCard(
                 OutlinedTextField(
                     value = newPwdttRuleValue,
                     onValueChange = { newPwdttRuleValue = it },
-                    label = { Text("Домен / IP / процесс для PWDTT", fontSize = 10.sp) },
+                    label = { Text("Домен / IP / процесс для WDTT", fontSize = 10.sp) },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
@@ -11553,18 +11620,18 @@ private fun DesktopDashboardPwdttCard(
                     enabled = newPwdttRuleValue.isNotBlank(),
                     onClick = {
                         val updated = DesktopYamlHelper.addRuleForTarget(controller.configYaml, newPwdttRuleType, newPwdttRuleValue, DesktopPwdttManager.PROXY_NAME)
-                        controller.saveConfigYaml(updated, "Правило ${newPwdttRuleValue} → PWDTT")
+                        controller.saveConfigYaml(updated, "Правило ${newPwdttRuleValue} → WDTT")
                         newPwdttRuleValue = ""
                         if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                     }
-                ) { Text("+ В PWDTT", fontSize = 10.sp) }
+                ) { Text("+ В WDTT", fontSize = 10.sp) }
             }
         }
     }
 
     if (showPwdttQrDialog && s.pwdttLink.isNotBlank()) {
         DesktopShareProxyQrDialog(
-            title = "PWDTT (VK Calls TURN)",
+            title = "WDTT (TARVIS)",
             shareLink = s.pwdttLink.trim(),
             palette = palette,
             onCopy = {
@@ -11572,7 +11639,7 @@ private fun DesktopDashboardPwdttCard(
                     val sel = java.awt.datatransfer.StringSelection(s.pwdttLink.trim())
                     java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
                 }
-                pwdttShareHint = "Ссылка PWDTT скопирована"
+                pwdttShareHint = "Ссылка WDTT скопирована"
             },
             onDismiss = { showPwdttQrDialog = false }
         )
@@ -13667,7 +13734,7 @@ private fun DesktopYamlTab(
 
     // Инлайн-подсказки правил (серым текстом прямо у курсора, перебор ↑/↓, принятие Tab/→, без выпадающих списков)
     val allTargetSuggestionPool = remember(targetCandidates) {
-        (targetCandidates + listOf("DIRECT", "REJECT", "PROXY", "ByeDPI", "TG-WS-Proxy", "PWDTT"))
+        (targetCandidates + listOf("DIRECT", "REJECT", "PROXY", "ByeDPI", "TG-WS-Proxy", "WDTT"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinctBy { it.lowercase(Locale.US) }

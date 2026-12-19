@@ -1104,12 +1104,7 @@ tun:
 # Демо-узлы валидны по синтаксису — замените адреса, порты и ключи на свои
 # ----------------
 proxies:
-  # Встроенный PWDTT (WireGuard поверх VK Calls TURN — локальный SOCKS5 TCP+UDP)
-  - name: "PWDTT"
-    type: socks5
-    server: 127.0.0.1
-    port: 10808
-    udp: true
+  # Встроенный WDTT (TARVIS / VK Teams TURN) добавляется автоматически при включении на вкладке WDTT (без proxy-group)
 
   # Встроенный ByeDPI (libciadpi.so — обход DPI через локальный SOCKS5)
   - name: "ByeDPI"
@@ -1215,7 +1210,6 @@ proxy-groups:
     type: select
     proxies:
       - "ByeDPI"
-      - "PWDTT"
       - "vlessProxy"
       - "Hysteria2Proxy"
       - "AmneziaWGProxy"
@@ -1226,13 +1220,6 @@ proxy-groups:
     type: select
     proxies:
       - "ByeDPI"
-      - "PWDTT"
-      - DIRECT
-
-  - name: "Proxy-PWDTT"
-    type: select
-    proxies:
-      - "PWDTT"
       - DIRECT
 
   - name: "Proxy-VLESS"

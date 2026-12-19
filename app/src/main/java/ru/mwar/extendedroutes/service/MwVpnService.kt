@@ -126,14 +126,14 @@ class MwVpnService : VpnService() {
                     CoreState.clearPendingChangeFromHome(this)
                 }
                 val gen = sessionGen.incrementAndGet()
-                startInForeground("Перезапуск mihomo + ByeDPI + PWDTT...")
+                startInForeground("Перезапуск mihomo + ByeDPI + WDTT...")
                 executor.execute {
                     if (sessionGen.get() != gen) return@execute
                     CoreState.appendLog("INFO", "VpnService", "Полный перезапуск: остановка текущих туннелей и закрытие tun0...")
                     stopEngine("Перезапуск...", silent = false, clearPendingFromHome = fromHomeUi)
                     runCatching { Thread.sleep(450) }
                     if (sessionGen.get() != gen) return@execute
-                    updateNotification("Запуск mihomo + ByeDPI + PWDTT...")
+                    updateNotification("Запуск mihomo + ByeDPI + WDTT...")
                     startEngine(skipPreStop = true, expectedGen = gen, clearPendingFromHome = fromHomeUi)
                 }
                 return START_STICKY
@@ -170,7 +170,7 @@ class MwVpnService : VpnService() {
             }
             else -> {
                 val gen = sessionGen.incrementAndGet()
-                startInForeground("Запуск mihomo + ByeDPI + PWDTT...")
+                startInForeground("Запуск mihomo + ByeDPI + WDTT...")
                 executor.execute {
                     if (sessionGen.get() != gen) return@execute
                     startEngine(skipPreStop = false, expectedGen = gen)
@@ -362,7 +362,7 @@ class MwVpnService : VpnService() {
         tgWsActive: Boolean = false
     ): String {
         val extras = mutableListOf<String>()
-        if (pwdttActive) extras.add("PWDTT")
+        if (pwdttActive) extras.add("WDTT")
         if (byeDpiActive) extras.add("ByeDPI :10809")
         if (tgWsActive) extras.add("TG-WS")
         return if (extras.isNotEmpty()) {

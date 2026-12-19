@@ -1073,6 +1073,8 @@ object ProfileStore {
                         put("turnTcp", p.turnTcp)
                         put("enabled", p.enabled)
                         put("rawLink", p.rawLink)
+                        put("vkTeams", p.vkTeams)
+                        put("turnSni", p.turnSni)
                     }
                 )
             }
@@ -1244,23 +1246,26 @@ object ProfileStore {
                                 hashesArr.optString(h).trim().takeIf { it.isNotEmpty() }?.let { hashes.add(it) }
                             }
                         }
-                        val pName = o.optString("proxyName").trim()
+                        val rawPName = o.optString("proxyName").trim()
+                        val pName = if (rawPName.equals("PWDTT", ignoreCase = true)) PwdttPrefs.DEFAULT_FIRST_PROXY_NAME else rawPName
                         if (pName.isNotEmpty()) {
                             list.add(
                                 PwdttProfile(
                                     id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
                                     proxyName = pName,
-                                    groupName = o.optString("groupName").ifBlank { "Proxy-$pName" },
+                                    groupName = "",
                                     localPort = o.optInt("localPort", PwdttPrefs.DEFAULT_FIRST_PORT),
                                     peerAddr = o.optString("peerAddr"),
                                     password = o.optString("password"),
                                     hashes = hashes,
                                     deviceId = o.optString("deviceId").ifBlank { UUID.randomUUID().toString() },
                                     workers = o.optInt("workers", 18),
-                                    obfsMode = o.optString("obfsMode", "audio"),
+                                    obfsMode = o.optString("obfsMode", "video").ifBlank { "video" },
                                     turnTcp = o.optBoolean("turnTcp", false),
                                     enabled = o.optBoolean("enabled", true),
-                                    rawLink = o.optString("rawLink")
+                                    rawLink = o.optString("rawLink"),
+                                    vkTeams = o.optBoolean("vkTeams", true),
+                                    turnSni = o.optString("turnSni", "")
                                 )
                             )
                         }
@@ -2148,7 +2153,7 @@ object ProfileStore {
 
 object ConfigAnonymizer {
     private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")
-    private val LOCAL_ENGINE_NAMES = setOf("ByeDPI", "TG-WS", "PWDTT")
+    private val LOCAL_ENGINE_NAMES = setOf("ByeDPI", "TG-WS", "WDTT")
     private val PUBLIC_DNS_IPS = setOf(
         "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9",
         "149.112.112.112", "77.88.8.8", "77.88.8.1", "223.5.5.5", "114.114.114.114"

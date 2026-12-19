@@ -39,7 +39,7 @@ data class PwdttProfile(
     val turnTcp: Boolean = false,
     val enabled: Boolean = true,
     val rawLink: String = "",
-    val vkTeams: Boolean = false,
+    val vkTeams: Boolean = true,
     val turnSni: String = ""
 )
 
@@ -47,8 +47,8 @@ object PwdttPrefs {
     private const val PREF_NAME = "mw_pwdtt_prefs"
     private const val KEY_PROFILES = "pwdtt_profiles_json"
     private const val KEY_TEAMS_KEY = "wdtt_teams_key_b64url"
-    const val DEFAULT_FIRST_PROXY_NAME = "PWDTT"
-    const val DEFAULT_FIRST_GROUP_NAME = "Proxy-PWDTT"
+    const val DEFAULT_FIRST_PROXY_NAME = "WDTT"
+    const val DEFAULT_FIRST_GROUP_NAME = ""
     const val DEFAULT_FIRST_PORT = 10808
     private const val BYEDPI_RESERVED_PORT = 10809
 
@@ -86,10 +86,13 @@ object PwdttPrefs {
                         if (h.isNotEmpty()) hashes.add(h)
                     }
                 }
-                val proxyName = obj.optString("proxyName", DEFAULT_FIRST_PROXY_NAME).trim()
+                val rawProxyName = obj.optString("proxyName", DEFAULT_FIRST_PROXY_NAME).trim()
                     .ifEmpty { DEFAULT_FIRST_PROXY_NAME }
-                val groupName = obj.optString("groupName", "Proxy-$proxyName").trim()
-                    .ifEmpty { "Proxy-$proxyName" }
+                val proxyName = if (rawProxyName.equals("PWDTT", ignoreCase = true)) {
+                    DEFAULT_FIRST_PROXY_NAME
+                } else {
+                    rawProxyName
+                }
                 val port = obj.optInt("localPort", DEFAULT_FIRST_PORT)
                 val peer = obj.optString("peerAddr", "").trim()
                 val pass = obj.optString("password", "").trim()
@@ -98,19 +101,19 @@ object PwdttPrefs {
                     PwdttProfile(
                         id = obj.optString("id", UUID.randomUUID().toString()),
                         proxyName = proxyName,
-                        groupName = groupName,
+                        groupName = "",
                         localPort = port,
                         peerAddr = peer,
                         password = pass,
                         hashes = hashes,
                         deviceId = obj.optString("deviceId", UUID.randomUUID().toString())
                             .ifBlank { UUID.randomUUID().toString() },
-                        workers = normalizeWorkers(obj.optInt("workers", 24)),
+                        workers = normalizeWorkers(obj.optInt("workers", 18)),
                         obfsMode = if (obj.optString("obfsMode", "audio") == "video") "video" else "audio",
                         turnTcp = obj.optBoolean("turnTcp", false),
                         enabled = obj.optBoolean("enabled", true),
                         rawLink = obj.optString("rawLink", ""),
-                        vkTeams = obj.optBoolean("vkTeams", hashes.isEmpty()),
+                        vkTeams = obj.optBoolean("vkTeams", true) || hashes.isEmpty(),
                         turnSni = obj.optString("turnSni", "").trim()
                     )
                 )
@@ -226,14 +229,33 @@ object PwdttPrefs {
         val peer = params["peer"].orEmpty().trim().ifEmpty {
             if (host.isNotEmpty() && dtls != null) "$host:$dtls" else ""
         }
-        val pass = params["password"].orEmpty().ifEmpty { params["pass"].orEmpty() }.trim()
+        var pass = params["password"].orEmpty().ifEmpty { params["pass"].orEmpty() }.trim()
+        var hashesRaw = params["hashes"].orEmpty().ifEmpty { params["hash"].orEmpty() }.trim()
+        if (hashesRaw.isEmpty()) {
+            val gluedIdx = pass.indexOf("hashes=", ignoreCase = true)
+            if (gluedIdx >= 0) {
+                hashesRaw = pass.substring(gluedIdx + "hashes=".length).trim()
+                pass = pass.substring(0, gluedIdx).trim()
+            } else {
+                val gluedSingle = pass.indexOf("hash=", ignoreCase = true)
+                if (gluedSingle >= 0) {
+                    hashesRaw = pass.substring(gluedSingle + "hash=".length).trim()
+                    pass = pass.substring(0, gluedSingle).trim()
+                }
+            }
+        }
         if (peer.isEmpty() || pass.isEmpty()) return null
         val name = params["name"].orEmpty().trim()
-        val hashes = parseHashesInput(params["hashes"].orEmpty())
+        val hashes = parseHashesInput(hashesRaw)
         val rawWorkers = params["max_workers"]?.trim()?.toIntOrNull()
             ?: params["workers"]?.trim()?.toIntOrNull()
-            ?: 24
-        val vkTeams = params["vk_teams"].equals("true", true) || params["teams"].equals("1", true) || hashes.isEmpty()
+            ?: 18
+        val explicitTeams = (params["vk_teams"] ?: params["teams"]).orEmpty().trim()
+        val vkTeams = when {
+            explicitTeams.equals("false", true) || explicitTeams == "0" -> hashes.isEmpty()
+            explicitTeams.equals("true", true) || explicitTeams == "1" -> true
+            else -> hashes.isEmpty()
+        }
         val turnSni = params["sni"].orEmpty().ifEmpty { params["turn_sni"].orEmpty() }.trim()
         return ParsedWdttLink(
             suggestedName = name,
@@ -438,22 +460,46 @@ class PwdttManager(private val context: Context) {
                             lines.forEach { line ->
                                 val trimmed = line.trim()
                                 if (trimmed.isNotEmpty()) {
-                                    lastOutputLine.set(trimmed)
-                                    val isErr = trimmed.contains("[ERROR]") ||
-                                        trimmed.contains("PROXY_ERROR") ||
-                                        trimmed.contains("SERVER_REJECTED") ||
-                                        trimmed.contains("fatal", ignoreCase = true) ||
-                                        trimmed.contains("panic", ignoreCase = true) ||
-                                        trimmed.contains("address already in use", ignoreCase = true)
-                                    if (isErr) {
-                                        lastErrorLine.set(trimmed)
+                                    val isBanner = trimmed.startsWith("WDTT_RUNTIME_V1|")
+                                    if (!isBanner) {
+                                        lastOutputLine.set(trimmed)
+                                    }
+                                    val mappedErr = when {
+                                        trimmed.startsWith("SERVER_REJECTED_V1|") -> {
+                                            when (trimmed.substringAfter("SERVER_REJECTED_V1|").trim()) {
+                                                "wrong_password" -> "Неверный пароль сервера"
+                                                "expired" -> "Срок действия ключа истёк"
+                                                "device_mismatch" -> "Ключ привязан к другому устройству"
+                                                "deactivated" -> "Доступ деактивирован на сервере"
+                                                else -> "Сервер отклонил подключение"
+                                            }
+                                        }
+                                        trimmed.startsWith("RUNTIME_ERROR_V1|") -> {
+                                            when (trimmed.substringAfter("RUNTIME_ERROR_V1|").trim()) {
+                                                "proxy_port" -> "Порт 127.0.0.1:${profile.localPort} занят"
+                                                "server_dns" -> "Не удалось определить IP сервера"
+                                                "server_address" -> "Некорректный адрес сервера"
+                                                else -> "Ошибка запуска (${trimmed.substringAfter("RUNTIME_ERROR_V1|").trim()})"
+                                            }
+                                        }
+                                        trimmed.contains("[ERROR]") ||
+                                            trimmed.contains("[ФАТАЛ]") ||
+                                            trimmed.contains("PROXY_ERROR") ||
+                                            trimmed.contains("SERVER_REJECTED") ||
+                                            trimmed.contains("fatal", ignoreCase = true) ||
+                                            trimmed.contains("panic", ignoreCase = true) ||
+                                            trimmed.contains("address already in use", ignoreCase = true) -> trimmed
+                                        else -> null
+                                    }
+                                    if (mappedErr != null) {
+                                        lastErrorLine.set(mappedErr)
                                     }
                                     val lvl = when {
-                                        isErr -> "ERROR"
+                                        mappedErr != null -> "ERROR"
                                         trimmed.contains("[WARN]") -> "WARN"
                                         else -> "INFO"
                                     }
-                                    CoreState.appendLog(lvl, "WDTT-Plus", "[${profile.proxyName}] $trimmed")
+                                    CoreState.appendLog(lvl, "WDTT", "[${profile.proxyName}] $trimmed")
                                 }
                             }
                         }
@@ -476,7 +522,7 @@ class PwdttManager(private val context: Context) {
                 }
 
                 if (!proc.isAlive) {
-                    runCatching { readerThread.join(120) }
+                    runCatching { readerThread.join(140) }
                     val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
                     val detail = lastErrorLine.get() ?: lastOutputLine.get()
                     val reason = if (!detail.isNullOrBlank()) {
@@ -484,8 +530,8 @@ class PwdttManager(private val context: Context) {
                     } else {
                         "Процесс завершился сразу (код $exitCode)"
                     }
-                    CoreState.appendLog("ERROR", "WDTT-Plus", "Процесс ${profile.proxyName} не запустился: $reason")
-                    CoreState.reportErrorBanner("WDTT-Plus · ${profile.proxyName}", reason)
+                    CoreState.appendLog("ERROR", "WDTT", "Процесс ${profile.proxyName} не запустился: $reason")
+                    CoreState.reportErrorBanner("WDTT · ${profile.proxyName}", reason)
                     reportedError = true
                 } else {
                     running[profile.id] = RunningProc(profile, proc, stdinWriter, readerThread)

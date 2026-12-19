@@ -2873,7 +2873,7 @@ internal fun NetworkUsageView(
                 secondary = buildString {
                     append(if (coreState.byeDpiRunning) "ByeDPI ✓" else "ByeDPI —")
                     append(" · ")
-                    append(if (coreState.pwdttRunning) "PWDTT ✓" else "PWDTT —")
+                    append(if (coreState.pwdttRunning) "WDTT ✓" else "WDTT —")
                 },
                 accent = palette.warning,
                 palette = palette,

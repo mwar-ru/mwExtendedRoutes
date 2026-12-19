@@ -2,6 +2,12 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v0.9.17] — Исправление запуска WDTT-Plus (TARVIS), режим «Без аккаунта» по умолчанию и удаление устаревшего PWDTT
+### Добавлено и изменено (дельта относительно v0.9.16)
+- **Исправление запуска `WDTT-Plus` / TARVIS на ПК и Android (`DesktopEngines.kt`, `DesktopApp.kt`, `PwdttManager.kt`)**: исправлен тип поля `vk_hashes` в `START_CONFIG` (`String` вместо `JSONArray`), устраняющий мгновенный выход `go_client` с выводом баннера `WDTT_RUNTIME_V1|22|...`; добавлен разбор структурированных событий `PROXY_READY|`, `SERVER_REJECTED_V1|`, `RUNTIME_ERROR_V1|`, `VK_ACCOUNT_V1|` и устойчивый двухпроходный поиск физического адаптера Windows (`-underlay-v4` / `-underlay-dns`).
+- **Режим TARVIS «Без аккаунта» по умолчанию и фикс ссылок (`DesktopModels.kt`, `DesktopEngines.kt`, `PwdttManager.kt`)**: включён `vkTeams = true` по умолчанию (работает сразу после вставки `wdtt://connect?...` или `tarvis://connect?...` без хешей и авторизации); исправлен парсинг ссылок с приклеенным `password=...hashes=` без `&`.
+- **Полное удаление `PWDTT` и отказ от proxy-group для WDTT (`DesktopEngines.kt`, `DesktopApp.kt`, `ProxyLinkParser.kt`, `ConfigHistoryManager.kt`, `MainActivity.kt`, `ProfileStore.kt`, `MwVpnService.kt`, `CoreState.kt`)**: имя прокси переведено на `WDTT`, для WDTT больше не создаётся `proxy-group`, добавлена автоочистка устаревших `Proxy-PWDTT` / `Proxy-WDTT` (включая закомментированные) и закомментированного `PWDTT` при загрузке конфига и переключении WDTT.
+
 ## [v0.9.16] — Опциональные профили, переопределения правил и параметров прокси, фикс автообновления Windows и версии .exe
 ### Добавлено и изменено (дельта относительно v0.9.15)
 - **Опциональные профили (`ProfileStore.kt`, `SettingsViews.kt`, `MainActivity.kt`, `MwVpnService.kt`, `DesktopApp.kt`)**: добавлена настройка `profilesEnabled` (выключена по умолчанию); при выключенной опции скрыты переключатели профилей в шапке/сайдбаре, отключены авто-переключение и применение переопределений, а имя устройства используется только для истории версий.

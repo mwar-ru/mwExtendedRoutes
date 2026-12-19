@@ -960,7 +960,7 @@ object DesktopProxyColorPalette {
         return when {
             norm == "DIRECT" -> if (isDark) DARK_DIRECT else LIGHT_DIRECT
             norm == "REJECT" || norm == "REJECT-DROP" || norm == "PASS" -> if (isDark) DARK_REJECT else LIGHT_REJECT
-            norm == "PWDTT" || norm == "BYEDPI" || norm == "PROXY-BYEDPI" || norm == "ZAPRET" || norm == "PROXY-ZAPRET" ->
+            norm == "WDTT" || norm == "PWDTT" || norm == "BYEDPI" || norm == "PROXY-BYEDPI" || norm == "ZAPRET" || norm == "PROXY-ZAPRET" ->
                 if (isDark) DARK_DPI_ORANGE else LIGHT_DPI_ORANGE
             norm == "TG-WS" || norm == "TG-WS-PROXY" || norm == "PROXY-TG-WS" ->
                 if (isDark) DARK_TG_BLUE else LIGHT_TG_BLUE
@@ -1333,7 +1333,7 @@ object DesktopProxyColorPalette {
         }
         val builtinNames = listOf(
             "DIRECT", "REJECT-DROP", "REJECT", "Proxy-ByeDPI", "Proxy-Zapret", "Proxy-TG-WS",
-            "TG-WS-Proxy", "TG-WS", "ByeDPI", "Zapret", "PWDTT"
+            "TG-WS-Proxy", "TG-WS", "ByeDPI", "Zapret", "WDTT"
         )
         val candidateNames = (colorMap.keys + builtinNames)
             .map { it.trim() }
@@ -1441,7 +1441,7 @@ class DesktopYamlVisualTransformation(
     )
     private val builtinTargetKeywords = setOf(
         "DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "PROXY",
-        "ByeDPI", "Proxy-ByeDPI", "TG-WS", "TG-WS-Proxy", "Proxy-TG-WS", "PWDTT", "Zapret"
+        "ByeDPI", "Proxy-ByeDPI", "TG-WS", "TG-WS-Proxy", "Proxy-TG-WS", "WDTT", "Zapret"
     )
     private val trailingRuleModifiers = setOf("no-resolve", "src")
     private val numberRx = Regex("(?<![A-Za-z0-9_.-])-?[0-9]+(?:\\.[0-9]+)?(?![A-Za-z0-9_.-])")

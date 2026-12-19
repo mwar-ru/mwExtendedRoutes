@@ -332,12 +332,41 @@ object DesktopUpdateManager {
             if (webRes.isSuccess) {
                 val (tagName, htmlUrl, routeUsed) = webRes.getOrThrow()
                 val cleanLatest = tagName.removePrefix("v").removePrefix("V").trim()
-                val assetName = if (DesktopPlatform.isWindows) {
+                var assetName = if (DesktopPlatform.isWindows) {
                     "mwExtendedRoutes-windows-x64-$tagName.zip"
                 } else {
                     "mwExtendedRoutes-linux-x64-$tagName.tar.gz"
                 }
-                val assetUrl = "https://github.com/$owner/$repo/releases/download/$tagName/$assetName"
+                var assetUrl: String? = "https://github.com/$owner/$repo/releases/download/$tagName/$assetName"
+                runCatching {
+                    val expUrl = "https://github.com/$owner/$repo/releases/expanded_assets/$tagName"
+                    val expRes = fetchUrlWithFailover(
+                        url = expUrl,
+                        method = "GET",
+                        headers = mapOf("User-Agent" to "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}"),
+                        timeoutMs = 8000,
+                        followRedirects = true
+                    )
+                    val expBody = expRes.getOrNull()?.body.orEmpty()
+                    if (expBody.isNotBlank()) {
+                        val rx = Regex("href=\"(/[^\"]+/releases/download/[^\"]+)\"")
+                        val hrefs = rx.findAll(expBody).map { it.groupValues[1] }.distinct().toList()
+                        val matched = if (DesktopPlatform.isWindows) {
+                            hrefs.firstOrNull { it.lowercase(Locale.US).let { u -> u.contains("windows") && u.endsWith(".zip") } }
+                                ?: hrefs.firstOrNull { it.lowercase(Locale.US).endsWith(".zip") }
+                        } else {
+                            hrefs.firstOrNull { it.lowercase(Locale.US).let { u -> u.contains("linux") && u.endsWith(".tar.gz") } }
+                                ?: hrefs.firstOrNull { it.lowercase(Locale.US).endsWith(".tar.gz") }
+                        }
+                        if (matched != null) {
+                            assetUrl = "https://github.com$matched"
+                            assetName = matched.substringAfterLast('/')
+                        } else if (hrefs.isNotEmpty()) {
+                            assetUrl = null
+                            assetName = ""
+                        }
+                    }
+                }
                 return@runCatching DesktopReleaseInfo(
                     tagName = tagName,
                     cleanVersion = cleanLatest,

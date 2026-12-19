@@ -52,9 +52,29 @@ try {
 } catch {}
 
 if ($TagName) {
-    $AssetName = "mwExtendedRoutes-windows-x64-$TagName.zip"
-    $AssetUrl = "https://github.com/mwar-ru/mwExtendedRoutes/releases/download/$TagName/$AssetName"
-} else {
+    try {
+        $ExpWc = New-Object System.Net.WebClient
+        $ExpWc.Headers.Add('User-Agent', 'mwExtendedRoutes-Installer')
+        $ExpHtml = $ExpWc.DownloadString("https://github.com/mwar-ru/mwExtendedRoutes/releases/expanded_assets/$TagName")
+        $ExpWc.Dispose()
+        $AllHrefs = [regex]::Matches($ExpHtml, 'href="(/[^"]+/releases/download/[^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+        $WinHref = $AllHrefs | Where-Object { $_ -match 'windows[^/]*\.zip$' } | Select-Object -First 1
+        if (-not $WinHref) {
+            $WinHref = $AllHrefs | Where-Object { $_ -match '\.zip$' } | Select-Object -First 1
+        }
+        if ($WinHref) {
+            $AssetUrl = "https://github.com$WinHref"
+            $AssetName = [System.Uri]::UnescapeDataString(($WinHref -split '/')[-1])
+        } else {
+            $FoundList = if ($AllHrefs) { ($AllHrefs | ForEach-Object { ($_ -split '/')[-1] }) -join ', ' } else { 'нет файлов' }
+            throw "В релизе $TagName не найден Windows ZIP-архив (файлы в релизе: $FoundList). Проверьте https://github.com/mwar-ru/mwExtendedRoutes/releases/tag/$TagName"
+        }
+    } catch {
+        if ($_.Exception.Message -like 'В релизе *') { throw }
+    }
+}
+
+if (-not $AssetUrl) {
     $Rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mwar-ru/mwExtendedRoutes/releases/latest' -Headers @{ 'User-Agent' = 'mwExtendedRoutes-Installer' }
     $Asset = $Rel.assets | Where-Object { $_.name -match 'windows.*\.zip$' } | Select-Object -First 1
     if (-not $Asset) { throw "Не найден Windows ZIP-архив в релизе $($Rel.tag_name)" }
@@ -197,14 +217,21 @@ FINAL_URL="$(curl -fsSLI -o /dev/null -w "%{url_effective}" -A "mwExtendedRoutes
 TAG_NAME="$(printf "%s" "$FINAL_URL" | sed -nE "s|.*/releases/tag/([^/?#]+).*|\1|p")"
 ASSET_URL=""
 if [[ -n "$TAG_NAME" ]]; then
-  ASSET_URL="https://github.com/mwar-ru/mwExtendedRoutes/releases/download/$TAG_NAME/mwExtendedRoutes-linux-x64-$TAG_NAME.tar.gz"
-else
-  REL_JSON="$(curl -fsSL -H "User-Agent: mwExtendedRoutes-Installer" "https://api.github.com/repos/mwar-ru/mwExtendedRoutes/releases/latest")"
-  TAG_NAME="$(printf "%s" "$REL_JSON" | grep -m1 -oE "\"tag_name\":\\s*\"[^\"]+\"" | cut -d"\"" -f4)"
-  ASSET_URL="$(printf "%s" "$REL_JSON" | grep -oE "\"browser_download_url\":\\s*\"[^\"]+linux-x64[^\"]+\\.tar\\.gz\"" | head -n1 | cut -d"\"" -f4)"
+  EXP_HTML="$(curl -fsSL -A "mwExtendedRoutes-Installer" "https://github.com/mwar-ru/mwExtendedRoutes/releases/expanded_assets/$TAG_NAME" || true)"
+  LINUX_HREF="$(printf "%s" "$EXP_HTML" | grep -oE "/[^\"]+/releases/download/[^\"]+linux[^\"]*\\.tar\\.gz" | head -n1 || true)"
+  if [[ -n "$LINUX_HREF" ]]; then
+    ASSET_URL="https://github.com$LINUX_HREF"
+  fi
 fi
 if [[ -z "$ASSET_URL" ]]; then
-  echo "Ошибка: не найден Linux tar.gz архив в релизе ${TAG_NAME:-latest}" >&2
+  REL_JSON="$(curl -fsSL -H "User-Agent: mwExtendedRoutes-Installer" "https://api.github.com/repos/mwar-ru/mwExtendedRoutes/releases/latest" || true)"
+  if [[ -n "$REL_JSON" ]]; then
+    TAG_NAME="${TAG_NAME:-$(printf "%s" "$REL_JSON" | grep -m1 -oE "\"tag_name\":\\s*\"[^\"]+\"" | cut -d"\"" -f4)}"
+    ASSET_URL="$(printf "%s" "$REL_JSON" | grep -oE "\"browser_download_url\":\\s*\"[^\"]+linux-x64[^\"]+\\.tar\\.gz\"" | head -n1 | cut -d"\"" -f4)"
+  fi
+fi
+if [[ -z "$ASSET_URL" ]]; then
+  echo "Ошибка: не найден Linux tar.gz архив в релизе ${TAG_NAME:-latest}. Проверьте https://github.com/mwar-ru/mwExtendedRoutes/releases" >&2
   exit 1
 fi
 

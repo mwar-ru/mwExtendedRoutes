@@ -3075,8 +3075,13 @@ class DesktopPwdttManager {
             java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         }
 
-        fun getOrCreateDeviceId(): String = getOrCreatePersistentSecret("wdtt_device_id.txt") {
+        fun getOrCreateLocalDeviceId(): String = getOrCreatePersistentSecret("wdtt_device_id.txt") {
             java.util.UUID.randomUUID().toString()
+        }
+
+        fun getOrCreateDeviceId(settings: DesktopSettings? = null): String {
+            val fromSettings = settings?.pwdttDeviceId?.trim().orEmpty()
+            return if (fromSettings.isNotBlank()) fromSettings else getOrCreateLocalDeviceId()
         }
 
         /**
@@ -3170,15 +3175,20 @@ class DesktopPwdttManager {
     fun startIfActive(
         settings: DesktopSettings,
         onLog: (String, String) -> Unit = { _, _ -> },
-        onStatusChange: (Boolean, String) -> Unit = { _, _ -> }
+        onStatusChange: (Boolean, String) -> Unit = { _, _ -> },
+        linkOverride: String = ""
     ): Boolean {
-        if (!settings.pwdttEnabled || settings.pwdttLink.isBlank()) {
+        val cleanOverride = linkOverride.trim()
+        val effectiveLink = if (cleanOverride.isNotBlank()) cleanOverride else settings.pwdttLink.trim()
+        val usingOverrideLink = cleanOverride.isNotBlank() && cleanOverride != settings.pwdttLink.trim()
+        val effectiveDeviceId = if (usingOverrideLink) getOrCreateLocalDeviceId() else getOrCreateDeviceId(settings)
+        if (!settings.pwdttEnabled || effectiveLink.isBlank()) {
             stop(onStatusChange)
             statusText = "Отключён"
             onStatusChange(false, statusText)
             return false
         }
-        val parsed = parseWdttLink(settings.pwdttLink.trim())
+        val parsed = parseWdttLink(effectiveLink)
         if (parsed == null) {
             stop(onStatusChange)
             statusText = "Неверная ссылка wdtt:// или tarvis://"
@@ -3199,7 +3209,7 @@ class DesktopPwdttManager {
         val useVkTeams = settings.pwdttVkTeams || parsed.hashes.isEmpty()
         val useTurnTcp = settings.pwdttTurnTcp || parsed.turnTcp
         val turnSni = settings.pwdttTurnSni.trim().ifBlank { parsed.turnSni }
-        val sig = "${settings.pwdttPort}|${settings.pwdttLink.trim()}|$workers|$useVkTeams|$useTurnTcp|$turnSni"
+        val sig = "${settings.pwdttPort}|$effectiveLink|$effectiveDeviceId|$workers|$useVkTeams|$useTurnTcp|$turnSni"
         if (proc?.isAlive == true && activeSignature == sig) {
             onStatusChange(isRunning, statusText)
             return true
@@ -3224,7 +3234,7 @@ class DesktopPwdttManager {
                 "-socks-udp=true",
                 "-listen", "127.0.0.1:0",
                 "-n", workers.toString(),
-                "-device-id", getOrCreateDeviceId(),
+                "-device-id", effectiveDeviceId,
                 "-captcha-mode", "auto",
                 "-fingerprint", "firefox",
                 "-turn-stream-first=${if (useTurnTcp) "true" else "false"}"
@@ -3773,7 +3783,8 @@ data class DesktopProfileEntry(
     val overrideProxiesYaml: String = "",
     val routingModeOverride: String = "",
     val dnsModeOverride: String = "",
-    val globalProxyOverride: String = ""
+    val globalProxyOverride: String = "",
+    val wdttLinkOverride: String = ""
 )
 
 data class DesktopSubscriptionEntry(
@@ -4124,7 +4135,8 @@ object DesktopStoreManager {
                     overrideProxiesYaml = o.optString("overrideProxiesYaml", ""),
                     routingModeOverride = o.optString("routingModeOverride", ""),
                     dnsModeOverride = o.optString("dnsModeOverride", ""),
-                    globalProxyOverride = o.optString("globalProxyOverride", "")
+                    globalProxyOverride = o.optString("globalProxyOverride", ""),
+                    wdttLinkOverride = o.optString("wdttLinkOverride", "").trim()
                 )
             }
             if (migratedLegacyDefault && list.isNotEmpty()) {
@@ -4150,6 +4162,7 @@ object DesktopStoreManager {
                 if (p.routingModeOverride.isNotBlank()) put("routingModeOverride", p.routingModeOverride)
                 if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
                 if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
+                if (p.wdttLinkOverride.isNotBlank()) put("wdttLinkOverride", p.wdttLinkOverride)
             })
         }
         profilesFile.writeText(arr.toString(2), Charsets.UTF_8)
@@ -7345,7 +7358,8 @@ object DesktopYamlHelper {
                 "  - name: \"${DesktopTgWsManager.PROXY_NAME}\"\n    type: socks5\n    server: 127.0.0.1\n    port: ${settings.tgWsPort}\n    udp: false"
             )
         }
-        if (settings.pwdttEnabled && settings.pwdttLink.isNotBlank()) {
+        val effectiveWdttLink = effProf?.wdttLinkOverride?.trim()?.ifBlank { settings.pwdttLink } ?: settings.pwdttLink
+        if (settings.pwdttEnabled && effectiveWdttLink.isNotBlank()) {
             yaml = upsertProxyDefinition(
                 yaml, DesktopPwdttManager.PROXY_NAME,
                 "  - name: \"${DesktopPwdttManager.PROXY_NAME}\"\n    type: socks5\n    server: 127.0.0.1\n    port: ${settings.pwdttPort}\n    udp: true"

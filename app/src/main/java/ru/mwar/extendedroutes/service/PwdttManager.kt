@@ -47,10 +47,72 @@ object PwdttPrefs {
     private const val PREF_NAME = "mw_pwdtt_prefs"
     private const val KEY_PROFILES = "pwdtt_profiles_json"
     private const val KEY_TEAMS_KEY = "wdtt_teams_key_b64url"
+    private const val KEY_LOCAL_DEVICE_ID = "wdtt_local_device_id"
     const val DEFAULT_FIRST_PROXY_NAME = "WDTT"
     const val DEFAULT_FIRST_GROUP_NAME = ""
     const val DEFAULT_FIRST_PORT = 10808
     private const val BYEDPI_RESERVED_PORT = 10809
+
+    fun getOrCreateLocalDeviceId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_LOCAL_DEVICE_ID, null).orEmpty().trim()
+        if (existing.isNotEmpty()) return existing
+        val created = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_LOCAL_DEVICE_ID, created).apply()
+        return created
+    }
+
+    fun resolveEffectiveProfiles(
+        context: Context,
+        profiles: List<PwdttProfile>,
+        activeProfileWdttLinkOverride: String
+    ): List<PwdttProfile> {
+        val cleanOverride = activeProfileWdttLinkOverride.trim()
+        if (cleanOverride.isBlank()) return profiles
+        val parsed = parseWdttLink(cleanOverride) ?: return profiles
+        if (parsed.password.isBlank()) return profiles
+        val localDevId = getOrCreateLocalDeviceId(context)
+        if (profiles.isEmpty()) {
+            return listOf(
+                PwdttProfile(
+                    id = "wdtt-profile-override",
+                    proxyName = DEFAULT_FIRST_PROXY_NAME,
+                    groupName = "",
+                    localPort = DEFAULT_FIRST_PORT,
+                    peerAddr = parsed.peerAddr,
+                    password = parsed.password,
+                    hashes = parsed.hashes,
+                    deviceId = localDevId,
+                    workers = normalizeWorkers(parsed.workers),
+                    obfsMode = "video",
+                    turnTcp = parsed.turnTcp,
+                    enabled = true,
+                    rawLink = cleanOverride,
+                    vkTeams = parsed.vkTeams || parsed.hashes.isEmpty(),
+                    turnSni = parsed.turnSni
+                )
+            )
+        }
+        val targetIdx = profiles.indexOfFirst { it.enabled }.takeIf { it >= 0 } ?: 0
+        return profiles.mapIndexed { idx, p ->
+            if (idx != targetIdx) p
+            else {
+                val sameLink = p.rawLink.trim() == cleanOverride
+                p.copy(
+                    peerAddr = parsed.peerAddr,
+                    password = parsed.password,
+                    hashes = parsed.hashes,
+                    deviceId = if (sameLink && p.deviceId.isNotBlank()) p.deviceId else localDevId,
+                    workers = normalizeWorkers(parsed.workers),
+                    turnTcp = parsed.turnTcp || p.turnTcp,
+                    rawLink = cleanOverride,
+                    vkTeams = parsed.vkTeams || parsed.hashes.isEmpty(),
+                    turnSni = parsed.turnSni.ifBlank { p.turnSni },
+                    enabled = true
+                )
+            }
+        }
+    }
 
     fun getOrCreateTeamsKey(context: Context): String {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)

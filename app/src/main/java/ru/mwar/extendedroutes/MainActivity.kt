@@ -12612,6 +12612,18 @@ private fun DashboardEditPwdttModal(
                 fontFamily = FontFamily.Monospace,
                 color = palette.textMuted
             )
+            Text(
+                text = "device_id: ${editingProfile.deviceId}",
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                color = palette.textSecondary
+            )
+            Text(
+                text = "⚠ Рекомендуется использовать разные WDTT-ссылки для разных устройств. Общий device_id (из единого конфига) стабильно работает только по очереди.",
+                fontSize = 10.sp,
+                color = palette.warning,
+                lineHeight = 13.sp
+            )
             // Все быстрые действия (Пинг, Ссылка, QR) внутри шестерёнки
             Row(
                 modifier = Modifier.fillMaxWidth(),

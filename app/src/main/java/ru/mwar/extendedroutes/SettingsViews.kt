@@ -1079,7 +1079,7 @@ internal fun SettingsTab(
                             activeProfileId = syncConfig.activeProfileId,
                             proxiesYaml = proxiesYaml,
                             palette = palette,
-                            onSaveOverrides = { targetProfileId, rulesText, proxiesOverrideText, modeOv, dnsOv, proxyOv ->
+                            onSaveOverrides = { targetProfileId, rulesText, proxiesOverrideText, modeOv, dnsOv, proxyOv, wdttLinkOv ->
                                 val targetName = collection.profiles.firstOrNull { it.id == targetProfileId }?.name ?: "Профиль"
                                 val nextCol = ProfileStore.updateProfileOverrides(
                                     context = context,
@@ -1088,7 +1088,8 @@ internal fun SettingsTab(
                                     routingModeOverride = modeOv,
                                     dnsModeOverride = dnsOv,
                                     globalProxyOverride = proxyOv,
-                                    overrideProxiesYaml = proxiesOverrideText
+                                    overrideProxiesYaml = proxiesOverrideText,
+                                    wdttLinkOverride = wdttLinkOv
                                 )
                                 onCollectionChanged(nextCol, ProfileStore.loadSyncConfig(context))
                                 if (targetProfileId == syncConfig.activeProfileId) {
@@ -2996,7 +2997,8 @@ private fun ProfileOverridesEditorCard(
         overrideProxiesYaml: String,
         routingModeOverride: String,
         dnsModeOverride: String,
-        globalProxyOverride: String
+        globalProxyOverride: String,
+        wdttLinkOverride: String
     ) -> Unit
 ) {
     var selectedProfileId by remember(activeProfileId, profiles.size) {
@@ -3015,6 +3017,7 @@ private fun ProfileOverridesEditorCard(
     var modeOverride by remember(profile.id, profile.routingModeOverride) { mutableStateOf(profile.routingModeOverride) }
     var dnsOverride by remember(profile.id, profile.dnsModeOverride) { mutableStateOf(profile.dnsModeOverride) }
     var proxyOverride by remember(profile.id, profile.globalProxyOverride) { mutableStateOf(profile.globalProxyOverride) }
+    var wdttLinkOverride by remember(profile.id, profile.wdttLinkOverride) { mutableStateOf(profile.wdttLinkOverride) }
 
     val rulesCount = remember(rulesInput) {
         ru.mwar.extendedroutes.data.ProxyLinkParser.countProfileOverrideRules(rulesInput)
@@ -3026,7 +3029,8 @@ private fun ProfileOverridesEditorCard(
         proxiesOverrideInput.trimEnd() != profile.overrideProxiesYaml.trimEnd() ||
         modeOverride.trim() != profile.routingModeOverride.trim() ||
         dnsOverride.trim() != profile.dnsModeOverride.trim() ||
-        proxyOverride.trim() != profile.globalProxyOverride.trim()
+        proxyOverride.trim() != profile.globalProxyOverride.trim() ||
+        wdttLinkOverride.trim() != profile.wdttLinkOverride.trim()
 
     val firstProxyName = remember(proxiesYaml) {
         ru.mwar.extendedroutes.data.ProxyLinkParser.extractProxiesFromYaml(proxiesYaml)
@@ -3037,7 +3041,7 @@ private fun ProfileOverridesEditorCard(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.surface, RoundedCornerShape(12.dp))
-            .border(1.dp, if (rulesCount > 0 || proxiesCount > 0 || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(12.dp))
+            .border(1.dp, if (rulesCount > 0 || proxiesCount > 0 || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank() || wdttLinkOverride.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(12.dp))
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -3207,20 +3211,36 @@ private fun ProfileOverridesEditorCard(
             modifier = Modifier.fillMaxWidth()
         )
 
+        OutlinedTextField(
+            value = wdttLinkOverride,
+            onValueChange = { wdttLinkOverride = it },
+            singleLine = true,
+            label = { Text("Своя WDTT-ссылка для профиля (пусто = из общего конфига)", fontSize = 10.5.sp) },
+            placeholder = { Text("wdtt://connect?... или tarvis://connect?...", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace) },
+            textStyle = TextStyle(fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            text = "⚠ Рекомендуется использовать разные WDTT-ссылки для разных устройств (при переопределении берётся локальный device_id этого устройства).",
+            fontSize = 10.sp,
+            color = palette.warning,
+            lineHeight = 13.sp
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
                 enabled = hasChanges,
-                onClick = { onSaveOverrides(profile.id, rulesInput, proxiesOverrideInput, modeOverride, dnsOverride, proxyOverride) },
+                onClick = { onSaveOverrides(profile.id, rulesInput, proxiesOverrideInput, modeOverride, dnsOverride, proxyOverride, wdttLinkOverride) },
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 modifier = Modifier.weight(1f).height(34.dp)
             ) {
                 Text("Сохранить настройки профиля", fontSize = 11.sp, color = Color.White)
             }
-            if (rulesInput.isNotBlank() || proxiesOverrideInput.isNotBlank() || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank()) {
+            if (rulesInput.isNotBlank() || proxiesOverrideInput.isNotBlank() || modeOverride.isNotBlank() || dnsOverride.isNotBlank() || proxyOverride.isNotBlank() || wdttLinkOverride.isNotBlank()) {
                 OutlinedButton(
                     onClick = {
                         rulesInput = ""
@@ -3228,7 +3248,8 @@ private fun ProfileOverridesEditorCard(
                         modeOverride = ""
                         dnsOverride = ""
                         proxyOverride = ""
-                        onSaveOverrides(profile.id, "", "", "", "", "")
+                        wdttLinkOverride = ""
+                        onSaveOverrides(profile.id, "", "", "", "", "", "")
                     },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier.height(34.dp)

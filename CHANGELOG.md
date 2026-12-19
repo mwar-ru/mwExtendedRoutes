@@ -2,6 +2,12 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v0.9.19] — Перенос WDTT и device_id через единый конфиг и переопределение WDTT-ссылки на профиль
+### Добавлено и изменено (дельта относительно v0.9.18)
+- **Синхронизация WDTT и `device_id` (`DesktopModels.kt`, `DesktopEngines.kt`, `DesktopApp.kt`, `ProfileStore.kt`)**: экспорт и импорт `backupExtras.pwdttProfiles` (включая `rawLink` и `deviceId`) в Desktop JSON v1 бандле, поле `pwdttDeviceId` в `DesktopSettings`, отображение/копирование/генерация `device_id` на ПК и просмотр `device_id` в настройках WDTT на Android.
+- **Переопределение WDTT-ссылки на профиль (`DesktopModels.kt`, `DesktopEngines.kt`, `DesktopApp.kt`, `ProfileStore.kt`, `PwdttManager.kt`, `SettingsViews.kt`, `MwVpnService.kt`)**: добавлено поле `wdttLinkOverride` в профили ПК и Android; при переопределении ссылки автоматически используется локальный `device_id` устройства вместо общего.
+- **Предупреждение о мульти-устройствах (`DesktopApp.kt`, `SettingsViews.kt`, `MainActivity.kt`)**: добавлено предупреждение о том, что рекомендуется использовать разные WDTT-ссылки для разных устройств (общий `device_id` работает стабильно только по очереди).
+
 ## [v0.9.18] — Исправление автообновления Windows/Linux, безлимитные логи сессии и улучшенная диагностика WDTT на Android
 ### Добавлено и изменено (дельта относительно v0.9.17)
 - **Исправление автообновления Windows и Linux (`DesktopEngines.kt`, `DesktopApp.kt`)**: запуск `apply-update.ps1` через `-EncodedCommand` (UTF-16LE Base64) с ожиданием старта лаунчера (устраняет скрытый сбой кавычек у `-File`), UTF-8 BOM для PowerShell 5.1, остановка `winws2`, подробный лог `robocopy` и фолбек на `Copy-Item`; на Linux добавлены остановка дочерних процессов, очистка старых `desktop-*.jar`, проверка кода возврата `cp -rf` и трассировка в `logs/apply-update.log`.

@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.18"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "0.9.19"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -927,6 +927,7 @@ data class DesktopSettings(
     val pwdttTurnTcp: Boolean = false,
     val pwdttVkTeams: Boolean = true,
     val pwdttTurnSni: String = "",
+    val pwdttDeviceId: String = "",
     val deviceName: String = runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop"),
     val lanBypassEnabled: Boolean = true,
     val minimizeToTray: Boolean = true,
@@ -1355,6 +1356,7 @@ object DesktopSettingsStore {
                 pwdttTurnTcp = j.optBoolean("pwdttTurnTcp", false),
                 pwdttVkTeams = j.optBoolean("pwdttVkTeams", true),
                 pwdttTurnSni = j.optString("pwdttTurnSni", ""),
+                pwdttDeviceId = j.optString("pwdttDeviceId", "").trim(),
                 deviceName = j.optString("deviceName", DesktopSettings().deviceName),
                 lanBypassEnabled = j.optBoolean("lanBypassEnabled", true),
                 minimizeToTray = j.optBoolean("minimizeToTray", true),
@@ -1450,6 +1452,7 @@ object DesktopSettingsStore {
             put("pwdttTurnTcp", s.pwdttTurnTcp)
             put("pwdttVkTeams", s.pwdttVkTeams)
             put("pwdttTurnSni", s.pwdttTurnSni)
+            if (s.pwdttDeviceId.isNotBlank()) put("pwdttDeviceId", s.pwdttDeviceId.trim())
             put("deviceName", s.deviceName)
             put("lanBypassEnabled", s.lanBypassEnabled)
             put("minimizeToTray", s.minimizeToTray)
@@ -1563,6 +1566,7 @@ object DesktopSettingsStore {
                 if (p.routingModeOverride.isNotBlank()) put("routingModeOverride", p.routingModeOverride)
                 if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
                 if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
+                if (p.wdttLinkOverride.isNotBlank()) put("wdttLinkOverride", p.wdttLinkOverride)
             })
         }
         val bindingsObj = JSONObject().put(settings.deviceName, settings.activeProfileId)
@@ -1619,6 +1623,31 @@ object DesktopSettingsStore {
                     put("strategy", settings.zapretStrategy)
                     put("favoriteKeys", JSONArray(settings.byeDpiFavoritePresetKeys))
                 })
+                if (settings.pwdttLink.isNotBlank()) {
+                    val parsedWdtt = DesktopPwdttManager.parseWdttLink(settings.pwdttLink.trim())
+                    if (parsedWdtt != null) {
+                        val effectiveDeviceId = DesktopPwdttManager.getOrCreateDeviceId(settings)
+                        val pwdttArr = JSONArray()
+                        pwdttArr.put(JSONObject().apply {
+                            put("id", "wdtt-shared")
+                            put("proxyName", DesktopPwdttManager.PROXY_NAME)
+                            put("groupName", "")
+                            put("localPort", settings.pwdttPort)
+                            put("peerAddr", parsedWdtt.peerAddr)
+                            put("password", parsedWdtt.password)
+                            put("hashes", JSONArray(parsedWdtt.hashes))
+                            put("deviceId", effectiveDeviceId)
+                            put("workers", DesktopPwdttManager.normalizeWorkers(settings.pwdttWorkers))
+                            put("obfsMode", settings.pwdttObfsMode.ifBlank { "video" })
+                            put("turnTcp", settings.pwdttTurnTcp || parsedWdtt.turnTcp)
+                            put("enabled", settings.pwdttEnabled)
+                            put("rawLink", settings.pwdttLink.trim())
+                            put("vkTeams", settings.pwdttVkTeams || parsedWdtt.hashes.isEmpty())
+                            put("turnSni", settings.pwdttTurnSni.trim().ifBlank { parsedWdtt.turnSni })
+                        })
+                        put("pwdttProfiles", pwdttArr)
+                    }
+                }
                 DesktopPendingChangeStore.load()?.let { pending ->
                     put("pendingHotChange", pending.toJson())
                 }
@@ -1695,6 +1724,7 @@ object DesktopSettingsStore {
                     val incModeOv = o.optString("routingModeOverride", "")
                     val incDnsOv = o.optString("dnsModeOverride", "")
                     val incGlobalProxyOv = o.optString("globalProxyOverride", "")
+                    val incWdttLinkOv = o.optString("wdttLinkOverride", "").trim()
                     val incYaml = o.optString("configYaml", "").trim().ifBlank {
                         val p1 = o.optString("baseYaml", "").trim()
                         val p2 = o.optString("proxiesYaml", "").trim()
@@ -1715,14 +1745,16 @@ object DesktopSettingsStore {
                         overrideProxiesYaml = incOvProxies,
                         routingModeOverride = incModeOv,
                         dnsModeOverride = incDnsOv,
-                        globalProxyOverride = incGlobalProxyOv
+                        globalProxyOverride = incGlobalProxyOv,
+                        wdttLinkOverride = incWdttLinkOv
                     )
                     val prev = byId[id]
                     if (prev == null) {
                         byId[id] = incEntry
                     } else if (incUpdatedAt >= prev.updatedAt) {
                         val incHasAnyOv = incOvRules.isNotBlank() || incOvProxies.isNotBlank() ||
-                            incModeOv.isNotBlank() || incDnsOv.isNotBlank() || incGlobalProxyOv.isNotBlank()
+                            incModeOv.isNotBlank() || incDnsOv.isNotBlank() || incGlobalProxyOv.isNotBlank() ||
+                            incWdttLinkOv.isNotBlank()
                         byId[id] = if (incHasAnyOv) {
                             incEntry
                         } else {
@@ -1731,7 +1763,8 @@ object DesktopSettingsStore {
                                 overrideProxiesYaml = prev.overrideProxiesYaml,
                                 routingModeOverride = prev.routingModeOverride,
                                 dnsModeOverride = prev.dnsModeOverride,
-                                globalProxyOverride = prev.globalProxyOverride
+                                globalProxyOverride = prev.globalProxyOverride,
+                                wdttLinkOverride = prev.wdttLinkOverride
                             )
                         }
                     }
@@ -1771,6 +1804,41 @@ object DesktopSettingsStore {
             }
         }
 
+        var impPwdttEnabled = current.pwdttEnabled
+        var impPwdttPort = current.pwdttPort
+        var impPwdttLink = current.pwdttLink
+        var impPwdttWorkers = current.pwdttWorkers
+        var impPwdttObfsMode = current.pwdttObfsMode
+        var impPwdttTurnTcp = current.pwdttTurnTcp
+        var impPwdttVkTeams = current.pwdttVkTeams
+        var impPwdttTurnSni = current.pwdttTurnSni
+        var impPwdttDeviceId = current.pwdttDeviceId
+        extras?.optJSONArray("pwdttProfiles")?.let { arr ->
+            var picked: JSONObject? = null
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("rawLink").isNotBlank() && o.optBoolean("enabled", true)) {
+                    picked = o
+                    break
+                }
+                if (picked == null && o.optString("rawLink").isNotBlank()) picked = o
+            }
+            picked?.let { o ->
+                impPwdttEnabled = o.optBoolean("enabled", current.pwdttEnabled)
+                impPwdttPort = o.optInt("localPort", current.pwdttPort).coerceIn(1024, 65535)
+                impPwdttLink = o.optString("rawLink", current.pwdttLink).trim().ifBlank { current.pwdttLink }
+                impPwdttWorkers = DesktopPwdttManager.normalizeWorkers(o.optInt("workers", current.pwdttWorkers))
+                impPwdttObfsMode = o.optString("obfsMode", current.pwdttObfsMode).ifBlank { "video" }
+                impPwdttTurnTcp = o.optBoolean("turnTcp", current.pwdttTurnTcp)
+                impPwdttVkTeams = o.optBoolean("vkTeams", current.pwdttVkTeams)
+                impPwdttTurnSni = o.optString("turnSni", current.pwdttTurnSni)
+                val incDev = o.optString("deviceId", "").trim()
+                if (incDev.isNotBlank()) {
+                    impPwdttDeviceId = incDev
+                }
+            }
+        }
+
         val next = current.copy(
             routingMode = DesktopRoutingMode.fromKey(chosenProfile?.optString("routingMode", current.routingMode.key)),
             byeDpiEnabled = chosenProfile?.optBoolean("byeDpiEnabled", current.byeDpiEnabled) ?: current.byeDpiEnabled,
@@ -1803,7 +1871,16 @@ object DesktopSettingsStore {
             dpiActiveEngine = importedDpiEngine,
             zapretEnabled = zap?.optBoolean("enabled", current.zapretEnabled) ?: current.zapretEnabled,
             zapretDirPath = zap?.optString("dirPath", current.zapretDirPath) ?: current.zapretDirPath,
-            zapretStrategy = zap?.optString("strategy", current.zapretStrategy)?.ifBlank { current.zapretStrategy } ?: current.zapretStrategy
+            zapretStrategy = zap?.optString("strategy", current.zapretStrategy)?.ifBlank { current.zapretStrategy } ?: current.zapretStrategy,
+            pwdttEnabled = impPwdttEnabled,
+            pwdttPort = impPwdttPort,
+            pwdttLink = impPwdttLink,
+            pwdttWorkers = impPwdttWorkers,
+            pwdttObfsMode = impPwdttObfsMode,
+            pwdttTurnTcp = impPwdttTurnTcp,
+            pwdttVkTeams = impPwdttVkTeams,
+            pwdttTurnSni = impPwdttTurnSni,
+            pwdttDeviceId = impPwdttDeviceId
         )
         val sharedTop = root.optString("sharedConfigYaml", "").trim()
         val importedYaml = if (sharedTop.isNotEmpty()) {

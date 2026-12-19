@@ -235,7 +235,13 @@ class MwVpnService : VpnService() {
             val byeDpiOk = byeDpiManager.start(byeDpiSettings)
             val tgWsSettings = TgWsPrefs.load(this)
             val tgWsOk = tgWsManager.startIfActive(tgWsSettings, rawYaml)
-            val pwdttCount = pwdttManager.startAll(PwdttPrefs.loadProfiles(this))
+            val activeProfForWdtt = runCatching { ProfileStore.getActiveProfileIfEnabled(this) }.getOrNull()
+            val effectivePwdttProfiles = PwdttPrefs.resolveEffectiveProfiles(
+                this,
+                PwdttPrefs.loadProfiles(this),
+                activeProfForWdtt?.wdttLinkOverride.orEmpty()
+            )
+            val pwdttCount = pwdttManager.startAll(effectivePwdttProfiles)
 
             val builder = Builder()
                 .setSession("mwExtendedRoutes")
@@ -402,7 +408,12 @@ class MwVpnService : VpnService() {
 
     private fun restartPwdttOnly() {
         CoreState.clearErrorBanner()
-        val profiles = PwdttPrefs.loadProfiles(this)
+        val activeProfForWdtt = runCatching { ProfileStore.getActiveProfileIfEnabled(this) }.getOrNull()
+        val profiles = PwdttPrefs.resolveEffectiveProfiles(
+            this,
+            PwdttPrefs.loadProfiles(this),
+            activeProfForWdtt?.wdttLinkOverride.orEmpty()
+        )
         if (!CoreState.state.value.running) {
             val status = when {
                 profiles.isEmpty() -> "Не настроен"

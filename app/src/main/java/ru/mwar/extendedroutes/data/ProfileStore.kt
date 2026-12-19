@@ -56,7 +56,8 @@ data class AppProfile(
     val overrideProxiesYaml: String = "",
     val routingModeOverride: String = "",
     val dnsModeOverride: String = "",
-    val globalProxyOverride: String = ""
+    val globalProxyOverride: String = "",
+    val wdttLinkOverride: String = ""
 ) {
     fun toConfigParts(): ConfigParts = ConfigParts(
         base = baseYaml,
@@ -892,13 +893,15 @@ object ProfileStore {
         routingModeOverride: String,
         dnsModeOverride: String,
         globalProxyOverride: String,
-        overrideProxiesYaml: String = ""
+        overrideProxiesYaml: String = "",
+        wdttLinkOverride: String = ""
     ): ProfileCollection {
         val currentParts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
         val (col, _) = ensureInitialized(context, currentParts)
         val now = System.currentTimeMillis()
         val cleanRules = overrideRulesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
         val cleanProxies = overrideProxiesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+        val cleanWdttLink = wdttLinkOverride.trim()
         val updated = col.profiles.map { p ->
             if (p.id == profileId) {
                 p.copy(
@@ -907,6 +910,7 @@ object ProfileStore {
                     routingModeOverride = routingModeOverride.trim(),
                     dnsModeOverride = dnsModeOverride.trim(),
                     globalProxyOverride = globalProxyOverride.trim(),
+                    wdttLinkOverride = cleanWdttLink,
                     updatedAtMs = now
                 )
             } else p
@@ -1171,7 +1175,8 @@ object ProfileStore {
                             inc.overrideProxiesYaml.isNotBlank() ||
                             inc.routingModeOverride.isNotBlank() ||
                             inc.dnsModeOverride.isNotBlank() ||
-                            inc.globalProxyOverride.isNotBlank()
+                            inc.globalProxyOverride.isNotBlank() ||
+                            inc.wdttLinkOverride.isNotBlank()
                         byId[inc.id] = if (incHasAnyOv) {
                             inc
                         } else {
@@ -1180,7 +1185,8 @@ object ProfileStore {
                                 overrideProxiesYaml = prev.overrideProxiesYaml,
                                 routingModeOverride = prev.routingModeOverride,
                                 dnsModeOverride = prev.dnsModeOverride,
-                                globalProxyOverride = prev.globalProxyOverride
+                                globalProxyOverride = prev.globalProxyOverride,
+                                wdttLinkOverride = prev.wdttLinkOverride
                             )
                         }
                     }
@@ -1698,13 +1704,15 @@ object ProfileStore {
                     inc.overrideProxiesYaml.isNotBlank() ||
                     inc.routingModeOverride.isNotBlank() ||
                     inc.dnsModeOverride.isNotBlank() ||
-                    inc.globalProxyOverride.isNotBlank()
+                    inc.globalProxyOverride.isNotBlank() ||
+                    inc.wdttLinkOverride.isNotBlank()
                 if (incHasAnyOv && (
                         inc.overrideRulesYaml != prev.overrideRulesYaml ||
                         inc.overrideProxiesYaml != prev.overrideProxiesYaml ||
                         inc.routingModeOverride != prev.routingModeOverride ||
                         inc.dnsModeOverride != prev.dnsModeOverride ||
-                        inc.globalProxyOverride != prev.globalProxyOverride
+                        inc.globalProxyOverride != prev.globalProxyOverride ||
+                        inc.wdttLinkOverride != prev.wdttLinkOverride
                     )
                 ) {
                     byId[inc.id] = prev.copy(
@@ -1713,6 +1721,7 @@ object ProfileStore {
                         routingModeOverride = inc.routingModeOverride,
                         dnsModeOverride = inc.dnsModeOverride,
                         globalProxyOverride = inc.globalProxyOverride,
+                        wdttLinkOverride = inc.wdttLinkOverride,
                         updatedAtMs = inc.updatedAtMs
                     )
                     profilesChanged = true
@@ -1768,6 +1777,7 @@ object ProfileStore {
                     if (p.routingModeOverride.isNotBlank()) put("routingModeOverride", p.routingModeOverride)
                     if (p.dnsModeOverride.isNotBlank()) put("dnsModeOverride", p.dnsModeOverride)
                     if (p.globalProxyOverride.isNotBlank()) put("globalProxyOverride", p.globalProxyOverride)
+                    if (p.wdttLinkOverride.isNotBlank()) put("wdttLinkOverride", p.wdttLinkOverride)
                 }
             )
         }
@@ -1826,7 +1836,8 @@ object ProfileStore {
                     overrideProxiesYaml = o.optString("overrideProxiesYaml", ""),
                     routingModeOverride = o.optString("routingModeOverride", ""),
                     dnsModeOverride = o.optString("dnsModeOverride", ""),
-                    globalProxyOverride = o.optString("globalProxyOverride", "")
+                    globalProxyOverride = o.optString("globalProxyOverride", ""),
+                    wdttLinkOverride = o.optString("wdttLinkOverride", "").trim()
                 )
             )
         }

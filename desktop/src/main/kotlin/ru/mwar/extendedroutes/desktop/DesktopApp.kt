@@ -1705,13 +1705,14 @@ class DesktopAppController {
             append("|mp=").append(s.mixedPort)
             append("|bd=").append(s.byeDpiEnabled).append(":").append(s.dpiActiveEngine).append(":").append(s.byeDpiPort)
             append("|tg=").append(s.tgWsEnabled).append(":").append(s.tgWsPort).append(":").append(s.tgWsDcIps)
-            append("|pw=").append(s.pwdttEnabled).append(":").append(s.pwdttPort).append(":").append(s.pwdttLink).append(":").append(s.pwdttWorkers).append(":").append(s.pwdttVkTeams).append(":").append(s.pwdttTurnTcp).append(":").append(s.pwdttTurnSni)
+            append("|pw=").append(s.pwdttEnabled).append(":").append(s.pwdttPort).append(":").append(s.pwdttLink).append(":").append(s.pwdttWorkers).append(":").append(s.pwdttVkTeams).append(":").append(s.pwdttTurnTcp).append(":").append(s.pwdttTurnSni).append(":").append(s.pwdttDeviceId)
             val activeProf = if (s.profilesEnabled) profiles.firstOrNull { it.id == s.activeProfileId } else null
             if (activeProf != null) {
                 append("|prof=").append(activeProf.id)
                     .append(":").append(activeProf.routingModeOverride)
                     .append(":").append(activeProf.dnsModeOverride)
                     .append(":").append(activeProf.globalProxyOverride)
+                    .append(":").append(activeProf.wdttLinkOverride)
                     .append(":").append(activeProf.overrideRulesYaml)
                     .append(":").append(activeProf.overrideProxiesYaml)
             }
@@ -2006,7 +2007,8 @@ class DesktopAppController {
             prevS.pwdttWorkers != nextS.pwdttWorkers ||
             prevS.pwdttVkTeams != nextS.pwdttVkTeams ||
             prevS.pwdttTurnTcp != nextS.pwdttTurnTcp ||
-            prevS.pwdttTurnSni != nextS.pwdttTurnSni
+            prevS.pwdttTurnSni != nextS.pwdttTurnSni ||
+            prevS.pwdttDeviceId != nextS.pwdttDeviceId
         ) return true
         return DesktopYamlHelper.extractStructuralCoreFingerprint(prevYaml) !=
             DesktopYamlHelper.extractStructuralCoreFingerprint(nextYaml)
@@ -2505,14 +2507,26 @@ class DesktopAppController {
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
+    fun effectiveWdttLink(targetSettings: DesktopSettings = settings): String {
+        val activeProf = if (targetSettings.profilesEnabled) {
+            profiles.firstOrNull { it.id == targetSettings.activeProfileId }
+        } else null
+        return activeProf?.wdttLinkOverride?.trim()?.ifBlank { targetSettings.pwdttLink.trim() }
+            ?: targetSettings.pwdttLink.trim()
+    }
+
     fun syncPwdttEngine(targetSettings: DesktopSettings = settings): Boolean {
+        val activeProf = if (targetSettings.profilesEnabled) {
+            profiles.firstOrNull { it.id == targetSettings.activeProfileId }
+        } else null
         val ok = pwdttManager.startIfActive(
             settings = targetSettings,
             onLog = { lvl, m -> addLog(lvl, "WDTT", m) },
             onStatusChange = { r, st ->
                 pwdttRunning = r
                 pwdttStatusText = st
-            }
+            },
+            linkOverride = activeProf?.wdttLinkOverride.orEmpty()
         )
         pwdttRunning = pwdttManager.isRunning
         pwdttStatusText = pwdttManager.statusText
@@ -2529,7 +2543,8 @@ class DesktopAppController {
     }
 
     fun applyWdttSettings(next: DesktopSettings, label: String = "Настройки WDTT") {
-        val wdttActiveInYaml = next.pwdttEnabled && next.pwdttLink.isNotBlank()
+        val effLink = effectiveWdttLink(next)
+        val wdttActiveInYaml = next.pwdttEnabled && effLink.isNotBlank()
         val updatedYaml = DesktopYamlHelper.syncWdttProxyInConfig(configYaml, wdttActiveInYaml, next.pwdttPort)
         updateSettings(next)
         if (updatedYaml != DesktopYamlHelper.normalizeYaml(configYaml)) {
@@ -2687,7 +2702,10 @@ class DesktopAppController {
         val suffix = if (rulesCnt > 0) " (локальных правил профиля: $rulesCnt)" else ""
         addLog("INFO", "Profile", "Активирован профиль: ${target.name}$suffix")
         if (running) {
-            controllerScope.launch(Dispatchers.IO) { reloadIfRunning() }
+            controllerScope.launch(Dispatchers.IO) {
+                syncPwdttEngine(nextSettings)
+                reloadIfRunning()
+            }
         }
     }
 
@@ -2697,10 +2715,12 @@ class DesktopAppController {
         routingModeOverride: String,
         dnsModeOverride: String,
         globalProxyOverride: String,
-        overrideProxiesYaml: String = ""
+        overrideProxiesYaml: String = "",
+        wdttLinkOverride: String = ""
     ) {
         val cleanRules = overrideRulesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
         val cleanProxies = overrideProxiesYaml.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+        val cleanWdttLink = wdttLinkOverride.trim()
         val updated = profiles.map { p ->
             if (p.id == profileId) {
                 p.copy(
@@ -2709,6 +2729,7 @@ class DesktopAppController {
                     routingModeOverride = routingModeOverride.trim(),
                     dnsModeOverride = dnsModeOverride.trim(),
                     globalProxyOverride = globalProxyOverride.trim(),
+                    wdttLinkOverride = cleanWdttLink,
                     updatedAt = System.currentTimeMillis()
                 )
             } else p
@@ -2717,9 +2738,12 @@ class DesktopAppController {
         DesktopStoreManager.saveProfiles(updated)
         maybeWriteAutoSyncFile(settings, configYaml)
         val targetName = updated.firstOrNull { it.id == profileId }?.name ?: profileId
-        addLog("INFO", "Profile", "Сохранены локальные правила/прокси-переопределения профиля «$targetName»")
+        addLog("INFO", "Profile", "Сохранены локальные правила/переопределения профиля «$targetName»")
         if (running && settings.profilesEnabled && settings.activeProfileId == profileId) {
-            controllerScope.launch(Dispatchers.IO) { reloadIfRunning() }
+            controllerScope.launch(Dispatchers.IO) {
+                syncPwdttEngine(settings)
+                reloadIfRunning()
+            }
         }
     }
 
@@ -11407,6 +11431,7 @@ private fun DesktopDashboardPwdttCard(
     var portInput by remember(s.pwdttPort) { mutableStateOf(s.pwdttPort.toString()) }
     var workersInput by remember(s.pwdttWorkers) { mutableStateOf(DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers).toString()) }
     var turnSniInput by remember(s.pwdttTurnSni) { mutableStateOf(s.pwdttTurnSni) }
+    var deviceIdInput by remember(s.pwdttDeviceId) { mutableStateOf(DesktopPwdttManager.getOrCreateDeviceId(s)) }
     var newPwdttRuleType by remember { mutableStateOf("DOMAIN-SUFFIX") }
     var newPwdttRuleValue by remember { mutableStateOf("") }
     var showPwdttQrDialog by remember { mutableStateOf(false) }
@@ -11498,12 +11523,19 @@ private fun DesktopDashboardPwdttCard(
                     pwdttLink = cleanLink,
                     pwdttPort = nextPort,
                     pwdttWorkers = nextWorkers,
-                    pwdttTurnSni = turnSniInput.trim()
+                    pwdttTurnSni = turnSniInput.trim(),
+                    pwdttDeviceId = deviceIdInput.trim()
                 )
                 scope.launch(Dispatchers.IO) {
                     controller.applyWdttSettings(next, "Обновлены настройки WDTT (:$nextPort)")
                 }
             }
+            Text(
+                text = "⚠ Рекомендуется использовать разные WDTT-ссылки для разных устройств. Общий device_id (переносится через единый конфиг) стабильно работает только по очереди.",
+                fontSize = 10.sp,
+                color = palette.warning,
+                lineHeight = 13.sp
+            )
             OutlinedTextField(
                 value = linkInput,
                 onValueChange = { linkInput = it },
@@ -11511,6 +11543,35 @@ private fun DesktopDashboardPwdttCard(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = deviceIdInput,
+                    onValueChange = { deviceIdInput = it.trim() },
+                    label = { Text("device_id (переносится в конфиге)", fontSize = 10.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(fontSize = 10.5.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            val sel = java.awt.datatransfer.StringSelection(deviceIdInput.trim())
+                            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                        }
+                        pwdttShareHint = "device_id скопирован"
+                    }
+                ) { Text("Копировать", fontSize = 10.sp, maxLines = 1, softWrap = false) }
+                OutlinedButton(
+                    onClick = {
+                        deviceIdInput = java.util.UUID.randomUUID().toString()
+                        pwdttShareHint = "Сгенерирован новый device_id — нажмите «Применить»"
+                    }
+                ) { Text("Новый", fontSize = 10.sp, maxLines = 1, softWrap = false) }
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -18669,13 +18730,17 @@ private fun DesktopProfileOverridesEditorCard(
     var profProxyOv by remember(targetProf.id, targetProf.globalProxyOverride) {
         mutableStateOf(targetProf.globalProxyOverride)
     }
+    var profWdttLinkOv by remember(targetProf.id, targetProf.wdttLinkOverride) {
+        mutableStateOf(targetProf.wdttLinkOverride)
+    }
     val profRulesCnt = remember(profRulesInput) { DesktopYamlHelper.countProfileOverrideRules(profRulesInput) }
     val profProxiesCnt = remember(profProxiesInput) { DesktopYamlHelper.countProfileProxyOverrides(profProxiesInput) }
     val profOvDirty = profRulesInput.trimEnd() != targetProf.overrideRulesYaml.trimEnd() ||
         profProxiesInput.trimEnd() != targetProf.overrideProxiesYaml.trimEnd() ||
         profModeOv.trim() != targetProf.routingModeOverride.trim() ||
         profDnsOv.trim() != targetProf.dnsModeOverride.trim() ||
-        profProxyOv.trim() != targetProf.globalProxyOverride.trim()
+        profProxyOv.trim() != targetProf.globalProxyOverride.trim() ||
+        profWdttLinkOv.trim() != targetProf.wdttLinkOverride.trim()
 
     val firstProxyName = remember(controller.configYaml) {
         DesktopYamlHelper.parseProxyEntries(controller.configYaml).firstOrNull { !it.commented }?.name ?: "Proxy-Name"
@@ -18687,7 +18752,7 @@ private fun DesktopProfileOverridesEditorCard(
             .background(palette.surface, RoundedCornerShape(12.dp))
             .border(
                 1.dp,
-                if (profRulesCnt > 0 || profProxiesCnt > 0 || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border,
+                if (profRulesCnt > 0 || profProxiesCnt > 0 || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank() || profWdttLinkOv.isNotBlank()) palette.primary.copy(alpha = 0.55f) else palette.border,
                 RoundedCornerShape(12.dp)
             )
             .padding(14.dp),
@@ -18859,6 +18924,22 @@ private fun DesktopProfileOverridesEditorCard(
             modifier = Modifier.fillMaxWidth()
         )
 
+        OutlinedTextField(
+            value = profWdttLinkOv,
+            onValueChange = { profWdttLinkOv = it },
+            singleLine = true,
+            label = { Text("Своя WDTT-ссылка для профиля (пусто = из общего конфига)", fontSize = 10.5.sp) },
+            placeholder = { Text("wdtt://connect?... или tarvis://connect?...", fontSize = 10.5.sp, fontFamily = DesktopMonoFont) },
+            textStyle = TextStyle(fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            text = "⚠ Рекомендуется задавать отдельную WDTT-ссылку на каждое устройство (при переопределении используется локальный device_id этого ПК).",
+            fontSize = 10.sp,
+            color = palette.warning,
+            lineHeight = 13.sp
+        )
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(
                 enabled = profOvDirty,
@@ -18869,11 +18950,12 @@ private fun DesktopProfileOverridesEditorCard(
                         routingModeOverride = profModeOv,
                         dnsModeOverride = profDnsOv,
                         globalProxyOverride = profProxyOv,
-                        overrideProxiesYaml = profProxiesInput
+                        overrideProxiesYaml = profProxiesInput,
+                        wdttLinkOverride = profWdttLinkOv
                     )
                 }
             ) { Text("Сохранить настройки профиля", fontSize = 11.5.sp) }
-            if (profRulesInput.isNotBlank() || profProxiesInput.isNotBlank() || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank()) {
+            if (profRulesInput.isNotBlank() || profProxiesInput.isNotBlank() || profModeOv.isNotBlank() || profDnsOv.isNotBlank() || profProxyOv.isNotBlank() || profWdttLinkOv.isNotBlank()) {
                 OutlinedButton(
                     onClick = {
                         profRulesInput = ""
@@ -18881,7 +18963,8 @@ private fun DesktopProfileOverridesEditorCard(
                         profModeOv = ""
                         profDnsOv = ""
                         profProxyOv = ""
-                        controller.updateProfileOverrides(targetProf.id, "", "", "", "", "")
+                        profWdttLinkOv = ""
+                        controller.updateProfileOverrides(targetProf.id, "", "", "", "", "", "")
                     }
                 ) { Text("Сбросить переопределения", fontSize = 11.sp) }
             }

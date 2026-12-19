@@ -7242,7 +7242,7 @@ private fun DesktopDashboardProxiesCard(
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val addProxyAction = {
+                    val addProxyAction: () -> Unit = {
                         val raw = proxyUriInput.trim()
                         if (raw.startsWith("wdtt://", true) || raw.startsWith("tarvis://", true) || raw.startsWith("qwdtt://", true)) {
                             val parsedWdtt = DesktopPwdttManager.parseWdttLink(raw)

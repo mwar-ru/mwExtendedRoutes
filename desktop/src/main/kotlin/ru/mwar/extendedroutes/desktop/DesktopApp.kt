@@ -7522,11 +7522,15 @@ private fun DesktopDashboardProxiesCard(
                             val memberOfGroups = remember(parsedGroups, p.name) {
                                 parsedGroups.filter { g -> g.proxies.any { it.equals(p.name, ignoreCase = true) } }.map { it.name }
                             }
+                            val rulesCount = remember(controller.configYaml, p.name) {
+                                DesktopYamlHelper.extractRulesForTarget(controller.configYaml, p.name).size
+                            }
                             DesktopProxyItemRow(
                                 entry = p,
                                 delayMs = controller.proxyDelays[p.name],
                                 pingingThis = pingingSingleName == p.name,
                                 memberOfGroups = memberOfGroups,
+                                rulesCount = rulesCount,
                                 palette = palette,
                                 onPingClick = { pingSingleEntry(p) },
                                 onOpenSettings = { settingsProxyEntry = p },
@@ -11118,6 +11122,7 @@ private fun DesktopProxyItemRow(
     delayMs: Int?,
     pingingThis: Boolean,
     memberOfGroups: List<String>,
+    rulesCount: Int = 0,
     palette: DesktopPalette,
     onPingClick: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -11151,7 +11156,7 @@ private fun DesktopProxyItemRow(
             )
             val grpSuffix = if (memberOfGroups.isNotEmpty()) " · " + memberOfGroups.joinToString(", ") else ""
             Text(
-                text = "${entry.type.uppercase()} · ${entry.server}:${entry.port}$grpSuffix",
+                text = "${entry.type.uppercase()} · Правил: $rulesCount · ${entry.server}:${entry.port}$grpSuffix",
                 fontSize = 10.sp,
                 fontFamily = DesktopMonoFont,
                 color = palette.textMuted,
@@ -11247,7 +11252,7 @@ private fun DesktopProxySettingsModal(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("Прокси: ${entry.name}", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    text = "${entry.type.uppercase()} · ${entry.server}:${entry.port}" +
+                    text = "${entry.type.uppercase()} · ${entry.server}:${entry.port} · Правил: ${rules.size}" +
                         (if (entry.commented) " · выключен" else " · активен"),
                     fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
@@ -11543,6 +11548,9 @@ private fun DesktopWdttItemRow(
     val pColor = DesktopProxyColorPalette.colorFor(DesktopPwdttManager.PROXY_NAME, proxyColorsList, palette.isDark)
     val isActive = s.pwdttEnabled || controller.pwdttRunning
     val modeSub = if (s.pwdttVkTeams) "Без аккаунта · VK Teams" else "VK хеши"
+    val rulesCount = remember(controller.configYaml) {
+        DesktopYamlHelper.extractRulesForTarget(controller.configYaml, DesktopPwdttManager.PROXY_NAME).size
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -11575,7 +11583,7 @@ private fun DesktopWdttItemRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "WDTT · 127.0.0.1:${s.pwdttPort} · w:${DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers)} · $modeSub",
+                text = "WDTT · 127.0.0.1:${s.pwdttPort} · Правил: $rulesCount · w:${DesktopPwdttManager.normalizeWorkers(s.pwdttWorkers)} · $modeSub",
                 fontSize = 10.sp,
                 fontFamily = DesktopMonoFont,
                 color = palette.textMuted,

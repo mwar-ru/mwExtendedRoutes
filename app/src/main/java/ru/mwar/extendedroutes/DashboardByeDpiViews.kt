@@ -4589,6 +4589,7 @@ internal fun DashboardStandaloneProxiesSection(
     expanded: Boolean,
     proxiesBlockExpanded: Boolean,
     nonPwdttYamlProxies: List<ProxyYamlEntry>,
+    rulesYaml: String = "",
     proxyDelays: Map<String, Int>,
     pingingProxies: Set<String>,
     onToggleExpanded: (Boolean) -> Unit,
@@ -4669,10 +4670,14 @@ internal fun DashboardStandaloneProxiesSection(
                 )
             } else {
                 nonPwdttYamlProxies.forEach { entry ->
+                    val rulesCount = remember(rulesYaml, entry.name) {
+                        ProxyLinkParser.extractRulesForConnection(rulesYaml, entry.name, emptyList()).size
+                    }
                     DashboardYamlProxyRow(
                         entry = entry,
                         palette = palette,
                         proxiesBlockExpanded = proxiesBlockExpanded,
+                        rulesCount = rulesCount,
                         delayMs = proxyDelays[entry.name],
                         isTestingDelay = entry.name in pingingProxies,
                         onPing = { onPingProxy(entry.name) },

@@ -2377,11 +2377,16 @@ private fun AndroidTopStatusBar(
     activeConnNames: List<String>,
     checkingUpdate: Boolean,
     hasUpdate: Boolean,
+    latestUpdateTag: String = "",
+    downloadingUpdate: Boolean = false,
+    downloadProgress: Int = 0,
+    downloadedApkReady: Boolean = false,
     updateStatusText: String,
     profilesEnabled: Boolean = false,
     onSelectProfile: (String) -> Unit,
     onOpenSettingsProfiles: () -> Unit,
     onCheckUpdateClick: () -> Unit,
+    onDownloadOrInstallUpdateClick: () -> Unit = {},
     onOpenUpdateSettings: () -> Unit,
     onClickTestBadge: () -> Unit
 ) {
@@ -2498,7 +2503,50 @@ private fun AndroidTopStatusBar(
                 }
             }
             }
-            // Кнопка версии + проверки обновлений
+            // Кнопка версии + проверки обновлений (+ прямая кнопка скачивания/установки, если найдено обновление)
+            if (hasUpdate || downloadingUpdate || downloadedApkReady) {
+                val dlBg = when {
+                    downloadedApkReady -> palette.success.copy(alpha = 0.16f)
+                    else -> palette.primarySoftBg
+                }
+                val dlBorder = when {
+                    downloadedApkReady -> palette.success
+                    else -> palette.primary
+                }
+                val dlTint = when {
+                    downloadedApkReady -> palette.success
+                    else -> palette.primary
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(dlBg)
+                        .border(1.dp, dlBorder, RoundedCornerShape(6.dp))
+                        .clickable(enabled = !downloadingUpdate && !checkingUpdate) {
+                            showLongTapTip = false
+                            showUpdatePopup = false
+                            onDownloadOrInstallUpdateClick()
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = when {
+                            downloadingUpdate -> "↓ ${downloadProgress}%"
+                            downloadedApkReady -> "✓ Установить"
+                            latestUpdateTag.isNotBlank() && !profilesEnabled -> "↓ Скачать ${latestUpdateTag}"
+                            else -> "↓ Скачать"
+                        },
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = dlTint,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
             Box {
                 val btnBg = when {
                     hasUpdate -> palette.warningSoftBg
@@ -2590,8 +2638,27 @@ private fun AndroidTopStatusBar(
                                     color = if (hasUpdate) palette.warning else palette.textPrimary
                                 )
                                 if (showUpdatePopup && !checkingUpdate) {
+                                    if (hasUpdate || downloadingUpdate || downloadedApkReady) {
+                                        Text(
+                                            text = when {
+                                                downloadingUpdate -> "↓ Загрузка: ${downloadProgress}%..."
+                                                downloadedApkReady -> "✓ Установить APK →"
+                                                else -> "↓ Скачать ${latestUpdateTag.ifBlank { "обновление" }} →"
+                                            },
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (downloadedApkReady) palette.success else palette.warning,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .clickable(enabled = !downloadingUpdate) {
+                                                    showUpdatePopup = false
+                                                    onDownloadOrInstallUpdateClick()
+                                                }
+                                                .padding(vertical = 2.dp)
+                                        )
+                                    }
                                     Text(
-                                        text = if (hasUpdate) "Перейти к установке обновления →" else "Открыть раздел «Обновления» →",
+                                        text = "Открыть раздел «Обновления» →",
                                         fontSize = 10.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = palette.primary,
@@ -4209,6 +4276,10 @@ private fun MwAppRoot(
                 activeConnNames = topActiveConnNames,
                 checkingUpdate = checkingUpdate,
                 hasUpdate = updateInfo?.isNewer == true || downloadedApk != null,
+                latestUpdateTag = updateInfo?.latestTag.orEmpty(),
+                downloadingUpdate = downloadingUpdate,
+                downloadProgress = downloadProgress,
+                downloadedApkReady = downloadedApk?.exists() == true,
                 updateStatusText = updateStatus,
                 profilesEnabled = syncConfig.profilesEnabled,
                 onSelectProfile = { profileId -> activateProfileAndReload(profileId) },
@@ -4218,6 +4289,7 @@ private fun MwAppRoot(
                     tab = 3
                 },
                 onCheckUpdateClick = { runUpdateCheck(force = true) },
+                onDownloadOrInstallUpdateClick = { handleDownloadOrInstallUpdate() },
                 onOpenUpdateSettings = {
                     settingsSubTab = 2
                     UiPersistPrefs.setInt(context, UiPersistPrefs.KEY_SETTINGS_SUB_TAB, 2)
@@ -7463,10 +7535,14 @@ private fun DashboardTab(
                             )
                         } else {
                             pwdttProfiles.forEach { profile ->
+                                val rulesCount = remember(rulesYaml, profile.proxyName) {
+                                    ProxyLinkParser.extractRulesForConnection(rulesYaml, profile.proxyName, emptyList()).size
+                                }
                                 DashboardPwdttProfileRow(
                                     profile = profile,
                                     palette = palette,
                                     proxiesBlockExpanded = true,
+                                    rulesCount = rulesCount,
                                     delayMs = proxyDelays[profile.proxyName],
                                     isTestingDelay = profile.proxyName in pingingProxies,
                                     onPing = { pingSingleProxy(profile.proxyName) },
@@ -8532,6 +8608,7 @@ private fun DashboardPwdttProfileRow(
     profile: PwdttProfile,
     palette: MwPalette,
     proxiesBlockExpanded: Boolean,
+    rulesCount: Int = 0,
     delayMs: Int?,
     isTestingDelay: Boolean,
     onPing: () -> Unit,
@@ -8594,7 +8671,7 @@ private fun DashboardPwdttProfileRow(
             val modeMeta = if (profile.vkTeams || profile.hashes.isEmpty()) "VK Teams" else "${profile.hashes.size} хеш."
             Text(
                 text = (if (profile.enabled) "Вкл" else "Выкл (#)") +
-                    " · ${profile.peerAddr} · $modeMeta",
+                    " · Правил: $rulesCount · ${profile.peerAddr} · $modeMeta",
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 color = palette.textMuted,
@@ -8640,6 +8717,7 @@ internal fun DashboardYamlProxyRow(
     entry: ProxyYamlEntry,
     palette: MwPalette,
     proxiesBlockExpanded: Boolean,
+    rulesCount: Int = 0,
     delayMs: Int?,
     isTestingDelay: Boolean,
     onPing: () -> Unit,
@@ -8705,6 +8783,7 @@ internal fun DashboardYamlProxyRow(
             Text(
                 text = buildString {
                     append(if (entry.enabled) "Вкл" else "Выкл (#)")
+                    append(" · Правил: $rulesCount")
                     if (entry.serverSummary.isNotEmpty()) {
                         append(" · ${entry.serverSummary}")
                     }
@@ -12033,6 +12112,7 @@ private fun DashboardInlineProxiesCard(
                         expanded = true,
                         proxiesBlockExpanded = true,
                         nonPwdttYamlProxies = nonPwdttYamlProxies,
+                        rulesYaml = rulesYaml,
                         proxyDelays = proxyDelays,
                         pingingProxies = pingingProxies,
                         onToggleExpanded = onToggleStandaloneExpanded,
@@ -12055,10 +12135,14 @@ private fun DashboardInlineProxiesCard(
                             )
                         } else {
                             pwdttProfiles.forEach { profile ->
+                                val rulesCount = remember(rulesYaml, profile.proxyName) {
+                                    ProxyLinkParser.extractRulesForConnection(rulesYaml, profile.proxyName, emptyList()).size
+                                }
                                 DashboardPwdttProfileRow(
                                     profile = profile,
                                     palette = palette,
                                     proxiesBlockExpanded = true,
+                                    rulesCount = rulesCount,
                                     delayMs = proxyDelays[profile.proxyName],
                                     isTestingDelay = profile.proxyName in pingingProxies,
                                     onPing = { onPingProxy(profile.proxyName) },

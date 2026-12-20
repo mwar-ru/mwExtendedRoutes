@@ -195,7 +195,7 @@ jobs:
           if ("${{ github.ref }}" -like "refs/tags/v*") {
             $env:DESKTOP_VERSION_NAME = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            $env:DESKTOP_VERSION_NAME = "1.1.0"
+            $env:DESKTOP_VERSION_NAME = "1.1.1"
           }
           ./scripts/ci-run.ps1 -StepName "Compose Desktop (Windows x64)" -Command "gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none '-Pkotlin.incremental=false' '-Pkotlin.compiler.execution.strategy=in-process'"
 
@@ -206,7 +206,7 @@ jobs:
           if (-not (Test-Path $DistRoot)) {
             $DistRoot = (Get-ChildItem "desktop\build\compose\binaries\main\app" -Directory | Select-Object -First 1).FullName
           }
-          $Ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}" } else { "v1.1.0" }
+          $Ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}" } else { "v1.1.1" }
           $CleanVer = $Ver.TrimStart("v", "V")
           # jpackage на Windows не допускает major=0 и записывает 1.x.y в PE VersionInfo; возвращаем реальную 0.x.y в метаданных exe
           $ExePath = Join-Path $DistRoot "mwExtendedRoutes.exe"
@@ -363,7 +363,7 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             export DESKTOP_VERSION_NAME="${GITHUB_REF_NAME#v}"
           else
-            export DESKTOP_VERSION_NAME="1.1.0"
+            export DESKTOP_VERSION_NAME="1.1.1"
           fi
           chmod +x scripts/ci-run.sh
           ./scripts/ci-run.sh "Compose Desktop (Linux x64)" gradle :desktop:createDistributable --no-daemon --console=plain --warning-mode=none -Pkotlin.incremental=false -Pkotlin.compiler.execution.strategy=in-process
@@ -377,7 +377,7 @@ jobs:
           cp -af desktop/src/main/resources/icon-256.png "$DIST_ROOT/mwextendedroutes.png" 2>/dev/null || true
           mkdir -p dist-linux
           VER="${GITHUB_REF_NAME}"
-          [[ "$VER" == v* ]] || VER="v1.1.0"
+          [[ "$VER" == v* ]] || VER="v1.1.1"
           tar -czf "dist-linux/mwExtendedRoutes-linux-x64-${VER}.tar.gz" -C "$(dirname "$DIST_ROOT")" "$(basename "$DIST_ROOT")"
           ls -lh dist-linux/
 

@@ -6137,7 +6137,11 @@ object DesktopYamlHelper {
                 specificCurrentTarget = targetJoined
             }
 
-            if (firstBlockingIdx < 0 && !isExactSingleTarget && !isSameTarget) {
+            val isUdp443RejectGuard = rType == "AND" &&
+                targetJoined.uppercase(Locale.US).startsWith("REJECT") &&
+                rValNorm.replace(" ", "").contains("(network,udp)") &&
+                rValNorm.replace(" ", "").contains("(dst-port,443)")
+            if (firstBlockingIdx < 0 && !isExactSingleTarget && !isSameTarget && !isUdp443RejectGuard) {
                 val couldIntercept = when {
                     rType in opaqueRuleTypes -> true
                     isProcess -> rType == "PROCESS-PATH" && rValRaw.contains(cleanVal, ignoreCase = true)
@@ -6686,7 +6690,7 @@ object DesktopYamlHelper {
         val inlineComment = if (cut < rest.length) rest.substring(cut).trimEnd() else ""
         if (bodyRaw.isEmpty()) return null
         val inner = bodyRaw.removeSurrounding("\"").removeSurrounding("'")
-        val parts = inner.split(",").map { it.trim() }
+        val parts = splitTopLevelCommas(inner).map { it.trim() }
         if (parts.size < 2) return null
         val rType = parts[0].uppercase(Locale.US)
         if (rType.isEmpty() || !rType.all { it.isLetterOrDigit() || it == '-' }) return null
@@ -6908,7 +6912,7 @@ object DesktopYamlHelper {
             if (!uncommented.startsWith("-")) continue
             val body = uncommented.removePrefix("-").trim()
             if (body.equals(targetClean, ignoreCase = true)) {
-                val parts = body.split(",").map { it.trim() }
+                val parts = splitTopLevelCommas(body).map { it.trim() }
                 val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
                 if (parts.isNotEmpty() && parts[0].equals("MATCH", ignoreCase = true)) {
                     val newBody = "MATCH,$cleanChain"
@@ -8402,7 +8406,7 @@ object DesktopYamlHelper {
                     if (matchLineIdx > 0) {
                         issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.WARNING, "Правило после MATCH (строка $matchLineIdx) никогда не сработает"))
                     }
-                    val parts = body.split(",").map { it.trim() }
+                    val parts = splitTopLevelCommas(body).map { it.trim() }
                     val rType = parts.firstOrNull().orEmpty().uppercase(Locale.US)
                     if (rType == "AND" || rType == "OR" || rType == "NOT" || rType == "SUB-RULE") continue
                     if (rType == "MATCH") {
@@ -8628,6 +8632,246 @@ object DesktopYamlHelper {
         }
         return DesktopSimulatedRoute(hostOnly, "По умолчанию (DIRECT)", "DIRECT", listOf("DIRECT"))
     }
+
+    private val TWO_PART_PSL = setOf(
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+        "com.au", "net.au", "org.au", "com.br", "com.tr",
+        "com.cn", "net.cn", "org.cn", "co.jp", "ne.jp", "or.jp",
+        "co.kr", "com.tw", "com.hk", "com.sg", "com.ua", "org.ua", "net.ua",
+        "co.za", "co.in", "net.in", "org.in", "com.mx", "com.ar", "co.il",
+        "org.ru", "net.ru", "com.ru", "pp.ru", "msk.ru", "spb.ru"
+    )
+    private val SHARED_HOST_PARENTS = setOf(
+        "amazonaws.com", "cloudfront.net", "herokuapp.com", "appspot.com",
+        "workers.dev", "pages.dev", "github.io", "gitlab.io",
+        "googleusercontent.com", "azurewebsites.net", "vercel.app",
+        "netlify.app", "firebaseapp.com", "web.app", "blogspot.com",
+        "wordpress.com", "tumblr.com"
+    )
+    private val UDP_QUIC_LOG_ERROR_HINTS = listOf(
+        "i/o timeout", "context deadline exceeded", "connection refused",
+        "eof", "reset", "broken pipe", "closed network connection", "handshake"
+    )
+    private val UDP_QUIC_LOG_HOST_RX = Regex("""(?:-->|to)\s+([A-Za-z0-9.-]+):443(?:\b|\s|$)""")
+
+    fun extractSuggestedDomainSuffix(rawHost: String): String {
+        val clean = rawHost.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore(":")
+            .trim()
+            .lowercase(Locale.US)
+            .removeSuffix(".")
+            .removePrefix(".")
+        if (clean.isEmpty() || !clean.contains('.')) return ""
+        if (clean == "localhost" || clean.endsWith(".lan") || clean.endsWith(".local") ||
+            clean.endsWith(".arpa") || clean.endsWith(".internal") ||
+            clean.startsWith("198.18.") || clean.startsWith("198.19.") ||
+            clean.startsWith("127.") || clean.startsWith("10.") || clean.startsWith("192.168.")
+        ) return ""
+        if (ipv4ToLong(clean) != null || clean.contains(':')) return ""
+        if (clean.startsWith("stun.") || clean.startsWith("ntp.") ||
+            clean in setOf("dns.google", "dns.quad9.net", "one.one.one.one", "cloudflare-dns.com")
+        ) return ""
+        val labels = clean.split('.').filter { it.isNotEmpty() }
+        if (labels.size < 2) return ""
+        val lastTwo = "${labels[labels.size - 2]}.${labels[labels.size - 1]}"
+        return when {
+            labels.size >= 3 && (lastTwo in TWO_PART_PSL || lastTwo in SHARED_HOST_PARENTS) ->
+                "${labels[labels.size - 3]}.$lastTwo"
+            else -> lastTwo
+        }
+    }
+
+    fun hasUdp443RejectRule(yaml: String, suffix: String): Boolean {
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        if (clean.isEmpty()) return false
+        val rules = extractAllRules(yaml)
+        val domainSuffixRx = Regex("""\(\s*DOMAIN-SUFFIX\s*,\s*([^)\s]+)\s*\)""", RegexOption.IGNORE_CASE)
+        val domainExactRx = Regex("""\(\s*DOMAIN\s*,\s*([^)\s]+)\s*\)""", RegexOption.IGNORE_CASE)
+        val domainKwRx = Regex("""\(\s*DOMAIN-KEYWORD\s*,\s*([^)\s]+)\s*\)""", RegexOption.IGNORE_CASE)
+        return rules.any { r ->
+            if (!r.enabled || !r.type.equals("AND", ignoreCase = true)) return@any false
+            val targetUpper = parseTargetWithMode(r.target).second.firstOrNull().orEmpty().uppercase(Locale.US)
+            if (targetUpper != "REJECT" && targetUpper != "REJECT-DROP") return@any false
+            val exprUpper = r.value.uppercase(Locale.US).replace(" ", "")
+            if (!exprUpper.contains("(NETWORK,UDP)") || !exprUpper.contains("(DST-PORT,443)")) return@any false
+            val sMatches = domainSuffixRx.findAll(r.value).map { it.groupValues[1].trim().lowercase(Locale.US).removePrefix(".") }.toList()
+            val dMatches = domainExactRx.findAll(r.value).map { it.groupValues[1].trim().lowercase(Locale.US).removePrefix(".") }.toList()
+            val kMatches = domainKwRx.findAll(r.value).map { it.groupValues[1].trim().lowercase(Locale.US) }.toList()
+            if (sMatches.isEmpty() && dMatches.isEmpty() && kMatches.isEmpty()) return@any true
+            sMatches.any { s -> clean == s || clean.endsWith(".$s") } ||
+                dMatches.any { d -> clean == d } ||
+                kMatches.any { k -> k.isNotEmpty() && clean.contains(k) }
+        }
+    }
+
+    fun insertUdp443RejectRule(yaml: String, suffix: String): Pair<String, Boolean> {
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        if (clean.isEmpty()) return yaml to false
+        if (hasUdp443RejectRule(yaml, clean)) return yaml to false
+        val newLine = "  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$clean)),REJECT"
+        val normalized = yaml.replace("\r\n", "\n")
+        val lines = normalized.split("\n").toMutableList()
+        var inRules = false
+        var rulesHeaderIdx = -1
+        var rulesEndIdx = lines.size
+        var firstMatchingDomainIdx = -1
+        var firstNonLoopGuardRuleIdx = -1
+        var matchIdx = -1
+        val loopGuardNames = LOOP_GUARD_RULES.map { it.substringBefore(",").trim().lowercase(Locale.US) }.toSet()
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
+            if (isTop) {
+                if (t.startsWith("rules:")) {
+                    inRules = true
+                    rulesHeaderIdx = i
+                } else if (inRules) {
+                    rulesEndIdx = i
+                    break
+                }
+                continue
+            }
+            if (!inRules) continue
+            val parsed = parseRuleLine(line, i) ?: continue
+            if (!parsed.enabled) continue
+            if (parsed.type == "MATCH" && matchIdx < 0) matchIdx = i
+            if (parsed.type == "AND") continue
+            val targetHops = parseTargetWithMode(parsed.target).second
+            val isDirectOnly = targetHops.all { it.equals("DIRECT", true) }
+            val isLoopGuardProc = parsed.type == "PROCESS-NAME" && isDirectOnly && parsed.value.lowercase(Locale.US) in loopGuardNames
+            if (!isLoopGuardProc && firstNonLoopGuardRuleIdx < 0) {
+                if (parsed.type in setOf("GEOSITE", "RULE-SET", "PROCESS-NAME", "PROCESS-PATH", "IP-CIDR", "GEOIP", "DST-PORT") && !isDirectOnly) {
+                    firstNonLoopGuardRuleIdx = i
+                }
+            }
+            val vLower = parsed.value.trim().lowercase(Locale.US).removeSuffix(".")
+            val matchesDomain = when (parsed.type) {
+                "DOMAIN" -> vLower == clean || vLower.endsWith(".$clean")
+                "DOMAIN-SUFFIX" -> clean == vLower || clean.endsWith(".$vLower") || vLower.endsWith(".$clean")
+                "DOMAIN-KEYWORD" -> vLower.isNotEmpty() && clean.contains(vLower)
+                else -> false
+            }
+            if (matchesDomain && firstMatchingDomainIdx < 0) {
+                firstMatchingDomainIdx = i
+            }
+        }
+
+        val insertAt = when {
+            firstMatchingDomainIdx >= 0 && firstNonLoopGuardRuleIdx >= 0 -> minOf(firstMatchingDomainIdx, firstNonLoopGuardRuleIdx)
+            firstMatchingDomainIdx >= 0 -> firstMatchingDomainIdx
+            firstNonLoopGuardRuleIdx >= 0 -> firstNonLoopGuardRuleIdx
+            matchIdx >= 0 -> matchIdx
+            rulesHeaderIdx >= 0 -> rulesEndIdx.coerceIn(rulesHeaderIdx + 1, lines.size)
+            else -> -1
+        }
+        if (insertAt >= 0) {
+            lines.add(insertAt, newLine)
+            return lines.joinToString("\n") to true
+        }
+        val suffixJoin = if (normalized.isBlank() || normalized.endsWith("\n")) "" else "\n"
+        return (normalized + suffixJoin + "rules:\n$newLine\n  - MATCH,DIRECT\n") to true
+    }
+
+    fun detectUdp443QuicSuggestions(
+        connections: List<DesktopConnectionItem>,
+        logs: List<DesktopLogEntry>,
+        yaml: String,
+        dismissedSuffixesLower: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis()
+    ): List<DesktopUdpQuicSuggestion> {
+        data class Acc(
+            val hosts: LinkedHashSet<String> = LinkedHashSet(),
+            var sampleProcess: String = "",
+            var failedConns: Int = 0,
+            var logErrors: Int = 0,
+            var healthyActive: Boolean = false
+        )
+        val bySuffix = linkedMapOf<String, Acc>()
+
+        for (c in connections) {
+            if (!c.network.equals("UDP", ignoreCase = true) || c.dstPort != "443") continue
+            val host = c.host.trim()
+            if (host.isEmpty()) continue
+            val suffix = extractSuggestedDomainSuffix(host)
+            if (suffix.isEmpty() || suffix in dismissedSuffixesLower) continue
+            val acc = bySuffix.getOrPut(suffix) { Acc() }
+            if (c.isActive && c.download >= 64L * 1024L) {
+                acc.healthyActive = true
+            }
+            val finalUp = c.finalNode.uppercase(Locale.US)
+            val isRejected = c.chains.any { it.equals("REJECT", true) || it.equals("REJECT-DROP", true) }
+            if (isRejected || finalUp == "DIRECT") continue
+            val durationMs = if (c.startMs > 0L) (nowMs - c.startMs).coerceAtLeast(0L) else 0L
+            val stalledActive = c.isActive && c.upload > 0L && c.download == 0L && durationMs >= 3_000L
+            val failedClosed = !c.isActive && c.upload > 0L && c.download == 0L
+            val handshakeChurn = c.upload >= 500L && c.download < 1_500L && (c.download * 2L < c.upload)
+            if (stalledActive || failedClosed || handshakeChurn) {
+                acc.failedConns++
+                acc.hosts.add(host)
+                if (acc.sampleProcess.isBlank() && c.process.isNotBlank()) {
+                    acc.sampleProcess = c.process
+                }
+            }
+        }
+
+        for (entry in logs.take(250)) {
+            val lvl = DesktopProxyColorPalette.normalizeLogLevel(entry.level, entry.message)
+            if (lvl != "WARN" && lvl != "ERROR") continue
+            val msg = entry.message
+            if (!msg.contains("[UDP]", ignoreCase = true) || !msg.contains(":443")) continue
+            val msgLower = msg.lowercase(Locale.US)
+            if (UDP_QUIC_LOG_ERROR_HINTS.none { msgLower.contains(it) }) continue
+            val host = UDP_QUIC_LOG_HOST_RX.find(msg)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (host.isEmpty()) continue
+            val suffix = extractSuggestedDomainSuffix(host)
+            if (suffix.isEmpty() || suffix in dismissedSuffixesLower) continue
+            val acc = bySuffix.getOrPut(suffix) { Acc() }
+            acc.logErrors++
+            acc.hosts.add(host)
+        }
+
+        val out = mutableListOf<DesktopUdpQuicSuggestion>()
+        for ((suffix, acc) in bySuffix) {
+            if (acc.healthyActive && acc.logErrors < 2) continue
+            val triggered = acc.logErrors >= 2 ||
+                (acc.logErrors >= 1 && acc.failedConns >= 1) ||
+                acc.failedConns >= 2
+            if (!triggered) continue
+            if (hasUdp443RejectRule(yaml, suffix)) continue
+            val parts = mutableListOf<String>()
+            if (acc.failedConns > 0) parts.add("${acc.failedConns} соед. UDP:443 без ответа")
+            if (acc.logErrors > 0) parts.add("таймауты UDP:443 в логах (${acc.logErrors})")
+            out.add(
+                DesktopUdpQuicSuggestion(
+                    suffix = suffix,
+                    sampleHosts = acc.hosts.take(3),
+                    sampleProcess = acc.sampleProcess,
+                    issueCount = acc.failedConns + acc.logErrors,
+                    fromLogs = acc.logErrors > 0,
+                    fromConnections = acc.failedConns > 0,
+                    reasonSummary = parts.joinToString(" · ").ifBlank { "Зависание UDP:443 (QUIC)" }
+                )
+            )
+        }
+        return out.sortedByDescending { it.issueCount }.take(6)
+    }
+}
+
+data class DesktopUdpQuicSuggestion(
+    val suffix: String,
+    val sampleHosts: List<String>,
+    val sampleProcess: String = "",
+    val issueCount: Int = 0,
+    val fromLogs: Boolean = false,
+    val fromConnections: Boolean = false,
+    val reasonSummary: String = ""
+) {
+    val ruleLine: String get() = "- AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$suffix)),REJECT"
 }
 
 enum class DesktopYamlIssueSeverity { ERROR, WARNING }

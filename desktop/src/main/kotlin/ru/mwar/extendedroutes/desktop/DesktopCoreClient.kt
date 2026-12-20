@@ -566,6 +566,31 @@ class DesktopCoreClient {
         return activeIds.size
     }
 
+    fun closeUdp443ConnectionsForSuffix(suffix: String): Int {
+        val cleanSuffix = suffix.trim().lowercase(Locale.US).removePrefix(".")
+        if (cleanSuffix.isEmpty()) return 0
+        fun matchesUdp443(item: DesktopConnectionItem): Boolean {
+            if (!item.network.equals("UDP", ignoreCase = true) || item.dstPort != "443") return false
+            val h = item.host.ifBlank { item.displayHost }.trim().lowercase(Locale.US).removeSuffix(".")
+            return h == cleanSuffix || h.endsWith(".$cleanSuffix")
+        }
+        val activeIds = mutableListOf<String>()
+        val curSnap = getConnectionsSnapshot()
+        for (c in curSnap.connections) {
+            if (c.id.isNotBlank() && matchesUdp443(c)) {
+                activeIds.add(c.id)
+            }
+        }
+        for (id in activeIds) {
+            closeConnection(id)
+        }
+        synchronized(recentClosedBuffer) {
+            recentClosedBuffer.removeAll { matchesUdp443(it) }
+        }
+        prevConnMap = prevConnMap.filterValues { !matchesUdp443(it) }
+        return activeIds.size
+    }
+
     fun flushDnsAndFakeIp(): String = runCatching {
         val j = JSONObject(request("POST", "/api/cache/flush", "{}"))
         j.optString("message", "DNS-кэш и FakeIP очищены")

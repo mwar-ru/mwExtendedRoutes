@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.2"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.3"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -2197,8 +2197,8 @@ object DesktopConfigAnonymizer {
             if (c == '\'' && !inDouble) inSingle = !inSingle
             else if (c == '\"' && !inSingle) inDouble = !inDouble
             else if (!inSingle && !inDouble) {
-                if (c == '{' || c == '[') depth++
-                else if (c == '}' || c == ']') depth = (depth - 1).coerceAtLeast(0)
+                if (c == '{' || c == '[' || c == '(') depth++
+                else if (c == '}' || c == ']' || c == ')') depth = (depth - 1).coerceAtLeast(0)
                 else if (c == ',' && depth == 0) {
                     out.add(cur.toString())
                     cur.clear()

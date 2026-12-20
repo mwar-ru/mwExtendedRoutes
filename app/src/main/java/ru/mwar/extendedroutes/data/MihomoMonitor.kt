@@ -414,6 +414,127 @@ object MihomoMonitor {
         return toCloseIds.size
     }
 
+    private val UDP_QUIC_LOG_ERROR_HINTS = listOf(
+        "i/o timeout", "context deadline exceeded", "connection refused",
+        "eof", "reset", "broken pipe", "closed network connection", "handshake"
+    )
+    private val UDP_QUIC_LOG_HOST_RX = Regex("""(?:-->|to)\s+([A-Za-z0-9.-]+):443(?:\b|\s|$)""")
+
+    fun closeUdp443ConnectionsForSuffix(suffix: String): Int {
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        if (clean.isEmpty()) return 0
+        val toCloseIds = mutableListOf<String>()
+        synchronized(lock) {
+            val iter = trackedById.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                val c = entry.value
+                if (!c.network.equals("UDP", ignoreCase = true) || c.destinationPort != "443") continue
+                val h = c.host.trim().lowercase(Locale.US).removeSuffix(".")
+                if (h.isNotEmpty() && (h == clean || h.endsWith(".$clean"))) {
+                    if (c.active && entry.key.isNotBlank()) {
+                        toCloseIds.add(entry.key)
+                    }
+                    iter.remove()
+                    prevConnBytes.remove(entry.key)
+                }
+            }
+        }
+        for (id in toCloseIds) {
+            CoreBridge.closeConnection(id)
+        }
+        if (toCloseIds.isNotEmpty() && CoreState.state.value.running) {
+            pollOnce()
+        }
+        return toCloseIds.size
+    }
+
+    fun detectUdp443QuicSuggestions(
+        connections: List<MihomoConnection>,
+        logs: List<CoreLogItem>,
+        rulesYaml: String,
+        dismissedSuffixesLower: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis()
+    ): List<UdpQuicSuggestion> {
+        data class Acc(
+            val hosts: LinkedHashSet<String> = LinkedHashSet(),
+            var sampleProcess: String = "",
+            var failedConns: Int = 0,
+            var logErrors: Int = 0,
+            var healthyActive: Boolean = false
+        )
+        val bySuffix = linkedMapOf<String, Acc>()
+
+        for (c in connections) {
+            if (!c.network.equals("UDP", ignoreCase = true) || c.destinationPort != "443") continue
+            val host = c.host.trim()
+            if (host.isEmpty()) continue
+            val suffix = ProxyLinkParser.extractSuggestedDomainSuffix(host)
+            if (suffix.isEmpty() || suffix in dismissedSuffixesLower) continue
+            val acc = bySuffix.getOrPut(suffix) { Acc() }
+            if (c.active && c.download >= 64L * 1024L) {
+                acc.healthyActive = true
+            }
+            val finalUp = c.finalNode.uppercase(Locale.US)
+            val isRejected = c.chains.any { it.equals("REJECT", true) || it.equals("REJECT-DROP", true) }
+            if (isRejected || finalUp == "DIRECT") continue
+            val durationMs = if (c.startMs > 0L) (nowMs - c.startMs).coerceAtLeast(0L) else 0L
+            val stalledActive = c.active && c.upload > 0L && c.download == 0L && durationMs >= 3_000L
+            val failedClosed = !c.active && c.upload > 0L && c.download == 0L
+            val handshakeChurn = c.upload >= 500L && c.download < 1_500L && (c.download * 2L < c.upload)
+            if (stalledActive || failedClosed || handshakeChurn) {
+                acc.failedConns++
+                acc.hosts.add(host)
+                if (acc.sampleProcess.isBlank() && c.process.isNotBlank()) {
+                    acc.sampleProcess = c.process
+                }
+            }
+        }
+
+        for (entry in logs.take(250)) {
+            val lvlUp = entry.level.trim().uppercase(Locale.US)
+            val msg = entry.message
+            val isWarnOrErr = lvlUp == "WARN" || lvlUp == "WARNING" || lvlUp == "ERROR" || lvlUp == "ERR" ||
+                msg.contains("[WARN]", ignoreCase = true) || msg.contains("[ERR", ignoreCase = true)
+            if (!isWarnOrErr) continue
+            if (!msg.contains("[UDP]", ignoreCase = true) || !msg.contains(":443")) continue
+            val msgLower = msg.lowercase(Locale.US)
+            if (UDP_QUIC_LOG_ERROR_HINTS.none { msgLower.contains(it) }) continue
+            val host = UDP_QUIC_LOG_HOST_RX.find(msg)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (host.isEmpty()) continue
+            val suffix = ProxyLinkParser.extractSuggestedDomainSuffix(host)
+            if (suffix.isEmpty() || suffix in dismissedSuffixesLower) continue
+            val acc = bySuffix.getOrPut(suffix) { Acc() }
+            acc.logErrors++
+            acc.hosts.add(host)
+        }
+
+        val out = mutableListOf<UdpQuicSuggestion>()
+        for ((suffix, acc) in bySuffix) {
+            if (acc.healthyActive && acc.logErrors < 2) continue
+            val triggered = acc.logErrors >= 2 ||
+                (acc.logErrors >= 1 && acc.failedConns >= 1) ||
+                acc.failedConns >= 2
+            if (!triggered) continue
+            if (ProxyLinkParser.hasUdp443RejectRule(rulesYaml, suffix)) continue
+            val parts = mutableListOf<String>()
+            if (acc.failedConns > 0) parts.add("${acc.failedConns} соед. UDP:443 без ответа")
+            if (acc.logErrors > 0) parts.add("таймауты UDP:443 в логах (${acc.logErrors})")
+            out.add(
+                UdpQuicSuggestion(
+                    suffix = suffix,
+                    sampleHosts = acc.hosts.take(3),
+                    sampleProcess = acc.sampleProcess,
+                    issueCount = acc.failedConns + acc.logErrors,
+                    fromLogs = acc.logErrors > 0,
+                    fromConnections = acc.failedConns > 0,
+                    reasonSummary = parts.joinToString(" · ").ifBlank { "Зависание UDP:443 (QUIC)" }
+                )
+            )
+        }
+        return out.sortedByDescending { it.issueCount }.take(6)
+    }
+
     fun closeAllConnections() {
         CoreBridge.closeAllConnections()
         pollOnce()

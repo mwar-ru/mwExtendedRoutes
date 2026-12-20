@@ -425,6 +425,8 @@ class DesktopAppController {
     var pendingChangesFromExternalSync by mutableStateOf(false)
     var pendingTopologyReroutes by mutableStateOf<Map<String, DesktopTopologyPendingReroute>>(emptyMap())
     var topologyRerouteNotice by mutableStateOf("")
+    var udpQuicSuggestions by mutableStateOf<List<DesktopUdpQuicSuggestion>>(emptyList())
+    var dismissedUdpQuicSuffixes by mutableStateOf(loadDismissedUdpQuicSuffixes())
     // Режим симуляции обезличенного JSON (песочница без записи на диск и без запуска реального ядра)
     var simModeActive by mutableStateOf(false)
     var simReport by mutableStateOf<DesktopSimValidationReport?>(null)
@@ -1915,6 +1917,69 @@ class DesktopAppController {
         }
     }
 
+    private fun dismissedUdpQuicFile(): File = File(DesktopDirs.dataDir, "udp_quic_dismissed.txt")
+
+    private fun loadDismissedUdpQuicSuffixes(): Set<String> = runCatching {
+        val f = dismissedUdpQuicFile()
+        if (!f.exists()) emptySet()
+        else f.readLines(Charsets.UTF_8).map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.toSet()
+    }.getOrDefault(emptySet())
+
+    fun refreshUdpQuicSuggestions() {
+        if (!running) {
+            if (udpQuicSuggestions.isNotEmpty()) udpQuicSuggestions = emptyList()
+            return
+        }
+        val conns = snapshot.connections + snapshot.closedConnections
+        val found = DesktopYamlHelper.detectUdp443QuicSuggestions(
+            connections = conns,
+            logs = logs,
+            yaml = configYaml,
+            dismissedSuffixesLower = dismissedUdpQuicSuffixes
+        )
+        if (found != udpQuicSuggestions) {
+            udpQuicSuggestions = found
+        }
+    }
+
+    fun dismissUdpQuicSuggestion(suffix: String) {
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        if (clean.isEmpty()) return
+        val next = dismissedUdpQuicSuffixes + clean
+        dismissedUdpQuicSuffixes = next
+        runCatching {
+            dismissedUdpQuicFile().writeText(next.sorted().joinToString("\n"), Charsets.UTF_8)
+        }
+        udpQuicSuggestions = udpQuicSuggestions.filterNot { it.suffix.equals(clean, ignoreCase = true) }
+    }
+
+    fun applyUdpQuicSuggestion(suffix: String) {
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        if (clean.isEmpty()) return
+        val (updatedYaml, inserted) = DesktopYamlHelper.insertUdp443RejectRule(configYaml, clean)
+        if (inserted) {
+            pendingChangesFromExternalSync = false
+            saveConfigYaml(updatedYaml, "QUIC/UDP:443 → TCP: $clean")
+            val msg = "Заблокирован UDP:443 (QUIC → TCP) для $clean"
+            topologyRerouteNotice = msg
+            addLog("INFO", "QUIC-Fix", "Добавлено правило AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$clean)),REJECT")
+            if (running && !simModeActive) {
+                controllerScope.launch(Dispatchers.IO) {
+                    delay(260L)
+                    coreClient.closeUdp443ConnectionsForSuffix(clean)
+                    coreClient.flushDnsAndFakeIp()
+                    if (DesktopPlatform.isWindows) {
+                        coreClient.flushWindowsDnsCacheAsync()
+                    }
+                    delay(200L)
+                    snapshot = coreClient.getConnectionsSnapshot()
+                    refreshUdpQuicSuggestions()
+                }
+            }
+        }
+        udpQuicSuggestions = udpQuicSuggestions.filterNot { it.suffix.equals(clean, ignoreCase = true) }
+    }
+
     fun rerouteFromTopology(
         rightKey: String,
         targetValue: String,
@@ -3310,6 +3375,9 @@ class DesktopAppController {
         }
         snapshot = DesktopConnectionsSnapshot()
         liveProxyGroups = emptyList()
+        if (!forRestart) {
+            udpQuicSuggestions = emptyList()
+        }
     }
 
     fun shutdown() {
@@ -3611,6 +3679,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
 
     LaunchedEffect(controller.configYaml) {
         yamlState.syncFromExternalConfig(controller.configYaml)
+        controller.refreshUdpQuicSuggestions()
     }
 
     LaunchedEffect(Unit) {
@@ -3643,6 +3712,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                     val jitter = ((tick % 5) - 2) * 1400L
                     controller.speedHistory = (controller.speedHistory + ((baseDown + jitter).coerceAtLeast(1024L) to baseUp)).takeLast(60)
                 }
+                controller.refreshUdpQuicSuggestions()
                 tick++
                 delay(pollMs)
                 continue
@@ -3660,6 +3730,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
             } else if (controller.logs.size > currentLogLimit) {
                 controller.logs = controller.logs.take(currentLogLimit)
             }
+            controller.refreshUdpQuicSuggestions()
             if (tick % 3 == 0) {
                 controller.liveProxyGroups = withContext(Dispatchers.IO) { controller.coreClient.getProxyGroupsLive() }
             }
@@ -5838,6 +5909,16 @@ private fun DesktopDashboardRoutingCard(
                     )
                 }
             }
+        }
+
+        if (controller.udpQuicSuggestions.isNotEmpty()) {
+            DesktopUdpQuicSuggestionBanner(
+                suggestions = controller.udpQuicSuggestions,
+                palette = palette,
+                isCompact = isCompact,
+                onApply = { controller.applyUdpQuicSuggestion(it) },
+                onDismiss = { controller.dismissUdpQuicSuggestion(it) }
+            )
         }
 
         if (isCompact) {
@@ -12749,6 +12830,150 @@ private fun DesktopDashboardUpdateCard(
         }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DesktopUdpQuicSuggestionBanner(
+    suggestions: List<DesktopUdpQuicSuggestion>,
+    palette: DesktopPalette,
+    isCompact: Boolean,
+    onApply: (String) -> Unit,
+    onDismiss: (String) -> Unit
+) {
+    if (suggestions.isEmpty()) return
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.warning.copy(alpha = 0.11f))
+            .border(1.dp, palette.warning.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+            .padding(horizontal = if (isCompact) 10.dp else 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "⚡ Обнаружены зависания UDP:443 (QUIC)",
+                fontSize = if (isCompact) 12.sp else 12.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.warning
+            )
+            Text(
+                text = "Сброс QUIC правилом REJECT принудительно переключит соединение на более стабильный TCP (как после отключения QUIC в браузере).",
+                fontSize = 10.5.sp,
+                color = palette.textSecondary
+            )
+        }
+        suggestions.take(6).forEach { s ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.surface.copy(alpha = 0.92f))
+                    .border(1.dp, palette.divider, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        val hostInfo = buildString {
+                            append(s.reasonSummary)
+                            if (s.sampleHosts.isNotEmpty()) {
+                                append(" · ")
+                                append(s.sampleHosts.joinToString(", "))
+                            }
+                            if (s.sampleProcess.isNotBlank()) {
+                                append(" · ")
+                                append(s.sampleProcess)
+                            }
+                        }
+                        Text(
+                            text = s.suffix,
+                            fontSize = 12.sp,
+                            fontFamily = DesktopMonoFont,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = hostInfo,
+                            fontSize = 10.sp,
+                            color = palette.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (!isCompact) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = { onDismiss(s.suffix) },
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("Скрыть", fontSize = 10.5.sp)
+                            }
+                            Button(
+                                onClick = { onApply(s.suffix) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.warning,
+                                    contentColor = Color.White
+                                ),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("Блок UDP:443 → TCP", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+                Text(
+                    text = s.ruleLine,
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    color = palette.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (isCompact) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = { onApply(s.suffix) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.warning,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("Блок UDP:443 → TCP", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = { onDismiss(s.suffix) },
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("Скрыть", fontSize = 10.5.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun DesktopConfigDiffView(
     diff: DesktopConfigDiffResult,
@@ -13264,7 +13489,8 @@ private val DESKTOP_EDITOR_RULE_TYPES = listOf(
     "GEOIP",
     "DST-PORT",
     "DOMAIN-REGEX",
-    "PROCESS-NAME"
+    "PROCESS-NAME",
+    "AND"
 )
 
 private fun isDesktopIpv4Literal(host: String): Boolean {
@@ -13527,6 +13753,7 @@ private fun DesktopRuleEditorDialog(
                         "DST-PORT" -> "443 или 8000-8080"
                         "DOMAIN-REGEX" -> "^.*\\.example\\.com$"
                         "PROCESS-NAME" -> "chrome.exe"
+                        "AND" -> "((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,example.com))"
                         else -> "Значение..."
                     }
                     OutlinedTextField(
@@ -17909,6 +18136,16 @@ private fun DesktopLogAndTopologyTab(
                     color = palette.textSecondary
                 )
             }
+        }
+
+        if (controller.udpQuicSuggestions.isNotEmpty()) {
+            DesktopUdpQuicSuggestionBanner(
+                suggestions = controller.udpQuicSuggestions,
+                palette = palette,
+                isCompact = isCompact,
+                onApply = { controller.applyUdpQuicSuggestion(it) },
+                onDismiss = { controller.dismissUdpQuicSuggestion(it) }
+            )
         }
 
         when (mode) {

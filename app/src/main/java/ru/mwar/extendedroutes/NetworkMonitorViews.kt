@@ -17,6 +17,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -86,6 +88,7 @@ import ru.mwar.extendedroutes.data.SpeedSample
 import ru.mwar.extendedroutes.data.TopologyExitNode
 import ru.mwar.extendedroutes.data.TopologyFlowLink
 import ru.mwar.extendedroutes.data.TopologySourceNode
+import ru.mwar.extendedroutes.data.UdpQuicSuggestion
 import ru.mwar.extendedroutes.data.UsageBucket
 import ru.mwar.extendedroutes.ui.ProxyColorPalette
 import ru.mwar.extendedroutes.ui.SimulatedRouteResult
@@ -131,6 +134,110 @@ private fun shortProcessLabel(proc: String): String {
     return if (parts.size >= 2) parts.takeLast(2).joinToString(".") else proc
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AndroidUdpQuicSuggestionBanner(
+    suggestions: List<UdpQuicSuggestion>,
+    palette: MwPalette,
+    onApply: (String) -> Unit,
+    onDismiss: (String) -> Unit
+) {
+    if (suggestions.isEmpty()) return
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.warning.copy(alpha = 0.11f))
+            .border(1.dp, palette.warning.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "⚡ Обнаружены зависания UDP:443 (QUIC)",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.warning
+            )
+            Text(
+                text = "Сброс QUIC правилом REJECT переключит домен на более стабильный TCP.",
+                fontSize = 10.5.sp,
+                color = palette.textSecondary
+            )
+        }
+        suggestions.take(6).forEach { s ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.surface.copy(alpha = 0.92f))
+                    .border(1.dp, palette.divider, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val hostInfo = buildString {
+                    append(s.reasonSummary)
+                    if (s.sampleHosts.isNotEmpty()) {
+                        append(" · ")
+                        append(s.sampleHosts.joinToString(", "))
+                    }
+                    if (s.sampleProcess.isNotBlank()) {
+                        append(" · ")
+                        append(s.sampleProcess)
+                    }
+                }
+                Text(
+                    text = s.suffix,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = hostInfo,
+                    fontSize = 10.sp,
+                    color = palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = s.ruleLine,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Button(
+                        onClick = { onApply(s.suffix) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.warning,
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text("Блок UDP:443 → TCP", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { onDismiss(s.suffix) },
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text("Скрыть", fontSize = 10.5.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun NetworkTopologyView(
     palette: MwPalette,
@@ -151,7 +258,10 @@ internal fun NetworkTopologyView(
     onStartVpn: () -> Unit,
     onCloseConnection: (String) -> Unit,
     onCloseAllConnections: () -> Unit,
-    onCopyText: (String, String) -> Unit
+    onCopyText: (String, String) -> Unit,
+    udpQuicSuggestions: List<UdpQuicSuggestion> = emptyList(),
+    onApplyUdpQuicSuggestion: (String) -> Unit = {},
+    onDismissUdpQuicSuggestion: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     var search by remember { mutableStateOf("") }
@@ -258,6 +368,17 @@ internal fun NetworkTopologyView(
                         Text("▶ Пуск", fontSize = 11.sp, color = Color.White)
                     }
                 }
+            }
+        }
+
+        if (udpQuicSuggestions.isNotEmpty()) {
+            item(key = "udp_quic_banner") {
+                AndroidUdpQuicSuggestionBanner(
+                    suggestions = udpQuicSuggestions,
+                    palette = palette,
+                    onApply = onApplyUdpQuicSuggestion,
+                    onDismiss = onDismissUdpQuicSuggestion
+                )
             }
         }
 

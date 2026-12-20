@@ -2,6 +2,12 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v1.1.3] — Автодетект зависаний UDP:443 (QUIC) и автоподстановка правил REJECT
+### Добавлено и улучшено (дельта относительно v1.1.2)
+- **Автодетект зависаний `UDP:443 (QUIC)` на ПК и Android (`DesktopApp.kt`, `MihomoMonitor.kt`, `NetworkMonitorUi.kt`, `MainActivity.kt`)**: выявление безответных `UDP:443` соединений и таймаутов в логах, группировка по базовому суффиксу домена с учётом многосоставных TLD/CDN, кнопка **«Блок UDP:443 → TCP»** и сохранение скрытых доменов.
+- **Автоматическая вставка и очистка сокетов (`DesktopYamlHelper`, `ProxyLinkParser.kt`)**: вставка `- AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,...)),REJECT` перед совпадающими доменными и общими правилами, закрытие активных `UDP:443` соединений и сброс DNS/FakeIP кэша.
+- **Поддержка правил `AND` (`DesktopApp.kt`, `ProxyLinkParser.kt`, `MainActivity.kt`)**: корректный парсинг вложенных скобок в `DesktopYamlHelper.splitTopLevelCommas`, тип `AND` в редакторах правил на ПК и Android и защита от перетаскивания доменов выше `UDP:443 REJECT` в Топологии.
+
 ## [v1.1.2] — Протокол TCP/UDP в топологии, автоскролл выделения YAML и фикс DNS/FakeIP на ПК
 ### Исправлено и улучшено (дельта относительно v1.1.1)
 - **Протокол `TCP` / `UDP` в топологии и соединениях (`DesktopCoreClient.kt`, `DesktopApp.kt`, `NetworkMonitorUi.kt`)**: добавлен разбор `metadata.network` в `DesktopConnectionItem`, отображение `TCP`/`UDP`/`TCP+UDP` в топологии (ПК и Android) и списке «Все соединения» на ПК, а также фильтрация поиска по протоколу.

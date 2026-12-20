@@ -182,6 +182,18 @@ data class TopologyRerouteResult(
     val summary: String
 )
 
+data class UdpQuicSuggestion(
+    val suffix: String,
+    val sampleHosts: List<String>,
+    val sampleProcess: String = "",
+    val issueCount: Int = 0,
+    val fromLogs: Boolean = false,
+    val fromConnections: Boolean = false,
+    val reasonSummary: String = ""
+) {
+    val ruleLine: String get() = "- AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$suffix)),REJECT"
+}
+
 object ProxyLinkParser {
 
     private data class SplitUri(
@@ -1989,6 +2001,7 @@ object ProxyLinkParser {
         "GEOIP",
         "GEOSITE",
         "DST-PORT",
+        "AND",
         "RULE-SET",
         "MATCH"
     )
@@ -3541,8 +3554,17 @@ object ProxyLinkParser {
                 specificCurrentTarget = targetJoined
             }
 
+            val isUdp443RejectGuard = rType == "AND" && run {
+                val upperBody = rawRule.uppercase(Locale.US).replace(" ", "")
+                val tUpper = targets.firstOrNull().orEmpty().uppercase(Locale.US)
+                (tUpper == "REJECT" || tUpper == "REJECT-DROP") &&
+                    upperBody.contains("(NETWORK,UDP)") &&
+                    upperBody.contains("(DST-PORT,443)")
+            }
+
             if (firstBlockingIdx < 0 && !isExactSingleTarget && !isSameTarget) {
                 val couldIntercept = when {
+                    isUdp443RejectGuard -> false
                     rType in opaqueRuleTypes -> true
                     isProcess -> rType == "PROCESS-PATH" && rValRaw.contains(cleanVal, ignoreCase = true)
                     isIpv4 || isIpv6 -> rType == "IP-CIDR" || rType == "IP-CIDR6"
@@ -3972,5 +3994,143 @@ object ProxyLinkParser {
             }
         }
         return out
+    }
+
+    private val TWO_PART_PSL = setOf(
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+        "com.au", "net.au", "org.au", "com.br", "com.tr",
+        "com.cn", "net.cn", "org.cn", "co.jp", "ne.jp", "or.jp",
+        "co.kr", "com.tw", "com.hk", "com.sg", "com.ua", "org.ua", "net.ua",
+        "co.za", "co.in", "net.in", "org.in", "com.mx", "com.ar", "co.il",
+        "org.ru", "net.ru", "com.ru", "pp.ru", "msk.ru", "spb.ru"
+    )
+
+    private val SHARED_HOST_PARENTS = setOf(
+        "amazonaws.com", "cloudfront.net", "herokuapp.com", "appspot.com",
+        "workers.dev", "pages.dev", "github.io", "gitlab.io",
+        "googleusercontent.com", "azurewebsites.net", "vercel.app",
+        "netlify.app", "firebaseapp.com", "web.app", "blogspot.com",
+        "wordpress.com", "tumblr.com"
+    )
+
+    private fun isIpv4LiteralHost(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } && (p.toIntOrNull() in 0..255) }
+    }
+
+    fun extractSuggestedDomainSuffix(rawHost: String): String {
+        val clean = rawHost.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore(":")
+            .trim()
+            .lowercase(Locale.US)
+            .removeSuffix(".")
+            .removePrefix(".")
+        if (clean.isEmpty() || !clean.contains('.')) return ""
+        if (clean == "localhost" || clean.endsWith(".lan") || clean.endsWith(".local") ||
+            clean.endsWith(".arpa") || clean.endsWith(".internal") ||
+            clean.startsWith("198.18.") || clean.startsWith("198.19.") ||
+            clean.startsWith("127.") || clean.startsWith("10.") || clean.startsWith("192.168.")
+        ) return ""
+        if (isIpv4LiteralHost(clean) || clean.contains(':')) return ""
+        if (clean.startsWith("stun.") || clean.startsWith("ntp.") ||
+            clean in setOf("dns.google", "dns.quad9.net", "one.one.one.one", "cloudflare-dns.com")
+        ) return ""
+        val labels = clean.split('.').filter { it.isNotEmpty() }
+        if (labels.size < 2) return ""
+        val lastTwo = "${labels[labels.size - 2]}.${labels[labels.size - 1]}"
+        return when {
+            labels.size >= 3 && (lastTwo in TWO_PART_PSL || lastTwo in SHARED_HOST_PARENTS) ->
+                "${labels[labels.size - 3]}.$lastTwo"
+            else -> lastTwo
+        }
+    }
+
+    fun hasUdp443RejectRule(rulesYaml: String, suffix: String): Boolean {
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        if (clean.isEmpty()) return false
+        val rules = extractAllRules(rulesYaml)
+        val domainSuffixRx = Regex("""\(\s*DOMAIN-SUFFIX\s*,\s*([^)\s]+)\s*\)""", RegexOption.IGNORE_CASE)
+        val domainExactRx = Regex("""\(\s*DOMAIN\s*,\s*([^)\s]+)\s*\)""", RegexOption.IGNORE_CASE)
+        val domainKwRx = Regex("""\(\s*DOMAIN-KEYWORD\s*,\s*([^)\s]+)\s*\)""", RegexOption.IGNORE_CASE)
+        return rules.any { r ->
+            if (!r.enabled || !r.ruleType.equals("AND", ignoreCase = true)) return@any false
+            val targetUpper = parseTargetWithMode(r.target).second.firstOrNull().orEmpty().uppercase(Locale.US)
+            if (targetUpper != "REJECT" && targetUpper != "REJECT-DROP") return@any false
+            val exprUpper = r.value.uppercase(Locale.US).replace(" ", "")
+            if (!exprUpper.contains("(NETWORK,UDP)") || !exprUpper.contains("(DST-PORT,443)")) return@any false
+            val sMatches = domainSuffixRx.findAll(r.value).map { it.groupValues[1].trim().lowercase(Locale.US).removePrefix(".") }.toList()
+            val dMatches = domainExactRx.findAll(r.value).map { it.groupValues[1].trim().lowercase(Locale.US).removePrefix(".") }.toList()
+            val kMatches = domainKwRx.findAll(r.value).map { it.groupValues[1].trim().lowercase(Locale.US) }.toList()
+            if (sMatches.isEmpty() && dMatches.isEmpty() && kMatches.isEmpty()) return@any true
+            sMatches.any { s -> clean == s || clean.endsWith(".$s") } ||
+                dMatches.any { d -> clean == d } ||
+                kMatches.any { k -> k.isNotEmpty() && clean.contains(k) }
+        }
+    }
+
+    fun insertUdp443RejectRule(rulesYaml: String, suffix: String): Pair<String, Boolean> {
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        if (clean.isEmpty()) return rulesYaml to false
+        if (hasUdp443RejectRule(rulesYaml, clean)) return rulesYaml to false
+        val newLine = "  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$clean)),REJECT"
+        val normalized = rulesYaml.replace("\r\n", "\n")
+        val lines = normalized.split('\n').toMutableList()
+        val rulesRange = findRulesSectionRange(lines)
+        val scanRange = rulesRange ?: (0 until lines.size)
+
+        var firstMatchingDomainIdx = -1
+        var firstNonLoopGuardRuleIdx = -1
+        var matchIdx = -1
+        val loopGuardNames = setOf(
+            "ciadpi", "pwdtt", "libciadpi.so", "libpwdtt.so",
+            "ru.mwar.extendedroutes", "mwextendedroutes"
+        )
+
+        for (i in scanRange) {
+            val parsed = parseRuleLineAny(lines[i], i) ?: continue
+            if (!parsed.enabled) continue
+            if (parsed.ruleType.equals("MATCH", ignoreCase = true) && matchIdx < 0) {
+                matchIdx = i
+            }
+            if (parsed.ruleType.equals("AND", ignoreCase = true)) continue
+            val targetHops = parseTargetWithMode(parsed.target).second
+            val isDirectOnly = targetHops.all { it.equals("DIRECT", true) }
+            val isLoopGuardProc = parsed.ruleType.equals("PROCESS-NAME", ignoreCase = true) &&
+                isDirectOnly && parsed.value.trim().lowercase(Locale.US) in loopGuardNames
+            if (!isLoopGuardProc && firstNonLoopGuardRuleIdx < 0) {
+                if (parsed.ruleType.uppercase(Locale.US) in setOf("GEOSITE", "RULE-SET", "PROCESS-NAME", "PROCESS-PATH", "IP-CIDR", "IP-CIDR6", "GEOIP", "DST-PORT") && !isDirectOnly) {
+                    firstNonLoopGuardRuleIdx = i
+                }
+            }
+            val vLower = parsed.value.trim().lowercase(Locale.US).removeSuffix(".")
+            val matchesDomain = when (parsed.ruleType.uppercase(Locale.US)) {
+                "DOMAIN" -> vLower == clean || vLower.endsWith(".$clean")
+                "DOMAIN-SUFFIX" -> clean == vLower || clean.endsWith(".$vLower") || vLower.endsWith(".$clean")
+                "DOMAIN-KEYWORD" -> vLower.isNotEmpty() && clean.contains(vLower)
+                else -> false
+            }
+            if (matchesDomain && firstMatchingDomainIdx < 0) {
+                firstMatchingDomainIdx = i
+            }
+        }
+
+        val insertAt = when {
+            firstMatchingDomainIdx >= 0 && firstNonLoopGuardRuleIdx >= 0 -> minOf(firstMatchingDomainIdx, firstNonLoopGuardRuleIdx)
+            firstMatchingDomainIdx >= 0 -> firstMatchingDomainIdx
+            firstNonLoopGuardRuleIdx >= 0 -> firstNonLoopGuardRuleIdx
+            matchIdx >= 0 -> matchIdx
+            rulesRange != null -> (rulesRange.last + 1).coerceIn(rulesRange.first, lines.size)
+            else -> -1
+        }
+        if (insertAt >= 0) {
+            lines.add(insertAt, newLine)
+            return lines.joinToString("\n") to true
+        }
+        val prefix = if (normalized.isBlank()) "" else normalized.trimEnd() + "\n\n"
+        return (prefix + "rules:\n$newLine\n  - MATCH,DIRECT\n") to true
     }
 }

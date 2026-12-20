@@ -230,6 +230,7 @@ import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.data.RuleMultiHopMode
 import ru.mwar.extendedroutes.data.RuleRedirectBackup
 import ru.mwar.extendedroutes.data.SyncConfig
+import ru.mwar.extendedroutes.data.UdpQuicSuggestion
 import ru.mwar.extendedroutes.jni.CoreBridge
 import ru.mwar.extendedroutes.service.ByeDpiPrefs
 import ru.mwar.extendedroutes.service.ByeDpiPreset
@@ -2371,6 +2372,7 @@ internal object UiPersistPrefs {
     const val KEY_LIVE_GROUPS_EXPANDED = "live_groups_expanded"
     const val KEY_ANDROID_MINIMAL_MODE = "android_minimal_mode"
     const val KEY_MINIMAL_V0911_MIGRATED = "minimal_mode_v0911_migrated"
+    const val KEY_DISMISSED_UDP_QUIC_SUFFIXES = "dismissed_udp_quic_suffixes"
 
     private const val KEY_LAST_APP_VERSION_CODE = "last_app_version_code"
     private const val KEY_LAST_AUTO_EXPANDED_TAG = "last_auto_expanded_update_tag"
@@ -2393,6 +2395,21 @@ internal object UiPersistPrefs {
 
     fun setInt(context: Context, key: String, value: Int) {
         prefs(context).edit().putInt(key, value).apply()
+    }
+
+    fun loadDismissedUdpQuicSuffixes(context: Context): Set<String> {
+        val raw = prefs(context).getString(KEY_DISMISSED_UDP_QUIC_SUFFIXES, "").orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return raw.split('\n').map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun addDismissedUdpQuicSuffix(context: Context, suffix: String): Set<String> {
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        val cur = loadDismissedUdpQuicSuffixes(context)
+        if (clean.isEmpty()) return cur
+        val next = (cur + clean).sorted().toSet()
+        prefs(context).edit().putString(KEY_DISMISSED_UDP_QUIC_SUFFIXES, next.joinToString("\n")).apply()
+        return next
     }
 
     /**
@@ -3798,6 +3815,67 @@ private fun MwAppRoot(
 
     var pendingTopologyReroutes by remember { mutableStateOf<Map<String, AndroidTopologyPendingReroute>>(emptyMap()) }
     var topologyRerouteNotice by remember { mutableStateOf("") }
+    var dismissedUdpQuicSuffixes by remember { mutableStateOf(UiPersistPrefs.loadDismissedUdpQuicSuffixes(context)) }
+    val udpQuicSuggestions = remember(
+        coreState.running,
+        monitorState.activeConnections,
+        monitorState.closedConnections,
+        coreState.logs,
+        rulesField.text,
+        dismissedUdpQuicSuffixes
+    ) {
+        if (!coreState.running) {
+            emptyList()
+        } else {
+            MihomoMonitor.detectUdp443QuicSuggestions(
+                connections = monitorState.activeConnections + monitorState.closedConnections,
+                logs = coreState.logs,
+                rulesYaml = rulesField.text,
+                dismissedSuffixesLower = dismissedUdpQuicSuffixes
+            )
+        }
+    }
+
+    LaunchedEffect(coreState.running, tab, logsSubTab, isAppInForeground) {
+        if (!coreState.running || !isAppInForeground) return@LaunchedEffect
+        if (tab == 2 && logsSubTab != 0) return@LaunchedEffect
+        while (CoreState.state.value.running && isAppInForeground && !(tab == 2 && logsSubTab != 0)) {
+            withContext(Dispatchers.IO) { MihomoMonitor.pollOnce() }
+            delay(3_500L)
+        }
+    }
+
+    val dismissUdpQuicSuggestion: (String) -> Unit = { suffix ->
+        dismissedUdpQuicSuffixes = UiPersistPrefs.addDismissedUdpQuicSuffix(context, suffix)
+    }
+
+    val applyUdpQuicSuggestion: (String) -> Unit = { suffix ->
+        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
+        if (clean.isNotEmpty()) {
+            val (updatedRules, inserted) = ProxyLinkParser.insertUdp443RejectRule(rulesField.text, clean)
+            if (inserted) {
+                pushUndoSnapshot(currentSnapshot())
+                val updatedParts = ConfigParts(baseField.text, proxiesField.text, updatedRules)
+                rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
+                val comb = updatedParts.combineToConfigYaml()
+                unifiedField = TextFieldValue(comb)
+                lastUnifiedSyncedCombined = comb
+                savedParts = updatedParts
+                configVersions = onSaveParts(updatedParts, true, "QUIC/UDP:443 → TCP: $clean", false)
+                topologyRerouteNotice = "Заблокирован UDP:443 (QUIC → TCP) для $clean"
+                CoreState.appendLog("INFO", "QUIC-Fix", "Добавлено правило AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$clean)),REJECT")
+                if (CoreState.state.value.running) {
+                    rootScope.launch(Dispatchers.IO) {
+                        delay(250L)
+                        MihomoMonitor.closeUdp443ConnectionsForSuffix(clean)
+                        CoreBridge.flushDnsAndFakeIp()
+                        delay(200L)
+                        MihomoMonitor.pollOnce()
+                    }
+                }
+            }
+        }
+    }
 
     // Автоскрытие информационного баннера синхронизации через 5 секунд
     LaunchedEffect(externalSyncBanner) {
@@ -5079,6 +5157,9 @@ private fun MwAppRoot(
                             configVersions = onSaveParts(updatedParts, true, logNote, false)
                         }
                     },
+                    udpQuicSuggestions = udpQuicSuggestions,
+                    onApplyUdpQuicSuggestion = applyUdpQuicSuggestion,
+                    onDismissUdpQuicSuggestion = dismissUdpQuicSuggestion,
                     onCopyText = onCopyText
                 )
                 1 -> Column(
@@ -5491,6 +5572,9 @@ private fun MwAppRoot(
                         monitorPaused = monitorPaused,
                         onToggleMonitorPaused = { monitorPaused = !monitorPaused },
                         onStartVpn = { onToggleVpn(false) },
+                        udpQuicSuggestions = udpQuicSuggestions,
+                        onApplyUdpQuicSuggestion = applyUdpQuicSuggestion,
+                        onDismissUdpQuicSuggestion = dismissUdpQuicSuggestion,
                         onCopyText = onCopyText,
                         onCopyLogs = { onCopyText("mwExtendedRoutes.log", it) }
                     )
@@ -6499,6 +6583,9 @@ private fun DashboardTab(
     onDeleteProxyGroupByName: (groupName: String) -> Unit,
     onSetGlobalProxyChain: (List<String>) -> Unit,
     onMutateRulesYaml: (newRulesYaml: String, logNote: String) -> Unit,
+    udpQuicSuggestions: List<UdpQuicSuggestion> = emptyList(),
+    onApplyUdpQuicSuggestion: (String) -> Unit = {},
+    onDismissUdpQuicSuggestion: (String) -> Unit = {},
     onCopyText: (String, String) -> Unit
 ) {
     val state by CoreState.state.collectAsState()
@@ -7124,6 +7211,15 @@ private fun DashboardTab(
             onDownloadOrInstallUpdate = onDownloadOrInstallUpdate,
             onOpenSettingsUpdate = onOpenSettingsUpdate
         )
+
+        if (udpQuicSuggestions.isNotEmpty()) {
+            AndroidUdpQuicSuggestionBanner(
+                suggestions = udpQuicSuggestions,
+                palette = palette,
+                onApply = onApplyUdpQuicSuggestion,
+                onDismiss = onDismissUdpQuicSuggestion
+            )
+        }
 
         // Единая Hero-карточка подключения + режим маршрутизации + выбор сервера / групп + сворачиваемые «Расширенные»
         val activeGlobalGroup = state.globalProxyGroup.takeIf { chosen ->
@@ -14925,7 +15021,8 @@ private val ANDROID_RULE_TYPES = listOf(
     "GEOIP",
     "DST-PORT",
     "DOMAIN-REGEX",
-    "PROCESS-NAME"
+    "PROCESS-NAME",
+    "AND"
 )
 
 private fun isIpv4Literal(host: String): Boolean {
@@ -15199,6 +15296,7 @@ private fun RulePathEditorDialog(
                         "DST-PORT" -> "443 или 8000-8080"
                         "DOMAIN-REGEX" -> "^.*\\.example\\.com$"
                         "PROCESS-NAME" -> "com.example.app"
+                        "AND" -> "((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,example.com))"
                         else -> "Значение..."
                     }
                     Text("Путь / адрес / значение:", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
@@ -20705,6 +20803,9 @@ private fun LogsTab(
     monitorPaused: Boolean,
     onToggleMonitorPaused: () -> Unit,
     onStartVpn: () -> Unit,
+    udpQuicSuggestions: List<UdpQuicSuggestion> = emptyList(),
+    onApplyUdpQuicSuggestion: (String) -> Unit = {},
+    onDismissUdpQuicSuggestion: (String) -> Unit = {},
     onCopyText: (String, String) -> Unit,
     onCopyLogs: (String) -> Unit
 ) {
@@ -20938,6 +21039,15 @@ private fun LogsTab(
                     Text(banner, fontSize = 11.sp, color = palette.success)
                 }
 
+                if (udpQuicSuggestions.isNotEmpty()) {
+                    AndroidUdpQuicSuggestionBanner(
+                        suggestions = udpQuicSuggestions,
+                        palette = palette,
+                        onApply = onApplyUdpQuicSuggestion,
+                        onDismiss = onDismissUdpQuicSuggestion
+                    )
+                }
+
                 SelectionContainer(
                     modifier = Modifier.weight(1f).fillMaxWidth()
                 ) {
@@ -20997,7 +21107,10 @@ private fun LogsTab(
                     onCloseAllConnections = {
                         scope.launch(Dispatchers.IO) { MihomoMonitor.closeAllConnections() }
                     },
-                    onCopyText = onCopyText
+                    onCopyText = onCopyText,
+                    udpQuicSuggestions = udpQuicSuggestions,
+                    onApplyUdpQuicSuggestion = onApplyUdpQuicSuggestion,
+                    onDismissUdpQuicSuggestion = onDismissUdpQuicSuggestion
                 )
             }
             else -> {

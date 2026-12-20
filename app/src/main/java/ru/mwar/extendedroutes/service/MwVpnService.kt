@@ -612,7 +612,6 @@ class MwVpnService : VpnService() {
     }
 
     private fun extractActiveNonDirectProcessApps(yamlText: String): List<String> {
-        val regex = Regex("^\\s*-\\s*PROCESS-NAME\\s*,\\s*([^,\\s#]+)\\s*,\\s*([^,\\s#]+)")
         val result = LinkedHashSet<String>()
         var inRules = false
         for (line in yamlText.replace("\r\n", "\n").lines()) {
@@ -623,14 +622,14 @@ class MwVpnService : VpnService() {
                 continue
             }
             if (!inRules || trimmed.isEmpty() || trimmed.startsWith("#")) continue
-            val m = regex.find(line) ?: continue
-            val pkg = m.groupValues[1].trim()
-            val target = m.groupValues[2].trim()
-            if (pkg.isNotEmpty() &&
-                !target.equals("DIRECT", ignoreCase = true) &&
-                !target.equals("REJECT", ignoreCase = true)
+            val parsed = ProxyLinkParser.parseRuleLineAny(line, 0) ?: continue
+            if (!parsed.enabled || parsed.ruleType != "PROCESS-NAME" || parsed.value.isBlank()) continue
+            val hops = ProxyLinkParser.parseTargetWithMode(parsed.target).second
+            val firstTarget = hops.firstOrNull().orEmpty()
+            if (firstTarget.isNotEmpty() &&
+                !(hops.size == 1 && (firstTarget.equals("DIRECT", ignoreCase = true) || firstTarget.equals("REJECT", ignoreCase = true)))
             ) {
-                result.add(pkg)
+                result.add(parsed.value)
             }
         }
         return result.toList()
@@ -672,10 +671,11 @@ class MwVpnService : VpnService() {
             if (!inRules || trimmed.isEmpty() || trimmed.startsWith("#")) continue
             val parsed = ProxyLinkParser.parseRuleLineAny(line, 0) ?: continue
             if (parsed.enabled && parsed.ruleType == "PROCESS-NAME" && parsed.value.isNotBlank()) {
-                val t = parsed.target.trim()
-                if (!t.equals("DIRECT", ignoreCase = true) && !t.equals("REJECT", ignoreCase = true)) {
+                val hops = ProxyLinkParser.parseTargetWithMode(parsed.target).second
+                val singleDirectOrReject = hops.size == 1 && (hops.first().equals("DIRECT", ignoreCase = true) || hops.first().equals("REJECT", ignoreCase = true))
+                if (hops.isNotEmpty() && !singleDirectOrReject) {
                     if (seenPkgs.add(parsed.value)) {
-                        result.add("PROCESS-NAME,${parsed.value},$t")
+                        result.add("PROCESS-NAME,${parsed.value},${parsed.target.trim()}")
                     }
                 }
             }
@@ -696,7 +696,8 @@ class MwVpnService : VpnService() {
             if (!inRules || trimmed.isEmpty() || trimmed.startsWith("#")) continue
             val parsed = ProxyLinkParser.parseRuleLineAny(line, 0) ?: continue
             if (parsed.enabled && parsed.ruleType == "PROCESS-NAME" && parsed.value.isNotBlank()) {
-                if (parsed.target.trim().equals("DIRECT", ignoreCase = true)) {
+                val hops = ProxyLinkParser.parseTargetWithMode(parsed.target).second
+                if (hops.size == 1 && hops.first().equals("DIRECT", ignoreCase = true)) {
                     result.add(parsed.value)
                 }
             }

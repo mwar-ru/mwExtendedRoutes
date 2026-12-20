@@ -4752,7 +4752,7 @@ private fun DesktopRoutesCombinedTab(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             listOf(
-                0 to "⊞ Приложения и процессы",
+                0 to "⊞ Правила",
                 1 to "{} Конфиг и правила (YAML)"
             ).forEach { (subIdx, label) ->
                 val active = controller.routesSubTab == subIdx
@@ -6399,6 +6399,11 @@ private fun DesktopDashboardRoutingCard(
                         fontSize = 12.sp,
                         color = palette.textPrimary
                     )
+                    Text(
+                        text = "• Переопределение в правилах — выбранный здесь режим действует по умолчанию (DEFAULT или без метки). Для любого правила или приложения можно явно указать CHAIN или PRIO (например: DOMAIN-KEYWORD,site,CHAIN,P1,P2 или DOMAIN-SUFFIX,2ip.io,PRIO,P1,P2).",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
                 }
             },
             confirmButton = {
@@ -6439,7 +6444,7 @@ private fun DesktopDashboardRoutingCard(
             title = { Text("Фильтр приложений в режиме «Весь трафик»", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
             text = {
                 Text(
-                    "Если галочка включена, выбранный сервер или цепочка применяется только к тем приложениям, которым задан маршрут во вкладке «Маршруты → Приложения», а все остальные процессы ОС идут напрямую.",
+                    "Если галочка включена, выбранный сервер или цепочка применяется только к тем приложениям, которым задан маршрут во вкладке «Маршруты → Правила», а все остальные процессы ОС идут напрямую.",
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )
@@ -6564,7 +6569,12 @@ private fun DesktopDashboardAppsOnlyPanel(
                                                 .clickable { editingProcessForChain = proc }
                                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                                         ) {
-                                            Text(target.split(",").joinToString(" → "), fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.primary)
+                                            Text(
+                                                DesktopYamlHelper.formatTargetDisplay(target, s.multiProxyMode == DesktopMultiProxyMode.PRIORITY),
+                                                fontSize = 11.sp,
+                                                fontFamily = DesktopMonoFont,
+                                                color = palette.primary
+                                            )
                                         }
                                         TextButton(onClick = {
                                             val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, proc, "")
@@ -6594,7 +6604,14 @@ private fun DesktopDashboardAppsOnlyPanel(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(activeBlacklistTarget.split(",").joinToString(" → "), fontSize = 12.sp, fontFamily = DesktopMonoFont, fontWeight = FontWeight.Bold, color = palette.primary, modifier = Modifier.align(Alignment.CenterVertically))
+                                Text(
+                                    DesktopYamlHelper.formatTargetDisplay(activeBlacklistTarget, s.multiProxyMode == DesktopMultiProxyMode.PRIORITY),
+                                    fontSize = 12.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.primary,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
                                 OutlinedButton(onClick = { showBlacklistChainDialog = true }) {
                                     Text("Выбрать прокси / цепочку", fontSize = 11.sp, color = palette.primary)
                                 }
@@ -6638,15 +6655,21 @@ private fun DesktopDashboardAppsOnlyPanel(
                     }
 
                     if (showBlacklistChainDialog) {
+                        val (blMode, blHops) = DesktopYamlHelper.parseTargetWithMode(activeBlacklistTarget)
                         DesktopProxyChainDialog(
                             title = "Прокси / цепочка (Чёрный список)",
                             candidates = allCandidates,
-                            initialHops = activeBlacklistTarget.split(",").map { it.trim() }.filter { it.isNotEmpty() },
+                            initialHops = blHops,
+                            initialMode = blMode,
+                            allowModeSelection = true,
+                            globalPriorityMode = s.multiProxyMode == DesktopMultiProxyMode.PRIORITY,
                             palette = palette,
                             onDismiss = { showBlacklistChainDialog = false },
-                            onConfirm = { hops ->
+                            onConfirm = {},
+                            onConfirmWithMode = { hops, mode ->
                                 showBlacklistChainDialog = false
-                                controller.updateSettings(s.copy(appsOnlyProxyTarget = hops.joinToString(",")))
+                                val formatted = DesktopYamlHelper.formatTargetWithMode(hops, mode)
+                                controller.updateSettings(s.copy(appsOnlyProxyTarget = formatted))
                                 if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
                             }
                         )
@@ -6654,17 +6677,22 @@ private fun DesktopDashboardAppsOnlyPanel(
 
                     val targetProc = editingProcessForChain
                     if (targetProc != null) {
-                        val currentHops = allProcessRules.firstOrNull { it.first.equals(targetProc, true) }?.second
-                            ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+                        val rawCurrent = allProcessRules.firstOrNull { it.first.equals(targetProc, true) }?.second.orEmpty()
+                        val (curMode, curHops) = DesktopYamlHelper.parseTargetWithMode(rawCurrent)
                         DesktopProxyChainDialog(
                             title = "Маршрут для $targetProc",
                             candidates = allCandidates,
-                            initialHops = currentHops,
+                            initialHops = curHops,
+                            initialMode = curMode,
+                            allowModeSelection = true,
+                            globalPriorityMode = s.multiProxyMode == DesktopMultiProxyMode.PRIORITY,
                             palette = palette,
                             onDismiss = { editingProcessForChain = null },
-                            onConfirm = { hops ->
+                            onConfirm = {},
+                            onConfirmWithMode = { hops, mode ->
                                 editingProcessForChain = null
-                                val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, targetProc, hops.joinToString(","))
+                                val formatted = DesktopYamlHelper.formatTargetWithMode(hops, mode)
+                                val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, targetProc, formatted)
                                 controller.saveConfigYaml(updated)
                             }
                         )
@@ -6799,7 +6827,7 @@ private fun DesktopTargetRulesInlinePanel(
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
                         Text(
-                            text = "→ ${r.target}",
+                            text = "→ ${DesktopYamlHelper.formatTargetDisplay(r.target)}",
                             fontSize = 10.sp,
                             fontFamily = DesktopMonoFont,
                             color = palette.primarySoftText
@@ -7922,18 +7950,23 @@ private fun DesktopDashboardProxiesCard(
         )
     }
 
-    // Смена целевого прокси/цепочки у существующего правила
+    // Смена целевого прокси/цепочки/режима у существующего правила
     editingRuleForTarget?.let { ruleItem ->
+        val (initMode, initHops) = DesktopYamlHelper.parseTargetWithMode(ruleItem.target)
         DesktopProxyChainDialog(
             title = "Цель для правила ${ruleItem.value}",
             candidates = allTargets,
-            initialHops = ruleItem.target.split(",").map { it.trim() }.filter { it.isNotEmpty() },
+            initialHops = initHops,
+            initialMode = initMode,
+            allowModeSelection = true,
+            globalPriorityMode = controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY,
             palette = palette,
             onDismiss = { editingRuleForTarget = null },
-            onConfirm = { hops ->
+            onConfirm = {},
+            onConfirmWithMode = { hops, mode ->
                 editingRuleForTarget = null
                 if (hops.isNotEmpty()) {
-                    val newChain = hops.joinToString(",")
+                    val newChain = DesktopYamlHelper.formatTargetWithMode(hops, mode)
                     val updated = DesktopYamlHelper.replaceRuleLineTarget(controller.configYaml, ruleItem.rawLine, newChain)
                     controller.saveConfigYaml(updated, "Правило ${ruleItem.value} → $newChain")
                     if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
@@ -13180,6 +13213,423 @@ private fun DesktopRestartNeededBanner(
     }
 }
 
+private data class DesktopRecentMatchCandidate(
+    val host: String,
+    val isIp: Boolean,
+    val isIpv6: Boolean,
+    val hitCount: Int,
+    val totalBytes: Long,
+    val sampleProcess: String,
+    val currentRoute: String,
+    val lastSeenMs: Long
+) {
+    val suggestedRuleType: String
+        get() = when {
+            isIpv6 -> "IP-CIDR6"
+            isIp -> "IP-CIDR"
+            else -> "DOMAIN-SUFFIX"
+        }
+    val suggestedRuleValue: String
+        get() = when {
+            isIpv6 -> "$host/128"
+            isIp -> "$host/32"
+            else -> host
+        }
+    val suggestedModifiers: String
+        get() = if (isIp || isIpv6) "no-resolve" else ""
+}
+
+private data class DesktopRuleEditorDraft(
+    val existingLineIndex: Int?,
+    val ruleType: String,
+    val value: String,
+    val target: String,
+    val modifiers: String,
+    val enabled: Boolean,
+    val inlineComment: String = ""
+)
+
+private val DESKTOP_EDITOR_RULE_TYPES = listOf(
+    "DOMAIN-SUFFIX",
+    "DOMAIN",
+    "DOMAIN-KEYWORD",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "GEOSITE",
+    "GEOIP",
+    "DST-PORT",
+    "DOMAIN-REGEX",
+    "PROCESS-NAME"
+)
+
+private fun isDesktopIpv4Literal(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    return parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } && (p.toIntOrNull() in 0..255) }
+}
+
+private fun isDesktopIpv6Literal(host: String): Boolean = host.contains(':') && !host.contains(' ')
+
+private fun isDesktopIgnoredLocalHost(host: String): Boolean {
+    val h = host.trim().lowercase(Locale.US)
+    if (h.isEmpty() || h == "—" || h == "unknown" || h == "localhost") return true
+    if (h.startsWith("127.") || h.startsWith("198.18.") || h.startsWith("198.19.") || h == "::1" || h == "0.0.0.0") return true
+    return false
+}
+
+private fun normalizeDesktopRuleValueInput(ruleType: String, raw: String): String {
+    var v = raw.trim()
+    if (ruleType in setOf("DOMAIN-SUFFIX", "DOMAIN", "DOMAIN-KEYWORD")) {
+        v = v.removePrefix("https://").removePrefix("http://")
+        val slashIdx = v.indexOf('/')
+        if (slashIdx > 0) v = v.substring(0, slashIdx)
+        val colonIdx = v.indexOf(':')
+        if (colonIdx > 0) v = v.substring(0, colonIdx)
+        v = v.trim().trimStart('.').lowercase(Locale.US)
+    } else if (ruleType == "IP-CIDR" && v.isNotEmpty() && !v.contains("/") && isDesktopIpv4Literal(v)) {
+        v = "$v/32"
+    } else if (ruleType == "IP-CIDR6" && v.isNotEmpty() && !v.contains("/") && isDesktopIpv6Literal(v)) {
+        v = "$v/128"
+    }
+    return v
+}
+
+private fun isDesktopHostCoveredByPathRules(host: String, pathRules: List<DesktopRuleEntry>): Boolean {
+    val h = host.lowercase(Locale.US)
+    return pathRules.any { r ->
+        val v = r.value.trim().lowercase(Locale.US)
+        if (v.isEmpty()) return@any false
+        when (r.type.uppercase(Locale.US)) {
+            "DOMAIN" -> h == v
+            "DOMAIN-SUFFIX" -> h == v || h.endsWith(".$v")
+            "DOMAIN-KEYWORD" -> h.contains(v)
+            "IP-CIDR", "IP-CIDR6" -> v == h || v.substringBefore('/') == h
+            else -> false
+        }
+    }
+}
+
+private fun extractDesktopRecentMatchPaths(
+    snap: DesktopConnectionsSnapshot,
+    existingPathRules: List<DesktopRuleEntry>
+): List<DesktopRecentMatchCandidate> {
+    val all = snap.connections + snap.closedConnections
+    if (all.isEmpty()) return emptyList()
+    data class Acc(
+        var host: String,
+        var isIp: Boolean,
+        var isIpv6: Boolean,
+        var count: Int,
+        var bytes: Long,
+        var process: String,
+        var route: String,
+        var lastMs: Long
+    )
+    val map = LinkedHashMap<String, Acc>()
+    for (conn in all) {
+        val ruleUp = conn.rule.trim().uppercase(Locale.US)
+        val isMatchRule = ruleUp.isEmpty() || ruleUp == "MATCH" || ruleUp.startsWith("MATCH")
+        if (!isMatchRule) continue
+        val rawHost = conn.host.trim().ifBlank { conn.dstIp.trim() }
+        if (isDesktopIgnoredLocalHost(rawHost)) continue
+        val normHost = rawHost.lowercase(Locale.US)
+        if (isDesktopHostCoveredByPathRules(normHost, existingPathRules)) continue
+        val ipv4 = isDesktopIpv4Literal(normHost)
+        val ipv6 = !ipv4 && isDesktopIpv6Literal(normHost)
+        val ts = maxOf(conn.closedAtMs, conn.startMs)
+        val route = conn.finalNode.ifBlank { "DIRECT" }
+        val prev = map[normHost]
+        if (prev == null) {
+            map[normHost] = Acc(
+                host = normHost,
+                isIp = ipv4,
+                isIpv6 = ipv6,
+                count = 1,
+                bytes = conn.upload + conn.download,
+                process = conn.process.trim(),
+                route = route,
+                lastMs = ts
+            )
+        } else {
+            prev.count += 1
+            prev.bytes += (conn.upload + conn.download)
+            if (prev.process.isBlank() && conn.process.isNotBlank()) prev.process = conn.process.trim()
+            if (ts > prev.lastMs) {
+                prev.lastMs = ts
+                prev.route = route
+            }
+        }
+    }
+    return map.values
+        .sortedWith(compareByDescending<Acc> { it.lastMs }.thenByDescending { it.count })
+        .take(60)
+        .map {
+            DesktopRecentMatchCandidate(
+                host = it.host,
+                isIp = it.isIp,
+                isIpv6 = it.isIpv6,
+                hitCount = it.count,
+                totalBytes = it.bytes,
+                sampleProcess = it.process,
+                currentRoute = it.route,
+                lastSeenMs = it.lastMs
+            )
+        }
+}
+
+@Composable
+private fun DesktopRuleTargetChips(
+    rawTarget: String,
+    enabled: Boolean,
+    globalPriorityMode: Boolean,
+    palette: DesktopPalette,
+    onClick: () -> Unit
+) {
+    val proxyColors = LocalDesktopProxyColors.current
+    val (mode, parsedHops) = remember(rawTarget) { DesktopYamlHelper.parseTargetWithMode(rawTarget) }
+    val hops = parsedHops.ifEmpty { listOf(rawTarget.ifBlank { "DIRECT" }) }
+    val effectiveIsPriority = when (mode) {
+        DesktopRuleMultiHopMode.CHAIN -> false
+        DesktopRuleMultiHopMode.PRIO -> true
+        DesktopRuleMultiHopMode.DEFAULT -> globalPriorityMode
+    }
+    val sep = if (effectiveIsPriority) ">" else "→"
+
+    if (!enabled) {
+        Text("#", fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+    }
+    if (hops.size >= 2 && mode != DesktopRuleMultiHopMode.DEFAULT) {
+        val modeColor = if (mode == DesktopRuleMultiHopMode.PRIO) palette.warning else palette.primary
+        val modeLabel = if (mode == DesktopRuleMultiHopMode.PRIO) "Приор." else "Цепь"
+        Text(
+            text = modeLabel,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (enabled) modeColor else palette.textMuted,
+            modifier = Modifier
+                .clip(RoundedCornerShape(5.dp))
+                .background((if (enabled) modeColor else palette.textMuted).copy(alpha = 0.14f))
+                .border(1.dp, (if (enabled) modeColor else palette.textMuted).copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                .clickable(onClick = onClick)
+                .padding(horizontal = 5.dp, vertical = 3.dp)
+        )
+    }
+    hops.forEachIndexed { hIdx, hop ->
+        if (hIdx > 0) {
+            Text(sep, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.textMuted)
+        }
+        val hColor = if (enabled) {
+            DesktopProxyColorPalette.colorFor(hop, proxyColors, palette.isDark)
+        } else palette.textMuted
+        Text(
+            text = hop,
+            fontSize = 10.sp,
+            fontFamily = DesktopMonoFont,
+            fontWeight = FontWeight.SemiBold,
+            color = hColor,
+            modifier = Modifier
+                .clip(RoundedCornerShape(5.dp))
+                .background(hColor.copy(alpha = 0.14f))
+                .border(1.dp, hColor.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                .clickable(onClick = onClick)
+                .padding(horizontal = 6.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@Composable
+private fun DesktopRuleEditorDialog(
+    draft: DesktopRuleEditorDraft,
+    candidates: List<String>,
+    globalPriorityMode: Boolean,
+    palette: DesktopPalette,
+    onDismiss: () -> Unit,
+    onSave: (ruleType: String, value: String, target: String, modifiers: String, enabled: Boolean) -> Unit
+) {
+    val isMatch = draft.ruleType.equals("MATCH", ignoreCase = true)
+    var ruleType by remember(draft) { mutableStateOf(draft.ruleType.ifBlank { "DOMAIN-SUFFIX" }) }
+    var valueText by remember(draft) { mutableStateOf(draft.value) }
+    var targetText by remember(draft) { mutableStateOf(draft.target.ifBlank { "DIRECT" }) }
+    var noResolve by remember(draft) { mutableStateOf(draft.modifiers.lowercase(Locale.US).contains("no-resolve")) }
+    var enabled by remember(draft) { mutableStateOf(draft.enabled) }
+    var showTargetPicker by remember { mutableStateOf(false) }
+
+    val normalizedVal = normalizeDesktopRuleValueInput(ruleType, valueText)
+    val effectiveMods = if (noResolve && ruleType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP")) "no-resolve" else ""
+    val previewLine = DesktopYamlHelper.formatRuleLine(
+        enabled = enabled,
+        ruleType = ruleType,
+        value = if (isMatch) "" else normalizedVal,
+        target = targetText.ifBlank { "DIRECT" },
+        modifiers = effectiveMods
+    ).trim()
+    val canSave = (isMatch || normalizedVal.isNotEmpty()) && targetText.isNotBlank()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        title = {
+            Text(
+                text = if (draft.existingLineIndex != null) "Редактирование правила" else "Новое правило маршрутизации",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.textPrimary
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.widthIn(min = 380.dp, max = 560.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!isMatch) {
+                    Text("Тип правила:", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        DESKTOP_EDITOR_RULE_TYPES.forEach { t ->
+                            val selected = ruleType.equals(t, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (selected) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        ruleType = t
+                                        if (t in setOf("IP-CIDR", "IP-CIDR6", "GEOIP")) noResolve = true
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = t,
+                                    fontSize = 10.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) palette.primaryContent else palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    val placeholder = when (ruleType) {
+                        "DOMAIN-SUFFIX" -> "example.com (и поддомены)"
+                        "DOMAIN" -> "exact.example.com"
+                        "DOMAIN-KEYWORD" -> "wago-addons (часть адреса)"
+                        "IP-CIDR" -> "1.2.3.4/32 или 10.0.0.0/8"
+                        "IP-CIDR6" -> "2001:db8::/32"
+                        "GEOSITE" -> "youtube, telegram, google"
+                        "GEOIP" -> "RU, US, TELEGRAM"
+                        "DST-PORT" -> "443 или 8000-8080"
+                        "DOMAIN-REGEX" -> "^.*\\.example\\.com$"
+                        "PROCESS-NAME" -> "chrome.exe"
+                        else -> "Значение..."
+                    }
+                    OutlinedTextField(
+                        value = valueText,
+                        onValueChange = { valueText = it },
+                        label = { Text("Путь / адрес / значение ($placeholder)", fontSize = 10.5.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (ruleType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP")) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.clickable { noResolve = !noResolve }
+                        ) {
+                            Checkbox(checked = noResolve, onCheckedChange = { noResolve = it })
+                            Text("no-resolve (не делать DNS-резолв для IP/GEOIP)", fontSize = 11.5.sp, color = palette.textPrimary)
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Правило MATCH — маршрут по умолчанию для всего трафика, не попавшего в правила выше.",
+                        fontSize = 11.5.sp,
+                        color = palette.textSecondary
+                    )
+                }
+
+                Text("Маршрут (прокси / цепочка / режим):", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(7.dp))
+                        .clickable { showTargetPicker = true }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = DesktopYamlHelper.formatTargetDisplay(targetText, globalPriorityMode),
+                        fontSize = 12.sp,
+                        fontFamily = DesktopMonoFont,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("Выбрать ▾", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.clickable { enabled = !enabled }
+                ) {
+                    Checkbox(checked = enabled, onCheckedChange = { enabled = it })
+                    Text("Правило активно (включено)", fontSize = 11.5.sp, color = palette.textPrimary)
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(6.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text("YAML:", fontSize = 10.sp, color = palette.textMuted)
+                    Text(previewLine, fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textPrimary)
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = onDismiss) { Text("Отмена") }
+                Button(
+                    enabled = canSave,
+                    onClick = { onSave(ruleType, if (isMatch) "" else normalizedVal, targetText, effectiveMods, enabled) }
+                ) {
+                    Text(if (draft.existingLineIndex != null) "Сохранить" else "Добавить")
+                }
+            }
+        }
+    )
+
+    if (showTargetPicker) {
+        val (curMode, curHops) = DesktopYamlHelper.parseTargetWithMode(targetText)
+        DesktopProxyChainDialog(
+            title = "Прокси / Цепочка / Режим",
+            candidates = candidates,
+            initialHops = curHops,
+            initialMode = curMode,
+            allowModeSelection = true,
+            globalPriorityMode = globalPriorityMode,
+            palette = palette,
+            onDismiss = { showTargetPicker = false },
+            onConfirm = {},
+            onConfirmWithMode = { hops, mode ->
+                showTargetPicker = false
+                if (hops.isNotEmpty()) {
+                    targetText = DesktopYamlHelper.formatTargetWithMode(hops, mode)
+                }
+            }
+        )
+    }
+}
+
 @Composable
 private fun DesktopProcessesTab(
     controller: DesktopAppController,
@@ -13188,12 +13638,28 @@ private fun DesktopProcessesTab(
 ) {
     val isCompact = LocalCompactMode.current
     val scope = rememberCoroutineScope()
+    val globalPriorityMode = controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY
     var search by remember { mutableStateOf("") }
+    var sectionFilter by remember { mutableIntStateOf(0) } // 0=Все, 1=Пути, 2=Недавние, 3=Приложения
     var sortMode by remember { mutableIntStateOf(2) } // 0: А→Я, 1: Я→А, 2: ★ А→Я, 3: ★ Я→А
     var onlyWithRules by remember { mutableStateOf(false) }
     var processes by remember { mutableStateOf<List<RunningProcessItem>>(emptyList()) }
     var editingProc by remember { mutableStateOf<String?>(null) }
+    var editingRuleTarget by remember { mutableStateOf<DesktopRuleEntry?>(null) }
+    var pickingRecent by remember { mutableStateOf<DesktopRecentMatchCandidate?>(null) }
+    var ruleEditorDraft by remember { mutableStateOf<DesktopRuleEditorDraft?>(null) }
+
+    val allParsedRules = remember(controller.configYaml) { DesktopYamlHelper.extractAllRules(controller.configYaml) }
+    val pathRules = remember(allParsedRules) {
+        allParsedRules.filter { !it.type.equals("PROCESS-NAME", ignoreCase = true) }
+    }
     val rulesMap = remember(controller.configYaml) { DesktopYamlHelper.extractProcessRules(controller.configYaml) }
+    val recentMatchPaths = remember(controller.monitorSnap.connections, controller.monitorSnap.closedConnections, pathRules) {
+        extractDesktopRecentMatchPaths(controller.monitorSnap, pathRules)
+    }
+    val defaultNewTarget = remember(targetCandidates) {
+        targetCandidates.firstOrNull { !it.equals("DIRECT", true) && !it.equals("REJECT", true) } ?: "DIRECT"
+    }
 
     LaunchedEffect(Unit) {
         processes = withContext(Dispatchers.IO) { DesktopProcessScanner.listRunningProcesses() }
@@ -13210,36 +13676,52 @@ private fun DesktopProcessesTab(
         byName.values.toList()
     }
 
-    val filtered = remember(mergedProcesses, search, sortMode, onlyWithRules, rulesMap) {
+    val q = search.trim().lowercase(Locale.US)
+
+    val filteredPathRules = remember(pathRules, q) {
+        if (q.isEmpty()) pathRules
+        else pathRules.filter { r ->
+            r.type.lowercase(Locale.US).contains(q) ||
+                r.value.lowercase(Locale.US).contains(q) ||
+                r.target.lowercase(Locale.US).contains(q) ||
+                r.modifiers.lowercase(Locale.US).contains(q)
+        }
+    }
+
+    val filteredRecent = remember(recentMatchPaths, q) {
+        if (q.isEmpty()) recentMatchPaths
+        else recentMatchPaths.filter { c ->
+            c.host.lowercase(Locale.US).contains(q) ||
+                c.sampleProcess.lowercase(Locale.US).contains(q) ||
+                c.currentRoute.lowercase(Locale.US).contains(q)
+        }
+    }
+
+    val filteredProcs = remember(mergedProcesses, q, sortMode, onlyWithRules, rulesMap) {
         val base = mergedProcesses.filter { item ->
             (!onlyWithRules || rulesMap.containsKey(item.processName)) &&
-                (search.isBlank() || item.processName.contains(search, ignoreCase = true) || item.fullPath.contains(search, ignoreCase = true))
+                (q.isEmpty() || item.processName.lowercase(Locale.US).contains(q) || item.fullPath.lowercase(Locale.US).contains(q))
         }
         when (sortMode) {
-            0 -> base.sortedBy { it.processName.lowercase() }
-            1 -> base.sortedByDescending { it.processName.lowercase() }
-            2 -> base.sortedWith(compareByDescending<RunningProcessItem> { rulesMap.containsKey(it.processName) }.thenBy { it.processName.lowercase() })
-            else -> base.sortedWith(compareByDescending<RunningProcessItem> { rulesMap.containsKey(it.processName) }.thenByDescending { it.processName.lowercase() })
+            0 -> base.sortedBy { it.processName.lowercase(Locale.US) }
+            1 -> base.sortedByDescending { it.processName.lowercase(Locale.US) }
+            2 -> base.sortedWith(compareByDescending<RunningProcessItem> { rulesMap.containsKey(it.processName) }.thenBy { it.processName.lowercase(Locale.US) })
+            else -> base.sortedWith(compareByDescending<RunningProcessItem> { rulesMap.containsKey(it.processName) }.thenByDescending { it.processName.lowercase(Locale.US) })
         }
     }
 
     val sortLabels = listOf(0 to "А→Я", 1 to "Я→А", 2 to "★ А→Я", 3 to "★ Я→А")
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val inlineSearchRow = !isCompact && maxWidth >= 900.dp
-        if (!inlineSearchRow) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
+        // Верхняя панель: поиск + "+ Добавить правило" + Обновить
+        if (isCompact) {
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
                     label = {
                         Text(
-                            if (isCompact) "Поиск процесса (chrome, Telegram...)"
-                            else "Поиск процесса (chrome.exe, Telegram.exe, Discord.exe, firefox...)",
+                            "Поиск по домену, IP, правилу или процессу...",
                             fontSize = 11.sp,
                             maxLines = 1,
                             softWrap = false,
@@ -13249,42 +13731,24 @@ private fun DesktopProcessesTab(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    sortLabels.forEach { (idx, lbl) ->
-                        val active = sortMode == idx
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (active) palette.primary else palette.surface)
-                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                                .clickable { sortMode = idx }
-                                .padding(horizontal = 8.dp, vertical = 6.dp)
-                        ) {
-                            Text(lbl, fontSize = 11.sp, maxLines = 1, softWrap = false, color = if (active) palette.primaryContent else palette.textPrimary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = {
+                            ruleEditorDraft = DesktopRuleEditorDraft(
+                                existingLineIndex = null,
+                                ruleType = "DOMAIN-SUFFIX",
+                                value = "",
+                                target = defaultNewTarget,
+                                modifiers = "",
+                                enabled = true
+                            )
                         }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (onlyWithRules) palette.primary else palette.surface)
-                            .border(1.dp, if (onlyWithRules) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                            .clickable { onlyWithRules = !onlyWithRules }
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            if (isCompact) "С маршрутом (${rulesMap.size})" else "Только с маршрутом (${rulesMap.size})",
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                            color = if (onlyWithRules) palette.primaryContent else palette.textPrimary
-                        )
-                    }
-                    OutlinedButton(onClick = {
-                        scope.launch { processes = withContext(Dispatchers.IO) { DesktopProcessScanner.listRunningProcesses() } }
-                    }) { Text("Обновить", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+                    ) { Text("+ Правило", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch { processes = withContext(Dispatchers.IO) { DesktopProcessScanner.listRunningProcesses() } }
+                        }
+                    ) { Text("↻ Обновить", fontSize = 11.sp, maxLines = 1, softWrap = false) }
                 }
             }
         } else {
@@ -13298,7 +13762,7 @@ private fun DesktopProcessesTab(
                     onValueChange = { search = it },
                     label = {
                         Text(
-                            "Поиск процесса (chrome.exe, Telegram.exe, Discord.exe, firefox...)",
+                            "Поиск по домену, IP, правилу (wago-addons, 2ip.io...) или процессу (chrome.exe...)",
                             fontSize = 11.sp,
                             maxLines = 1,
                             softWrap = false,
@@ -13308,167 +13772,435 @@ private fun DesktopProcessesTab(
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
+                Button(
+                    onClick = {
+                        ruleEditorDraft = DesktopRuleEditorDraft(
+                            existingLineIndex = null,
+                            ruleType = "DOMAIN-SUFFIX",
+                            value = "",
+                            target = defaultNewTarget,
+                            modifiers = "",
+                            enabled = true
+                        )
+                    }
+                ) {
+                    Text("+ Добавить правило", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch { processes = withContext(Dispatchers.IO) { DesktopProcessScanner.listRunningProcesses() } }
+                    }
+                ) { Text("↻ Обновить", fontSize = 11.sp, maxLines = 1, softWrap = false) }
+            }
+        }
+
+        // Фильтры разделов + сортировка приложений
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(
+                0 to "Все",
+                1 to "Пути и правила (${filteredPathRules.size})",
+                2 to "Недавние MATCH (${filteredRecent.size})",
+                3 to "Приложения (${filteredProcs.size})"
+            ).forEach { (idx, lbl) ->
+                val active = sectionFilter == idx
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (active) palette.primary else palette.surface)
+                        .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                        .clickable { sectionFilter = idx }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                ) {
+                    Text(lbl, fontSize = 11.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium, maxLines = 1, softWrap = false, color = if (active) palette.primaryContent else palette.textPrimary)
+                }
+            }
+            if (sectionFilter == 0 || sectionFilter == 3) {
                 sortLabels.forEach { (idx, lbl) ->
                     val active = sortMode == idx
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (active) palette.primary else palette.surface)
+                            .background(if (active) palette.primarySoftBg else palette.surface)
                             .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
                             .clickable { sortMode = idx }
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .padding(horizontal = 7.dp, vertical = 5.dp)
                     ) {
-                        Text(lbl, fontSize = 11.sp, maxLines = 1, softWrap = false, color = if (active) palette.primaryContent else palette.textPrimary)
+                        Text(lbl, fontSize = 10.5.sp, maxLines = 1, softWrap = false, color = if (active) palette.primary else palette.textPrimary)
                     }
                 }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (onlyWithRules) palette.primary else palette.surface)
+                        .background(if (onlyWithRules) palette.primarySoftBg else palette.surface)
                         .border(1.dp, if (onlyWithRules) palette.primary else palette.border, RoundedCornerShape(6.dp))
                         .clickable { onlyWithRules = !onlyWithRules }
-                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .padding(horizontal = 7.dp, vertical = 5.dp)
                 ) {
-                    Text("Только с маршрутом (${rulesMap.size})", fontSize = 11.sp, maxLines = 1, softWrap = false, color = if (onlyWithRules) palette.primaryContent else palette.textPrimary)
+                    Text("С маршрутом (${rulesMap.size})", fontSize = 10.5.sp, maxLines = 1, softWrap = false, color = if (onlyWithRules) palette.primary else palette.textPrimary)
                 }
-                OutlinedButton(onClick = {
-                    scope.launch { processes = withContext(Dispatchers.IO) { DesktopProcessScanner.listRunningProcesses() } }
-                }) { Text("Обновить", fontSize = 11.sp, maxLines = 1, softWrap = false) }
             }
         }
-    }
 
         val proxyColors = LocalDesktopProxyColors.current
-        val sep = if (controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY) ">" else "→"
+        val showPaths = sectionFilter == 0 || sectionFilter == 1
+        val showRecent = sectionFilter == 0 || sectionFilter == 2
+        val showApps = sectionFilter == 0 || sectionFilter == 3
+
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            items(filtered, key = { it.processName }) { proc ->
-                val currentRule = rulesMap[proc.processName]
-                val hops = remember(currentRule) {
-                    currentRule?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-                }
-                val primaryHopColor = hops.firstOrNull()?.let { DesktopProxyColorPalette.colorFor(it, proxyColors, palette.isDark) }
-                if (isCompact) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(8.dp))
-                            .border(1.dp, primaryHopColor?.copy(alpha = 0.55f) ?: palette.border, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+            if (showPaths) {
+                item(key = "desktop_hdr_paths") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Text(proc.processName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(proc.fullPath, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        Text(
+                            text = "Пути и правила в config.yaml (${filteredPathRules.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textSecondary
+                        )
+                        Text(
+                            text = if (globalPriorityMode) "По умолчанию: Приоритет (A > B)" else "По умолчанию: Цепочка (A → B)",
+                            fontSize = 10.5.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                }
+                if (filteredPathRules.isEmpty()) {
+                    item(key = "desktop_empty_paths") {
+                        Text(
+                            text = if (q.isEmpty()) "Нет правил для путей/доменов. Нажмите «+ Добавить правило»." else "Нет путей по запросу «$search».",
+                            fontSize = 11.5.sp,
+                            color = palette.textMuted,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                } else {
+                    items(filteredPathRules, key = { "d_rule_${it.lineIndex}_${it.type}_${it.value}" }) { rule ->
+                        val parsedHops = remember(rule.target) { DesktopYamlHelper.parseTargetWithMode(rule.target).second }
+                        val primaryHopColor = parsedHops.firstOrNull()?.let { DesktopProxyColorPalette.colorFor(it, proxyColors, palette.isDark) }
+                        val isMatchRule = rule.type.equals("MATCH", ignoreCase = true)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(8.dp))
+                                .border(1.dp, if (rule.enabled) (primaryHopColor?.copy(alpha = 0.55f) ?: palette.border) else palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            hops.forEachIndexed { hIdx, hop ->
-                                if (hIdx > 0) {
-                                    Text(sep, fontSize = 10.sp, color = palette.textMuted, modifier = Modifier.align(Alignment.CenterVertically))
-                                }
-                                val hColor = DesktopProxyColorPalette.colorFor(hop, proxyColors, palette.isDark)
-                                Text(
-                                    text = hop,
-                                    fontSize = 10.sp,
-                                    fontFamily = DesktopMonoFont,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = hColor,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(hColor.copy(alpha = 0.14f))
-                                        .border(1.dp, hColor.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
-                                        .clickable { editingProc = proc.processName }
-                                        .padding(horizontal = 6.dp, vertical = 3.dp)
-                                )
-                            }
-                            OutlinedButton(onClick = { editingProc = proc.processName }) {
-                                Text(if (currentRule != null) "Изменить ▾" else "Прокси / Цепочка ▾", fontSize = 11.sp)
-                            }
-                            if (currentRule != null) {
-                                TextButton(onClick = {
-                                    val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, proc.processName, "")
-                                    controller.saveConfigYaml(updated, "Сброшен маршрут ${proc.processName}")
+                            Checkbox(
+                                checked = rule.enabled,
+                                onCheckedChange = { checked ->
+                                    val updated = DesktopYamlHelper.toggleRuleLineAt(controller.configYaml, rule.lineIndex, checked)
+                                    val lbl = if (isMatchRule) "MATCH" else "${rule.type},${rule.value}"
+                                    controller.saveConfigYaml(updated, if (checked) "Вкл. $lbl" else "Выкл. $lbl")
                                     scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                }) {
-                                    Text("✕ Сбросить", fontSize = 11.sp, color = palette.danger)
+                                }
+                            )
+                            Column(modifier = Modifier.weight(0.44f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (isMatchRule) "MATCH (по умолчанию)" else rule.value,
+                                    fontSize = 12.sp,
+                                    fontFamily = if (isMatchRule) FontFamily.Default else DesktopMonoFont,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (rule.enabled) palette.textPrimary else palette.textMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = rule.type,
+                                        fontSize = 9.5.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.primary,
+                                        modifier = Modifier
+                                            .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                    if (rule.modifiers.isNotBlank()) {
+                                        Text(rule.modifiers, fontSize = 9.5.sp, fontFamily = DesktopMonoFont, color = palette.textMuted)
+                                    }
+                                }
+                            }
+                            FlowRow(
+                                modifier = Modifier.weight(0.56f),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                DesktopRuleTargetChips(
+                                    rawTarget = rule.target,
+                                    enabled = rule.enabled,
+                                    globalPriorityMode = globalPriorityMode,
+                                    palette = palette,
+                                    onClick = { editingRuleTarget = rule }
+                                )
+                                OutlinedButton(
+                                    onClick = { editingRuleTarget = rule },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("Прокси ▾", fontSize = 10.5.sp) }
+                                OutlinedButton(
+                                    onClick = {
+                                        ruleEditorDraft = DesktopRuleEditorDraft(
+                                            existingLineIndex = rule.lineIndex,
+                                            ruleType = rule.type,
+                                            value = rule.value,
+                                            target = rule.target,
+                                            modifiers = rule.modifiers,
+                                            enabled = rule.enabled,
+                                            inlineComment = rule.inlineComment
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("✎", fontSize = 11.sp) }
+                                if (!isMatchRule) {
+                                    TextButton(
+                                        onClick = {
+                                            val updated = DesktopYamlHelper.deleteRuleLineAt(controller.configYaml, rule.lineIndex)
+                                            controller.saveConfigYaml(updated, "Удалено правило ${rule.value}")
+                                            scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) { Text("✕", fontSize = 11.sp, color = palette.danger) }
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            if (showRecent) {
+                item(key = "desktop_hdr_recent") {
+                    Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Недавние без правила — через MATCH (${filteredRecent.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textSecondary
+                        )
+                        Text(
+                            text = "Адреса из последних соединений, прошедших по дефолтному правилу MATCH (например - MATCH,DIRECT).",
+                            fontSize = 10.5.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                }
+                if (filteredRecent.isEmpty()) {
+                    item(key = "desktop_empty_recent") {
+                        Text(
+                            text = if (controller.monitorSnap.connections.isEmpty() && controller.monitorSnap.closedConnections.isEmpty()) {
+                                "Пока нет данных: запустите ядро и откройте сайты — адреса через MATCH появятся здесь для быстрой настройки."
+                            } else {
+                                "Нет недавних ненастроенных адресов через MATCH."
+                            },
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
                 } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(8.dp))
-                            .border(1.dp, primaryHopColor?.copy(alpha = 0.55f) ?: palette.border, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        // Пропорциональное распределение ширины: название программы (44%) и цепочка/кнопки (56%) с аккуратными переносами
-                        Column(modifier = Modifier.weight(0.44f)) {
-                            Text(
-                                text = proc.processName,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = proc.fullPath,
-                                fontSize = 10.sp,
-                                fontFamily = DesktopMonoFont,
-                                color = palette.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        FlowRow(
-                            modifier = Modifier.weight(0.56f),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                    items(filteredRecent, key = { "d_recent_${it.host}" }) { cand ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            hops.forEachIndexed { hIdx, hop ->
-                                if (hIdx > 0) {
-                                    Text(sep, fontSize = 10.sp, color = palette.textMuted, modifier = Modifier.align(Alignment.CenterVertically))
-                                }
-                                val hColor = DesktopProxyColorPalette.colorFor(hop, proxyColors, palette.isDark)
+                            Column(modifier = Modifier.weight(0.50f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = hop,
-                                    fontSize = 10.sp,
+                                    text = cand.host,
+                                    fontSize = 12.sp,
                                     fontFamily = DesktopMonoFont,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = hColor,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(hColor.copy(alpha = 0.14f))
-                                        .border(1.dp, hColor.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
-                                        .clickable { editingProc = proc.processName }
-                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val metaParts = buildList {
+                                    add("MATCH → ${cand.currentRoute}")
+                                    add("${cand.hitCount} соед.")
+                                    if (cand.totalBytes > 0L) add(formatBytesDesktop(cand.totalBytes))
+                                    if (cand.sampleProcess.isNotBlank()) add(cand.sampleProcess)
+                                }
+                                Text(
+                                    text = metaParts.joinToString(" · "),
+                                    fontSize = 10.sp,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            if (currentRule != null) {
-                                TextButton(
+                            FlowRow(
+                                modifier = Modifier.weight(0.50f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = cand.suggestedRuleType,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.textSecondary,
+                                    modifier = Modifier
+                                        .background(palette.surface, RoundedCornerShape(4.dp))
+                                        .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 5.dp, vertical = 3.dp)
+                                )
+                                Button(
+                                    onClick = { pickingRecent = cand },
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("+ Прокси / Цепочка ▾", fontSize = 10.5.sp) }
+                                OutlinedButton(
                                     onClick = {
+                                        ruleEditorDraft = DesktopRuleEditorDraft(
+                                            existingLineIndex = null,
+                                            ruleType = cand.suggestedRuleType,
+                                            value = cand.suggestedRuleValue,
+                                            target = defaultNewTarget,
+                                            modifiers = cand.suggestedModifiers,
+                                            enabled = true
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("⚙ Настроить", fontSize = 10.5.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (showApps) {
+                item(key = "desktop_hdr_apps") {
+                    Text(
+                        text = "Приложения и процессы (${filteredProcs.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textSecondary,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+                items(filteredProcs, key = { "d_proc_${it.processName}" }) { proc ->
+                    val currentRule = rulesMap[proc.processName]
+                    val parsedHops = remember(currentRule) {
+                        if (currentRule == null) emptyList() else DesktopYamlHelper.parseTargetWithMode(currentRule).second
+                    }
+                    val primaryHopColor = parsedHops.firstOrNull()?.let { DesktopProxyColorPalette.colorFor(it, proxyColors, palette.isDark) }
+                    if (isCompact) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(8.dp))
+                                .border(1.dp, primaryHopColor?.copy(alpha = 0.55f) ?: palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(proc.processName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(proc.fullPath, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                if (currentRule != null) {
+                                    DesktopRuleTargetChips(
+                                        rawTarget = currentRule,
+                                        enabled = true,
+                                        globalPriorityMode = globalPriorityMode,
+                                        palette = palette,
+                                        onClick = { editingProc = proc.processName }
+                                    )
+                                }
+                                OutlinedButton(onClick = { editingProc = proc.processName }) {
+                                    Text(if (currentRule != null) "Изменить ▾" else "Прокси / Цепочка ▾", fontSize = 11.sp)
+                                }
+                                if (currentRule != null) {
+                                    TextButton(onClick = {
                                         val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, proc.processName, "")
                                         controller.saveConfigYaml(updated, "Сброшен маршрут ${proc.processName}")
                                         scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(28.dp)
-                                ) {
-                                    Text("✕", fontSize = 11.sp, color = palette.danger)
+                                    }) {
+                                        Text("✕ Сбросить", fontSize = 11.sp, color = palette.danger)
+                                    }
                                 }
                             }
-                            OutlinedButton(
-                                onClick = { editingProc = proc.processName },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.height(28.dp)
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(8.dp))
+                                .border(1.dp, primaryHopColor?.copy(alpha = 0.55f) ?: palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(0.44f)) {
+                                Text(
+                                    text = proc.processName,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = proc.fullPath,
+                                    fontSize = 10.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FlowRow(
+                                modifier = Modifier.weight(0.56f),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                Text(if (currentRule != null) "Изменить ▾" else "Прокси / Цепочка ▾", fontSize = 11.sp)
+                                if (currentRule != null) {
+                                    DesktopRuleTargetChips(
+                                        rawTarget = currentRule,
+                                        enabled = true,
+                                        globalPriorityMode = globalPriorityMode,
+                                        palette = palette,
+                                        onClick = { editingProc = proc.processName }
+                                    )
+                                }
+                                if (currentRule != null) {
+                                    TextButton(
+                                        onClick = {
+                                            val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, proc.processName, "")
+                                            controller.saveConfigYaml(updated, "Сброшен маршрут ${proc.processName}")
+                                            scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) {
+                                        Text("✕", fontSize = 11.sp, color = palette.danger)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { editingProc = proc.processName },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text(if (currentRule != null) "Изменить ▾" else "Прокси / Цепочка ▾", fontSize = 11.sp)
+                                }
                             }
                         }
                     }
@@ -13478,17 +14210,123 @@ private fun DesktopProcessesTab(
     }
 
     editingProc?.let { procName ->
-        val existingHops = rulesMap[procName]?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val (initMode, initHops) = DesktopYamlHelper.parseTargetWithMode(rulesMap[procName].orEmpty())
         DesktopProxyChainDialog(
-            title = "Цепочка для $procName",
+            title = "Маршрут для $procName",
             candidates = targetCandidates,
-            initialHops = existingHops,
+            initialHops = initHops,
+            initialMode = initMode,
+            allowModeSelection = true,
+            globalPriorityMode = globalPriorityMode,
             palette = palette,
             onDismiss = { editingProc = null },
-            onConfirm = { hops ->
+            onConfirm = {},
+            onConfirmWithMode = { hops, mode ->
                 editingProc = null
-                val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, procName, hops.joinToString(","))
-                controller.saveConfigYaml(updated, "Маршрут для $procName")
+                val formatted = DesktopYamlHelper.formatTargetWithMode(hops, mode)
+                val updated = DesktopYamlHelper.upsertProcessRule(controller.configYaml, procName, formatted)
+                controller.saveConfigYaml(updated, "Маршрут для $procName → ${DesktopYamlHelper.formatTargetDisplay(formatted, globalPriorityMode)}")
+                scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+            }
+        )
+    }
+
+    editingRuleTarget?.let { rule ->
+        val (initMode, initHops) = DesktopYamlHelper.parseTargetWithMode(rule.target)
+        DesktopProxyChainDialog(
+            title = if (rule.type.equals("MATCH", true)) "Правило MATCH" else "${rule.type}: ${rule.value}",
+            candidates = targetCandidates,
+            initialHops = initHops,
+            initialMode = initMode,
+            allowModeSelection = true,
+            globalPriorityMode = globalPriorityMode,
+            palette = palette,
+            onDismiss = { editingRuleTarget = null },
+            onConfirm = {},
+            onConfirmWithMode = { hops, mode ->
+                editingRuleTarget = null
+                if (hops.isNotEmpty()) {
+                    val formatted = DesktopYamlHelper.formatTargetWithMode(hops, mode)
+                    val updated = DesktopYamlHelper.updateRuleLineAt(
+                        yaml = controller.configYaml,
+                        lineIndex = rule.lineIndex,
+                        enabled = rule.enabled,
+                        ruleType = rule.type,
+                        value = rule.value,
+                        target = formatted,
+                        modifiers = rule.modifiers,
+                        inlineComment = rule.inlineComment
+                    )
+                    val lbl = if (rule.type.equals("MATCH", true)) "MATCH" else rule.value
+                    controller.saveConfigYaml(updated, "Правило $lbl → ${DesktopYamlHelper.formatTargetDisplay(formatted, globalPriorityMode)}")
+                    scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                }
+            }
+        )
+    }
+
+    pickingRecent?.let { cand ->
+        DesktopProxyChainDialog(
+            title = "Новое правило для ${cand.host}",
+            candidates = targetCandidates,
+            initialHops = listOf(defaultNewTarget),
+            initialMode = DesktopRuleMultiHopMode.DEFAULT,
+            allowModeSelection = true,
+            globalPriorityMode = globalPriorityMode,
+            palette = palette,
+            onDismiss = { pickingRecent = null },
+            onConfirm = {},
+            onConfirmWithMode = { hops, mode ->
+                pickingRecent = null
+                if (hops.isNotEmpty()) {
+                    val formatted = DesktopYamlHelper.formatTargetWithMode(hops, mode)
+                    val updated = DesktopYamlHelper.upsertRuleEntry(
+                        yaml = controller.configYaml,
+                        ruleType = cand.suggestedRuleType,
+                        value = cand.suggestedRuleValue,
+                        target = formatted,
+                        modifiers = cand.suggestedModifiers,
+                        enabled = true
+                    )
+                    controller.saveConfigYaml(updated, "+ ${cand.host} → ${DesktopYamlHelper.formatTargetDisplay(formatted, globalPriorityMode)}")
+                    scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                }
+            }
+        )
+    }
+
+    ruleEditorDraft?.let { draft ->
+        DesktopRuleEditorDialog(
+            draft = draft,
+            candidates = targetCandidates,
+            globalPriorityMode = globalPriorityMode,
+            palette = palette,
+            onDismiss = { ruleEditorDraft = null },
+            onSave = { ruleType, value, target, modifiers, enabled ->
+                ruleEditorDraft = null
+                val updated = if (draft.existingLineIndex != null) {
+                    DesktopYamlHelper.updateRuleLineAt(
+                        yaml = controller.configYaml,
+                        lineIndex = draft.existingLineIndex,
+                        enabled = enabled,
+                        ruleType = ruleType,
+                        value = value,
+                        target = target,
+                        modifiers = modifiers,
+                        inlineComment = draft.inlineComment
+                    )
+                } else {
+                    DesktopYamlHelper.upsertRuleEntry(
+                        yaml = controller.configYaml,
+                        ruleType = ruleType,
+                        value = value,
+                        target = target,
+                        modifiers = modifiers,
+                        enabled = enabled
+                    )
+                }
+                val lbl = if (ruleType.equals("MATCH", true)) "MATCH" else "$ruleType,$value"
+                controller.saveConfigYaml(updated, "$lbl → ${DesktopYamlHelper.formatTargetDisplay(target, globalPriorityMode)}")
                 scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
             }
         )
@@ -14205,7 +15043,7 @@ private fun DesktopYamlTab(
 
     // Инлайн-подсказки правил (серым текстом прямо у курсора, перебор ↑/↓, принятие Tab/→, без выпадающих списков)
     val allTargetSuggestionPool = remember(targetCandidates) {
-        (targetCandidates + listOf("DIRECT", "REJECT", "PROXY", "ByeDPI", "TG-WS-Proxy", "WDTT"))
+        (targetCandidates + listOf("DIRECT", "REJECT", "CHAIN", "PRIO", "DEFAULT", "PROXY", "ByeDPI", "TG-WS-Proxy", "WDTT"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinctBy { it.lowercase(Locale.US) }
@@ -15495,16 +16333,21 @@ private fun DesktopYamlTab(
 
     if (showChainInsert) {
         DesktopProxyChainDialog(
-            title = "Добавить правило с цепочкой",
+            title = "Добавить правило с цепочкой / приоритетом",
             candidates = targetCandidates,
             initialHops = emptyList(),
+            initialMode = DesktopRuleMultiHopMode.DEFAULT,
+            allowModeSelection = true,
+            globalPriorityMode = controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY,
             palette = palette,
             onDismiss = { showChainInsert = false },
-            onConfirm = { hops ->
+            onConfirm = {},
+            onConfirmWithMode = { hops, mode ->
                 showChainInsert = false
                 if (hops.isNotEmpty()) {
                     pushUndo()
-                    val ruleLine = "\n  - DOMAIN-SUFFIX,example.com,${hops.joinToString(",")}"
+                    val targetStr = DesktopYamlHelper.formatTargetWithMode(hops, mode)
+                    val ruleLine = "\n  - DOMAIN-SUFFIX,example.com,$targetStr"
                     if (splitBlocks) {
                         yamlState.part3 = yamlState.part3.trimEnd() + ruleLine
                     } else {
@@ -21439,10 +22282,31 @@ fun DesktopProxyChainDialog(
     initialHops: List<String>,
     palette: DesktopPalette,
     onDismiss: () -> Unit,
-    onConfirm: (List<String>) -> Unit
+    onConfirm: (List<String>) -> Unit,
+    initialMode: DesktopRuleMultiHopMode = DesktopRuleMultiHopMode.DEFAULT,
+    allowModeSelection: Boolean = false,
+    globalPriorityMode: Boolean = false,
+    onConfirmWithMode: ((List<String>, DesktopRuleMultiHopMode) -> Unit)? = null
 ) {
-    var selected by remember(initialHops) { mutableStateOf(initialHops) }
-    val allItems = remember(candidates, initialHops) { (candidates + initialHops).distinct() }
+    var selected by remember(initialHops) {
+        mutableStateOf(initialHops.filterNot { DesktopRuleMultiHopMode.isModeToken(it) })
+    }
+    var selectedMode by remember(initialMode) { mutableStateOf(initialMode) }
+    val allItems = remember(candidates, initialHops) {
+        (candidates + initialHops)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !DesktopRuleMultiHopMode.isModeToken(it) }
+            .distinct()
+    }
+    val effectiveIsPriority = when (selectedMode) {
+        DesktopRuleMultiHopMode.CHAIN -> false
+        DesktopRuleMultiHopMode.PRIO -> true
+        DesktopRuleMultiHopMode.DEFAULT -> globalPriorityMode
+    }
+    val previewSep = if (effectiveIsPriority) " > " else " → "
+    val yamlPreview = remember(selected, selectedMode) {
+        DesktopYamlHelper.formatTargetWithMode(selected, selectedMode)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -21451,47 +22315,114 @@ fun DesktopProxyChainDialog(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                 Text(
-                    text = if (selected.isEmpty()) "Кликайте по прокси в нужном порядке" else "Цепочка: ${selected.joinToString(" → ")}",
+                    text = if (selected.isEmpty()) {
+                        "Кликайте по прокси в нужном порядке"
+                    } else {
+                        val modeTag = when (selectedMode) {
+                            DesktopRuleMultiHopMode.CHAIN -> "[Цепь] "
+                            DesktopRuleMultiHopMode.PRIO -> "[Приор.] "
+                            DesktopRuleMultiHopMode.DEFAULT -> if (globalPriorityMode) "[По умолч.: Приор.] " else "[По умолч.: Цепь] "
+                        }
+                        if (selected.size >= 2 && allowModeSelection) "$modeTag${selected.joinToString(previewSep)}"
+                        else selected.joinToString(previewSep)
+                    },
                     fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
                     color = palette.primary
                 )
+                if (allowModeSelection && yamlPreview.isNotEmpty()) {
+                    Text(
+                        text = "YAML: $yamlPreview",
+                        fontSize = 10.sp,
+                        fontFamily = DesktopMonoFont,
+                        color = palette.textMuted
+                    )
+                }
             }
         },
         text = {
-            LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                items(allItems) { name ->
-                    val idx = selected.indexOf(name)
-                    val isSelected = idx >= 0
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(if (isSelected) palette.primarySoftBg else palette.editorBg)
-                            .border(1.dp, if (isSelected) palette.primary else palette.border, RoundedCornerShape(7.dp))
-                            .clickable {
-                                selected = if (isSelected) selected.filterNot { it == name } else selected + name
-                            }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (allowModeSelection) {
+                    val defaultHint = if (globalPriorityMode) "По умолч. (Приор.)" else "По умолч. (Цепь)"
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Логика нескольких прокси в правиле:",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textSecondary
+                        )
+                        Row(
                             modifier = Modifier
-                                .size(22.dp)
-                                .clip(CircleShape)
-                                .background(if (isSelected) palette.primary else palette.surface)
-                                .border(1.dp, if (isSelected) palette.primary else palette.border, CircleShape),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                                .padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            Text(
-                                text = if (isSelected) "${idx + 1}" else "",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.primaryContent
-                            )
+                            listOf(
+                                DesktopRuleMultiHopMode.DEFAULT to defaultHint,
+                                DesktopRuleMultiHopMode.CHAIN to "Цепочка",
+                                DesktopRuleMultiHopMode.PRIO to "Приоритет"
+                            ).forEach { (m, lbl) ->
+                                val active = selectedMode == m
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (active) palette.primary else Color.Transparent)
+                                        .clickable { selectedMode = m }
+                                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = lbl,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (active) palette.primaryContent else palette.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
-                        Text(name, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                    }
+                }
+                LazyColumn(modifier = Modifier.heightIn(max = 300.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(allItems) { name ->
+                        val idx = selected.indexOf(name)
+                        val isSelected = idx >= 0
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(if (isSelected) palette.primarySoftBg else palette.editorBg)
+                                .border(1.dp, if (isSelected) palette.primary else palette.border, RoundedCornerShape(7.dp))
+                                .clickable {
+                                    selected = if (isSelected) selected.filterNot { it == name } else selected + name
+                                }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) palette.primary else palette.surface)
+                                    .border(1.dp, if (isSelected) palette.primary else palette.border, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (isSelected) "${idx + 1}" else "",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.primaryContent
+                                )
+                            }
+                            Text(name, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                        }
                     }
                 }
             }
@@ -21502,7 +22433,10 @@ fun DesktopProxyChainDialog(
                     TextButton(onClick = { selected = emptyList() }) { Text("Сбросить", color = palette.danger) }
                 }
                 TextButton(onClick = onDismiss) { Text("Отмена") }
-                Button(onClick = { onConfirm(selected) }) { Text("ОК") }
+                Button(onClick = {
+                    if (onConfirmWithMode != null) onConfirmWithMode(selected, selectedMode)
+                    else onConfirm(selected)
+                }) { Text("ОК") }
             }
         }
     )

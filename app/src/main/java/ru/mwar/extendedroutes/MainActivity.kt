@@ -213,6 +213,7 @@ import ru.mwar.extendedroutes.data.DnsEnhancedMode
 import ru.mwar.extendedroutes.data.EditableRuleEntry
 import ru.mwar.extendedroutes.data.ExternalSyncCheckResult
 import ru.mwar.extendedroutes.data.MihomoMonitor
+import ru.mwar.extendedroutes.data.MihomoMonitorState
 import ru.mwar.extendedroutes.data.MultiProxyMode
 import ru.mwar.extendedroutes.data.ParsedProxyLink
 import ru.mwar.extendedroutes.data.PendingChangeRecord
@@ -223,6 +224,7 @@ import ru.mwar.extendedroutes.data.ProxyGroupYamlEntry
 import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.ProxyYamlEntry
 import ru.mwar.extendedroutes.data.RoutingMode
+import ru.mwar.extendedroutes.data.RuleMultiHopMode
 import ru.mwar.extendedroutes.data.RuleRedirectBackup
 import ru.mwar.extendedroutes.data.SyncConfig
 import ru.mwar.extendedroutes.jni.CoreBridge
@@ -460,22 +462,13 @@ private fun detectRuleArgumentContext(text: String, cursor: Int): RuleArgContext
     return null
 }
 
-private fun parseProxyChainHops(rawTarget: String): List<String> {
-    if (rawTarget.isBlank()) return emptyList()
-    val out = mutableListOf<String>()
-    for (part in rawTarget.split(',')) {
-        val clean = part.trim()
-        if (clean.isNotEmpty() && out.none { it.equals(clean, ignoreCase = true) }) {
-            out.add(clean)
-        }
-    }
-    return out
-}
+private fun parseProxyChainHops(rawTarget: String): List<String> =
+    ProxyLinkParser.parseTargetWithMode(rawTarget).second
 
-private fun formatProxyChainDisplay(rawTarget: String): String {
-    val hops = parseProxyChainHops(rawTarget)
-    return if (hops.isEmpty()) rawTarget.trim() else hops.joinToString(" → ")
-}
+private fun formatProxyChainDisplay(
+    rawTarget: String,
+    globalPriorityMode: Boolean = CoreState.state.value.multiProxyMode == MultiProxyMode.PRIORITY
+): String = ProxyLinkParser.formatTargetDisplay(rawTarget, globalPriorityMode)
 
 @Composable
 private fun ProxyChainPickerDialog(
@@ -484,26 +477,35 @@ private fun ProxyChainPickerDialog(
     candidates: List<String>,
     initialTarget: String,
     allowEmptyConfirm: Boolean = false,
+    allowModeSelection: Boolean = true,
+    globalPriorityMode: Boolean = CoreState.state.value.multiProxyMode == MultiProxyMode.PRIORITY,
     palette: MwPalette,
     onDismiss: () -> Unit,
     onConfirm: (selectedTarget: String) -> Unit
 ) {
-    var selectedHops by remember(initialTarget) { mutableStateOf(parseProxyChainHops(initialTarget)) }
+    val initialParsed = remember(initialTarget) { ProxyLinkParser.parseTargetWithMode(initialTarget) }
+    var selectedHops by remember(initialTarget) { mutableStateOf(initialParsed.second) }
+    var selectedMode by remember(initialTarget) { mutableStateOf(initialParsed.first) }
     val allOptions = remember(candidates, initialTarget) {
         val seen = LinkedHashSet<String>()
         val result = mutableListOf<String>()
-        (candidates + parseProxyChainHops(initialTarget)).forEach { item ->
+        (candidates + initialParsed.second).forEach { item ->
             val clean = item.trim()
-            if (clean.isNotEmpty() && seen.add(clean.lowercase())) {
+            if (clean.isNotEmpty() && !RuleMultiHopMode.isModeToken(clean) && seen.add(clean.lowercase())) {
                 result.add(clean)
             }
         }
         result
     }
-    val hasLocalLaterHop = remember(selectedHops) {
-        selectedHops.drop(1).any { h ->
+    val effectiveIsPriority = when (selectedMode) {
+        RuleMultiHopMode.CHAIN -> false
+        RuleMultiHopMode.PRIO -> true
+        RuleMultiHopMode.DEFAULT -> globalPriorityMode
+    }
+    val hasLocalLaterHop = remember(selectedHops, effectiveIsPriority) {
+        !effectiveIsPriority && selectedHops.drop(1).any { h ->
             val low = h.lowercase()
-            low.contains("byedpi") || low.contains("pwdtt")
+            low.contains("byedpi") || low.contains("pwdtt") || low == "wdtt"
         }
     }
 
@@ -529,7 +531,55 @@ private fun ProxyChainPickerDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (allowModeSelection) {
+                    val defaultHint = if (globalPriorityMode) "По умолч. (Приор.)" else "По умолч. (Цепь)"
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Логика нескольких прокси в правиле:",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textSecondary
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                                .padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            listOf(
+                                RuleMultiHopMode.DEFAULT to defaultHint,
+                                RuleMultiHopMode.CHAIN to "Цепочка",
+                                RuleMultiHopMode.PRIO to "Приоритет"
+                            ).forEach { (m, lbl) ->
+                                val active = selectedMode == m
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (active) palette.primary else Color.Transparent)
+                                        .clickable { selectedMode = m }
+                                        .padding(horizontal = 4.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = lbl,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (active) palette.primaryContent else palette.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 // Превью текущей выбранной цепочки с порядковыми номерами
+                val previewSep = if (effectiveIsPriority) " > " else " → "
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -548,9 +598,10 @@ private fun ProxyChainPickerDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = when (selectedHops.size) {
-                                0 -> "Нажмите на прокси по порядку (1, 2, 3…)"
-                                1 -> "Выбран 1 узел:"
+                            text = when {
+                                selectedHops.isEmpty() -> "Нажмите на прокси по порядку (1, 2, 3…)"
+                                selectedHops.size == 1 -> "Выбран 1 узел:"
+                                effectiveIsPriority -> "Приоритет (${selectedHops.size}):"
                                 else -> "Цепочка (${selectedHops.size}):"
                             },
                             fontSize = 10.sp,
@@ -572,12 +623,23 @@ private fun ProxyChainPickerDialog(
                     }
                     if (selectedHops.isNotEmpty()) {
                         Text(
-                            text = selectedHops.mapIndexed { idx, hop -> "${idx + 1}. $hop" }.joinToString(" → "),
+                            text = selectedHops.mapIndexed { idx, hop -> "${idx + 1}. $hop" }.joinToString(previewSep),
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary
                         )
+                        if (allowModeSelection && selectedHops.size >= 2) {
+                            val yamlTarget = ProxyLinkParser.formatTargetWithMode(selectedHops, selectedMode)
+                            Text(
+                                text = "YAML: $yamlTarget",
+                                fontSize = 9.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     } else {
                         Text(
                             text = "Повторный тап по выбранному прокси убирает его и пересчитывает номера.",
@@ -587,7 +649,7 @@ private fun ProxyChainPickerDialog(
                     }
                     if (hasLocalLaterHop) {
                         Text(
-                            text = "Локальные ByeDPI / WDTT работают только 1-м звеном цепочки.",
+                            text = "В режиме цепочки локальные ByeDPI / WDTT работают только 1-м звеном.",
                             fontSize = 10.sp,
                             color = palette.warning
                         )
@@ -598,7 +660,7 @@ private fun ProxyChainPickerDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 310.dp)
+                        .heightIn(max = 270.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
@@ -680,7 +742,14 @@ private fun ProxyChainPickerDialog(
                     containerColor = palette.primary,
                     contentColor = palette.primaryContent
                 ),
-                onClick = { onConfirm(selectedHops.joinToString(",")) }
+                onClick = {
+                    val result = if (allowModeSelection) {
+                        ProxyLinkParser.formatTargetWithMode(selectedHops, selectedMode)
+                    } else {
+                        selectedHops.joinToString(",")
+                    }
+                    onConfirm(result)
+                }
             ) {
                 Text("ОК", fontWeight = FontWeight.SemiBold, color = palette.primaryContent)
             }
@@ -5023,7 +5092,7 @@ private fun MwAppRoot(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         listOf(
-                            0 to "⊞ Приложения",
+                            0 to "⊞ Правила",
                             1 to if (anySectionDirty) "{ } Конфиг (YAML) •" else "{ } Конфиг (YAML)"
                         ).forEach { (subIdx, label) ->
                             val active = routesSubTab == subIdx
@@ -5065,6 +5134,8 @@ private fun MwAppRoot(
                                 onSortModeChange = { appsSortMode = it },
                                 rulesYaml = rulesField.text,
                                 proxyGroups = availableProxyGroups,
+                                monitorState = monitorState,
+                                globalPriorityMode = coreState.multiProxyMode == MultiProxyMode.PRIORITY,
                                 onStartVpn = { onToggleVpn(false) },
                                 onRestartVpn = onRestartVpn,
                                 onCopyText = onCopyText,
@@ -9759,9 +9830,9 @@ private fun DashboardVpnRoutingCard(
             }
             Text(
                 text = if (state.multiProxyMode == MultiProxyMode.PRIORITY) {
-                    "Приоритет (fallback): трафик идёт через 1-й доступный прокси (A > B > C); при его отказе автоматически включается следующий."
+                    "По умолчанию — Приоритет (A > B > C): трафик идёт через 1-й доступный прокси; для любого правила можно отдельно задать Цепочка/Приоритет."
                 } else {
-                    "Цепочка (dialer-proxy): трафик проходит последовательно каскадом через все указанные узлы (A → B → C)."
+                    "По умолчанию — Цепочка (A → B → C): трафик идёт каскадом через все узлы; для любого правила можно отдельно задать Цепочка/Приоритет."
                 },
                 fontSize = 10.5.sp,
                 color = palette.textMuted,
@@ -9787,6 +9858,11 @@ private fun DashboardVpnRoutingCard(
                             text = "• Приоритет (fallback) — создаётся группа авто-переключения: используется 1-й доступный прокси из списка, а при его отказе или недоступности трафик автоматически переходит на 2-й и далее.",
                             fontSize = 12.sp,
                             color = palette.textPrimary
+                        )
+                        Text(
+                            text = "• Переопределение в правилах — эта настройка действует по умолчанию (DEFAULT или без метки). Для любого правила или приложения можно явно указать CHAIN или PRIO (например: DOMAIN-KEYWORD,site,CHAIN,P1,P2 или DOMAIN-SUFFIX,2ip.io,PRIO,P1,P2).",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
                         )
                     }
                 }
@@ -10000,6 +10076,7 @@ private fun DashboardVpnRoutingCard(
                                     candidates = chainHopCandidates,
                                     initialTarget = activeGlobalChain.joinToString(","),
                                     allowEmptyConfirm = true,
+                                    allowModeSelection = false,
                                     palette = palette,
                                     onDismiss = { onShowGlobalChainPickerChange(false) },
                                     onConfirm = { target ->
@@ -14799,6 +14876,462 @@ private fun AppsHeaderVpnActionButton(
     }
 }
 
+private data class RecentMatchPathCandidate(
+    val host: String,
+    val isIp: Boolean,
+    val isIpv6: Boolean,
+    val hitCount: Int,
+    val totalBytes: Long,
+    val sampleProcess: String,
+    val currentRoute: String,
+    val lastSeenMs: Long
+) {
+    val suggestedRuleType: String
+        get() = when {
+            isIpv6 -> "IP-CIDR6"
+            isIp -> "IP-CIDR"
+            else -> "DOMAIN-SUFFIX"
+        }
+    val suggestedRuleValue: String
+        get() = when {
+            isIpv6 -> "$host/128"
+            isIp -> "$host/32"
+            else -> host
+        }
+    val suggestedModifiers: String
+        get() = if (isIp || isIpv6) "no-resolve" else ""
+}
+
+private data class RuleEditorDraft(
+    val existingLineIndex: Int?,
+    val ruleType: String,
+    val value: String,
+    val target: String,
+    val modifiers: String,
+    val enabled: Boolean,
+    val inlineComment: String = ""
+)
+
+private val ANDROID_RULE_TYPES = listOf(
+    "DOMAIN-SUFFIX",
+    "DOMAIN",
+    "DOMAIN-KEYWORD",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "GEOSITE",
+    "GEOIP",
+    "DST-PORT",
+    "DOMAIN-REGEX",
+    "PROCESS-NAME"
+)
+
+private fun isIpv4Literal(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    return parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } && (p.toIntOrNull() in 0..255) }
+}
+
+private fun isIpv6Literal(host: String): Boolean = host.contains(':') && !host.contains(' ')
+
+private fun isIgnoredLocalHost(host: String): Boolean {
+    val h = host.trim().lowercase()
+    if (h.isEmpty() || h == "—" || h == "unknown" || h == "localhost") return true
+    if (h.startsWith("127.") || h.startsWith("198.18.") || h.startsWith("198.19.") || h == "::1" || h == "0.0.0.0") return true
+    return false
+}
+
+private fun normalizeRuleValueInput(ruleType: String, raw: String): String {
+    var v = raw.trim()
+    if (ruleType in setOf("DOMAIN-SUFFIX", "DOMAIN", "DOMAIN-KEYWORD")) {
+        v = v.removePrefix("https://").removePrefix("http://")
+        val slashIdx = v.indexOf('/')
+        if (slashIdx > 0) v = v.substring(0, slashIdx)
+        val colonIdx = v.indexOf(':')
+        if (colonIdx > 0) v = v.substring(0, colonIdx)
+        v = v.trim().trimStart('.').lowercase()
+    } else if (ruleType == "IP-CIDR" && v.isNotEmpty() && !v.contains("/") && isIpv4Literal(v)) {
+        v = "$v/32"
+    } else if (ruleType == "IP-CIDR6" && v.isNotEmpty() && !v.contains("/") && isIpv6Literal(v)) {
+        v = "$v/128"
+    }
+    return v
+}
+
+private fun isHostCoveredByPathRules(host: String, pathRules: List<EditableRuleEntry>): Boolean {
+    val h = host.lowercase()
+    return pathRules.any { r ->
+        val v = r.value.trim().lowercase()
+        if (v.isEmpty()) return@any false
+        when (r.ruleType.uppercase()) {
+            "DOMAIN" -> h == v
+            "DOMAIN-SUFFIX" -> h == v || h.endsWith(".$v")
+            "DOMAIN-KEYWORD" -> h.contains(v)
+            "IP-CIDR", "IP-CIDR6" -> v == h || v.substringBefore('/') == h
+            else -> false
+        }
+    }
+}
+
+private fun extractRecentMatchPaths(
+    monitorState: MihomoMonitorState,
+    existingPathRules: List<EditableRuleEntry>
+): List<RecentMatchPathCandidate> {
+    val all = monitorState.activeConnections + monitorState.closedConnections
+    if (all.isEmpty()) return emptyList()
+    data class Acc(
+        var host: String,
+        var isIp: Boolean,
+        var isIpv6: Boolean,
+        var count: Int,
+        var bytes: Long,
+        var process: String,
+        var route: String,
+        var lastMs: Long
+    )
+    val map = LinkedHashMap<String, Acc>()
+    for (conn in all) {
+        val ruleUp = conn.rule.trim().uppercase()
+        val isMatchRule = ruleUp.isEmpty() || ruleUp == "MATCH" || ruleUp.startsWith("MATCH")
+        if (!isMatchRule) continue
+        val rawHost = conn.host.trim().ifBlank { conn.destinationIP.trim() }
+        if (isIgnoredLocalHost(rawHost)) continue
+        val normHost = rawHost.lowercase()
+        if (isHostCoveredByPathRules(normHost, existingPathRules)) continue
+        val ipv4 = isIpv4Literal(normHost)
+        val ipv6 = !ipv4 && isIpv6Literal(normHost)
+        val ts = maxOf(conn.closedAtMs, conn.startMs)
+        val route = conn.chains.firstOrNull()?.takeIf { it.isNotBlank() } ?: "DIRECT"
+        val prev = map[normHost]
+        if (prev == null) {
+            map[normHost] = Acc(
+                host = normHost,
+                isIp = ipv4,
+                isIpv6 = ipv6,
+                count = 1,
+                bytes = conn.upload + conn.download,
+                process = conn.process.trim(),
+                route = route,
+                lastMs = ts
+            )
+        } else {
+            prev.count += 1
+            prev.bytes += (conn.upload + conn.download)
+            if (prev.process.isBlank() && conn.process.isNotBlank()) prev.process = conn.process.trim()
+            if (ts > prev.lastMs) {
+                prev.lastMs = ts
+                prev.route = route
+            }
+        }
+    }
+    return map.values
+        .sortedWith(compareByDescending<Acc> { it.lastMs }.thenByDescending { it.count })
+        .take(60)
+        .map {
+            RecentMatchPathCandidate(
+                host = it.host,
+                isIp = it.isIp,
+                isIpv6 = it.isIpv6,
+                hitCount = it.count,
+                totalBytes = it.bytes,
+                sampleProcess = it.process,
+                currentRoute = it.route,
+                lastSeenMs = it.lastMs
+            )
+        }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RuleTargetFlowChips(
+    rawTarget: String,
+    enabled: Boolean,
+    globalPriorityMode: Boolean,
+    palette: MwPalette,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val proxyColors = LocalProxyColors.current
+    val parsed = remember(rawTarget) { ProxyLinkParser.parseTargetWithMode(rawTarget) }
+    val mode = parsed.first
+    val hops = parsed.second.ifEmpty { listOf(rawTarget.ifBlank { "DIRECT" }) }
+    val effectiveIsPriority = when (mode) {
+        RuleMultiHopMode.CHAIN -> false
+        RuleMultiHopMode.PRIO -> true
+        RuleMultiHopMode.DEFAULT -> globalPriorityMode
+    }
+    val sep = if (effectiveIsPriority) ">" else "→"
+
+    FlowRow(
+        modifier = modifier
+            .clip(RoundedCornerShape(5.dp))
+            .clickable(onClick = onClick),
+        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        if (!enabled) {
+            Text("#", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
+        }
+        if (hops.size >= 2 && mode != RuleMultiHopMode.DEFAULT) {
+            val modeColor = if (mode == RuleMultiHopMode.PRIO) palette.warning else palette.primary
+            val modeLabel = if (mode == RuleMultiHopMode.PRIO) "Приор." else "Цепь"
+            Text(
+                text = modeLabel,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (enabled) modeColor else palette.textMuted,
+                modifier = Modifier
+                    .background((if (enabled) modeColor else palette.textMuted).copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                    .border(0.75.dp, (if (enabled) modeColor else palette.textMuted).copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            )
+        }
+        hops.forEachIndexed { hIdx, hop ->
+            if (hIdx > 0) {
+                Text(sep, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.textMuted)
+            }
+            val hColor = if (enabled) {
+                ProxyColorPalette.colorFor(hop, proxyColors, palette.isDark)
+            } else palette.textMuted
+            Text(
+                text = hop,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = hColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .background(hColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                    .border(0.75.dp, hColor.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RulePathEditorDialog(
+    draft: RuleEditorDraft,
+    candidates: List<String>,
+    globalPriorityMode: Boolean,
+    palette: MwPalette,
+    onDismiss: () -> Unit,
+    onSave: (ruleType: String, value: String, target: String, modifiers: String, enabled: Boolean) -> Unit
+) {
+    val isMatch = draft.ruleType.equals("MATCH", ignoreCase = true)
+    var ruleType by remember(draft) { mutableStateOf(draft.ruleType.ifBlank { "DOMAIN-SUFFIX" }) }
+    var valueText by remember(draft) { mutableStateOf(draft.value) }
+    var targetText by remember(draft) { mutableStateOf(draft.target.ifBlank { "DIRECT" }) }
+    var noResolve by remember(draft) { mutableStateOf(draft.modifiers.lowercase().contains("no-resolve")) }
+    var enabled by remember(draft) { mutableStateOf(draft.enabled) }
+    var showTargetPicker by remember { mutableStateOf(false) }
+
+    val normalizedVal = normalizeRuleValueInput(ruleType, valueText)
+    val effectiveMods = if (noResolve && ruleType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP")) "no-resolve" else ""
+    val previewLine = ProxyLinkParser.formatRuleLine(
+        enabled = enabled,
+        ruleType = ruleType,
+        value = if (isMatch) "" else normalizedVal,
+        target = targetText.ifBlank { "DIRECT" },
+        modifiers = effectiveMods
+    ).trim()
+    val canSave = (isMatch || normalizedVal.isNotEmpty()) && targetText.isNotBlank()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (draft.existingLineIndex != null) "Редактирование правила" else "Новое правило маршрутизации",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!isMatch) {
+                    Text("Тип правила:", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ANDROID_RULE_TYPES.forEach { t ->
+                            val selected = ruleType.equals(t, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (selected) palette.primary else palette.editorBg)
+                                    .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        ruleType = t
+                                        if (t in setOf("IP-CIDR", "IP-CIDR6", "GEOIP")) {
+                                            noResolve = true
+                                        }
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = t,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) palette.primaryContent else palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    val placeholder = when (ruleType) {
+                        "DOMAIN-SUFFIX" -> "example.com (и все поддомены)"
+                        "DOMAIN" -> "exact.example.com"
+                        "DOMAIN-KEYWORD" -> "wago-addons (часть адреса)"
+                        "IP-CIDR" -> "1.2.3.4/32 или 10.0.0.0/8"
+                        "IP-CIDR6" -> "2001:db8::/32"
+                        "GEOSITE" -> "youtube, telegram, google"
+                        "GEOIP" -> "RU, US, TELEGRAM"
+                        "DST-PORT" -> "443 или 8000-8080"
+                        "DOMAIN-REGEX" -> "^.*\\.example\\.com$"
+                        "PROCESS-NAME" -> "com.example.app"
+                        else -> "Значение..."
+                    }
+                    Text("Путь / адрес / значение:", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .background(palette.editorBg, RoundedCornerShape(7.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                            .padding(horizontal = 9.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (valueText.isEmpty()) {
+                            Text(placeholder, fontSize = 11.5.sp, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        BasicTextField(
+                            value = valueText,
+                            onValueChange = { valueText = it },
+                            singleLine = true,
+                            textStyle = TextStyle(fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary),
+                            cursorBrush = SolidColor(palette.primary),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (ruleType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP")) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.clickable { noResolve = !noResolve }
+                        ) {
+                            Checkbox(
+                                checked = noResolve,
+                                onCheckedChange = { noResolve = it },
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text("no-resolve (не делать DNS-запрос для IP/GEOIP)", fontSize = 11.sp, color = palette.textPrimary)
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Правило MATCH — маршрут по умолчанию для всего трафика, не попавшего в правила выше.",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                }
+
+                Text("Маршрут (прокси / цепочка / режим):", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.primary.copy(alpha = 0.65f), RoundedCornerShape(7.dp))
+                        .clickable { showTargetPicker = true }
+                        .padding(horizontal = 9.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = formatProxyChainDisplay(targetText, globalPriorityMode),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text("Выбрать ▾", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.clickable { enabled = !enabled }
+                ) {
+                    Checkbox(
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text("Правило активно (включено)", fontSize = 11.sp, color = palette.textPrimary)
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(6.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text("YAML:", fontSize = 9.5.sp, color = palette.textMuted)
+                    Text(
+                        text = previewLine,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textPrimary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = canSave,
+                onClick = {
+                    onSave(ruleType, if (isMatch) "" else normalizedVal, targetText, effectiveMods, enabled)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = palette.primaryContent)
+            ) {
+                Text(if (draft.existingLineIndex != null) "Сохранить" else "Добавить")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+
+    if (showTargetPicker) {
+        ProxyChainPickerDialog(
+            title = "Прокси / Цепочка / Режим",
+            subtitle = if (isMatch) "MATCH" else "$ruleType, ${normalizedVal.ifBlank { "..." }}",
+            candidates = candidates,
+            initialTarget = targetText,
+            allowModeSelection = true,
+            globalPriorityMode = globalPriorityMode,
+            palette = palette,
+            onDismiss = { showTargetPicker = false },
+            onConfirm = { chosen ->
+                targetText = chosen
+                showTargetPicker = false
+            }
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppsTab(
@@ -14814,23 +15347,41 @@ private fun AppsTab(
     onSortModeChange: (Int) -> Unit,
     rulesYaml: String,
     proxyGroups: List<String>,
+    monitorState: MihomoMonitorState = MihomoMonitorState(),
+    globalPriorityMode: Boolean = false,
     onStartVpn: () -> Unit,
     onRestartVpn: () -> Unit,
     onCopyText: (String, String) -> Unit,
     onMutateRulesAndSave: (String, String) -> Unit
 ) {
     var bannerText by remember { mutableStateOf("") }
+    var sectionFilter by remember { mutableStateOf(0) } // 0=Все, 1=Пути, 2=Недавние, 3=Приложения
     var proxyPickerApp by remember { mutableStateOf<DeviceAppItem?>(null) }
+    var proxyPickerRule by remember { mutableStateOf<EditableRuleEntry?>(null) }
+    var proxyPickerRecent by remember { mutableStateOf<RecentMatchPathCandidate?>(null) }
+    var editingDraft by remember { mutableStateOf<RuleEditorDraft?>(null) }
     var pendingQuickAdd by remember { mutableStateOf<PendingQuickAdd?>(null) }
 
-    // Как только пользователь начинает прокручивать список — мгновенно прячем кнопку быстрого добавления
     LaunchedEffect(listState.isScrollInProgress) {
         if (listState.isScrollInProgress && pendingQuickAdd != null) {
             pendingQuickAdd = null
         }
     }
 
+    val allParsedRules = remember(rulesYaml) { ProxyLinkParser.extractAllRules(rulesYaml) }
+    val pathRules = remember(allParsedRules) {
+        allParsedRules.filter { !it.ruleType.equals("PROCESS-NAME", ignoreCase = true) }
+    }
     val appRuleStatuses = remember(rulesYaml) { extractAppRuleStatuses(rulesYaml) }
+    val recentMatchPaths = remember(monitorState.activeConnections, monitorState.closedConnections, pathRules) {
+        extractRecentMatchPaths(monitorState, pathRules)
+    }
+    val pickerCandidates = remember(proxyGroups) {
+        (proxyGroups + listOf("DIRECT", "REJECT")).distinct()
+    }
+    val defaultNewTarget = remember(proxyGroups) {
+        proxyGroups.firstOrNull { !it.equals("DIRECT", true) && !it.equals("REJECT", true) } ?: "DIRECT"
+    }
 
     val sortLabel = when (sortMode) {
         0 -> "А→Я"
@@ -14839,8 +15390,28 @@ private fun AppsTab(
         else -> "★ Я→А"
     }
 
-    val filtered = remember(apps, search, showSystem, sortMode, appRuleStatuses) {
-        val q = search.trim().lowercase()
+    val q = search.trim().lowercase()
+
+    val filteredPathRules = remember(pathRules, q) {
+        if (q.isEmpty()) pathRules
+        else pathRules.filter { r ->
+            r.ruleType.lowercase().contains(q) ||
+                r.value.lowercase().contains(q) ||
+                r.target.lowercase().contains(q) ||
+                r.modifiers.lowercase().contains(q)
+        }
+    }
+
+    val filteredRecent = remember(recentMatchPaths, q) {
+        if (q.isEmpty()) recentMatchPaths
+        else recentMatchPaths.filter { c ->
+            c.host.lowercase().contains(q) ||
+                c.sampleProcess.lowercase().contains(q) ||
+                c.currentRoute.lowercase().contains(q)
+        }
+    }
+
+    val filteredApps = remember(apps, q, showSystem, sortMode, appRuleStatuses) {
         val base = apps.filter { item ->
             (showSystem || !item.isSystem) &&
                 (q.isEmpty() ||
@@ -14878,7 +15449,7 @@ private fun AppsTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Приложения (${filtered.size})",
+                text = "Правила (${pathRules.size} + ${appRuleStatuses.size})",
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = palette.textPrimary,
@@ -14890,6 +15461,27 @@ private fun AppsTab(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Button(
+                    onClick = {
+                        pendingQuickAdd = null
+                        editingDraft = RuleEditorDraft(
+                            existingLineIndex = null,
+                            ruleType = "DOMAIN-SUFFIX",
+                            value = "",
+                            target = defaultNewTarget,
+                            modifiers = "",
+                            enabled = true
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primary,
+                        contentColor = palette.primaryContent
+                    ),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text("+ Правило", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primaryContent, maxLines = 1)
+                }
                 AppsHeaderVpnActionButton(
                     palette = palette,
                     onStartVpn = {
@@ -14901,15 +15493,54 @@ private fun AppsTab(
                         onRestartVpn()
                     }
                 )
+            }
+        }
+
+        // Фильтры разделов
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            listOf(
+                0 to "Все",
+                1 to "Пути (${filteredPathRules.size})",
+                2 to "Недавние (${filteredRecent.size})",
+                3 to "Приложения (${filteredApps.size})"
+            ).forEach { (idx, lbl) ->
+                val active = sectionFilter == idx
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (active) palette.primary else palette.surface)
+                        .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(7.dp))
+                        .clickable {
+                            pendingQuickAdd = null
+                            sectionFilter = idx
+                        }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = lbl,
+                        fontSize = 11.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        color = if (active) palette.primaryContent else palette.textPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+            if (sectionFilter == 0 || sectionFilter == 3) {
                 OutlinedButton(
                     onClick = {
                         pendingQuickAdd = null
                         onSortModeChange((sortMode + 1) % 4)
                     },
                     contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp)
+                    modifier = Modifier.height(28.dp)
                 ) {
-                    Text(sortLabel, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, softWrap = false)
+                    Text(sortLabel, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, softWrap = false)
                 }
                 OutlinedButton(
                     onClick = {
@@ -14917,11 +15548,11 @@ private fun AppsTab(
                         onShowSystemChange(!showSystem)
                     },
                     contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp)
+                    modifier = Modifier.height(28.dp)
                 ) {
                     Text(
                         if (showSystem) "Сист.: да" else "Сист.: нет",
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         color = palette.textPrimary,
                         maxLines = 1,
                         softWrap = false
@@ -14942,7 +15573,7 @@ private fun AppsTab(
         ) {
             if (search.isEmpty()) {
                 Text(
-                    "Поиск по названию, пакету или UID...",
+                    "Поиск по домену, IP, правилу или приложению...",
                     fontSize = 12.sp,
                     color = palette.textMuted,
                     maxLines = 1,
@@ -14965,7 +15596,7 @@ private fun AppsTab(
             )
         }
 
-        // Кнопка быстрого добавления или обновления существующего правила в 3. Правила
+        // Кнопка быстрого добавления или обновления существующего правила
         val quickAdd = pendingQuickAdd
         if (quickAdd != null) {
             val alreadyInConfig = appRuleStatuses.containsKey(quickAdd.packageName)
@@ -14978,10 +15609,10 @@ private fun AppsTab(
                     )
                     if (updatedExisting) {
                         onMutateRulesAndSave(updatedYaml, "Обновл. ${quickAdd.packageName} → ${quickAdd.target}")
-                        bannerText = "Обновлено в 3. Правила: ${quickAdd.packageName} → ${quickAdd.target}"
+                        bannerText = "Обновлено правило: ${quickAdd.packageName} → ${quickAdd.target}"
                     } else {
                         onMutateRulesAndSave(updatedYaml, "+ ${quickAdd.packageName}")
-                        bannerText = "Добавлено в 3. Правила: ${quickAdd.packageName} → ${quickAdd.target}"
+                        bannerText = "Добавлено правило: ${quickAdd.packageName} → ${quickAdd.target}"
                     }
                     pendingQuickAdd = null
                 },
@@ -14994,9 +15625,9 @@ private fun AppsTab(
             ) {
                 Text(
                     text = if (alreadyInConfig) {
-                        "↻ Обновить запись в 3. Правила (${quickAdd.packageName} → ${quickAdd.target})"
+                        "↻ Обновить запись (${quickAdd.packageName} → ${quickAdd.target})"
                     } else {
-                        "+ Добавить в 3. Правила (${quickAdd.packageName} → ${quickAdd.target})"
+                        "+ Добавить правило (${quickAdd.packageName} → ${quickAdd.target})"
                     },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -15011,63 +15642,94 @@ private fun AppsTab(
             Text(bannerText, fontSize = 11.sp, color = palette.success, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
 
-        if (loading) {
-            Text("Загрузка списка приложений...", fontSize = 12.sp, color = palette.textMuted)
-        } else {
-            val appsProxyColors = LocalProxyColors.current
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                items(filtered, key = { it.packageName }) { app ->
-                    val ruleStatus = appRuleStatuses[app.packageName]
-                    val ruleHops = remember(ruleStatus?.target) {
-                        if (ruleStatus == null) emptyList() else parseProxyChainHops(ruleStatus.target)
-                    }
-                    val firstHopColor = if (ruleHops.isNotEmpty()) {
-                        ProxyColorPalette.colorFor(ruleHops.first(), appsProxyColors, palette.isDark)
-                    } else palette.primary
-                    Column(
+        val appsProxyColors = LocalProxyColors.current
+        val showPaths = sectionFilter == 0 || sectionFilter == 1
+        val showRecent = sectionFilter == 0 || sectionFilter == 2
+        val showApps = sectionFilter == 0 || sectionFilter == 3
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (showPaths) {
+                item(key = "hdr_paths") {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(8.dp))
-                            .border(
-                                1.dp,
-                                if (ruleStatus != null && ruleStatus.enabled) firstHopColor.copy(alpha = 0.55f) else palette.border,
-                                RoundedCornerShape(8.dp)
-                            )
-                            .clickable {
-                                if (pendingQuickAdd != null) pendingQuickAdd = null
-                            }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                            .padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Top
+                        Text(
+                            text = "Пути и правила в конфиге (${filteredPathRules.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textSecondary
+                        )
+                        Text(
+                            text = if (globalPriorityMode) "По умолч.: Приоритет" else "По умолч.: Цепочка",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                }
+                if (filteredPathRules.isEmpty()) {
+                    item(key = "empty_paths") {
+                        Text(
+                            text = if (q.isEmpty()) "Нет правил для путей/доменов. Нажмите «+ Правило»." else "Нет путей по запросу «$search».",
+                            fontSize = 11.5.sp,
+                            color = palette.textMuted,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                } else {
+                    items(filteredPathRules, key = { "rule_${it.lineIndex}_${it.ruleType}_${it.value}" }) { rule ->
+                        val parsedHops = remember(rule.target) { ProxyLinkParser.parseTargetWithMode(rule.target).second }
+                        val firstHopColor = if (parsedHops.isNotEmpty()) {
+                            ProxyColorPalette.colorFor(parsedHops.first(), appsProxyColors, palette.isDark)
+                        } else palette.primary
+                        val isMatchRule = rule.ruleType.equals("MATCH", ignoreCase = true)
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(8.dp))
+                                .border(
+                                    1.dp,
+                                    if (rule.enabled) firstHopColor.copy(alpha = 0.55f) else palette.border,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Row(
-                                modifier = Modifier.weight(if (ruleStatus != null) 0.46f else 0.82f),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.Top
                             ) {
-                                if (ruleStatus != null) {
+                                Row(
+                                    modifier = Modifier.weight(0.50f),
+                                    verticalAlignment = Alignment.Top
+                                ) {
                                     Checkbox(
-                                        checked = ruleStatus.enabled,
+                                        checked = rule.enabled,
                                         onCheckedChange = { checked ->
                                             pendingQuickAdd = null
-                                            val updatedYaml = toggleAppRuleInYaml(rulesYaml, app.packageName, checked)
-                                            if (updatedYaml != rulesYaml) {
-                                                onMutateRulesAndSave(
-                                                    updatedYaml,
-                                                    if (checked) "Вкл. ${app.packageName}" else "Выкл. ${app.packageName}"
-                                                )
-                                                bannerText = if (checked) {
-                                                    "Правило включено: ${app.packageName} (${ruleStatus.target})"
-                                                } else {
-                                                    "Правило закомментировано: ${app.packageName}"
-                                                }
+                                            val updated = ProxyLinkParser.updateRuleLineAt(
+                                                rulesYaml = rulesYaml,
+                                                lineIndex = rule.lineIndex,
+                                                enabled = checked,
+                                                ruleType = rule.ruleType,
+                                                value = rule.value,
+                                                target = rule.target,
+                                                modifiers = rule.modifiers,
+                                                inlineComment = rule.inlineComment
+                                            )
+                                            if (updated != rulesYaml) {
+                                                val label = if (isMatchRule) "MATCH" else "${rule.ruleType},${rule.value}"
+                                                onMutateRulesAndSave(updated, if (checked) "Вкл. $label" else "Выкл. $label")
+                                                bannerText = if (checked) "Правило включено: $label" else "Правило отключено: $label"
                                             }
                                         },
                                         colors = CheckboxDefaults.colors(
@@ -15078,102 +15740,374 @@ private fun AppsTab(
                                         modifier = Modifier.size(24.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = if (isMatchRule) "MATCH (по умолчанию)" else rule.value,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = if (isMatchRule) FontFamily.Default else FontFamily.Monospace,
+                                            color = if (rule.enabled) palette.textPrimary else palette.textMuted,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = rule.ruleType,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = palette.primary,
+                                                modifier = Modifier
+                                                    .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
+                                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                                            )
+                                            if (rule.modifiers.isNotBlank()) {
+                                                Text(
+                                                    text = rule.modifiers,
+                                                    fontSize = 9.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = palette.textMuted
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
+
+                                RuleTargetFlowChips(
+                                    rawTarget = rule.target,
+                                    enabled = rule.enabled,
+                                    globalPriorityMode = globalPriorityMode,
+                                    palette = palette,
+                                    modifier = Modifier.weight(0.50f),
+                                    onClick = {
+                                        pendingQuickAdd = null
+                                        proxyPickerRule = rule
+                                    }
+                                )
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Button(
+                                    onClick = {
+                                        pendingQuickAdd = null
+                                        proxyPickerRule = rule
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.primary,
+                                        contentColor = palette.primaryContent
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(29.dp)
+                                ) { Text("Proxy / Цепочка ▾", fontSize = 10.5.sp, color = palette.primaryContent) }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        pendingQuickAdd = null
+                                        editingDraft = RuleEditorDraft(
+                                            existingLineIndex = rule.lineIndex,
+                                            ruleType = rule.ruleType,
+                                            value = rule.value,
+                                            target = rule.target,
+                                            modifiers = rule.modifiers,
+                                            enabled = rule.enabled,
+                                            inlineComment = rule.inlineComment
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(29.dp)
+                                ) { Text("✎ Изменить", fontSize = 10.5.sp, color = palette.textPrimary) }
+
+                                if (!isMatchRule) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            pendingQuickAdd = null
+                                            val updated = ProxyLinkParser.deleteRuleLineAt(rulesYaml, rule.lineIndex)
+                                            if (updated != rulesYaml) {
+                                                onMutateRulesAndSave(updated, "Удалено: ${rule.ruleType},${rule.value}")
+                                                bannerText = "Удалено правило: ${rule.value}"
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(29.dp)
+                                    ) { Text("✕", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.danger) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (showRecent) {
+                item(key = "hdr_recent") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Недавние без правила — через MATCH (${filteredRecent.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textSecondary
+                        )
+                        Text(
+                            text = "Адреса из недавних соединений, прошедших по общему правилу MATCH.",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                }
+                if (filteredRecent.isEmpty()) {
+                    item(key = "empty_recent") {
+                        Text(
+                            text = if (monitorState.activeConnections.isEmpty() && monitorState.closedConnections.isEmpty()) {
+                                "Пока нет данных: запустите VPN и откройте сайты/приложения — пути через MATCH появятся здесь."
+                            } else {
+                                "Нет недавних ненастроенных адресов через MATCH."
+                            },
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                } else {
+                    items(filteredRecent, key = { "recent_${it.host}" }) { cand ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = app.label,
-                                        fontSize = 13.sp,
+                                        text = cand.host,
+                                        fontSize = 12.5.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
                                         color = palette.textPrimary,
-                                        maxLines = 2,
+                                        maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val metaParts = buildList {
+                                        add("MATCH → ${cand.currentRoute}")
+                                        add("${cand.hitCount} соед.")
+                                        if (cand.totalBytes > 0L) add(MihomoMonitor.formatBytes(cand.totalBytes))
+                                        if (cand.sampleProcess.isNotBlank()) add(cand.sampleProcess)
+                                    }
                                     Text(
-                                        text = app.packageName,
-                                        fontSize = 10.5.sp,
-                                        fontFamily = FontFamily.Monospace,
+                                        text = metaParts.joinToString(" · "),
+                                        fontSize = 10.sp,
                                         color = palette.textMuted,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    Text("UID ${app.uid}", fontSize = 9.5.sp, color = palette.textMuted)
                                 }
-                            }
-
-                            if (ruleStatus != null) {
-                                FlowRow(
+                                Text(
+                                    text = cand.suggestedRuleType,
+                                    fontSize = 9.5.sp,
+                                    color = palette.textSecondary,
                                     modifier = Modifier
-                                        .weight(0.54f)
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .clickable {
-                                            pendingQuickAdd = null
-                                            proxyPickerApp = app
-                                        },
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.End),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                                ) {
-                                    if (!ruleStatus.enabled) {
-                                        Text("#", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = palette.textMuted)
-                                    }
-                                    val hops = ruleHops.ifEmpty { listOf(ruleStatus.target) }
-                                    hops.forEachIndexed { hIdx, hop ->
-                                        if (hIdx > 0) {
-                                            Text("→", fontSize = 10.sp, color = palette.textMuted)
-                                        }
-                                        val hColor = if (ruleStatus.enabled) {
-                                            ProxyColorPalette.colorFor(hop, appsProxyColors, palette.isDark)
-                                        } else palette.textMuted
-                                        Text(
-                                            text = hop,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = hColor,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier
-                                                .background(hColor.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
-                                                .border(0.75.dp, hColor.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
-                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        .background(palette.surface, RoundedCornerShape(4.dp))
+                                        .border(0.75.dp, palette.border, RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    onClick = {
+                                        pendingQuickAdd = null
+                                        proxyPickerRecent = cand
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.primary,
+                                        contentColor = palette.primaryContent
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(29.dp)
+                                ) { Text("+ Proxy / Цепочка ▾", fontSize = 10.5.sp, color = palette.primaryContent) }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        pendingQuickAdd = null
+                                        editingDraft = RuleEditorDraft(
+                                            existingLineIndex = null,
+                                            ruleType = cand.suggestedRuleType,
+                                            value = cand.suggestedRuleValue,
+                                            target = defaultNewTarget,
+                                            modifiers = cand.suggestedModifiers,
+                                            enabled = true
                                         )
-                                    }
-                                }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(29.dp)
+                                ) { Text("⚙ Настроить", fontSize = 10.5.sp, color = palette.textPrimary) }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        onCopyText("Host", cand.host)
+                                        bannerText = "Скопирован адрес: ${cand.host}"
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(29.dp)
+                                ) { Text("Копир.", fontSize = 10.5.sp, color = palette.textPrimary) }
                             }
                         }
+                    }
+                }
+            }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    pendingQuickAdd = null
-                                    onCopyText("PROCESS-NAME", app.packageName)
-                                    bannerText = "Скопирован пакет: ${app.packageName}"
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) { Text("Пакет", fontSize = 11.sp, color = palette.textPrimary) }
+            if (showApps) {
+                item(key = "hdr_apps") {
+                    Text(
+                        text = "Приложения (${filteredApps.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textSecondary,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+                if (loading) {
+                    item(key = "loading_apps") {
+                        Text("Загрузка списка приложений...", fontSize = 12.sp, color = palette.textMuted)
+                    }
+                } else {
+                    items(filteredApps, key = { "app_${it.packageName}" }) { app ->
+                        val ruleStatus = appRuleStatuses[app.packageName]
+                        val ruleHops = remember(ruleStatus?.target) {
+                            if (ruleStatus == null) emptyList() else parseProxyChainHops(ruleStatus.target)
+                        }
+                        val firstHopColor = if (ruleHops.isNotEmpty()) {
+                            ProxyColorPalette.colorFor(ruleHops.first(), appsProxyColors, palette.isDark)
+                        } else palette.primary
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(8.dp))
+                                .border(
+                                    1.dp,
+                                    if (ruleStatus != null && ruleStatus.enabled) firstHopColor.copy(alpha = 0.55f) else palette.border,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    if (pendingQuickAdd != null) pendingQuickAdd = null
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(if (ruleStatus != null) 0.46f else 0.82f),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    if (ruleStatus != null) {
+                                        Checkbox(
+                                            checked = ruleStatus.enabled,
+                                            onCheckedChange = { checked ->
+                                                pendingQuickAdd = null
+                                                val updatedYaml = toggleAppRuleInYaml(rulesYaml, app.packageName, checked)
+                                                if (updatedYaml != rulesYaml) {
+                                                    onMutateRulesAndSave(
+                                                        updatedYaml,
+                                                        if (checked) "Вкл. ${app.packageName}" else "Выкл. ${app.packageName}"
+                                                    )
+                                                    bannerText = if (checked) {
+                                                        "Правило включено: ${app.packageName} (${formatProxyChainDisplay(ruleStatus.target, globalPriorityMode)})"
+                                                    } else {
+                                                        "Правило закомментировано: ${app.packageName}"
+                                                    }
+                                                }
+                                            },
+                                            colors = CheckboxDefaults.colors(
+                                                checkedColor = firstHopColor,
+                                                uncheckedColor = palette.textMuted,
+                                                checkmarkColor = Color.White
+                                            ),
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = app.label,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = app.packageName,
+                                            fontSize = 10.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = palette.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text("UID ${app.uid}", fontSize = 9.5.sp, color = palette.textMuted)
+                                    }
+                                }
 
-                            OutlinedButton(
-                                onClick = {
-                                    val rule = "  - PROCESS-NAME,${app.packageName},DIRECT"
-                                    onCopyText("Rule DIRECT", rule)
-                                    bannerText = "Скопировано: PROCESS-NAME,${app.packageName},DIRECT"
-                                    pendingQuickAdd = PendingQuickAdd(app.packageName, "DIRECT", rule)
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) { Text("DIRECT", fontSize = 11.sp, color = palette.textPrimary) }
+                                if (ruleStatus != null) {
+                                    RuleTargetFlowChips(
+                                        rawTarget = ruleStatus.target,
+                                        enabled = ruleStatus.enabled,
+                                        globalPriorityMode = globalPriorityMode,
+                                        palette = palette,
+                                        modifier = Modifier.weight(0.54f),
+                                        onClick = {
+                                            pendingQuickAdd = null
+                                            proxyPickerApp = app
+                                        }
+                                    )
+                                }
+                            }
 
-                            Button(
-                                onClick = {
-                                    pendingQuickAdd = null
-                                    proxyPickerApp = app
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = palette.primary,
-                                    contentColor = palette.primaryContent
-                                ),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) { Text("Proxy / Цепочка ▾", fontSize = 11.sp, color = palette.primaryContent) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        pendingQuickAdd = null
+                                        onCopyText("PROCESS-NAME", app.packageName)
+                                        bannerText = "Скопирован пакет: ${app.packageName}"
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) { Text("Пакет", fontSize = 11.sp, color = palette.textPrimary) }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val rule = "  - PROCESS-NAME,${app.packageName},DIRECT"
+                                        onCopyText("Rule DIRECT", rule)
+                                        bannerText = "Скопировано: PROCESS-NAME,${app.packageName},DIRECT"
+                                        pendingQuickAdd = PendingQuickAdd(app.packageName, "DIRECT", rule)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) { Text("DIRECT", fontSize = 11.sp, color = palette.textPrimary) }
+
+                                Button(
+                                    onClick = {
+                                        pendingQuickAdd = null
+                                        proxyPickerApp = app
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.primary,
+                                        contentColor = palette.primaryContent
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) { Text("Proxy / Цепочка ▾", fontSize = 11.sp, color = palette.primaryContent) }
+                            }
                         }
                     }
                 }
@@ -15184,14 +16118,13 @@ private fun AppsTab(
     val pickedApp = proxyPickerApp
     if (pickedApp != null) {
         val currentRuleTarget = appRuleStatuses[pickedApp.packageName]?.target.orEmpty()
-        val appPickerCandidates = remember(proxyGroups) {
-            (proxyGroups + listOf("DIRECT", "REJECT")).distinct()
-        }
         ProxyChainPickerDialog(
             title = pickedApp.label,
             subtitle = pickedApp.packageName,
-            candidates = appPickerCandidates,
+            candidates = pickerCandidates,
             initialTarget = currentRuleTarget,
+            allowModeSelection = true,
+            globalPriorityMode = globalPriorityMode,
             palette = palette,
             onDismiss = { proxyPickerApp = null },
             onConfirm = { selectedTarget ->
@@ -15200,7 +16133,7 @@ private fun AppsTab(
                     packageName = pickedApp.packageName,
                     target = selectedTarget
                 )
-                val prettyTarget = formatProxyChainDisplay(selectedTarget)
+                val prettyTarget = formatProxyChainDisplay(selectedTarget, globalPriorityMode)
                 if (updatedExisting) {
                     onMutateRulesAndSave(updatedYaml, "Обновл. ${pickedApp.packageName} → $prettyTarget")
                     bannerText = "Обновлено правило: ${pickedApp.label} → $prettyTarget"
@@ -15209,6 +16142,109 @@ private fun AppsTab(
                     bannerText = "Добавлено правило: ${pickedApp.label} → $prettyTarget"
                 }
                 proxyPickerApp = null
+            }
+        )
+    }
+
+    val pickedRule = proxyPickerRule
+    if (pickedRule != null) {
+        ProxyChainPickerDialog(
+            title = if (pickedRule.ruleType.equals("MATCH", true)) "Правило MATCH" else pickedRule.value,
+            subtitle = pickedRule.ruleType,
+            candidates = pickerCandidates,
+            initialTarget = pickedRule.target,
+            allowModeSelection = true,
+            globalPriorityMode = globalPriorityMode,
+            palette = palette,
+            onDismiss = { proxyPickerRule = null },
+            onConfirm = { selectedTarget ->
+                val updatedYaml = ProxyLinkParser.updateRuleLineAt(
+                    rulesYaml = rulesYaml,
+                    lineIndex = pickedRule.lineIndex,
+                    enabled = pickedRule.enabled,
+                    ruleType = pickedRule.ruleType,
+                    value = pickedRule.value,
+                    target = selectedTarget,
+                    modifiers = pickedRule.modifiers,
+                    inlineComment = pickedRule.inlineComment
+                )
+                val prettyTarget = formatProxyChainDisplay(selectedTarget, globalPriorityMode)
+                val label = if (pickedRule.ruleType.equals("MATCH", true)) "MATCH" else pickedRule.value
+                onMutateRulesAndSave(updatedYaml, "Обновл. $label → $prettyTarget")
+                bannerText = "Обновлено правило: $label → $prettyTarget"
+                proxyPickerRule = null
+            }
+        )
+    }
+
+    val pickedRecent = proxyPickerRecent
+    if (pickedRecent != null) {
+        ProxyChainPickerDialog(
+            title = pickedRecent.host,
+            subtitle = "Новое правило: ${pickedRecent.suggestedRuleType},${pickedRecent.suggestedRuleValue}",
+            candidates = pickerCandidates,
+            initialTarget = defaultNewTarget,
+            allowModeSelection = true,
+            globalPriorityMode = globalPriorityMode,
+            palette = palette,
+            onDismiss = { proxyPickerRecent = null },
+            onConfirm = { selectedTarget ->
+                val (updatedYaml, updatedExisting) = ProxyLinkParser.upsertPathRule(
+                    rulesYaml = rulesYaml,
+                    ruleType = pickedRecent.suggestedRuleType,
+                    value = pickedRecent.suggestedRuleValue,
+                    target = selectedTarget,
+                    modifiers = pickedRecent.suggestedModifiers,
+                    enabled = true
+                )
+                val prettyTarget = formatProxyChainDisplay(selectedTarget, globalPriorityMode)
+                val verb = if (updatedExisting) "Обновлено" else "Добавлено"
+                onMutateRulesAndSave(updatedYaml, "$verb ${pickedRecent.host} → $prettyTarget")
+                bannerText = "$verb правило: ${pickedRecent.host} → $prettyTarget"
+                proxyPickerRecent = null
+            }
+        )
+    }
+
+    val draft = editingDraft
+    if (draft != null) {
+        RulePathEditorDialog(
+            draft = draft,
+            candidates = pickerCandidates,
+            globalPriorityMode = globalPriorityMode,
+            palette = palette,
+            onDismiss = { editingDraft = null },
+            onSave = { ruleType, value, target, modifiers, enabled ->
+                val prettyTarget = formatProxyChainDisplay(target, globalPriorityMode)
+                val updatedYaml = if (draft.existingLineIndex != null) {
+                    ProxyLinkParser.updateRuleLineAt(
+                        rulesYaml = rulesYaml,
+                        lineIndex = draft.existingLineIndex,
+                        enabled = enabled,
+                        ruleType = ruleType,
+                        value = value,
+                        target = target,
+                        modifiers = modifiers,
+                        inlineComment = draft.inlineComment
+                    )
+                } else {
+                    ProxyLinkParser.upsertPathRule(
+                        rulesYaml = rulesYaml,
+                        ruleType = ruleType,
+                        value = value,
+                        target = target,
+                        modifiers = modifiers,
+                        enabled = enabled
+                    ).first
+                }
+                val label = if (ruleType.equals("MATCH", true)) "MATCH" else "$ruleType,$value"
+                onMutateRulesAndSave(updatedYaml, "$label → $prettyTarget")
+                bannerText = if (draft.existingLineIndex != null) {
+                    "Сохранено правило: $label → $prettyTarget"
+                } else {
+                    "Добавлено правило: $label → $prettyTarget"
+                }
+                editingDraft = null
             }
         )
     }
@@ -18652,12 +19688,15 @@ private fun ConfigRuleSuggestionsPopupContent(
     onApplyReplacement: (String) -> Unit
 ) {
     val isChainMode = activeRuleArg.argIndex == 3
-    var selectedHops by remember(anchorKey) {
-        mutableStateOf(if (isChainMode) parseProxyChainHops(activeRuleArg.currentToken) else emptyList())
+    val initialParsed = remember(anchorKey) {
+        if (isChainMode) ProxyLinkParser.parseTargetWithMode(activeRuleArg.currentToken)
+        else RuleMultiHopMode.DEFAULT to emptyList()
     }
+    var selectedHops by remember(anchorKey) { mutableStateOf(initialParsed.second) }
+    var selectedMode by remember(anchorKey) { mutableStateOf(initialParsed.first) }
     val allOptions = remember(suggestions, activeRuleArg.currentToken, isChainMode) {
         if (!isChainMode) suggestions
-        else (suggestions + parseProxyChainHops(activeRuleArg.currentToken)).filter { it.isNotBlank() }.distinct()
+        else (suggestions + initialParsed.second).filter { it.isNotBlank() && !RuleMultiHopMode.isModeToken(it) }.distinct()
     }
 
     Surface(
@@ -18668,8 +19707,8 @@ private fun ConfigRuleSuggestionsPopupContent(
     ) {
         Column(
             modifier = Modifier
-                .width(if (isChainMode) 226.dp else 184.dp)
-                .heightIn(max = if (isChainMode) 280.dp else 216.dp)
+                .width(if (isChainMode) 238.dp else 184.dp)
+                .heightIn(max = if (isChainMode) 310.dp else 216.dp)
         ) {
             Row(
                 modifier = Modifier
@@ -18680,7 +19719,7 @@ private fun ConfigRuleSuggestionsPopupContent(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (isChainMode) "Прокси / Цепочка" else "Тип правила",
+                    text = if (isChainMode) "Прокси / Цепочка / Приор." else "Тип правила",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary,
@@ -18695,9 +19734,45 @@ private fun ConfigRuleSuggestionsPopupContent(
                         .padding(horizontal = 3.dp)
                 )
             }
+            if (isChainMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg)
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    listOf(
+                        RuleMultiHopMode.DEFAULT to "Умолч.",
+                        RuleMultiHopMode.CHAIN to "Цепь",
+                        RuleMultiHopMode.PRIO to "Приор."
+                    ).forEach { (m, lbl) ->
+                        val active = selectedMode == m
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(if (active) palette.primary else Color.Transparent)
+                                .clickable { selectedMode = m }
+                                .padding(vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = lbl,
+                                fontSize = 8.5.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) palette.primaryContent else palette.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
             if (isChainMode && selectedHops.isNotEmpty()) {
+                val sep = if (selectedMode == RuleMultiHopMode.PRIO) " > " else " → "
                 Text(
-                    text = selectedHops.mapIndexed { idx, h -> "${idx + 1}.$h" }.joinToString(" → "),
+                    text = selectedHops.mapIndexed { idx, h -> "${idx + 1}.$h" }.joinToString(sep),
                     fontSize = 9.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
@@ -18816,7 +19891,7 @@ private fun ConfigRuleSuggestionsPopupContent(
                             .clip(RoundedCornerShape(5.dp))
                             .background(if (selectedHops.isNotEmpty()) palette.primary else palette.border)
                             .clickable(enabled = selectedHops.isNotEmpty()) {
-                                onApplyReplacement(selectedHops.joinToString(","))
+                                onApplyReplacement(ProxyLinkParser.formatTargetWithMode(selectedHops, selectedMode))
                             }
                             .padding(horizontal = 12.dp, vertical = 3.dp)
                     ) {

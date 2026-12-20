@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.0.1"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.0"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -843,6 +843,23 @@ enum class DesktopMultiProxyMode(val key: String, val label: String) {
 
     companion object {
         fun fromKey(k: String?) = entries.firstOrNull { it.key.equals(k?.trim(), ignoreCase = true) } ?: CHAIN
+    }
+}
+
+enum class DesktopRuleMultiHopMode(val token: String, val label: String, val shortLabel: String) {
+    DEFAULT("DEFAULT", "По умолч.", "По умолч."),
+    CHAIN("CHAIN", "Цепочка", "Цепочка"),
+    PRIO("PRIO", "Приоритет", "Приоритет");
+
+    companion object {
+        fun fromTokenOrNull(raw: String?): DesktopRuleMultiHopMode? = when (raw?.trim()?.uppercase(Locale.US)) {
+            "DEFAULT" -> DEFAULT
+            "CHAIN" -> CHAIN
+            "PRIO", "PRIORITY", "FALLBACK" -> PRIO
+            else -> null
+        }
+
+        fun isModeToken(raw: String?): Boolean = fromTokenOrNull(raw) != null
     }
 }
 

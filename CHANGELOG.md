@@ -2,6 +2,12 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v1.1.0] — Режим Цепочка/Приоритет для каждого правила и единый раздел «Правила»
+### Добавлено и изменено (дельта относительно v1.0.1)
+- **Режим `CHAIN` / `PRIO` / `DEFAULT` на уровне каждого правила (`ProxyLinkParser.kt`, `YamlValidatorAndSimulator.kt`, `MwVpnService.kt`, `DesktopModels.kt`, `DesktopEngines.kt`)**: добавлена поддержка токенов `CHAIN`, `PRIO` (`PRIORITY`/`FALLBACK`) и `DEFAULT` (равносильно отсутствию метки) в `rules:`, включая валидатор, симулятор, подсчёт правил и runtime-развёртывание dialer-proxy цепочек и fallback-групп.
+- **Единая вкладка «Маршруты → Правила» (`MainActivity.kt`, `DesktopApp.kt`)**: вкладка «Приложения» переименована в «Правила» и объединяет существующие правила путей/доменов/IP/MATCH с диалогом создания и редактирования (`RulePathEditorDialog` / `DesktopRuleEditorDialog`), список недавних ненастроенных адресов, прошедших через `MATCH`, и приложения/процессы.
+- **Выбор `По умолч. / Цепочка / Приоритет` во всех диалогах и YAML-подсказках (`MainActivity.kt`, `DesktopApp.kt`)**: обновлён `ProxyChainPickerDialog`, `DesktopProxyChainDialog`, `ConfigRuleSuggestionsPopupContent` и автодополнение YAML-редактора на ПК.
+
 ## [v1.0.1] — Счётчик правил для прокси и WDTT и кнопка скачивания обновления в мобильной шапке
 ### Добавлено и изменено (дельта относительно v1.0.0)
 - **Счётчик правил для прокси и WDTT (`DesktopApp.kt`, `DashboardByeDpiViews.kt`, `MainActivity.kt`)**: добавлен подсчёт и отображение количества связанных правил (`Правил: N`) у отдельных прокси (и в окне настроек прокси на ПК) и у подключений WDTT на Desktop и Android.

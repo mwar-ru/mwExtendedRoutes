@@ -4515,6 +4515,17 @@ data class DesktopTargetRuleItem(
     val commented: Boolean = false
 )
 
+data class DesktopRuleEntry(
+    val lineIndex: Int,
+    val enabled: Boolean,
+    val type: String,
+    val value: String,
+    val target: String,
+    val modifiers: String = "",
+    val inlineComment: String = "",
+    val rawLine: String
+)
+
 object DesktopYamlHelper {
     /**
      * Прямой TCP-пинг host:port — используется для пинга закомментированных прокси,
@@ -6590,6 +6601,251 @@ object DesktopYamlHelper {
         }.map { it.name }
     }
 
+    private val RULE_TRAILING_MODIFIERS = setOf("no-resolve", "src")
+
+    fun parseTargetWithMode(rawTarget: String): Pair<DesktopRuleMultiHopMode, List<String>> {
+        if (rawTarget.isBlank()) return DesktopRuleMultiHopMode.DEFAULT to emptyList()
+        val tokens = rawTarget.split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.lowercase(Locale.US) !in RULE_TRAILING_MODIFIERS }
+        if (tokens.isEmpty()) return DesktopRuleMultiHopMode.DEFAULT to emptyList()
+        val explicit = DesktopRuleMultiHopMode.fromTokenOrNull(tokens.first())
+        val mode = explicit ?: DesktopRuleMultiHopMode.DEFAULT
+        val rawHops = if (explicit != null) tokens.drop(1) else tokens
+        val out = mutableListOf<String>()
+        for (h in rawHops) {
+            if (DesktopRuleMultiHopMode.isModeToken(h)) continue
+            if (out.none { it.equals(h, ignoreCase = true) }) out.add(h)
+        }
+        return mode to out
+    }
+
+    fun hasExplicitModeToken(rawTarget: String): Boolean {
+        val first = rawTarget.split(",")
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && it.lowercase(Locale.US) !in RULE_TRAILING_MODIFIERS }
+            ?: return false
+        return DesktopRuleMultiHopMode.fromTokenOrNull(first) != null
+    }
+
+    fun formatTargetWithMode(hops: List<String>, mode: DesktopRuleMultiHopMode = DesktopRuleMultiHopMode.DEFAULT): String {
+        val clean = mutableListOf<String>()
+        for (raw in hops) {
+            val h = raw.trim()
+            if (h.isEmpty() || DesktopRuleMultiHopMode.isModeToken(h) || h.lowercase(Locale.US) in RULE_TRAILING_MODIFIERS) continue
+            if (clean.none { it.equals(h, ignoreCase = true) }) clean.add(h)
+        }
+        if (clean.isEmpty()) return ""
+        return if (clean.size >= 2 && (mode == DesktopRuleMultiHopMode.CHAIN || mode == DesktopRuleMultiHopMode.PRIO)) {
+            "${mode.token},${clean.joinToString(",")}"
+        } else {
+            clean.joinToString(",")
+        }
+    }
+
+    fun formatTargetDisplay(rawTarget: String, globalPriorityMode: Boolean = false): String {
+        val (mode, hops) = parseTargetWithMode(rawTarget)
+        if (hops.isEmpty()) return rawTarget.trim()
+        if (hops.size == 1) return hops.first()
+        val isPrio = when (mode) {
+            DesktopRuleMultiHopMode.CHAIN -> false
+            DesktopRuleMultiHopMode.PRIO -> true
+            DesktopRuleMultiHopMode.DEFAULT -> globalPriorityMode
+        }
+        val sep = if (isPrio) " > " else " → "
+        val prefix = when (mode) {
+            DesktopRuleMultiHopMode.CHAIN -> "[Цепь] "
+            DesktopRuleMultiHopMode.PRIO -> "[Приор.] "
+            DesktopRuleMultiHopMode.DEFAULT -> ""
+        }
+        return prefix + hops.joinToString(sep)
+    }
+
+    fun parseRuleLine(line: String, lineIndex: Int): DesktopRuleEntry? {
+        val trimmedStart = line.trimStart()
+        if (trimmedStart.isEmpty()) return null
+        val enabled = !trimmedStart.startsWith("#")
+        val afterComment = if (enabled) trimmedStart else trimmedStart.removePrefix("#").trimStart()
+        if (!afterComment.startsWith("-")) return null
+        val rest = afterComment.substring(1).trimStart()
+        if (rest.isEmpty()) return null
+
+        var inS = false
+        var inD = false
+        var cut = rest.length
+        for (i in rest.indices) {
+            val c = rest[i]
+            if (c == '\'' && !inD) inS = !inS
+            else if (c == '"' && !inS) inD = !inD
+            else if (c == '#' && !inS && !inD && (i == 0 || rest[i - 1].isWhitespace())) {
+                cut = i
+                break
+            }
+        }
+        val bodyRaw = rest.substring(0, cut).trim()
+        val inlineComment = if (cut < rest.length) rest.substring(cut).trimEnd() else ""
+        if (bodyRaw.isEmpty()) return null
+        val inner = bodyRaw.removeSurrounding("\"").removeSurrounding("'")
+        val parts = inner.split(",").map { it.trim() }
+        if (parts.size < 2) return null
+        val rType = parts[0].uppercase(Locale.US)
+        if (rType.isEmpty() || !rType.all { it.isLetterOrDigit() || it == '-' }) return null
+        if (rType != "MATCH" && parts.size < 3) return null
+        val targetStart = if (rType == "MATCH") 1 else 2
+        var targetEnd = parts.lastIndex
+        val mods = mutableListOf<String>()
+        while (targetEnd > targetStart && parts[targetEnd].lowercase(Locale.US) in RULE_TRAILING_MODIFIERS) {
+            mods.add(0, parts[targetEnd])
+            targetEnd--
+        }
+        val value = if (rType == "MATCH") "" else parts[1]
+        val targetParts = parts.subList(targetStart, targetEnd + 1).filter { it.isNotEmpty() }
+        if (targetParts.isEmpty()) return null
+        return DesktopRuleEntry(
+            lineIndex = lineIndex,
+            enabled = enabled,
+            type = rType,
+            value = value,
+            target = targetParts.joinToString(","),
+            modifiers = mods.joinToString(","),
+            inlineComment = inlineComment,
+            rawLine = inner
+        )
+    }
+
+    fun formatRuleLine(
+        enabled: Boolean,
+        ruleType: String,
+        value: String,
+        target: String,
+        modifiers: String = "",
+        inlineComment: String = ""
+    ): String {
+        val cleanType = ruleType.trim().uppercase(Locale.US).ifEmpty { "DOMAIN-SUFFIX" }
+        val cleanVal = value.trim()
+        val cleanTarget = target.trim().ifEmpty { "DIRECT" }
+        val cleanMods = modifiers.trim().trimStart(',')
+        val body = buildString {
+            append(cleanType)
+            if (cleanType != "MATCH") {
+                append(',')
+                append(cleanVal)
+            }
+            append(',')
+            append(cleanTarget)
+            if (cleanMods.isNotEmpty()) {
+                append(',')
+                append(cleanMods)
+            }
+        }
+        val safeBody = if (body.contains(": ") || body.contains(" #") || body.endsWith(":")) yamlQuoteSafe(body) else body
+        val prefix = if (enabled) "  - " else "  # - "
+        val cmt = if (inlineComment.isNotBlank()) " ${inlineComment.trim()}" else ""
+        return "$prefix$safeBody$cmt"
+    }
+
+    fun extractAllRules(yaml: String): List<DesktopRuleEntry> {
+        val out = mutableListOf<DesktopRuleEntry>()
+        var inRules = false
+        val lines = yaml.replace("\r\n", "\n").split("\n")
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules) continue
+            val parsed = parseRuleLine(line, i) ?: continue
+            out.add(parsed)
+        }
+        return out
+    }
+
+    fun updateRuleLineAt(
+        yaml: String,
+        lineIndex: Int,
+        enabled: Boolean,
+        ruleType: String,
+        value: String,
+        target: String,
+        modifiers: String = "",
+        inlineComment: String = ""
+    ): String {
+        val lines = yaml.replace("\r\n", "\n").split("\n").toMutableList()
+        if (lineIndex !in lines.indices) return yaml
+        lines[lineIndex] = formatRuleLine(enabled, ruleType, value, target, modifiers, inlineComment)
+        return lines.joinToString("\n")
+    }
+
+    fun toggleRuleLineAt(yaml: String, lineIndex: Int, enabled: Boolean): String {
+        val lines = yaml.replace("\r\n", "\n").split("\n").toMutableList()
+        if (lineIndex !in lines.indices) return yaml
+        val parsed = parseRuleLine(lines[lineIndex], lineIndex) ?: return yaml
+        lines[lineIndex] = formatRuleLine(enabled, parsed.type, parsed.value, parsed.target, parsed.modifiers, parsed.inlineComment)
+        return lines.joinToString("\n")
+    }
+
+    fun deleteRuleLineAt(yaml: String, lineIndex: Int): String {
+        val lines = yaml.replace("\r\n", "\n").split("\n").toMutableList()
+        if (lineIndex !in lines.indices) return yaml
+        lines.removeAt(lineIndex)
+        return lines.joinToString("\n")
+    }
+
+    fun upsertRuleEntry(
+        yaml: String,
+        ruleType: String,
+        value: String,
+        target: String,
+        modifiers: String = "",
+        enabled: Boolean = true
+    ): String {
+        val cleanType = ruleType.trim().uppercase(Locale.US).ifEmpty { "DOMAIN-SUFFIX" }
+        val cleanVal = if (cleanType == "MATCH") "" else value.trim()
+        val cleanTarget = target.trim().ifEmpty { "DIRECT" }
+        val lines = yaml.replace("\r\n", "\n").split("\n").toMutableList()
+        var inRules = false
+        var rulesIdx = -1
+        var matchIdx = -1
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                if (t.startsWith("rules:")) {
+                    inRules = true
+                    rulesIdx = i
+                } else {
+                    inRules = false
+                }
+                continue
+            }
+            if (!inRules) continue
+            val parsed = parseRuleLine(line, i) ?: continue
+            if (parsed.type == "MATCH" && matchIdx < 0) matchIdx = i
+            val sameType = parsed.type.equals(cleanType, ignoreCase = true)
+            val sameVal = if (cleanType == "MATCH") true else parsed.value.equals(cleanVal, ignoreCase = true)
+            if (sameType && sameVal) {
+                lines[i] = formatRuleLine(enabled, cleanType, cleanVal, cleanTarget, modifiers.ifBlank { parsed.modifiers }, parsed.inlineComment)
+                return lines.joinToString("\n")
+            }
+        }
+        val autoMods = modifiers.ifBlank {
+            if (cleanType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP")) "no-resolve" else ""
+        }
+        val newLine = formatRuleLine(enabled, cleanType, cleanVal, cleanTarget, autoMods)
+        when {
+            matchIdx >= 0 -> lines.add(matchIdx, newLine)
+            rulesIdx >= 0 -> lines.add(rulesIdx + 1, newLine)
+            else -> {
+                lines.add("rules:")
+                lines.add(newLine)
+                lines.add("  - MATCH,DIRECT")
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
     fun extractRulesForTarget(yaml: String, targetName: String): List<DesktopTargetRuleItem> {
         val out = mutableListOf<DesktopTargetRuleItem>()
         var inRules = false
@@ -6600,13 +6856,10 @@ object DesktopYamlHelper {
                 continue
             }
             if (!inRules) continue
-            val isCommented = t.startsWith("#")
-            val uncommented = t.removePrefix("#").trim()
-            if (!uncommented.startsWith("-")) continue
-            val rawRule = uncommented.removePrefix("-").trim()
-            val parts = rawRule.split(",").map { it.trim() }
-            if (parts.size >= 3 && parts.drop(2).any { it.equals(targetName, true) }) {
-                out.add(DesktopTargetRuleItem(parts[0], parts[1], parts.drop(2).joinToString(","), rawRule, commented = isCommented))
+            val parsed = parseRuleLine(line, 0) ?: continue
+            val hops = parseTargetWithMode(parsed.target).second
+            if (hops.any { it.equals(targetName, true) }) {
+                out.add(DesktopTargetRuleItem(parsed.type, parsed.value, parsed.target, parsed.rawLine, commented = !parsed.enabled))
             }
         }
         return out
@@ -6656,10 +6909,13 @@ object DesktopYamlHelper {
             val body = uncommented.removePrefix("-").trim()
             if (body.equals(targetClean, ignoreCase = true)) {
                 val parts = body.split(",").map { it.trim() }
-                if (parts.size >= 3) {
+                val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+                if (parts.isNotEmpty() && parts[0].equals("MATCH", ignoreCase = true)) {
+                    val newBody = "MATCH,$cleanChain"
+                    lines[i] = if (isCommented) "$indent# - $newBody" else "$indent- $newBody"
+                } else if (parts.size >= 3) {
                     val modifiers = parts.drop(2).filter { it.equals("no-resolve", true) || it.equals("src", true) }
                     val newBody = (listOf(parts[0], parts[1], cleanChain) + modifiers).joinToString(",")
-                    val indent = line.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
                     lines[i] = if (isCommented) "$indent# - $newBody" else "$indent- $newBody"
                 }
                 break
@@ -7415,7 +7671,10 @@ object DesktopYamlHelper {
             val procRules = extractAllProcessRules(yaml)
             if (!settings.appsOnlyBlacklist) {
                 val whitelistLines = procRules
-                    .filter { (_, target) -> !target.equals("DIRECT", true) && !target.equals("REJECT", true) }
+                    .filter { (_, target) ->
+                        val hops = parseTargetWithMode(target).second
+                        hops.isNotEmpty() && !(hops.size == 1 && (hops.first().equals("DIRECT", true) || hops.first().equals("REJECT", true)))
+                    }
                     .map { (proc, target) -> "PROCESS-NAME,$proc,$target" }
                 yaml = replaceRules(yaml, whitelistLines + listOf("MATCH,DIRECT"))
             } else {
@@ -7423,7 +7682,10 @@ object DesktopYamlHelper {
                     extractAllTargetsForPicker(yaml).firstOrNull() ?: "DIRECT"
                 }
                 val excluded = (settings.appsOnlyBlacklistProcesses +
-                    procRules.filter { (_, t) -> t.equals("DIRECT", true) }.map { it.first }).distinct()
+                    procRules.filter { (_, t) ->
+                        val hops = parseTargetWithMode(t).second
+                        hops.size == 1 && hops.first().equals("DIRECT", true)
+                    }.map { it.first }).distinct()
                 val blRules = excluded.map { proc -> "PROCESS-NAME,$proc,DIRECT" } + listOf("MATCH,$target")
                 yaml = replaceRules(yaml, blRules)
             }
@@ -7904,13 +8166,32 @@ object DesktopYamlHelper {
             val targetStart = if (isMatch) 1 else 2
             val tail = parts.drop(targetStart)
             val modifiers = tail.filter { it.equals("no-resolve", true) || it.equals("src", true) }
-            val hops = tail.filterNot { it.equals("no-resolve", true) || it.equals("src", true) }.filter { it.isNotEmpty() }
-            if (hops.size < 2) continue
+            val rawTargetJoined = tail.filterNot { it.equals("no-resolve", true) || it.equals("src", true) }.joinToString(",")
+            val explicitMode = hasExplicitModeToken(rawTargetJoined)
+            val (ruleMode, hops) = parseTargetWithMode(rawTargetJoined)
+            if (hops.isEmpty()) continue
+            if (hops.size < 2) {
+                if (explicitMode) {
+                    val rebuiltSingle = (parts.take(targetStart) + listOf(hops.first()) + modifiers).joinToString(",")
+                    val safeSingle = if (rebuiltSingle.contains(": ") || rebuiltSingle.contains(" #") || rebuiltSingle.endsWith(":")) {
+                        yamlQuoteSafe(rebuiltSingle)
+                    } else {
+                        rebuiltSingle
+                    }
+                    lines[i] = "  - $safeSingle"
+                }
+                continue
+            }
 
-            val key = (if (priorityMode) "prio:" else "chain:") + hops.joinToString("->")
+            val effectivePriority = when (ruleMode) {
+                DesktopRuleMultiHopMode.CHAIN -> false
+                DesktopRuleMultiHopMode.PRIO -> true
+                DesktopRuleMultiHopMode.DEFAULT -> priorityMode
+            }
+            val key = (if (effectivePriority) "prio:" else "chain:") + hops.joinToString("->")
             val finalTarget = targetByKey[key] ?: run {
                 counter++
-                if (priorityMode) {
+                if (effectivePriority) {
                     val baseGroup = "Приоритет · " + hops.joinToString(" | ")
                     val synthGroup = if (baseGroup in proxyBlocks || baseGroup in groupMembers) "$baseGroup #$counter" else baseGroup
                     val membersYaml = hops.joinToString("\n") { "      - ${yamlQuoteSafe(it)}" }
@@ -8112,18 +8393,25 @@ object DesktopYamlHelper {
                     if (rType == "AND" || rType == "OR" || rType == "NOT" || rType == "SUB-RULE") continue
                     if (rType == "MATCH") {
                         if (matchLineIdx < 0) matchLineIdx = lineNo
-                        if (parts.size < 2 || parts[1].isBlank()) {
+                        val tailRaw = parts.drop(1).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                        val hops = parseTargetWithMode(tailRaw.joinToString(",")).second
+                        if (hops.isEmpty()) {
                             issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "В правиле MATCH не указана цель (например MATCH,DIRECT)"))
                         } else {
-                            ruleRefs.add(Triple(lineNo, body, parts[1]))
+                            hops.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop)) }
                         }
                     } else {
                         if (parts.size < 3 || parts[1].isBlank() || parts[2].isBlank()) {
                             issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Неполное правило «$body» — ожидается ТИП,ЗНАЧЕНИЕ,ЦЕЛЬ"))
                         } else {
-                            val tail = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
-                            tail.forEach { hop ->
-                                if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop))
+                            val tailRaw = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                            val hops = parseTargetWithMode(tailRaw.joinToString(",")).second
+                            if (hops.isEmpty()) {
+                                issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "После режима не указана цель в правиле «$body»"))
+                            } else {
+                                hops.forEach { hop ->
+                                    if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop))
+                                }
                             }
                         }
                     }
@@ -8294,13 +8582,15 @@ object DesktopYamlHelper {
             val parts = body.split(",").map { it.trim() }
             val rType = parts.firstOrNull().orEmpty().uppercase(Locale.US)
             if (rType == "MATCH") {
-                val target = parts.getOrNull(1)?.ifBlank { "DIRECT" } ?: "DIRECT"
-                return DesktopSimulatedRoute(hostOnly, "MATCH", target, expandChain(target))
+                val tail = parseTargetWithMode(parts.drop(1).joinToString(",")).second
+                val target = tail.firstOrNull().orEmpty().ifBlank { "DIRECT" }
+                val chain = if (tail.size >= 2) tail else expandChain(target)
+                return DesktopSimulatedRoute(hostOnly, "MATCH", target, chain)
             }
             if (parts.size < 3) continue
             val rVal = parts[1]
             val rValLower = rVal.lowercase(Locale.US)
-            val tail = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+            val tail = parseTargetWithMode(parts.drop(2).joinToString(",")).second
             val target = tail.firstOrNull().orEmpty().ifBlank { "DIRECT" }
             val matched = when (rType) {
                 "DOMAIN" -> hostLower == rValLower

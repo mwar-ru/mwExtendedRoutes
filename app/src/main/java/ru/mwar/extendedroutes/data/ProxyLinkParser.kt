@@ -137,6 +137,23 @@ data class ProxyGroupYamlEntry(
         get() = ProxyLinkParser.uncommentYamlBlock(rawBlock)
 }
 
+enum class RuleMultiHopMode(val token: String, val label: String, val shortLabel: String) {
+    DEFAULT("DEFAULT", "По умолч.", "По умолч."),
+    CHAIN("CHAIN", "Цепочка", "Цепочка"),
+    PRIO("PRIO", "Приоритет", "Приоритет");
+
+    companion object {
+        fun fromTokenOrNull(raw: String?): RuleMultiHopMode? = when (raw?.trim()?.uppercase(Locale.US)) {
+            "DEFAULT" -> DEFAULT
+            "CHAIN" -> CHAIN
+            "PRIO", "PRIORITY", "FALLBACK" -> PRIO
+            else -> null
+        }
+
+        fun isModeToken(raw: String?): Boolean = fromTokenOrNull(raw) != null
+    }
+}
+
 data class EditableRuleEntry(
     val lineIndex: Int,
     val enabled: Boolean,
@@ -2088,6 +2105,143 @@ object ProxyLinkParser {
     }
 
     /**
+     * Разбирает целевую часть правила с опциональным префиксом режима:
+     * - "CHAIN,Proxy1,Proxy2" -> (CHAIN, [Proxy1, Proxy2])
+     * - "PRIO,Proxy1,Proxy2" -> (PRIO, [Proxy1, Proxy2])
+     * - "DEFAULT,Proxy1,Proxy2" или "Proxy1,Proxy2" -> (DEFAULT, [Proxy1, Proxy2])
+     */
+    fun parseTargetWithMode(rawTarget: String): Pair<RuleMultiHopMode, List<String>> {
+        if (rawTarget.isBlank()) return RuleMultiHopMode.DEFAULT to emptyList()
+        val tokens = rawTarget.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.lowercase(Locale.US) !in RULE_TRAILING_MODIFIERS }
+        if (tokens.isEmpty()) return RuleMultiHopMode.DEFAULT to emptyList()
+        val explicit = RuleMultiHopMode.fromTokenOrNull(tokens.first())
+        val mode = explicit ?: RuleMultiHopMode.DEFAULT
+        val rawHops = if (explicit != null) tokens.drop(1) else tokens
+        val out = mutableListOf<String>()
+        for (h in rawHops) {
+            if (RuleMultiHopMode.isModeToken(h)) continue
+            if (out.none { it.equals(h, ignoreCase = true) }) {
+                out.add(h)
+            }
+        }
+        return mode to out
+    }
+
+    fun hasExplicitModeToken(rawTarget: String): Boolean {
+        val first = rawTarget.split(',')
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && it.lowercase(Locale.US) !in RULE_TRAILING_MODIFIERS }
+            ?: return false
+        return RuleMultiHopMode.fromTokenOrNull(first) != null
+    }
+
+    fun formatTargetWithMode(hops: List<String>, mode: RuleMultiHopMode = RuleMultiHopMode.DEFAULT): String {
+        val clean = mutableListOf<String>()
+        for (raw in hops) {
+            val h = raw.trim()
+            if (h.isEmpty() || RuleMultiHopMode.isModeToken(h) || h.lowercase(Locale.US) in RULE_TRAILING_MODIFIERS) continue
+            if (clean.none { it.equals(h, ignoreCase = true) }) clean.add(h)
+        }
+        if (clean.isEmpty()) return ""
+        return if (clean.size >= 2 && (mode == RuleMultiHopMode.CHAIN || mode == RuleMultiHopMode.PRIO)) {
+            "${mode.token},${clean.joinToString(",")}"
+        } else {
+            clean.joinToString(",")
+        }
+    }
+
+    fun formatTargetDisplay(rawTarget: String, globalPriorityMode: Boolean = false): String {
+        val (mode, hops) = parseTargetWithMode(rawTarget)
+        if (hops.isEmpty()) return rawTarget.trim()
+        if (hops.size == 1) return hops.first()
+        val isPrio = when (mode) {
+            RuleMultiHopMode.CHAIN -> false
+            RuleMultiHopMode.PRIO -> true
+            RuleMultiHopMode.DEFAULT -> globalPriorityMode
+        }
+        val sep = if (isPrio) " > " else " → "
+        val prefix = when (mode) {
+            RuleMultiHopMode.CHAIN -> "[Цепь] "
+            RuleMultiHopMode.PRIO -> "[Приор.] "
+            RuleMultiHopMode.DEFAULT -> ""
+        }
+        return prefix + hops.joinToString(sep)
+    }
+
+    /**
+     * Возвращает ВСЕ правила из секции rules: (активные и закомментированные).
+     */
+    fun extractAllRules(rulesYaml: String): List<EditableRuleEntry> {
+        val lines = rulesYaml.replace("\r\n", "\n").split('\n')
+        val range = findRulesSectionRange(lines) ?: (0 until lines.size)
+        val out = mutableListOf<EditableRuleEntry>()
+        for (i in range) {
+            val parsed = parseRuleLineAny(lines[i], i) ?: continue
+            out.add(parsed)
+        }
+        return out
+    }
+
+    /**
+     * Обновляет существующее правило (ruleType + value) на месте либо вставляет новое перед MATCH.
+     */
+    fun upsertPathRule(
+        rulesYaml: String,
+        ruleType: String,
+        value: String,
+        target: String,
+        modifiers: String = "",
+        enabled: Boolean = true
+    ): Pair<String, Boolean> {
+        val cleanType = ruleType.trim().uppercase(Locale.US).ifEmpty { "DOMAIN-SUFFIX" }
+        val cleanVal = if (cleanType == "MATCH") "" else value.trim()
+        val cleanTarget = target.trim().ifEmpty { "DIRECT" }
+        val normalized = rulesYaml.replace("\r\n", "\n")
+        val lines = normalized.split('\n').toMutableList()
+        val range = findRulesSectionRange(lines) ?: (0 until lines.size)
+        for (i in range) {
+            val parsed = parseRuleLineAny(lines[i], i) ?: continue
+            val sameType = parsed.ruleType.equals(cleanType, ignoreCase = true)
+            val sameVal = if (cleanType == "MATCH") true else parsed.value.equals(cleanVal, ignoreCase = true)
+            if (sameType && sameVal) {
+                lines[i] = formatRuleLine(
+                    enabled = enabled,
+                    ruleType = cleanType,
+                    value = cleanVal,
+                    target = cleanTarget,
+                    modifiers = modifiers.ifBlank { parsed.modifiers },
+                    inlineComment = parsed.inlineComment
+                )
+                return lines.joinToString("\n") to true
+            }
+        }
+        val autoMods = modifiers.ifBlank {
+            if (cleanType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP")) "no-resolve" else ""
+        }
+        val newLine = formatRuleLine(
+            enabled = enabled,
+            ruleType = cleanType,
+            value = cleanVal,
+            target = cleanTarget,
+            modifiers = autoMods
+        )
+        val matchIdx = range.firstOrNull { idx ->
+            val p = parseRuleLineAny(lines[idx], idx)
+            p != null && p.ruleType == "MATCH"
+        }
+        val rulesRange = findRulesSectionRange(lines)
+        if (rulesRange != null) {
+            val insertAt = matchIdx ?: (rulesRange.last + 1).coerceAtMost(lines.size)
+            lines.add(insertAt, newLine)
+            return lines.joinToString("\n") to false
+        }
+        val prefix = if (normalized.isBlank()) "" else normalized.trimEnd() + "\n\n"
+        return (prefix + "rules:\n$newLine\n  - MATCH,DIRECT\n") to false
+    }
+
+    /**
      * Возвращает ВСЕ правила (активные и закомментированные), обращающиеся к данному подключению
      * или к любой из его связанных прокси-групп (включая цепочки прокси).
      */
@@ -2108,7 +2262,7 @@ object ProxyLinkParser {
         val out = mutableListOf<EditableRuleEntry>()
         for (i in range) {
             val parsed = parseRuleLineAny(lines[i], i) ?: continue
-            val hops = parsed.target.split(',').map { it.trim().lowercase() }
+            val hops = parseTargetWithMode(parsed.target).second.map { it.lowercase() }
             if (hops.any { it in targetsLower }) {
                 out.add(parsed)
             }
@@ -2307,17 +2461,38 @@ object ProxyLinkParser {
         val chainTargetByKey = LinkedHashMap<String, String>()
         val warnings = mutableListOf<String>()
         var chainCounter = 0
+        var strippedModeOnly = false
 
         for (i in rulesRange) {
             val line = lines[i]
             val parsed = parseRuleLineAny(line, i) ?: continue
             if (!parsed.enabled) continue
-            val hops = parsed.target.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            if (hops.size < 2) continue
+            val explicitMode = hasExplicitModeToken(parsed.target)
+            val (ruleMode, hops) = parseTargetWithMode(parsed.target)
+            if (hops.isEmpty()) continue
+            if (hops.size < 2) {
+                if (explicitMode) {
+                    lines[i] = formatRuleLine(
+                        enabled = true,
+                        ruleType = parsed.ruleType,
+                        value = parsed.value,
+                        target = hops.first(),
+                        modifiers = parsed.modifiers,
+                        inlineComment = parsed.inlineComment
+                    )
+                    strippedModeOnly = true
+                }
+                continue
+            }
 
-            val chainKey = (if (priorityMode) "prio:" else "chain:") + hops.joinToString("->")
+            val effectivePriority = when (ruleMode) {
+                RuleMultiHopMode.CHAIN -> false
+                RuleMultiHopMode.PRIO -> true
+                RuleMultiHopMode.DEFAULT -> priorityMode
+            }
+            val chainKey = (if (effectivePriority) "prio:" else "chain:") + hops.joinToString("->")
             val finalTarget = chainTargetByKey[chainKey] ?: run {
-                if (priorityMode) {
+                if (effectivePriority) {
                     val missingHop = hops.firstOrNull { hop ->
                         hop.uppercase() !in builtins && hop !in proxyByName && hop !in groupByName
                     }
@@ -2399,7 +2574,7 @@ object ProxyLinkParser {
             )
         }
 
-        if (generatedBlocks.isEmpty() && generatedGroupBlocks.isEmpty()) {
+        if (generatedBlocks.isEmpty() && generatedGroupBlocks.isEmpty() && !strippedModeOnly) {
             return ProxyChainExpandResult(yaml = normalized, expandedChainsCount = 0)
         }
 

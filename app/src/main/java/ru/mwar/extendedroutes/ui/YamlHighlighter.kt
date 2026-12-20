@@ -1126,17 +1126,26 @@ object YamlValidatorAndSimulator {
                     if (rType == "AND" || rType == "OR" || rType == "NOT" || rType == "SUB-RULE") continue
                     if (rType == "MATCH") {
                         if (matchLineIdx < 0) matchLineIdx = lineNo
-                        if (parts.size < 2 || parts[1].isBlank()) {
+                        val tailRaw = parts.drop(1).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                        val firstToken = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+                        val hops = if (firstToken in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tailRaw.drop(1) else tailRaw
+                        if (hops.isEmpty() || hops.first().isBlank()) {
                             issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "В правиле MATCH не указана цель"))
                         } else {
-                            ruleRefs.add(Triple(lineNo, body, parts[1]))
+                            hops.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop)) }
                         }
                     } else {
                         if (parts.size < 3 || parts[1].isBlank() || parts[2].isBlank()) {
                             issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "Неполное правило «$body» — ожидается ТИП,ЗНАЧЕНИЕ,ЦЕЛЬ"))
                         } else {
-                            val tail = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
-                            tail.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop)) }
+                            val tailRaw = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                            val firstToken = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+                            val hops = if (firstToken in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tailRaw.drop(1) else tailRaw
+                            if (hops.isEmpty()) {
+                                issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "После режима $firstToken не указана цель в правиле «$body»"))
+                            } else {
+                                hops.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop)) }
+                            }
                         }
                     }
                 } else if (!codePart.startsWith("#")) {
@@ -1297,13 +1306,19 @@ object YamlValidatorAndSimulator {
             val parts = body.split(",").map { it.trim() }
             val rType = parts.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
             if (rType == "MATCH") {
-                val target = parts.getOrNull(1)?.ifBlank { "DIRECT" } ?: "DIRECT"
-                return SimulatedRouteResult(hostOnly, "MATCH", target, expandChain(target))
+                val tailRaw = parts.drop(1).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                val firstTok = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+                val hops = if (firstTok in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tailRaw.drop(1) else tailRaw
+                val target = hops.firstOrNull().orEmpty().ifBlank { "DIRECT" }
+                val chain = if (hops.size >= 2) hops else expandChain(target)
+                return SimulatedRouteResult(hostOnly, "MATCH", target, chain)
             }
             if (parts.size < 3) continue
             val rVal = parts[1]
             val rValLower = rVal.lowercase(java.util.Locale.US)
-            val tail = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+            val tailRaw = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+            val firstTok = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+            val tail = if (firstTok in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tailRaw.drop(1) else tailRaw
             val target = tail.firstOrNull().orEmpty().ifBlank { "DIRECT" }
             val matched = when (rType) {
                 "DOMAIN" -> hostLower == rValLower

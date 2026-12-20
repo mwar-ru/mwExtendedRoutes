@@ -20373,7 +20373,7 @@ private fun AccordionConfigBlock(
         handleScrollJob = blockScope.launch {
             val edgePx = with(density) { 42.dp.toPx() }.coerceAtLeast(24f)
             val lineStepPx = with(density) { lineHeightSp.sp.toPx() }.coerceAtLeast(24f)
-            repeat(8) {
+            for (scrollStep in 0 until 8) {
                 val vp = getViewportCoords()?.takeIf { it.isAttached } ?: return@launch
                 val fc = localFieldCoords?.takeIf { it.isAttached } ?: return@launch
                 val lay = localLayout ?: return@launch

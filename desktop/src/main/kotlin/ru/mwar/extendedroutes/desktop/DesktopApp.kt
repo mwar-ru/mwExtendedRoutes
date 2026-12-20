@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -68,6 +69,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -2090,6 +2092,9 @@ class DesktopAppController {
                         appliedSettings = targetSettings
                         appliedRuntimeFingerprint = targetFp
                         configNeedsRestart = false
+                        if (targetSettings.trafficMode == DesktopTrafficMode.TUN) {
+                            coreClient.flushWindowsDnsCacheAsync()
+                        }
                         val targetsToClose = pendingCloseRerouteTargets.toList()
                         pendingCloseRerouteTargets.clear()
                         if (targetsToClose.isNotEmpty()) {
@@ -14724,7 +14729,8 @@ private fun DesktopYamlCodeBlock(
     visualTransformation: VisualTransformation,
     yamlScrollState: ScrollState,
     onTextLayout: (TextLayoutResult) -> Unit,
-    onFieldPositioned: (LayoutCoordinates) -> Unit
+    onFieldPositioned: (LayoutCoordinates) -> Unit,
+    getViewportCoords: () -> LayoutCoordinates? = { null }
 ) {
     val lineCount = remember(value.text) { (value.text.count { it == '\n' } + 1).coerceAtLeast(1) }
     val lineNumbersText = remember(lineCount) { (1..lineCount).joinToString("\n") }
@@ -14735,13 +14741,28 @@ private fun DesktopYamlCodeBlock(
     val blockScope = rememberCoroutineScope()
     var codeViewportWidthDp by remember { mutableStateOf(480.dp) }
     var localLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var localFieldCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var hBoxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var isFieldFocused by remember { mutableStateOf(false) }
     var focusScrollGuardJob by remember { mutableStateOf<Job?>(null) }
+    var dragAutoScrollJob by remember { mutableStateOf<Job?>(null) }
     var lastPointerDownMs by remember { mutableStateOf(0L) }
     var lastPointerDownScroll by remember { mutableIntStateOf(0) }
     var lastPointerDownOffset by remember { mutableIntStateOf(-1) }
+    var isPointerDragging by remember { mutableStateOf(false) }
+    var hasPointerMovedDrag by remember { mutableStateOf(false) }
+    var hasAutoScrolledDrag by remember { mutableStateOf(false) }
+    var pressStartRoot by remember { mutableStateOf(Offset.Zero) }
+    var lastPointerRoot by remember { mutableStateOf(Offset.Zero) }
+    var pressAnchorOffset by remember { mutableIntStateOf(-1) }
+    var dragAnchorOffset by remember { mutableIntStateOf(-1) }
     val latestValue by rememberUpdatedState(value)
     val latestOnValueChange by rememberUpdatedState(onValueChange)
+    val latestOffsetMapping by rememberUpdatedState(
+        remember(visualTransformation, value.text) {
+            visualTransformation.filter(AnnotatedString(value.text)).offsetMapping
+        }
+    )
 
     fun pinScrollDuringFocusTransition(pinnedScroll: Int, frames: Int = 6) {
         focusScrollGuardJob?.cancel()
@@ -14755,9 +14776,126 @@ private fun DesktopYamlCodeBlock(
         }
     }
 
+    fun startDragAutoScrollLoop() {
+        if (dragAutoScrollJob?.isActive == true) return
+        val edgeZonePx = with(density) { 18.dp.toPx() }.coerceAtLeast(10f)
+        dragAutoScrollJob = blockScope.launch {
+            while (isPointerDragging) {
+                delay(16L)
+                if (!isPointerDragging) break
+                if (!hasPointerMovedDrag) continue
+                val vp = getViewportCoords()?.takeIf { it.isAttached }
+                val hb = hBoxCoords?.takeIf { it.isAttached }
+                val fc = localFieldCoords?.takeIf { it.isAttached } ?: continue
+                val lay = localLayout ?: continue
+
+                var stepY = 0
+                if (vp != null) {
+                    val vpTop = vp.localToRoot(Offset.Zero).y
+                    val vpBottom = vpTop + vp.size.height.toFloat()
+                    val py = lastPointerRoot.y
+                    if (py > vpBottom - edgeZonePx && yamlScrollState.value < yamlScrollState.maxValue &&
+                        (py > vpBottom || py > pressStartRoot.y + 4f)
+                    ) {
+                        val excess = (py - (vpBottom - edgeZonePx)).coerceAtLeast(1f)
+                        stepY = (5f + (excess / edgeZonePx) * 14f).coerceIn(5f, 38f).roundToInt()
+                    } else if (py < vpTop + edgeZonePx && yamlScrollState.value > 0 &&
+                        (py < vpTop || py < pressStartRoot.y - 4f)
+                    ) {
+                        val excess = ((vpTop + edgeZonePx) - py).coerceAtLeast(1f)
+                        stepY = -(5f + (excess / edgeZonePx) * 14f).coerceIn(5f, 38f).roundToInt()
+                    }
+                }
+
+                var stepX = 0
+                if (hb != null) {
+                    val hbLeft = hb.localToRoot(Offset.Zero).x
+                    val hbRight = hbLeft + hb.size.width.toFloat()
+                    val px = lastPointerRoot.x
+                    if (px > hbRight - edgeZonePx && hScroll.value < hScroll.maxValue &&
+                        (px > hbRight || px > pressStartRoot.x + 4f)
+                    ) {
+                        val excess = (px - (hbRight - edgeZonePx)).coerceAtLeast(1f)
+                        stepX = (5f + (excess / edgeZonePx) * 12f).coerceIn(5f, 32f).roundToInt()
+                    } else if (px < hbLeft + edgeZonePx && hScroll.value > 0 &&
+                        (px < hbLeft || px < pressStartRoot.x - 4f)
+                    ) {
+                        val excess = ((hbLeft + edgeZonePx) - px).coerceAtLeast(1f)
+                        stepX = -(5f + (excess / edgeZonePx) * 12f).coerceIn(5f, 32f).roundToInt()
+                    }
+                }
+
+                if (stepY != 0 || stepX != 0) {
+                    if (dragAnchorOffset < 0) {
+                        val curVal = latestValue
+                        val curSel = curVal.selection
+                        val pOff = pressAnchorOffset
+                        dragAnchorOffset = if (pOff >= 0) {
+                            if (!curSel.collapsed) {
+                                if (abs(curSel.start - pOff) <= abs(curSel.end - pOff)) curSel.start else curSel.end
+                            } else {
+                                pOff
+                            }
+                        } else {
+                            curSel.start
+                        }.coerceIn(0, curVal.text.length)
+                    }
+                    var didScroll = false
+                    if (stepY != 0) {
+                        val nextY = (yamlScrollState.value + stepY).coerceIn(0, yamlScrollState.maxValue)
+                        if (nextY != yamlScrollState.value) {
+                            yamlScrollState.scrollTo(nextY)
+                            didScroll = true
+                        }
+                    }
+                    if (stepX != 0) {
+                        val nextX = (hScroll.value + stepX).coerceIn(0, hScroll.maxValue)
+                        if (nextX != hScroll.value) {
+                            hScroll.scrollTo(nextX)
+                            didScroll = true
+                        }
+                    }
+                    if (didScroll) {
+                        hasAutoScrolledDrag = true
+                        withFrameNanos { }
+                        val fc2 = localFieldCoords?.takeIf { it.isAttached } ?: continue
+                        val lay2 = localLayout ?: continue
+                        val cur2 = latestValue
+                        val localPt = lastPointerRoot - fc2.localToRoot(Offset.Zero)
+                        val clamped = Offset(
+                            localPt.x.coerceIn(0f, lay2.size.width.toFloat()),
+                            localPt.y.coerceIn(0f, lay2.size.height.toFloat())
+                        )
+                        val tOff = lay2.getOffsetForPosition(clamped)
+                        val origOff = latestOffsetMapping.transformedToOriginal(tOff).coerceIn(0, cur2.text.length)
+                        val anchor = dragAnchorOffset.coerceIn(0, cur2.text.length)
+                        if (cur2.selection.start != anchor || cur2.selection.end != origOff) {
+                            latestOnValueChange(cur2.copy(selection = TextRange(anchor, origOff)))
+                        }
+                    }
+                } else if (hasAutoScrolledDrag && dragAnchorOffset >= 0) {
+                    val cur2 = latestValue
+                    val localPt = lastPointerRoot - fc.localToRoot(Offset.Zero)
+                    val clamped = Offset(
+                        localPt.x.coerceIn(0f, lay.size.width.toFloat()),
+                        localPt.y.coerceIn(0f, lay.size.height.toFloat())
+                    )
+                    val tOff = lay.getOffsetForPosition(clamped)
+                    val origOff = latestOffsetMapping.transformedToOriginal(tOff).coerceIn(0, cur2.text.length)
+                    val anchor = dragAnchorOffset.coerceIn(0, cur2.text.length)
+                    if (cur2.selection.start != anchor || cur2.selection.end != origOff) {
+                        latestOnValueChange(cur2.copy(selection = TextRange(anchor, origOff)))
+                    }
+                }
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             focusScrollGuardJob?.cancel()
+            dragAutoScrollJob?.cancel()
+            isPointerDragging = false
         }
     }
 
@@ -14799,6 +14937,7 @@ private fun DesktopYamlCodeBlock(
         Box(
             modifier = Modifier
                 .weight(1f)
+                .onGloballyPositioned { coords -> hBoxCoords = coords }
                 .onSizeChanged { sz ->
                     val w = with(density) { sz.width.toDp() }
                     if (w > 40.dp) codeViewportWidthDp = w
@@ -14848,7 +14987,8 @@ private fun DesktopYamlCodeBlock(
                     // При клике по полю после возврата со вкладки, смены настроек просмотра или скролла:
                     // 1) выставляем курсор в точку клика на фазе Initial,
                     // 2) блокируем отложенный bringIntoView от CoreTextField к старому курсору на время фокусировки,
-                    // 3) немедленно снимаем блокировку при прокрутке колесом или перетаскивании выделения.
+                    // 3) немедленно снимаем блокировку при прокрутке колесом или перетаскивании выделения,
+                    // 4) при зажатой левой кнопке и выходе за край видимой области плавно автоскроллим редактор и расширяем выделение.
                     .pointerInput(Unit) {
                         awaitPointerEventScope {
                             var pressStartY = 0f
@@ -14869,7 +15009,10 @@ private fun DesktopYamlCodeBlock(
                                             lastPointerDownScroll = pinnedScroll
                                             val layout = localLayout
                                             val cur = latestValue
-                                            val clickedOffset = layout?.getOffsetForPosition(down.position)?.coerceIn(0, cur.text.length)
+                                            val clickedTOff = layout?.getOffsetForPosition(down.position)
+                                            val clickedOffset = clickedTOff?.let {
+                                                latestOffsetMapping.transformedToOriginal(it).coerceIn(0, cur.text.length)
+                                            }
                                             lastPointerDownOffset = clickedOffset ?: -1
                                             if (!isFieldFocused) {
                                                 if (clickedOffset != null && (cur.selection.start != clickedOffset || cur.selection.end != clickedOffset)) {
@@ -14877,11 +15020,28 @@ private fun DesktopYamlCodeBlock(
                                                 }
                                                 pinScrollDuringFocusTransition(pinnedScroll, frames = 6)
                                             } else if (layout != null && clickedOffset != null) {
-                                                val curLine = layout.getLineForOffset(cur.selection.start.coerceIn(0, cur.text.length))
-                                                val clickLine = layout.getLineForOffset(clickedOffset)
+                                                val curLine = layout.getLineForOffset(
+                                                    latestOffsetMapping.originalToTransformed(cur.selection.start.coerceIn(0, cur.text.length))
+                                                )
+                                                val clickLine = layout.getLineForOffset(clickedTOff)
                                                 if (abs(curLine - clickLine) > 4) {
                                                     pinScrollDuringFocusTransition(pinnedScroll, frames = 3)
                                                 }
+                                            }
+                                            val fc = localFieldCoords?.takeIf { it.isAttached }
+                                            if (event.buttons.isPrimaryPressed && fc != null) {
+                                                val rootPos = fc.localToRoot(down.position)
+                                                isPointerDragging = true
+                                                hasPointerMovedDrag = false
+                                                hasAutoScrolledDrag = false
+                                                pressStartRoot = rootPos
+                                                lastPointerRoot = rootPos
+                                                pressAnchorOffset = clickedOffset ?: -1
+                                                dragAnchorOffset = -1
+                                                startDragAutoScrollLoop()
+                                            } else {
+                                                isPointerDragging = false
+                                                dragAutoScrollJob?.cancel()
                                             }
                                         }
                                     }
@@ -14892,16 +15052,46 @@ private fun DesktopYamlCodeBlock(
                                                 focusScrollGuardJob?.cancel()
                                             }
                                         }
+                                        if (isPointerDragging) {
+                                            if (!event.buttons.isPrimaryPressed && event.changes.none { it.pressed }) {
+                                                isPointerDragging = false
+                                                hasPointerMovedDrag = false
+                                                hasAutoScrolledDrag = false
+                                                dragAnchorOffset = -1
+                                                dragAutoScrollJob?.cancel()
+                                            } else {
+                                                val ch = event.changes.firstOrNull()
+                                                val fc = localFieldCoords?.takeIf { it.isAttached }
+                                                if (ch != null && fc != null) {
+                                                    val rootPos = fc.localToRoot(ch.position)
+                                                    lastPointerRoot = rootPos
+                                                    if (!hasPointerMovedDrag &&
+                                                        (abs(rootPos.x - pressStartRoot.x) > 8f || abs(rootPos.y - pressStartRoot.y) > 8f)
+                                                    ) {
+                                                        hasPointerMovedDrag = true
+                                                        focusScrollGuardJob?.cancel()
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     PointerEventType.Release -> {
                                         isPressed = false
+                                        isPointerDragging = false
+                                        hasPointerMovedDrag = false
+                                        hasAutoScrolledDrag = false
+                                        dragAnchorOffset = -1
+                                        dragAutoScrollJob?.cancel()
                                     }
                                     else -> Unit
                                 }
                             }
                         }
                     }
-                    .onGloballyPositioned(onFieldPositioned)
+                    .onGloballyPositioned { coords ->
+                        localFieldCoords = coords
+                        onFieldPositioned(coords)
+                    }
             )
         }
     }
@@ -16472,7 +16662,8 @@ private fun DesktopYamlTab(
                         visualTransformation = vtUnified,
                         yamlScrollState = yamlScrollState,
                         onTextLayout = { layout -> blockLayouts[0] = layout },
-                        onFieldPositioned = { coords -> blockFieldCoords[0] = coords }
+                        onFieldPositioned = { coords -> blockFieldCoords[0] = coords },
+                        getViewportCoords = { viewportCoords }
                     )
                 }
             } else {
@@ -16656,7 +16847,8 @@ private fun DesktopYamlTab(
                                 visualTransformation = secVt,
                                 yamlScrollState = yamlScrollState,
                                 onTextLayout = { layout -> blockLayouts[secIdx] = layout },
-                                onFieldPositioned = { coords -> blockFieldCoords[secIdx] = coords }
+                                onFieldPositioned = { coords -> blockFieldCoords[secIdx] = coords },
+                                getViewportCoords = { viewportCoords }
                             )
                         }
                     }
@@ -18031,7 +18223,8 @@ private fun DesktopLogAndTopologyTab(
                         c.dstIp.contains(topoQuery, true) ||
                         c.process.contains(topoQuery, true) ||
                         c.chainPath.contains(topoQuery, true) ||
-                        c.rule.contains(topoQuery, true)
+                        c.rule.contains(topoQuery, true) ||
+                        c.network.contains(topoQuery, true)
                 }
 
                 // Левая колонка: все активные/недавние маршруты + все настроенные в конфиге прокси/группы + цели симуляций + удерживаемый при перетаскивании узел
@@ -19333,11 +19526,20 @@ private fun DesktopLogAndTopologyTab(
                                                             }
                                                         }
                                                     }
+                                                    val protoBadge = list.map { it.network.trim().uppercase(Locale.US) }
+                                                        .filter { it.isNotEmpty() }
+                                                        .distinct()
+                                                        .sorted()
+                                                        .joinToString("+")
                                                     Text(
                                                         text = if (simRoute != null) {
                                                             if (isPinnedDragSim) "Удерживается как симулированный узел" else "Правило: ${simRoute.ruleText}"
                                                         } else {
                                                             buildString {
+                                                                if (protoBadge.isNotEmpty()) {
+                                                                    append(protoBadge)
+                                                                    append(" · ")
+                                                                }
                                                                 append("$sub · ${formatBytesDesktop(totalBytes)}")
                                                                 if (liveDown + liveUp > 0L) {
                                                                     append(" · ↓${formatSpeedDesktop(liveDown)} ↑${formatSpeedDesktop(liveUp)}")
@@ -19662,7 +19864,8 @@ private fun DesktopLogAndTopologyTab(
                             it.dstIp.contains(usageQuery, true) ||
                             it.process.contains(usageQuery, true) ||
                             it.chainPath.contains(usageQuery, true) ||
-                            it.rule.contains(usageQuery, true)
+                            it.rule.contains(usageQuery, true) ||
+                            it.network.contains(usageQuery, true)
                     }
                 }
                 val usageProxyColors = LocalDesktopProxyColors.current
@@ -19805,7 +20008,7 @@ private fun DesktopLogAndTopologyTab(
                                                 .background(barColor)
                                         )
                                     }
-                                    Text("${conn.process.ifBlank { "Система" }} · ${conn.chainPath} · ${conn.rule}", fontSize = 10.sp, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${conn.network.ifBlank { "TCP" }} · ${conn.process.ifBlank { "Система" }} · ${conn.chainPath} · ${conn.rule}", fontSize = 10.sp, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -19835,7 +20038,7 @@ private fun DesktopLogAndTopologyTab(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
-                                                "${conn.process.ifBlank { "Система" }} · ${conn.chainPath} · ${conn.rule}",
+                                                "${conn.network.ifBlank { "TCP" }} · ${conn.process.ifBlank { "Система" }} · ${conn.chainPath} · ${conn.rule}",
                                                 fontSize = 10.sp,
                                                 color = palette.textMuted,
                                                 maxLines = 1,

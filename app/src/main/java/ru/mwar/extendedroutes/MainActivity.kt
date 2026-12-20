@@ -113,6 +113,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -145,6 +146,8 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
@@ -18942,7 +18945,9 @@ private fun ConfigTab(
                             onLayoutResult = {
                                 blockLayouts[0] = it
                                 rulesTextLayoutState = it
-                            }
+                            },
+                            verticalScrollState = activeScroll,
+                            getViewportCoords = { viewportCoords }
                         )
                     } else {
                         AccordionConfigBlock(
@@ -18968,7 +18973,9 @@ private fun ConfigTab(
                                 if (focused && !isViewingDefault) onCursorMoved(0, baseField.selection.start)
                             },
                             onFieldCoords = { blockFieldCoords[0] = it },
-                            onLayoutResult = { blockLayouts[0] = it }
+                            onLayoutResult = { blockLayouts[0] = it },
+                            verticalScrollState = activeScroll,
+                            getViewportCoords = { viewportCoords }
                         )
 
                         HorizontalDivider(thickness = 1.dp, color = palette.divider)
@@ -18996,7 +19003,9 @@ private fun ConfigTab(
                                 if (focused && !isViewingDefault) onCursorMoved(1, proxiesField.selection.start)
                             },
                             onFieldCoords = { blockFieldCoords[1] = it },
-                            onLayoutResult = { blockLayouts[1] = it }
+                            onLayoutResult = { blockLayouts[1] = it },
+                            verticalScrollState = activeScroll,
+                            getViewportCoords = { viewportCoords }
                         )
 
                         HorizontalDivider(thickness = 1.dp, color = palette.divider)
@@ -19057,7 +19066,9 @@ private fun ConfigTab(
                             onLayoutResult = {
                                 blockLayouts[2] = it
                                 rulesTextLayoutState = it
-                            }
+                            },
+                            verticalScrollState = activeScroll,
+                            getViewportCoords = { viewportCoords }
                         )
                     }
 
@@ -20279,21 +20290,53 @@ private fun AccordionConfigBlock(
     onValueChange: (TextFieldValue) -> Unit,
     onFocusChanged: (Boolean) -> Unit,
     onFieldCoords: (LayoutCoordinates?) -> Unit,
-    onLayoutResult: (TextLayoutResult?) -> Unit
+    onLayoutResult: (TextLayoutResult?) -> Unit,
+    verticalScrollState: ScrollState? = null,
+    getViewportCoords: () -> LayoutCoordinates? = { null }
 ) {
     val lineCount = remember(field.text) {
         if (field.text.isEmpty()) 1 else field.text.count { it == '\n' } + 1
     }
     var localLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var localFieldCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val density = LocalDensity.current
+    val blockScope = rememberCoroutineScope()
+    val latestField by rememberUpdatedState(field)
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+
+    var prevSelection by remember { mutableStateOf(field.selection) }
+    var prevTextLen by remember { mutableIntStateOf(field.text.length) }
+    var handleScrollJob by remember { mutableStateOf<Job?>(null) }
+
+    var isPointerDragging by remember { mutableStateOf(false) }
+    var hasPointerMovedDrag by remember { mutableStateOf(false) }
+    var hasAutoScrolledDrag by remember { mutableStateOf(false) }
+    var isMouseDrag by remember { mutableStateOf(false) }
+    var pressStartRoot by remember { mutableStateOf(Offset.Zero) }
+    var lastPointerRoot by remember { mutableStateOf(Offset.Zero) }
+    var pressAnchorOffset by remember { mutableIntStateOf(-1) }
+    var dragAnchorOffset by remember { mutableIntStateOf(-1) }
+    var pointerScrollJob by remember { mutableStateOf<Job?>(null) }
+
+    val lineHeightSp = remember(fontSizeSp) {
+        (fontSizeSp * 1.42f).coerceAtLeast(fontSizeSp + 3f)
+    }
 
     // При сворачивании блока очищаем устаревшие координаты и TextLayoutResult
     DisposableEffect(expanded) {
         if (!expanded) {
             localLayout = null
+            localFieldCoords = null
+            handleScrollJob?.cancel()
+            pointerScrollJob?.cancel()
+            isPointerDragging = false
             onFieldCoords(null)
             onLayoutResult(null)
         }
         onDispose {
+            handleScrollJob?.cancel()
+            pointerScrollJob?.cancel()
+            isPointerDragging = false
             if (!expanded) {
                 onFieldCoords(null)
                 onLayoutResult(null)
@@ -20301,8 +20344,143 @@ private fun AccordionConfigBlock(
         }
     }
 
-    val lineHeightSp = remember(fontSizeSp) {
-        (fontSizeSp * 1.42f).coerceAtLeast(fontSizeSp + 3f)
+    // Автопрокрутка при перетаскивании Android-ручек выделения к верхнему/нижнему краю экрана
+    LaunchedEffect(field.selection, field.text.length, expanded, verticalScrollState) {
+        val scrollSt = verticalScrollState
+        val oldSel = prevSelection
+        val newSel = field.selection
+        prevSelection = newSel
+        val curLen = field.text.length
+        val sameText = curLen == prevTextLen
+        prevTextLen = curLen
+        if (!expanded || scrollSt == null || !sameText || newSel.collapsed || newSel == oldSel || oldSel.collapsed) {
+            return@LaunchedEffect
+        }
+        val sharesEndpoint =
+            newSel.start == oldSel.start ||
+                newSel.end == oldSel.end ||
+                newSel.start == oldSel.end ||
+                newSel.end == oldSel.start
+        if (!sharesEndpoint) return@LaunchedEffect
+
+        val movingOffset = when {
+            newSel.end != oldSel.end && newSel.start == oldSel.start -> newSel.end
+            newSel.start != oldSel.start && newSel.end == oldSel.end -> newSel.start
+            else -> newSel.end
+        }.coerceIn(0, curLen)
+
+        handleScrollJob?.cancel()
+        handleScrollJob = blockScope.launch {
+            val edgePx = with(density) { 42.dp.toPx() }.coerceAtLeast(24f)
+            val lineStepPx = with(density) { lineHeightSp.sp.toPx() }.coerceAtLeast(24f)
+            repeat(8) {
+                val vp = getViewportCoords()?.takeIf { it.isAttached } ?: return@launch
+                val fc = localFieldCoords?.takeIf { it.isAttached } ?: return@launch
+                val lay = localLayout ?: return@launch
+                if (lay.layoutInput.text.length != latestField.text.length) return@launch
+                val curMoving = when {
+                    latestField.selection.end != oldSel.end && latestField.selection.start == oldSel.start -> latestField.selection.end
+                    latestField.selection.start != oldSel.start && latestField.selection.end == oldSel.end -> latestField.selection.start
+                    else -> movingOffset
+                }.coerceIn(0, latestField.text.length)
+                val rect = lay.getCursorRect(curMoving)
+                val topY = vp.localPositionOf(fc, Offset(0f, rect.top)).y
+                val bottomY = vp.localPositionOf(fc, Offset(0f, rect.bottom)).y
+                val vpH = vp.size.height.toFloat()
+                val delta = when {
+                    bottomY > vpH - edgePx && scrollSt.value < scrollSt.maxValue -> {
+                        (bottomY - (vpH - edgePx) + lineStepPx * 0.45f).coerceIn(10f, lineStepPx * 1.4f).roundToInt()
+                    }
+                    topY < edgePx && scrollSt.value > 0 -> {
+                        -((edgePx - topY) + lineStepPx * 0.45f).coerceIn(10f, lineStepPx * 1.4f).roundToInt()
+                    }
+                    else -> 0
+                }
+                if (delta == 0) break
+                val nextY = (scrollSt.value + delta).coerceIn(0, scrollSt.maxValue)
+                if (nextY == scrollSt.value) break
+                scrollSt.scrollTo(nextY)
+                delay(45L)
+            }
+        }
+    }
+
+    fun startAndroidPointerAutoScroll() {
+        val scrollSt = verticalScrollState ?: return
+        if (pointerScrollJob?.isActive == true) return
+        val edgeZonePx = with(density) { 28.dp.toPx() }.coerceAtLeast(16f)
+        pointerScrollJob = blockScope.launch {
+            while (isPointerDragging) {
+                delay(16L)
+                if (!isPointerDragging || !hasPointerMovedDrag) continue
+                if (scrollSt.isScrollInProgress) continue
+                val curVal = latestField
+                if (!isMouseDrag && curVal.selection.collapsed) continue
+                val vp = getViewportCoords()?.takeIf { it.isAttached } ?: continue
+                val fc = localFieldCoords?.takeIf { it.isAttached } ?: continue
+                val lay = localLayout ?: continue
+                val vpTop = vp.localToRoot(Offset.Zero).y
+                val vpBottom = vpTop + vp.size.height.toFloat()
+                val py = lastPointerRoot.y
+                var stepY = 0
+                if (py > vpBottom - edgeZonePx && scrollSt.value < scrollSt.maxValue &&
+                    (py > vpBottom || py > pressStartRoot.y + 6f)
+                ) {
+                    val excess = (py - (vpBottom - edgeZonePx)).coerceAtLeast(1f)
+                    stepY = (6f + (excess / edgeZonePx) * 14f).coerceIn(6f, 38f).roundToInt()
+                } else if (py < vpTop + edgeZonePx && scrollSt.value > 0 &&
+                    (py < vpTop || py < pressStartRoot.y - 6f)
+                ) {
+                    val excess = ((vpTop + edgeZonePx) - py).coerceAtLeast(1f)
+                    stepY = -(6f + (excess / edgeZonePx) * 14f).coerceIn(6f, 38f).roundToInt()
+                }
+                if (stepY != 0) {
+                    if (dragAnchorOffset < 0) {
+                        val curSel = curVal.selection
+                        val pOff = pressAnchorOffset
+                        dragAnchorOffset = if (pOff >= 0) {
+                            if (!curSel.collapsed) {
+                                if (abs(curSel.start - pOff) <= abs(curSel.end - pOff)) curSel.start else curSel.end
+                            } else {
+                                pOff
+                            }
+                        } else {
+                            curSel.start
+                        }.coerceIn(0, curVal.text.length)
+                    }
+                    val nextY = (scrollSt.value + stepY).coerceIn(0, scrollSt.maxValue)
+                    if (nextY != scrollSt.value) {
+                        scrollSt.scrollTo(nextY)
+                        hasAutoScrolledDrag = true
+                        withFrameNanos { }
+                        val fc2 = localFieldCoords?.takeIf { it.isAttached } ?: continue
+                        val lay2 = localLayout ?: continue
+                        val cur2 = latestField
+                        val localPt = lastPointerRoot - fc2.localToRoot(Offset.Zero)
+                        val clamped = Offset(
+                            localPt.x.coerceIn(0f, lay2.size.width.toFloat()),
+                            localPt.y.coerceIn(0f, lay2.size.height.toFloat())
+                        )
+                        val targetOff = lay2.getOffsetForPosition(clamped).coerceIn(0, cur2.text.length)
+                        val anchor = dragAnchorOffset.coerceIn(0, cur2.text.length)
+                        if (cur2.selection.start != anchor || cur2.selection.end != targetOff) {
+                            latestOnValueChange(cur2.copy(selection = TextRange(anchor, targetOff)))
+                        }
+                    }
+                } else if (hasAutoScrolledDrag && dragAnchorOffset >= 0) {
+                    val localPt = lastPointerRoot - fc.localToRoot(Offset.Zero)
+                    val clamped = Offset(
+                        localPt.x.coerceIn(0f, lay.size.width.toFloat()),
+                        localPt.y.coerceIn(0f, lay.size.height.toFloat())
+                    )
+                    val targetOff = lay.getOffsetForPosition(clamped).coerceIn(0, curVal.text.length)
+                    val anchor = dragAnchorOffset.coerceIn(0, curVal.text.length)
+                    if (curVal.selection.start != anchor || curVal.selection.end != targetOff) {
+                        latestOnValueChange(curVal.copy(selection = TextRange(anchor, targetOff)))
+                    }
+                }
+            }
+        }
     }
 
     // Точная нумерация строк с учётом переноса длинных строк (visual lines <-> logical lines)
@@ -20432,7 +20610,72 @@ private fun AccordionConfigBlock(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 8.dp)
-                        .onGloballyPositioned { coords -> onFieldCoords(coords) }
+                        .pointerInput(verticalScrollState) {
+                            if (verticalScrollState == null) return@pointerInput
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    when (event.type) {
+                                        PointerEventType.Press -> {
+                                            val down = event.changes.firstOrNull { it.pressed }
+                                            val fc = localFieldCoords?.takeIf { it.isAttached }
+                                            if (down != null && fc != null) {
+                                                val mouseOrStylusPrimary =
+                                                    down.type == PointerType.Mouse && event.buttons.isPrimaryPressed
+                                                if (down.type != PointerType.Mouse || mouseOrStylusPrimary) {
+                                                    val rootPos = fc.localToRoot(down.position)
+                                                    isPointerDragging = true
+                                                    hasPointerMovedDrag = false
+                                                    hasAutoScrolledDrag = false
+                                                    isMouseDrag = mouseOrStylusPrimary
+                                                    pressStartRoot = rootPos
+                                                    lastPointerRoot = rootPos
+                                                    pressAnchorOffset = localLayout?.getOffsetForPosition(down.position)
+                                                        ?.coerceIn(0, latestField.text.length) ?: -1
+                                                    dragAnchorOffset = -1
+                                                    startAndroidPointerAutoScroll()
+                                                }
+                                            }
+                                        }
+                                        PointerEventType.Move -> {
+                                            if (isPointerDragging) {
+                                                if (event.changes.none { it.pressed }) {
+                                                    isPointerDragging = false
+                                                    hasPointerMovedDrag = false
+                                                    hasAutoScrolledDrag = false
+                                                    dragAnchorOffset = -1
+                                                    pointerScrollJob?.cancel()
+                                                } else {
+                                                    val ch = event.changes.firstOrNull()
+                                                    val fc = localFieldCoords?.takeIf { it.isAttached }
+                                                    if (ch != null && fc != null) {
+                                                        val rootPos = fc.localToRoot(ch.position)
+                                                        lastPointerRoot = rootPos
+                                                        if (!hasPointerMovedDrag &&
+                                                            (abs(rootPos.x - pressStartRoot.x) > 8f || abs(rootPos.y - pressStartRoot.y) > 8f)
+                                                        ) {
+                                                            hasPointerMovedDrag = true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        PointerEventType.Release -> {
+                                            isPointerDragging = false
+                                            hasPointerMovedDrag = false
+                                            hasAutoScrolledDrag = false
+                                            dragAnchorOffset = -1
+                                            pointerScrollJob?.cancel()
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+                            }
+                        }
+                        .onGloballyPositioned { coords ->
+                            localFieldCoords = coords
+                            onFieldCoords(coords)
+                        }
                         .focusRequester(focusRequester)
                         .onFocusChanged { onFocusChanged(it.isFocused) }
                 )

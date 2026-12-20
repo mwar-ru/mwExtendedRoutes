@@ -41,6 +41,7 @@ data class DesktopConnectionItem(
     val dstIp: String,
     val dstPort: String,
     val process: String,
+    val network: String = "TCP",
     val rule: String,
     val chains: List<String>,
     val upload: Long,
@@ -442,12 +443,14 @@ class DesktopCoreClient {
                 val parsedStartMs = prev?.startMs?.takeIf { it > 0L } ?: runCatching {
                     if (startRaw.isNotEmpty()) java.time.OffsetDateTime.parse(startRaw).toInstant().toEpochMilli() else nowMs
                 }.getOrDefault(nowMs)
+                val network = meta.optString("network", "tcp").trim().ifBlank { "tcp" }.uppercase(Locale.US)
                 val item = DesktopConnectionItem(
                     id = id,
                     host = meta.optString("host", "").trim(),
                     dstIp = meta.optString("destinationIP", "").trim(),
                     dstPort = meta.optString("destinationPort", "").trim(),
                     process = procName,
+                    network = network,
                     rule = ruleFull,
                     chains = chains,
                     upload = upBytes,

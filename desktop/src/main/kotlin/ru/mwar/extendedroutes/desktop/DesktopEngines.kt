@@ -7708,25 +7708,29 @@ object DesktopYamlHelper {
     private fun applyDesktopDnsEnhancedMode(yaml: String, dnsMode: DesktopDnsEnhancedMode): String {
         val lines = yaml.split("\n").toMutableList()
         var inDns = false
+        var inProfile = false
         var dnsIdx = -1
+        var profileIdx = -1
         var enhancedIdx = -1
+        var hasStoreFakeIp = false
         var hasSnifferTop = false
         for (i in lines.indices) {
             val line = lines[i]
             val t = line.trim()
             val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#") && t.contains(":")
             if (isTop) {
-                if (t.startsWith("dns:")) {
-                    inDns = true
-                    dnsIdx = i
-                } else {
-                    inDns = false
-                    if (t.startsWith("sniffer:")) hasSnifferTop = true
-                }
+                inDns = t.startsWith("dns:")
+                inProfile = t.startsWith("profile:")
+                if (inDns && dnsIdx < 0) dnsIdx = i
+                if (inProfile && profileIdx < 0) profileIdx = i
+                if (t.startsWith("sniffer:")) hasSnifferTop = true
                 continue
             }
             if (inDns && !t.startsWith("#") && t.startsWith("enhanced-mode:")) {
                 enhancedIdx = i
+            }
+            if (inProfile && !t.startsWith("#") && t.startsWith("store-fake-ip:")) {
+                hasStoreFakeIp = true
             }
         }
         if (enhancedIdx >= 0) {
@@ -7734,6 +7738,16 @@ object DesktopYamlHelper {
             lines[enhancedIdx] = "${indent}enhanced-mode: ${dnsMode.key}"
         } else if (dnsIdx >= 0) {
             lines.add(dnsIdx + 1, "  enhanced-mode: ${dnsMode.key}")
+            if (profileIdx > dnsIdx) profileIdx++
+        }
+        if (dnsMode == DesktopDnsEnhancedMode.FAKE_IP && !hasStoreFakeIp) {
+            if (profileIdx >= 0) {
+                lines.add(profileIdx + 1, "  store-fake-ip: true")
+            } else if (dnsIdx >= 0) {
+                lines.add(dnsIdx, "profile:\n  store-fake-ip: true")
+            } else {
+                lines.add(0, "profile:\n  store-fake-ip: true")
+            }
         }
         var out = lines.joinToString("\n")
         if (dnsMode == DesktopDnsEnhancedMode.REDIR_HOST && !hasSnifferTop) {
@@ -7858,7 +7872,7 @@ object DesktopYamlHelper {
             // На Linux ядро ограничивает имя сетевого интерфейса (IFNAMSIZ - 1) 15 символами:
             // имя "mwExtendedRoutes" (16 символов) вызывает ioctl(TUNSETIFF) ERANGE ("numerical result out of range").
             val tunDevice = if (DesktopPlatform.isLinux) "mwar0" else "mwExtendedRoutes"
-            "\ntun:\n  enable: true\n  device: $tunDevice\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n$excl"
+            "\ntun:\n  enable: true\n  device: $tunDevice\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n    - \"tcp://any:53\"\n$excl"
         } else {
             "\ntun:\n  enable: false\n"
         }
@@ -9074,6 +9088,7 @@ object DesktopAnonymizedSimulator {
                 dstIp = "198.18.0.${10 + idx}",
                 dstPort = "443",
                 process = proc,
+                network = if (host.contains("googlevideo", ignoreCase = true) || host.contains("discord", ignoreCase = true)) "UDP" else "TCP",
                 rule = route.ruleText,
                 chains = chainList.reversed(),
                 upload = 12_400L * (idx + 1),

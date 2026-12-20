@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.1"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.2"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -3016,13 +3016,41 @@ tcp-concurrent: true
 find-process-mode: strict
 unified-delay: false
 
+profile:
+  store-selected: true
+  store-fake-ip: true
+
 dns:
   enable: true
+  cache-algorithm: arc
   listen: 127.0.0.1:1053
   ipv6: false
+  use-hosts: true
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
+  fake-ip-filter-mode: blacklist
+  fake-ip-filter:
+    # Локальные и системные домены
+    - "*.lan"
+    - "*.local"
+    - "+.home.arpa"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "connectivitycheck.gstatic.com"
+    - "time.*.com"
+    - "ntp.*.com"
+    - "stun.*.*"
+    - "stun.*.*.*"
+    # Игры / Xbox / Teredo
+    - "+.xboxlive.com"
+    - "+.forza.net"
+    # Исключения
+    - "+.r2.cloudflarestorage.com"
+    - "+.pythonhosted.org"
   default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  proxy-server-nameserver:
     - 1.1.1.1
     - 8.8.8.8
   nameserver:

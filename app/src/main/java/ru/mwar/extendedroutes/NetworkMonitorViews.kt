@@ -1419,12 +1419,13 @@ private fun LiveTopologyCanvasCard(
                     procs.size == 1 -> shortProcessLabel(procs.first())
                     else -> "${shortProcessLabel(procs.first())} +${procs.size - 1}"
                 }
+                val protoText = list.map { it.network.trim().uppercase(Locale.US) }.filter { it.isNotEmpty() }.distinct().sorted().joinToString("+")
                 val speed = list.sumOf { it.totalSpeed }
                 TopologyRightItem(
                     key = "h:$host",
                     title = host,
                     rawValue = host,
-                    subtitle = "$procText · ${list.size}" + if (speed > 0L) " · ${MihomoMonitor.formatSpeed(speed)}" else "",
+                    subtitle = (if (protoText.isNotEmpty()) "$protoText · " else "") + "$procText · ${list.size}" + if (speed > 0L) " · ${MihomoMonitor.formatSpeed(speed)}" else "",
                     filterQuery = host,
                     activeCount = list.size,
                     speedBps = speed,
@@ -1444,12 +1445,13 @@ private fun LiveTopologyCanvasCard(
                     hosts.size == 1 -> hosts.first()
                     else -> "${hosts.first()} +${hosts.size - 1}"
                 }
+                val protoText = list.map { it.network.trim().uppercase(Locale.US) }.filter { it.isNotEmpty() }.distinct().sorted().joinToString("+")
                 val speed = list.sumOf { it.totalSpeed }
                 TopologyRightItem(
                     key = "p:$proc",
                     title = shortProcessLabel(proc),
                     rawValue = if (proc == "Система / DNS") "" else proc,
-                    subtitle = "$hostsPreview · ${list.size}" + if (speed > 0L) " · ${MihomoMonitor.formatSpeed(speed)}" else "",
+                    subtitle = (if (protoText.isNotEmpty()) "$protoText · " else "") + "$hostsPreview · ${list.size}" + if (speed > 0L) " · ${MihomoMonitor.formatSpeed(speed)}" else "",
                     filterQuery = if (proc == "Система / DNS") "" else proc,
                     activeCount = list.size,
                     speedBps = speed,

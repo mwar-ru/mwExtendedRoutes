@@ -13654,8 +13654,8 @@ private fun DesktopProcessesTab(
         allParsedRules.filter { !it.type.equals("PROCESS-NAME", ignoreCase = true) }
     }
     val rulesMap = remember(controller.configYaml) { DesktopYamlHelper.extractProcessRules(controller.configYaml) }
-    val recentMatchPaths = remember(controller.monitorSnap.connections, controller.monitorSnap.closedConnections, pathRules) {
-        extractDesktopRecentMatchPaths(controller.monitorSnap, pathRules)
+    val recentMatchPaths = remember(controller.snapshot.connections, controller.snapshot.closedConnections, pathRules) {
+        extractDesktopRecentMatchPaths(controller.snapshot, pathRules)
     }
     val defaultNewTarget = remember(targetCandidates) {
         targetCandidates.firstOrNull { !it.equals("DIRECT", true) && !it.equals("REJECT", true) } ?: "DIRECT"
@@ -13998,7 +13998,7 @@ private fun DesktopProcessesTab(
                 if (filteredRecent.isEmpty()) {
                     item(key = "desktop_empty_recent") {
                         Text(
-                            text = if (controller.monitorSnap.connections.isEmpty() && controller.monitorSnap.closedConnections.isEmpty()) {
+                            text = if (controller.snapshot.connections.isEmpty() && controller.snapshot.closedConnections.isEmpty()) {
                                 "Пока нет данных: запустите ядро и откройте сайты — адреса через MATCH появятся здесь для быстрой настройки."
                             } else {
                                 "Нет недавних ненастроенных адресов через MATCH."

@@ -6665,6 +6665,39 @@ object DesktopYamlHelper {
         return prefix + hops.joinToString(sep)
     }
 
+    fun splitTopLevelCommas(raw: String): List<String> {
+        val out = mutableListOf<String>()
+        val cur = StringBuilder()
+        var inSingle = false
+        var inDouble = false
+        var depth = 0
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (c == '\\' && inDouble && i + 1 < raw.length) {
+                cur.append(c).append(raw[i + 1])
+                i += 2
+                continue
+            }
+            if (c == '\'' && !inDouble) inSingle = !inSingle
+            else if (c == '\"' && !inSingle) inDouble = !inDouble
+            else if (!inSingle && !inDouble) {
+                if (c == '{' || c == '[' || c == '(') depth++
+                else if (c == '}' || c == ']' || c == ')') depth = (depth - 1).coerceAtLeast(0)
+                else if (c == ',' && depth == 0) {
+                    out.add(cur.toString())
+                    cur.clear()
+                    i++
+                    continue
+                }
+            }
+            cur.append(c)
+            i++
+        }
+        if (cur.isNotEmpty()) out.add(cur.toString())
+        return out
+    }
+
     fun parseRuleLine(line: String, lineIndex: Int): DesktopRuleEntry? {
         val trimmedStart = line.trimStart()
         if (trimmedStart.isEmpty()) return null

@@ -291,7 +291,7 @@ class DesktopCoreClient {
         if (!bin.exists()) {
             return Result.failure(IllegalStateException("Бинарник ядра не найден: ${bin.absolutePath}"))
         }
-        if (!DesktopPlatform.isWindows) {
+        if (!DesktopPlatform.isWindows && !bin.canExecute()) {
             bin.setExecutable(true)
         }
         apiPort = runCatching { ServerSocket(0).use { it.localPort } }.getOrDefault(19099)
@@ -588,6 +588,26 @@ class DesktopCoreClient {
             recentClosedBuffer.removeAll { matchesUdp443(it) }
         }
         prevConnMap = prevConnMap.filterValues { !matchesUdp443(it) }
+        return activeIds.size
+    }
+
+    fun closeAllUdp443Connections(): Int {
+        fun isUdp443(item: DesktopConnectionItem): Boolean =
+            item.network.equals("UDP", ignoreCase = true) && item.dstPort == "443"
+        val activeIds = mutableListOf<String>()
+        val curSnap = getConnectionsSnapshot()
+        for (c in curSnap.connections) {
+            if (c.id.isNotBlank() && isUdp443(c)) {
+                activeIds.add(c.id)
+            }
+        }
+        for (id in activeIds) {
+            closeConnection(id)
+        }
+        synchronized(recentClosedBuffer) {
+            recentClosedBuffer.removeAll { isUdp443(it) }
+        }
+        prevConnMap = prevConnMap.filterValues { !isUdp443(it) }
         return activeIds.size
     }
 

@@ -1165,6 +1165,9 @@ object ProfileStore {
                     put("appsOnlyBlacklistPackages", JSONArray(uiState.appsOnlyBlacklistPackages))
                     put("topologySimTargets", JSONArray(uiState.topologySimTargets))
                     put("topologySimEnabled", uiState.topologySimEnabled)
+                    put("quicBlockMode", uiState.quicBlockMode.key)
+                    put("quicBlockDomains", JSONArray(uiState.quicBlockDomains))
+                    put("quicExcludeDomains", JSONArray(uiState.quicExcludeDomains))
                     put("geoAutoUpdateDays", uiState.geoAutoUpdateDays)
                     put("dpiSmartMode", ByeDpiPrefs.loadSmartModeEnabled(context))
                     put("dpiSmartAutoUpdateRules", ByeDpiPrefs.loadSmartAutoUpdateRules(context))
@@ -1414,6 +1417,19 @@ object ProfileStore {
                     }
                     if (sys.has("multiProxyMode")) {
                         CoreState.setMultiProxyMode(context, MultiProxyMode.fromKey(sys.optString("multiProxyMode")))
+                    }
+                    if (sys.has("quicBlockMode") || sys.has("quicBlockDomains") || sys.has("quicExcludeDomains")) {
+                        val curUi = CoreState.state.value
+                        val nextQuicMode = if (sys.has("quicBlockMode")) {
+                            QuicBlockMode.fromKey(sys.optString("quicBlockMode"))
+                        } else curUi.quicBlockMode
+                        val nextQuicDomains = sys.optJSONArray("quicBlockDomains")?.let { arr ->
+                            (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotEmpty() } }.distinct()
+                        } ?: curUi.quicBlockDomains
+                        val nextQuicExcludes = sys.optJSONArray("quicExcludeDomains")?.let { arr ->
+                            (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotEmpty() } }.distinct()
+                        } ?: curUi.quicExcludeDomains
+                        CoreState.setQuicBlockConfig(context, nextQuicMode, nextQuicDomains, nextQuicExcludes)
                     }
                     if (sys.has("appsOnlyBlacklist")) {
                         CoreState.setAppsOnlyBlacklist(context, sys.optBoolean("appsOnlyBlacklist", true))

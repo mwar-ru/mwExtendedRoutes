@@ -218,6 +218,7 @@ import ru.mwar.extendedroutes.data.ExternalSyncCheckResult
 import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.MihomoMonitorState
 import ru.mwar.extendedroutes.data.MultiProxyMode
+import ru.mwar.extendedroutes.data.QuicBlockMode
 import ru.mwar.extendedroutes.data.ParsedProxyLink
 import ru.mwar.extendedroutes.data.PendingChangeRecord
 import ru.mwar.extendedroutes.data.ProfileCollection
@@ -3822,7 +3823,10 @@ private fun MwAppRoot(
         monitorState.closedConnections,
         coreState.logs,
         rulesField.text,
-        dismissedUdpQuicSuffixes
+        dismissedUdpQuicSuffixes,
+        coreState.quicBlockMode,
+        coreState.quicBlockDomains,
+        coreState.quicExcludeDomains
     ) {
         if (!coreState.running) {
             emptyList()
@@ -3831,7 +3835,10 @@ private fun MwAppRoot(
                 connections = monitorState.activeConnections + monitorState.closedConnections,
                 logs = coreState.logs,
                 rulesYaml = rulesField.text,
-                dismissedSuffixesLower = dismissedUdpQuicSuffixes
+                dismissedSuffixesLower = dismissedUdpQuicSuffixes,
+                quicBlockModeKey = coreState.quicBlockMode.key,
+                quicBlockDomains = coreState.quicBlockDomains,
+                quicExcludeDomains = coreState.quicExcludeDomains
             )
         }
     }
@@ -3849,31 +3856,65 @@ private fun MwAppRoot(
         dismissedUdpQuicSuffixes = UiPersistPrefs.addDismissedUdpQuicSuffix(context, suffix)
     }
 
-    val applyUdpQuicSuggestion: (String) -> Unit = { suffix ->
-        val clean = suffix.trim().lowercase(Locale.US).removePrefix(".").removeSuffix(".")
-        if (clean.isNotEmpty()) {
-            val (updatedRules, inserted) = ProxyLinkParser.insertUdp443RejectRule(rulesField.text, clean)
-            if (inserted) {
-                pushUndoSnapshot(currentSnapshot())
-                val updatedParts = ConfigParts(baseField.text, proxiesField.text, updatedRules)
-                rulesField = TextFieldValue(updatedRules, TextRange(updatedRules.length))
-                val comb = updatedParts.combineToConfigYaml()
-                unifiedField = TextFieldValue(comb)
-                lastUnifiedSyncedCombined = comb
-                savedParts = updatedParts
-                configVersions = onSaveParts(updatedParts, true, "QUIC/UDP:443 → TCP: $clean", false)
-                topologyRerouteNotice = "Заблокирован UDP:443 (QUIC → TCP) для $clean"
-                CoreState.appendLog("INFO", "QUIC-Fix", "Добавлено правило AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$clean)),REJECT")
-                if (CoreState.state.value.running) {
-                    rootScope.launch(Dispatchers.IO) {
-                        delay(250L)
-                        MihomoMonitor.closeUdp443ConnectionsForSuffix(clean)
+    val applyManagedQuicUpdate: (QuicBlockMode, List<String>, List<String>, String, Boolean, String) -> Unit =
+        { nextMode, nextDomains, nextExcludes, logMsg, closeAllUdp443, closeSuffix ->
+            CoreState.setQuicBlockConfig(context, nextMode, nextDomains, nextExcludes)
+            CoreState.appendLog("INFO", "QUIC-Fix", "$logMsg — config.yaml не изменён")
+            if (CoreState.state.value.running) {
+                runCatching {
+                    context.startService(
+                        Intent(context, MwVpnService::class.java).setAction(MwVpnService.ACTION_RELOAD)
+                    )
+                }
+                rootScope.launch(Dispatchers.IO) {
+                    delay(260L)
+                    if (closeAllUdp443) {
+                        MihomoMonitor.closeAllUdp443Connections()
+                    } else if (closeSuffix.isNotBlank()) {
+                        MihomoMonitor.closeUdp443ConnectionsForSuffix(closeSuffix)
+                    }
+                    if (closeAllUdp443 || closeSuffix.isNotBlank()) {
                         CoreBridge.flushDnsAndFakeIp()
                         delay(200L)
                         MihomoMonitor.pollOnce()
                     }
                 }
             }
+        }
+
+    val enableGlobalQuicBlock: () -> Unit = {
+        val st = CoreState.state.value
+        applyManagedQuicUpdate(
+            QuicBlockMode.ALL,
+            st.quicBlockDomains,
+            st.quicExcludeDomains,
+            "Включена глобальная блокировка QUIC (UDP:443 → TCP)",
+            true,
+            ""
+        )
+        topologyRerouteNotice = "Глобальная защита QUIC (UDP:443 → TCP) включена в 4-й группе"
+    }
+
+    val applyUdpQuicSuggestion: (String) -> Unit = { suffix ->
+        val clean = ProxyLinkParser.normalizeQuicDomain(suffix)
+        if (clean.isNotEmpty()) {
+            val st = CoreState.state.value
+            val nextMode = if (st.quicBlockMode == QuicBlockMode.OFF) QuicBlockMode.SELECTED else st.quicBlockMode
+            val nextDomains = if (nextMode == QuicBlockMode.SELECTED) {
+                (st.quicBlockDomains + clean).distinct()
+            } else st.quicBlockDomains
+            val nextExcludes = if (nextMode == QuicBlockMode.ALL) {
+                st.quicExcludeDomains.filterNot { it.equals(clean, ignoreCase = true) }
+            } else st.quicExcludeDomains
+            applyManagedQuicUpdate(
+                nextMode,
+                nextDomains,
+                nextExcludes,
+                "QUIC/UDP:443 → TCP для $clean (4-я группа)",
+                false,
+                clean
+            )
+            topologyRerouteNotice = "Заблокирован UDP:443 (QUIC → TCP) для $clean (4-я группа, config.yaml чист)"
         }
     }
 
@@ -5159,6 +5200,7 @@ private fun MwAppRoot(
                     },
                     udpQuicSuggestions = udpQuicSuggestions,
                     onApplyUdpQuicSuggestion = applyUdpQuicSuggestion,
+                    onEnableGlobalQuicBlock = enableGlobalQuicBlock,
                     onDismissUdpQuicSuggestion = dismissUdpQuicSuggestion,
                     onCopyText = onCopyText
                 )
@@ -5574,6 +5616,7 @@ private fun MwAppRoot(
                         onStartVpn = { onToggleVpn(false) },
                         udpQuicSuggestions = udpQuicSuggestions,
                         onApplyUdpQuicSuggestion = applyUdpQuicSuggestion,
+                        onEnableGlobalQuicBlock = enableGlobalQuicBlock,
                         onDismissUdpQuicSuggestion = dismissUdpQuicSuggestion,
                         onCopyText = onCopyText,
                         onCopyLogs = { onCopyText("mwExtendedRoutes.log", it) }
@@ -6585,6 +6628,7 @@ private fun DashboardTab(
     onMutateRulesYaml: (newRulesYaml: String, logNote: String) -> Unit,
     udpQuicSuggestions: List<UdpQuicSuggestion> = emptyList(),
     onApplyUdpQuicSuggestion: (String) -> Unit = {},
+    onEnableGlobalQuicBlock: () -> Unit = {},
     onDismissUdpQuicSuggestion: (String) -> Unit = {},
     onCopyText: (String, String) -> Unit
 ) {
@@ -7217,6 +7261,7 @@ private fun DashboardTab(
                 suggestions = udpQuicSuggestions,
                 palette = palette,
                 onApply = onApplyUdpQuicSuggestion,
+                onEnableGlobal = onEnableGlobalQuicBlock,
                 onDismiss = onDismissUdpQuicSuggestion
             )
         }
@@ -19170,6 +19215,13 @@ private fun ConfigTab(
                         )
                     }
 
+                    HorizontalDivider(thickness = 1.dp, color = palette.divider)
+
+                    AndroidQuicManagedGroupCard(
+                        palette = palette,
+                        onFeedback = { showStatusBanner(it) }
+                    )
+
                     Spacer(modifier = Modifier.height(28.dp))
                 }
             }
@@ -20370,6 +20422,397 @@ private fun ConfigRuleSuggestionsPopupContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AndroidQuicManagedGroupCard(
+    palette: MwPalette,
+    onFeedback: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val coreState by CoreState.state.collectAsState()
+    val mode = coreState.quicBlockMode
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var domainInput by remember { mutableStateOf("") }
+
+    val activeRules = remember(mode, coreState.quicBlockDomains, coreState.quicExcludeDomains) {
+        ProxyLinkParser.buildManagedQuicRuleLines(
+            modeKey = mode.key,
+            domains = coreState.quicBlockDomains,
+            excludes = coreState.quicExcludeDomains,
+            existingYaml = ""
+        )
+    }
+    val statusActive = mode == QuicBlockMode.ALL || (mode == QuicBlockMode.SELECTED && coreState.quicBlockDomains.isNotEmpty())
+    val statusBadge = when (mode) {
+        QuicBlockMode.OFF -> "Выкл"
+        QuicBlockMode.ALL -> if (coreState.quicExcludeDomains.isEmpty()) "Весь QUIC · активно" else "Весь QUIC · искл. ${coreState.quicExcludeDomains.size}"
+        QuicBlockMode.SELECTED -> if (coreState.quicBlockDomains.isEmpty()) "По списку · пусто" else "По списку · ${coreState.quicBlockDomains.size}"
+    }
+
+    fun applyChange(
+        nextMode: QuicBlockMode,
+        nextDomains: List<String>,
+        nextExcludes: List<String>,
+        feedback: String,
+        closeAllUdp443: Boolean = false,
+        closeSuffix: String = ""
+    ) {
+        CoreState.setQuicBlockConfig(context, nextMode, nextDomains, nextExcludes)
+        CoreState.appendLog("INFO", "QUIC-Fix", "$feedback — config.yaml не изменён")
+        onFeedback(feedback)
+        if (CoreState.state.value.running) {
+            runCatching {
+                context.startService(
+                    Intent(context, MwVpnService::class.java).setAction(MwVpnService.ACTION_RELOAD)
+                )
+            }
+            scope.launch(Dispatchers.IO) {
+                delay(260L)
+                if (closeAllUdp443) {
+                    MihomoMonitor.closeAllUdp443Connections()
+                } else if (closeSuffix.isNotBlank()) {
+                    MihomoMonitor.closeUdp443ConnectionsForSuffix(closeSuffix)
+                }
+                if (closeAllUdp443 || closeSuffix.isNotBlank()) {
+                    CoreBridge.flushDnsAndFakeIp()
+                    delay(200L)
+                    MihomoMonitor.pollOnce()
+                }
+            }
+        }
+    }
+
+    fun addFromInput() {
+        val parts = domainInput.split(',', ';', ' ', '\n', '\r')
+            .map { ProxyLinkParser.normalizeQuicDomain(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (parts.isEmpty()) {
+            onFeedback("Укажите корректный домен, например: googlevideo.com")
+            return
+        }
+        if (mode == QuicBlockMode.ALL) {
+            applyChange(
+                nextMode = QuicBlockMode.ALL,
+                nextDomains = coreState.quicBlockDomains,
+                nextExcludes = (coreState.quicExcludeDomains + parts).distinct(),
+                feedback = "Добавлено в исключения QUIC: ${parts.joinToString(", ")}"
+            )
+        } else {
+            applyChange(
+                nextMode = QuicBlockMode.SELECTED,
+                nextDomains = (coreState.quicBlockDomains + parts).distinct(),
+                nextExcludes = coreState.quicExcludeDomains,
+                feedback = "Добавлено в 4-ю группу QUIC: ${parts.joinToString(", ")}",
+                closeAllUdp443 = parts.size > 1,
+                closeSuffix = if (parts.size == 1) parts.first() else ""
+            )
+        }
+        domainInput = ""
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "4. Авто-правила QUIC / UDP:443 → TCP",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (statusActive) palette.warning else palette.primary
+                )
+                Text(
+                    text = "$statusBadge · без захламления config.yaml",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (statusActive) palette.warning else palette.textMuted
+                )
+            }
+            Text(
+                text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
+                fontSize = 10.5.sp,
+                color = palette.textSecondary
+            )
+        }
+
+        if (expanded) {
+            Text(
+                text = "Эти правила НЕ дописываются в config.yaml — программа сама подставляет их при запуске/перезагрузке ядра строго после анти-петли и LAN, но выше всех правил доменов и приложений.",
+                fontSize = 10.5.sp,
+                color = palette.textSecondary
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    QuicBlockMode.OFF to "Выкл",
+                    QuicBlockMode.SELECTED to "По списку",
+                    QuicBlockMode.ALL to "⚡ Весь QUIC (как Disable QUIC)"
+                ).forEach { (m, label) ->
+                    val selected = mode == m
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                when {
+                                    selected && m == QuicBlockMode.ALL -> palette.warning
+                                    selected -> palette.primary
+                                    else -> palette.editorBg
+                                }
+                            )
+                            .border(
+                                1.dp,
+                                when {
+                                    selected && m == QuicBlockMode.ALL -> palette.warning
+                                    selected -> palette.primary
+                                    else -> palette.border
+                                },
+                                RoundedCornerShape(6.dp)
+                            )
+                            .clickable {
+                                applyChange(
+                                    nextMode = m,
+                                    nextDomains = coreState.quicBlockDomains,
+                                    nextExcludes = coreState.quicExcludeDomains,
+                                    feedback = "Режим защиты QUIC: $label",
+                                    closeAllUdp443 = m == QuicBlockMode.ALL
+                                )
+                            }
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) Color.White else palette.textPrimary
+                        )
+                    }
+                }
+            }
+
+            if (mode == QuicBlockMode.SELECTED) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    val presets = listOf(
+                        "+ YouTube / Google" to listOf("googlevideo.com", "youtube.com", "ytimg.com", "ggpht.com", "googleusercontent.com"),
+                        "+ Discord" to listOf("discord.com", "discordapp.com", "discord.gg"),
+                        "+ Instagram / Meta" to listOf("instagram.com", "cdninstagram.com", "fbcdn.net")
+                    )
+                    presets.forEach { (pLabel, pDomains) ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(palette.editorBg)
+                                .border(1.dp, palette.border, RoundedCornerShape(5.dp))
+                                .clickable {
+                                    applyChange(
+                                        nextMode = QuicBlockMode.SELECTED,
+                                        nextDomains = (coreState.quicBlockDomains + pDomains).distinct(),
+                                        nextExcludes = coreState.quicExcludeDomains,
+                                        feedback = "Добавлен пресет QUIC $pLabel",
+                                        closeAllUdp443 = true
+                                    )
+                                }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text(pLabel, fontSize = 10.sp, color = palette.textPrimary)
+                        }
+                    }
+                    if (coreState.quicBlockDomains.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(palette.danger.copy(alpha = 0.12f))
+                                .border(1.dp, palette.danger.copy(alpha = 0.4f), RoundedCornerShape(5.dp))
+                                .clickable {
+                                    applyChange(
+                                        nextMode = QuicBlockMode.SELECTED,
+                                        nextDomains = emptyList(),
+                                        nextExcludes = coreState.quicExcludeDomains,
+                                        feedback = "Список доменов QUIC очищен"
+                                    )
+                                }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text("Очистить", fontSize = 10.sp, color = palette.danger)
+                        }
+                    }
+                }
+            }
+
+            if (mode != QuicBlockMode.OFF) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = domainInput,
+                        onValueChange = { domainInput = it },
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                text = if (mode == QuicBlockMode.ALL) {
+                                    "Домен-исключение (разрешить QUIC)"
+                                } else {
+                                    "Домен, напр. googlevideo.com"
+                                },
+                                fontSize = 11.sp,
+                                color = palette.textMuted
+                            )
+                        },
+                        textStyle = TextStyle(
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textPrimary
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = { addFromInput() },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(40.dp)
+                    ) {
+                        Text(if (mode == QuicBlockMode.ALL) "+ Искл." else "+ Добавить", fontSize = 11.sp)
+                    }
+                }
+
+                val currentList = if (mode == QuicBlockMode.ALL) coreState.quicExcludeDomains else coreState.quicBlockDomains
+                if (currentList.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        currentList.forEach { dom ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.editorBg)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = dom,
+                                    fontSize = 10.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "✕",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.danger,
+                                    modifier = Modifier.clickable {
+                                        if (mode == QuicBlockMode.ALL) {
+                                            applyChange(
+                                                nextMode = QuicBlockMode.ALL,
+                                                nextDomains = coreState.quicBlockDomains,
+                                                nextExcludes = coreState.quicExcludeDomains.filterNot { it == dom },
+                                                feedback = "Удалено исключение QUIC: $dom",
+                                                closeSuffix = dom
+                                            )
+                                        } else {
+                                            applyChange(
+                                                nextMode = QuicBlockMode.SELECTED,
+                                                nextDomains = coreState.quicBlockDomains.filterNot { it == dom },
+                                                nextExcludes = coreState.quicExcludeDomains,
+                                                feedback = "Удалён домен QUIC: $dom"
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = if (mode == QuicBlockMode.ALL) {
+                            "Исключений нет — блокируется весь UDP:443 во всех приложениях (аналог Disable QUIC)."
+                        } else {
+                            "Список пуст. Выберите пресет, добавьте домен вручную или нажмите кнопку в баннере автодетекта."
+                        },
+                        fontSize = 10.5.sp,
+                        color = palette.textMuted
+                    )
+                }
+            }
+
+            if (activeRules.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.divider, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Подставляется в runtime (выше правил доменов):",
+                            fontSize = 9.5.sp,
+                            color = palette.textMuted
+                        )
+                        Text(
+                            text = "Копировать",
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primary,
+                            modifier = Modifier.clickable {
+                                runCatching {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("QUIC rules", activeRules.joinToString("\n") { "  - $it" }))
+                                    onFeedback("Runtime-правила QUIC скопированы")
+                                }
+                            }
+                        )
+                    }
+                    activeRules.take(8).forEach { r ->
+                        Text(
+                            text = "  - $r",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (activeRules.size > 8) {
+                        Text(
+                            text = "  … ещё ${activeRules.size - 8}",
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.textMuted
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun AccordionConfigBlock(
     title: String,
@@ -20805,6 +21248,7 @@ private fun LogsTab(
     onStartVpn: () -> Unit,
     udpQuicSuggestions: List<UdpQuicSuggestion> = emptyList(),
     onApplyUdpQuicSuggestion: (String) -> Unit = {},
+    onEnableGlobalQuicBlock: () -> Unit = {},
     onDismissUdpQuicSuggestion: (String) -> Unit = {},
     onCopyText: (String, String) -> Unit,
     onCopyLogs: (String) -> Unit
@@ -21044,6 +21488,7 @@ private fun LogsTab(
                         suggestions = udpQuicSuggestions,
                         palette = palette,
                         onApply = onApplyUdpQuicSuggestion,
+                        onEnableGlobal = onEnableGlobalQuicBlock,
                         onDismiss = onDismissUdpQuicSuggestion
                     )
                 }
@@ -21110,6 +21555,7 @@ private fun LogsTab(
                     onCopyText = onCopyText,
                     udpQuicSuggestions = udpQuicSuggestions,
                     onApplyUdpQuicSuggestion = onApplyUdpQuicSuggestion,
+                    onEnableGlobalQuicBlock = onEnableGlobalQuicBlock,
                     onDismissUdpQuicSuggestion = onDismissUdpQuicSuggestion
                 )
             }

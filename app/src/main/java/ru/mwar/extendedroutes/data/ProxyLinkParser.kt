@@ -4133,4 +4133,147 @@ object ProxyLinkParser {
         val prefix = if (normalized.isBlank()) "" else normalized.trimEnd() + "\n\n"
         return (prefix + "rules:\n$newLine\n  - MATCH,DIRECT\n") to true
     }
+
+    fun normalizeQuicDomain(raw: String): String {
+        val cleaned = raw.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+            .substringBefore(':')
+            .trim()
+            .lowercase(Locale.US)
+            .removePrefix("*.")
+            .removePrefix("+.")
+            .removePrefix(".")
+            .removeSuffix(".")
+        if (cleaned.isEmpty() || !cleaned.contains('.')) return ""
+        if (cleaned.any { !(it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-') }) return ""
+        return cleaned
+    }
+
+    fun hasGlobalUdp443RejectRule(yaml: String): Boolean {
+        val lines = yaml.replace("\r\n", "\n").split('\n')
+        var inRules = false
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#")
+            if (isTop) {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules || !t.startsWith("-")) continue
+            val item = t.removePrefix("-").trim().trim('"', '\'')
+            val up = item.uppercase(Locale.US)
+            val isReject = up.endsWith(",REJECT") || up.endsWith(",REJECT-DROP")
+            if (!isReject || !up.startsWith("AND,")) continue
+            if (up.contains("NETWORK,UDP") && up.contains("DST-PORT,443") &&
+                !up.contains("DOMAIN-SUFFIX,") && !up.contains("DOMAIN,") && !up.contains("DOMAIN-KEYWORD,")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun buildManagedQuicRuleLines(
+        modeKey: String,
+        domains: List<String>,
+        excludes: List<String>,
+        existingYaml: String = ""
+    ): List<String> {
+        return when (modeKey.trim().lowercase(Locale.US)) {
+            "off" -> emptyList()
+            "all" -> {
+                if (existingYaml.isNotBlank() && hasGlobalUdp443RejectRule(existingYaml)) return emptyList()
+                val cleanExcludes = excludes.map { normalizeQuicDomain(it) }.filter { it.isNotEmpty() }.distinct()
+                if (cleanExcludes.isEmpty()) {
+                    listOf("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+                } else {
+                    val notClauses = cleanExcludes.joinToString(",") { "(NOT,((DOMAIN-SUFFIX,$it)))" }
+                    listOf("AND,((NETWORK,UDP),(DST-PORT,443),$notClauses),REJECT")
+                }
+            }
+            else -> {
+                domains.map { normalizeQuicDomain(it) }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .filter { d -> existingYaml.isBlank() || !hasUdp443RejectRule(existingYaml, d) }
+                    .map { d -> "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$d)),REJECT" }
+            }
+        }
+    }
+
+    private fun isPreQuicBoundaryRule(ruleItem: String): Boolean {
+        val up = ruleItem.trim().trim('"', '\'').uppercase(Locale.US)
+        if (!up.endsWith(",DIRECT") && !up.endsWith(",DIRECT,NO-RESOLVE")) return false
+        if (up.startsWith("GEOIP,PRIVATE,") || up.startsWith("GEOIP,LAN,")) return true
+        if (up.startsWith("IP-CIDR,127.") || up.startsWith("IP-CIDR,10.") ||
+            up.startsWith("IP-CIDR,192.168.") || up.startsWith("IP-CIDR,172.16.") ||
+            up.startsWith("IP-CIDR,169.254.") || up.startsWith("IP-CIDR6,::1/") ||
+            up.startsWith("IP-CIDR6,FC00:") || up.startsWith("IP-CIDR6,FE80:")
+        ) return true
+        if (up.startsWith("PROCESS-NAME,") || up.startsWith("PROCESS-NAME-REGEX,")) {
+            val proc = up.substringAfter(",").substringBefore(",").trim()
+            val loopNames = setOf(
+                "CIADPI", "LIBCIADPI.SO", "PWDTT", "LIBPWDTT.SO",
+                "RU.MWAR.EXTENDEDROUTES", "MWEXTENDEDROUTES"
+            )
+            if (proc in loopNames) return true
+        }
+        return false
+    }
+
+    fun injectManagedQuicRules(
+        yaml: String,
+        modeKey: String,
+        domains: List<String>,
+        excludes: List<String>
+    ): String {
+        val rulesToInsert = buildManagedQuicRuleLines(modeKey, domains, excludes, existingYaml = yaml)
+        if (rulesToInsert.isEmpty()) return yaml
+        val normalized = yaml.replace("\r\n", "\n")
+        val lines = normalized.split('\n').toMutableList()
+        var rulesHeaderIdx = -1
+        var rulesEndIdx = lines.size
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#")
+            if (isTop) {
+                if (rulesHeaderIdx >= 0) {
+                    rulesEndIdx = i
+                    break
+                }
+                if (t.startsWith("rules:")) {
+                    rulesHeaderIdx = i
+                }
+            }
+        }
+        if (rulesHeaderIdx < 0) {
+            val suffixJoin = if (normalized.isBlank() || normalized.endsWith("\n")) "" else "\n"
+            val block = rulesToInsert.joinToString("\n") { "  - $it" }
+            return normalized + suffixJoin + "rules:\n$block\n  - MATCH,DIRECT\n"
+        }
+        var insertAt = rulesHeaderIdx + 1
+        var i = rulesHeaderIdx + 1
+        while (i < rulesEndIdx) {
+            val t = lines[i].trim()
+            if (t.isEmpty() || t.startsWith("#")) {
+                i++
+                continue
+            }
+            if (t.startsWith("-")) {
+                val item = t.removePrefix("-").trim()
+                if (isPreQuicBoundaryRule(item)) {
+                    insertAt = i + 1
+                    i++
+                    continue
+                }
+            }
+            break
+        }
+        val formatted = rulesToInsert.map { "  - $it" }
+        lines.addAll(insertAt, formatted)
+        return lines.joinToString("\n")
+    }
 }

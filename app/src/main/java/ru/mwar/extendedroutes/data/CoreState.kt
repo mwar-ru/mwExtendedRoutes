@@ -151,6 +151,17 @@ enum class AppThemeMode(val key: String, val label: String) {
     }
 }
 
+enum class QuicBlockMode(val key: String, val label: String) {
+    OFF("off", "Выкл"),
+    SELECTED("selected", "По списку"),
+    ALL("all", "Весь QUIC");
+
+    companion object {
+        fun fromKey(key: String?): QuicBlockMode =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: SELECTED
+    }
+}
+
 data class CoreUiState(
     val running: Boolean = false,
     val connectedSinceMs: Long = 0L,
@@ -197,6 +208,9 @@ data class CoreUiState(
     val maxLogs: Int = 300,
     val topologySimTargets: List<String> = emptyList(),
     val topologySimEnabled: Boolean = true,
+    val quicBlockMode: QuicBlockMode = QuicBlockMode.SELECTED,
+    val quicBlockDomains: List<String> = emptyList(),
+    val quicExcludeDomains: List<String> = emptyList(),
     val geoAutoUpdateDays: Int = 0,
     val geoLastUpdatedMs: Long = 0L,
     val hasHotReloadChanges: Boolean = false,
@@ -238,6 +252,9 @@ object CoreState {
     private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
     private const val KEY_TOPOLOGY_SIM_TARGETS = "topology_sim_targets"
     private const val KEY_TOPOLOGY_SIM_ENABLED = "topology_sim_enabled"
+    private const val KEY_QUIC_BLOCK_MODE = "quic_block_mode"
+    private const val KEY_QUIC_BLOCK_DOMAINS = "quic_block_domains"
+    private const val KEY_QUIC_EXCLUDE_DOMAINS = "quic_exclude_domains"
     private const val KEY_GEO_AUTO_UPDATE_DAYS = "geo_auto_update_days"
     private const val KEY_GEO_LAST_UPDATED_MS = "geo_last_updated_ms"
     const val DEFAULT_MAX_LOGS = 300
@@ -325,6 +342,17 @@ object CoreState {
             .filter { it.isNotEmpty() }
             .distinct()
         val savedSimEnabled = prefs.getBoolean(KEY_TOPOLOGY_SIM_ENABLED, true)
+        val savedQuicMode = QuicBlockMode.fromKey(prefs.getString(KEY_QUIC_BLOCK_MODE, QuicBlockMode.SELECTED.key))
+        val savedQuicDomains = prefs.getString(KEY_QUIC_BLOCK_DOMAINS, "").orEmpty()
+            .split("\n")
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val savedQuicExcludes = prefs.getString(KEY_QUIC_EXCLUDE_DOMAINS, "").orEmpty()
+            .split("\n")
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .distinct()
         val savedGeoAutoDays = prefs.getInt(KEY_GEO_AUTO_UPDATE_DAYS, 0).coerceIn(0, 90)
         val savedGeoLastMs = prefs.getLong(KEY_GEO_LAST_UPDATED_MS, 0L).coerceAtLeast(0L)
         val savedPendingChange = loadPendingChangeFromDisk(context)
@@ -357,6 +385,9 @@ object CoreState {
                 autoCheckUpdates = savedAutoCheckUpdates,
                 topologySimTargets = savedSimTargets,
                 topologySimEnabled = savedSimEnabled,
+                quicBlockMode = savedQuicMode,
+                quicBlockDomains = savedQuicDomains,
+                quicExcludeDomains = savedQuicExcludes,
                 geoAutoUpdateDays = savedGeoAutoDays,
                 geoLastUpdatedMs = savedGeoLastMs,
                 pendingChange = savedPendingChange,
@@ -679,6 +710,29 @@ object CoreState {
             .putString(KEY_MULTI_PROXY_MODE, mode.key)
             .apply()
         _state.update { it.copy(multiProxyMode = mode) }
+    }
+
+    fun setQuicBlockConfig(
+        context: Context,
+        mode: QuicBlockMode = _state.value.quicBlockMode,
+        domains: List<String> = _state.value.quicBlockDomains,
+        excludes: List<String> = _state.value.quicExcludeDomains
+    ) {
+        val cleanDomains = domains.map { ProxyLinkParser.normalizeQuicDomain(it) }.filter { it.isNotEmpty() }.distinct()
+        val cleanExcludes = excludes.map { ProxyLinkParser.normalizeQuicDomain(it) }.filter { it.isNotEmpty() }.distinct()
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_QUIC_BLOCK_MODE, mode.key)
+            .putString(KEY_QUIC_BLOCK_DOMAINS, cleanDomains.joinToString("\n"))
+            .putString(KEY_QUIC_EXCLUDE_DOMAINS, cleanExcludes.joinToString("\n"))
+            .apply()
+        _state.update {
+            it.copy(
+                quicBlockMode = mode,
+                quicBlockDomains = cleanDomains,
+                quicExcludeDomains = cleanExcludes
+            )
+        }
     }
 
     fun setGlobalProxyGroup(context: Context, groupName: String) {

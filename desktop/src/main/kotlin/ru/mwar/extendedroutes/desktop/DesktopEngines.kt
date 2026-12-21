@@ -7655,7 +7655,8 @@ object DesktopYamlHelper {
                 settings.globalTunnelAppsOnly ||
                 !target.equals("GLOBAL", true) ||
                 settings.trafficMode == DesktopTrafficMode.TUN ||
-                extraDirectProcesses.isNotEmpty()
+                extraDirectProcesses.isNotEmpty() ||
+                settings.quicBlockMode != DesktopQuicBlockMode.OFF
             ) {
                 yaml = replaceTopLevelScalar(yaml, "mode", "rule")
                 if (settings.globalTunnelAppsOnly) {
@@ -7698,6 +7699,15 @@ object DesktopYamlHelper {
         // 6. Анти-петля TUN и временный DIRECT-обход процесса тестера DPI:
         //    процессы локальных движков (ciadpi, pwdtt, winws, mwcore-desktop) и (на время теста) сам процесс тестера всегда идут DIRECT
         yaml = prependLoopGuardRules(yaml, extraDirectProcesses)
+
+        // 7. Программная защита QUIC (UDP:443 → TCP) из 4-й группы — инжектится только в runtime,
+        //    строго после анти-петли и LAN DIRECT, но выше всех правил доменов и приложений (config.yaml остаётся чистым).
+        yaml = injectManagedQuicRules(
+            yaml = yaml,
+            mode = settings.quicBlockMode,
+            domains = settings.quicBlockDomains,
+            excludes = settings.quicExcludeDomains
+        )
 
         return expandMultiHopRules(yaml, priorityMode = settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY)
     }
@@ -8777,13 +8787,171 @@ object DesktopYamlHelper {
         return (normalized + suffixJoin + "rules:\n$newLine\n  - MATCH,DIRECT\n") to true
     }
 
+    fun normalizeQuicDomain(raw: String): String {
+        val cleaned = raw.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+            .substringBefore(':')
+            .trim()
+            .lowercase(Locale.US)
+            .removePrefix("*.")
+            .removePrefix("+.")
+            .removePrefix(".")
+            .removeSuffix(".")
+        if (cleaned.isEmpty() || !cleaned.contains('.')) return ""
+        if (cleaned.any { !(it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-') }) return ""
+        return cleaned
+    }
+
+    fun hasGlobalUdp443RejectRule(yaml: String): Boolean {
+        val lines = yaml.replace("\r\n", "\n").split("\n")
+        var inRules = false
+        for (line in lines) {
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#")
+            if (isTop) {
+                inRules = t.startsWith("rules:")
+                continue
+            }
+            if (!inRules || !t.startsWith("-")) continue
+            val item = t.removePrefix("-").trim().trim('"', '\'')
+            val up = item.uppercase(Locale.US)
+            val isReject = up.endsWith(",REJECT") || up.endsWith(",REJECT-DROP")
+            if (!isReject || !up.startsWith("AND,")) continue
+            if (up.contains("NETWORK,UDP") && up.contains("DST-PORT,443") &&
+                !up.contains("DOMAIN-SUFFIX,") && !up.contains("DOMAIN,") && !up.contains("DOMAIN-KEYWORD,")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun buildManagedQuicRuleLines(
+        mode: DesktopQuicBlockMode,
+        domains: List<String>,
+        excludes: List<String>,
+        existingYaml: String = ""
+    ): List<String> {
+        return when (mode) {
+            DesktopQuicBlockMode.OFF -> emptyList()
+            DesktopQuicBlockMode.ALL -> {
+                if (existingYaml.isNotBlank() && hasGlobalUdp443RejectRule(existingYaml)) return emptyList()
+                val cleanExcludes = excludes.map { normalizeQuicDomain(it) }.filter { it.isNotEmpty() }.distinct()
+                if (cleanExcludes.isEmpty()) {
+                    listOf("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+                } else {
+                    val notClauses = cleanExcludes.joinToString(",") { "(NOT,((DOMAIN-SUFFIX,$it)))" }
+                    listOf("AND,((NETWORK,UDP),(DST-PORT,443),$notClauses),REJECT")
+                }
+            }
+            DesktopQuicBlockMode.SELECTED -> {
+                domains.map { normalizeQuicDomain(it) }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .filter { d -> existingYaml.isBlank() || !hasUdp443RejectRule(existingYaml, d) }
+                    .map { d -> "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$d)),REJECT" }
+            }
+        }
+    }
+
+    private fun isPreQuicBoundaryRule(ruleItem: String): Boolean {
+        val up = ruleItem.trim().trim('"', '\'').uppercase(Locale.US)
+        if (!up.endsWith(",DIRECT") && !up.endsWith(",DIRECT,NO-RESOLVE")) return false
+        if (up.startsWith("GEOIP,PRIVATE,") || up.startsWith("GEOIP,LAN,")) return true
+        if (up.startsWith("IP-CIDR,127.") || up.startsWith("IP-CIDR,10.") ||
+            up.startsWith("IP-CIDR,192.168.") || up.startsWith("IP-CIDR,172.16.") ||
+            up.startsWith("IP-CIDR,169.254.") || up.startsWith("IP-CIDR6,::1/") ||
+            up.startsWith("IP-CIDR6,FC00:") || up.startsWith("IP-CIDR6,FE80:")
+        ) return true
+        if (up.startsWith("PROCESS-NAME,") || up.startsWith("PROCESS-NAME-REGEX,")) {
+            val proc = up.substringAfter(",").substringBefore(",").trim()
+            val loopNames = setOf(
+                "CIADPI", "CIADPI.EXE", "PWDTT", "PWDTT.EXE",
+                "MWCORE-DESKTOP", "MWCORE-DESKTOP.EXE",
+                "WINWS", "WINWS.EXE", "WINWS2", "WINWS2.EXE",
+                "TG-WS-PROXY", "TG-WS-PROXY.EXE",
+                "MWEXTENDEDROUTES", "MWEXTENDEDROUTES.EXE",
+                "RU.MWAR.EXTENDEDROUTES"
+            )
+            if (proc in loopNames) return true
+        }
+        return false
+    }
+
+    fun injectManagedQuicRules(
+        yaml: String,
+        mode: DesktopQuicBlockMode,
+        domains: List<String>,
+        excludes: List<String>
+    ): String {
+        val rulesToInsert = buildManagedQuicRuleLines(mode, domains, excludes, existingYaml = yaml)
+        if (rulesToInsert.isEmpty()) return yaml
+        val normalized = yaml.replace("\r\n", "\n")
+        val lines = normalized.split("\n").toMutableList()
+        var rulesHeaderIdx = -1
+        var rulesEndIdx = lines.size
+        for (i in lines.indices) {
+            val line = lines[i]
+            val t = line.trim()
+            val isTop = line.isNotEmpty() && line[0] != ' ' && line[0] != '\t' && !t.startsWith("#")
+            if (isTop) {
+                if (rulesHeaderIdx >= 0) {
+                    rulesEndIdx = i
+                    break
+                }
+                if (t.startsWith("rules:")) {
+                    rulesHeaderIdx = i
+                }
+            }
+        }
+        if (rulesHeaderIdx < 0) {
+            val suffixJoin = if (normalized.isBlank() || normalized.endsWith("\n")) "" else "\n"
+            val block = rulesToInsert.joinToString("\n") { "  - $it" }
+            return normalized + suffixJoin + "rules:\n$block\n  - MATCH,DIRECT\n"
+        }
+        var insertAt = rulesHeaderIdx + 1
+        var i = rulesHeaderIdx + 1
+        while (i < rulesEndIdx) {
+            val t = lines[i].trim()
+            if (t.isEmpty() || t.startsWith("#")) {
+                i++
+                continue
+            }
+            if (t.startsWith("-")) {
+                val item = t.removePrefix("-").trim()
+                if (isPreQuicBoundaryRule(item)) {
+                    insertAt = i + 1
+                    i++
+                    continue
+                }
+            }
+            break
+        }
+        val formatted = rulesToInsert.map { "  - $it" }
+        lines.addAll(insertAt, formatted)
+        return lines.joinToString("\n")
+    }
+
     fun detectUdp443QuicSuggestions(
         connections: List<DesktopConnectionItem>,
         logs: List<DesktopLogEntry>,
         yaml: String,
         dismissedSuffixesLower: Set<String> = emptySet(),
+        quicBlockMode: DesktopQuicBlockMode = DesktopQuicBlockMode.OFF,
+        quicBlockDomains: List<String> = emptyList(),
+        quicExcludeDomains: List<String> = emptyList(),
         nowMs: Long = System.currentTimeMillis()
     ): List<DesktopUdpQuicSuggestion> {
+        val managedBlocked = quicBlockDomains.map { normalizeQuicDomain(it) }.filter { it.isNotEmpty() }.toSet()
+        val managedExcluded = quicExcludeDomains.map { normalizeQuicDomain(it) }.filter { it.isNotEmpty() }.toSet()
+        fun isCoveredByManagedQuic(suffix: String): Boolean = when (quicBlockMode) {
+            DesktopQuicBlockMode.OFF -> false
+            DesktopQuicBlockMode.ALL -> managedExcluded.none { suffix == it || suffix.endsWith(".$it") }
+            DesktopQuicBlockMode.SELECTED -> managedBlocked.any { suffix == it || suffix.endsWith(".$it") }
+        }
+
         data class Acc(
             val hosts: LinkedHashSet<String> = LinkedHashSet(),
             var sampleProcess: String = "",
@@ -8842,7 +9010,7 @@ object DesktopYamlHelper {
                 (acc.logErrors >= 1 && acc.failedConns >= 1) ||
                 acc.failedConns >= 2
             if (!triggered) continue
-            if (hasUdp443RejectRule(yaml, suffix)) continue
+            if (isCoveredByManagedQuic(suffix) || hasUdp443RejectRule(yaml, suffix)) continue
             val parts = mutableListOf<String>()
             if (acc.failedConns > 0) parts.add("${acc.failedConns} соед. UDP:443 без ответа")
             if (acc.logErrors > 0) parts.add("таймауты UDP:443 в логах (${acc.logErrors})")
@@ -8997,6 +9165,13 @@ object DesktopAnonymizedSimulator {
             byeDpiArgs = chosenProfileObj?.optString("byeDpiArgs", baseSettings.byeDpiArgs)?.ifBlank { baseSettings.byeDpiArgs } ?: baseSettings.byeDpiArgs,
             byeDpiSni = chosenProfileObj?.optString("byeDpiSni", baseSettings.byeDpiSni)?.ifBlank { baseSettings.byeDpiSni } ?: baseSettings.byeDpiSni,
             lanBypassEnabled = sys?.optBoolean("lanBypassEnabled", baseSettings.lanBypassEnabled) ?: baseSettings.lanBypassEnabled,
+            quicBlockMode = sys?.optString("quicBlockMode", "")?.takeIf { it.isNotBlank() }?.let { DesktopQuicBlockMode.fromKey(it) } ?: baseSettings.quicBlockMode,
+            quicBlockDomains = sys?.optJSONArray("quicBlockDomains")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
+            } ?: baseSettings.quicBlockDomains,
+            quicExcludeDomains = sys?.optJSONArray("quicExcludeDomains")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
+            } ?: baseSettings.quicExcludeDomains,
             tgWsEnabled = tg?.optBoolean("enabled", baseSettings.tgWsEnabled) ?: baseSettings.tgWsEnabled,
             tgWsPort = tg?.optInt("port", baseSettings.tgWsPort)?.coerceIn(1024, 65535) ?: baseSettings.tgWsPort,
             dpiActiveEngine = zap?.optString("dpiActiveEngine", baseSettings.dpiActiveEngine)?.ifBlank { baseSettings.dpiActiveEngine } ?: baseSettings.dpiActiveEngine,

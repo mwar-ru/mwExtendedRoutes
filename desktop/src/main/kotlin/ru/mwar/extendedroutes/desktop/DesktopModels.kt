@@ -70,6 +70,9 @@ object DesktopPlatform {
 
     private const val LINUX_RESOLVED_POLKIT_RULE = "/etc/polkit-1/rules.d/49-mwextendedroutes-resolved.rules"
     private const val LINUX_RESOLVED_PKLA_RULE = "/etc/polkit-1/localauthority/50-local.d/49-mwextendedroutes-resolved.pkla"
+    private const val LINUX_RESOLVED_POLKIT_STAMP = "/etc/polkit-1/mwextendedroutes-resolved.ok"
+
+    private fun linuxPolkitLocalStampFile(): File = File(DesktopDirs.dataDir, "linux_resolved_polkit.ok")
 
     fun currentLinuxUserName(): String {
         val raw = System.getProperty("user.name").orEmpty().ifBlank { System.getenv("USER").orEmpty() }
@@ -82,8 +85,9 @@ object DesktopPlatform {
         return runCatching {
             val bin = DesktopDirs.resolveBin("mwcore-desktop")
             if (!bin.exists()) return@runCatching false
+            val binPath = runCatching { bin.canonicalPath }.getOrDefault(bin.absolutePath)
             val getcap = resolveLinuxTool("getcap")
-            val p = ProcessBuilder(getcap, bin.absolutePath).redirectErrorStream(true).start()
+            val p = ProcessBuilder(getcap, binPath).redirectErrorStream(true).start()
             val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().lowercase(Locale.US) }
             val finished = p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
             finished && p.exitValue() == 0 &&
@@ -97,15 +101,48 @@ object DesktopPlatform {
         if (!isLinux || isAdmin) return true
         // Если systemd-resolved не запущен в системе — правило polkit не требуется
         if (!File("/run/systemd/resolve").exists()) return true
+        val safeUser = currentLinuxUserName()
         val rulesDir = File("/etc/polkit-1/rules.d")
-        if (rulesDir.isDirectory) {
-            return File(LINUX_RESOLVED_POLKIT_RULE).exists()
-        }
         val pklaDir = File("/etc/polkit-1/localauthority/50-local.d")
-        if (pklaDir.isDirectory) {
-            return File(LINUX_RESOLVED_PKLA_RULE).exists()
+        // 1. Прямая проверка файлов правил (работает если каталог доступен на чтение)
+        if (rulesDir.isDirectory && File(LINUX_RESOLVED_POLKIT_RULE).exists()) return true
+        if (pklaDir.isDirectory && File(LINUX_RESOLVED_PKLA_RULE).exists()) return true
+        // 2. Читаемый системный маркер в /etc/polkit-1 (сам /etc/polkit-1 имеет права 0755,
+        //    тогда как /etc/polkit-1/rules.d на Ubuntu/Debian/Arch/Fedora закрыт 0700 для polkitd!)
+        val stampFile = File(LINUX_RESOLVED_POLKIT_STAMP)
+        if (stampFile.isFile && stampFile.canRead()) {
+            val content = runCatching { stampFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            if (content.lines().any { it.trim() == "user=$safeUser" }) return true
         }
-        return true
+        // 3. Проверка фактической политики polkit без интерактива (мгновенно подтверждает уже выданное правило)
+        val pkcheckOk = runCatching {
+            val pkcheck = resolveLinuxTool("pkcheck")
+            val pid = ProcessHandle.current().pid().toString()
+            val p = ProcessBuilder(
+                pkcheck,
+                "--action-id", "org.freedesktop.resolve1.set-dns-servers",
+                "--process", pid
+            ).redirectErrorStream(true).start()
+            val finished = p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                runCatching { p.destroyForcibly() }
+                false
+            } else {
+                p.exitValue() == 0
+            }
+        }.getOrDefault(false)
+        if (pkcheckOk) return true
+        // 4. Резервная проверка локального маркера, записанного после успешного grantLinuxTunCapabilities()
+        val rulesDirUnreadable = (rulesDir.isDirectory && !rulesDir.canRead()) ||
+            (pklaDir.isDirectory && !pklaDir.canRead())
+        if (rulesDirUnreadable) {
+            val localStamp = linuxPolkitLocalStampFile()
+            if (localStamp.isFile) {
+                val content = runCatching { localStamp.readText(Charsets.UTF_8) }.getOrDefault("")
+                if (content.lines().any { it.trim() == "user=$safeUser" }) return true
+            }
+        }
+        return !rulesDir.isDirectory && !pklaDir.isDirectory
     }
 
     fun buildLinuxPolkitInstallSnippet(userName: String = currentLinuxUserName()): String {
@@ -116,14 +153,7 @@ object DesktopPlatform {
             |/* mwExtendedRoutes: allow local user to configure systemd-resolved for Mihomo TUN without repeated password prompts */
             |polkit.addRule(function(action, subject) {
             |    if (subject.user === "$safeUser" &&
-            |        (action.id === "org.freedesktop.resolve1.set-dns-servers" ||
-            |         action.id === "org.freedesktop.resolve1.set-domains" ||
-            |         action.id === "org.freedesktop.resolve1.set-default-route" ||
-            |         action.id === "org.freedesktop.resolve1.set-dnssec" ||
-            |         action.id === "org.freedesktop.resolve1.set-dns-over-tls" ||
-            |         action.id === "org.freedesktop.resolve1.set-llmnr" ||
-            |         action.id === "org.freedesktop.resolve1.set-mdns" ||
-            |         action.id === "org.freedesktop.resolve1.revert")) {
+            |        action.id.indexOf("org.freedesktop.resolve1.") === 0) {
             |        return polkit.Result.YES;
             |    }
             |});
@@ -134,12 +164,16 @@ object DesktopPlatform {
             |    cat > '$LINUX_RESOLVED_PKLA_RULE' << 'EOF_POLKIT_PKLA'
             |[mwExtendedRoutes systemd-resolved]
             |Identity=unix-user:$safeUser
-            |Action=org.freedesktop.resolve1.set-dns-servers;org.freedesktop.resolve1.set-domains;org.freedesktop.resolve1.set-default-route;org.freedesktop.resolve1.set-dnssec;org.freedesktop.resolve1.set-dns-over-tls;org.freedesktop.resolve1.set-llmnr;org.freedesktop.resolve1.set-mdns;org.freedesktop.resolve1.revert
+            |Action=org.freedesktop.resolve1.*
             |ResultAny=yes
             |ResultInactive=yes
             |ResultActive=yes
             |EOF_POLKIT_PKLA
             |    chmod 644 '$LINUX_RESOLVED_PKLA_RULE' 2>/dev/null || true
+            |fi
+            |if [ -d /etc/polkit-1 ]; then
+            |    printf 'user=$safeUser\nv=2\n' > '$LINUX_RESOLVED_POLKIT_STAMP' 2>/dev/null || true
+            |    chmod 644 '$LINUX_RESOLVED_POLKIT_STAMP' 2>/dev/null || true
             |fi
         """.trimMargin("|")
     }
@@ -154,7 +188,10 @@ object DesktopPlatform {
         if (!isLinux) error("Доступно только на Linux")
         val bin = DesktopDirs.resolveBin("mwcore-desktop")
         if (!bin.exists()) error("Не найден бинарник ядра: ${bin.absolutePath}")
-        bin.setExecutable(true)
+        val binPath = runCatching { bin.canonicalPath }.getOrDefault(bin.absolutePath)
+        if (!bin.canExecute()) {
+            bin.setExecutable(true)
+        }
         val setcap = resolveLinuxTool("setcap")
         val caps = "cap_net_admin,cap_net_bind_service,cap_net_raw=+ep"
         val polkitSnippet = buildLinuxPolkitInstallSnippet()
@@ -163,9 +200,9 @@ object DesktopPlatform {
             |"${'$'}1" "${'$'}2" "${'$'}3"
         """.trimMargin("|") + "\n" + polkitSnippet
         val cmd = if (isAdmin) {
-            listOf("/bin/sh", "-c", script, "_", setcap, caps, bin.absolutePath)
+            listOf("/bin/sh", "-c", script, "_", setcap, caps, binPath)
         } else {
-            listOf("pkexec", "/bin/sh", "-c", script, "_", setcap, caps, bin.absolutePath)
+            listOf("pkexec", "/bin/sh", "-c", script, "_", setcap, caps, binPath)
         }
         val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
         val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
@@ -179,6 +216,11 @@ object DesktopPlatform {
         }
         if (p.exitValue() != 0) {
             error(out.ifBlank { "Не удалось выдать права TUN / systemd-resolved (код ${p.exitValue()})" })
+        }
+        runCatching {
+            val stamp = linuxPolkitLocalStampFile()
+            stamp.parentFile?.mkdirs()
+            stamp.writeText("user=${currentLinuxUserName()}\nv=2\n", Charsets.UTF_8)
         }
         "Права TUN (setcap) и правило systemd-resolved выданы за 1 подтверждение"
     }
@@ -882,6 +924,16 @@ enum class DesktopThemeMode(val key: String, val label: String) {
     }
 }
 
+enum class DesktopQuicBlockMode(val key: String, val label: String) {
+    OFF("off", "Выкл"),
+    SELECTED("selected", "По списку"),
+    ALL("all", "Весь QUIC");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key.equals(k, ignoreCase = true) } ?: SELECTED
+    }
+}
+
 data class DesktopByeDpiPreset(
     val title: String,
     val args: String,
@@ -962,9 +1014,13 @@ data class DesktopSettings(
     val yamlExpanded0: Boolean = true,
     val yamlExpanded1: Boolean = true,
     val yamlExpanded2: Boolean = true,
+    val yamlExpanded3: Boolean = false,
     val yamlSearchExpandedOnly: Boolean = true,
     val yamlFontSizeSp: Int = 12,
     val yamlSplitBlocks: Boolean = true,
+    val quicBlockMode: DesktopQuicBlockMode = DesktopQuicBlockMode.SELECTED,
+    val quicBlockDomains: List<String> = emptyList(),
+    val quicExcludeDomains: List<String> = emptyList(),
     val topologySimTargets: List<String> = emptyList(),
     val topologySimEnabled: Boolean = true,
     val geoAutoUpdateDays: Int = 0,
@@ -1403,9 +1459,17 @@ object DesktopSettingsStore {
                 yamlExpanded0 = j.optBoolean("yamlExpanded0", true),
                 yamlExpanded1 = j.optBoolean("yamlExpanded1", true),
                 yamlExpanded2 = j.optBoolean("yamlExpanded2", true),
+                yamlExpanded3 = j.optBoolean("yamlExpanded3", false),
                 yamlSearchExpandedOnly = j.optBoolean("yamlSearchExpandedOnly", true),
                 yamlFontSizeSp = j.optInt("yamlFontSizeSp", 12).coerceIn(9, 20),
                 yamlSplitBlocks = j.optBoolean("yamlSplitBlocks", true),
+                quicBlockMode = DesktopQuicBlockMode.fromKey(j.optString("quicBlockMode", DesktopQuicBlockMode.SELECTED.key)),
+                quicBlockDomains = j.optJSONArray("quicBlockDomains")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
+                } ?: emptyList(),
+                quicExcludeDomains = j.optJSONArray("quicExcludeDomains")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
+                } ?: emptyList(),
                 topologySimTargets = j.optJSONArray("topologySimTargets")?.let { arr ->
                     (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
                 } ?: emptyList(),
@@ -1508,9 +1572,13 @@ object DesktopSettingsStore {
             put("yamlExpanded0", s.yamlExpanded0)
             put("yamlExpanded1", s.yamlExpanded1)
             put("yamlExpanded2", s.yamlExpanded2)
+            put("yamlExpanded3", s.yamlExpanded3)
             put("yamlSearchExpandedOnly", s.yamlSearchExpandedOnly)
             put("yamlFontSizeSp", s.yamlFontSizeSp)
             put("yamlSplitBlocks", s.yamlSplitBlocks)
+            put("quicBlockMode", s.quicBlockMode.key)
+            put("quicBlockDomains", JSONArray(s.quicBlockDomains))
+            put("quicExcludeDomains", JSONArray(s.quicExcludeDomains))
             put("topologySimTargets", JSONArray(s.topologySimTargets))
             put("topologySimEnabled", s.topologySimEnabled)
             put("geoAutoUpdateDays", s.geoAutoUpdateDays)
@@ -1646,6 +1714,9 @@ object DesktopSettingsStore {
                     put("appsOnlyBlacklistPackages", JSONArray(settings.appsOnlyBlacklistProcesses))
                     put("topologySimTargets", JSONArray(settings.topologySimTargets))
                     put("topologySimEnabled", settings.topologySimEnabled)
+                    put("quicBlockMode", settings.quicBlockMode.key)
+                    put("quicBlockDomains", JSONArray(settings.quicBlockDomains))
+                    put("quicExcludeDomains", JSONArray(settings.quicExcludeDomains))
                     put("geoAutoUpdateDays", settings.geoAutoUpdateDays)
                     put("dpiSmartMode", settings.dpiSmartMode)
                     put("dpiSmartAutoUpdateRules", settings.dpiSmartAutoUpdateRules)
@@ -1942,6 +2013,13 @@ object DesktopSettingsStore {
                 (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
             } ?: current.topologySimTargets,
             topologySimEnabled = sys?.optBoolean("topologySimEnabled", current.topologySimEnabled) ?: current.topologySimEnabled,
+            quicBlockMode = sys?.optString("quicBlockMode", "")?.takeIf { it.isNotBlank() }?.let { DesktopQuicBlockMode.fromKey(it) } ?: current.quicBlockMode,
+            quicBlockDomains = sys?.optJSONArray("quicBlockDomains")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
+            } ?: current.quicBlockDomains,
+            quicExcludeDomains = sys?.optJSONArray("quicExcludeDomains")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
+            } ?: current.quicExcludeDomains,
             geoAutoUpdateDays = sys?.optInt("geoAutoUpdateDays", current.geoAutoUpdateDays)?.coerceIn(0, 90) ?: current.geoAutoUpdateDays,
             tgWsEnabled = tg?.optBoolean("enabled", current.tgWsEnabled) ?: current.tgWsEnabled,
             tgWsPort = tg?.optInt("port", current.tgWsPort)?.coerceIn(1024, 65535) ?: current.tgWsPort,

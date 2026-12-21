@@ -449,13 +449,48 @@ object MihomoMonitor {
         return toCloseIds.size
     }
 
+    fun closeAllUdp443Connections(): Int {
+        val toCloseIds = mutableListOf<String>()
+        synchronized(lock) {
+            val iter = trackedById.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                val c = entry.value
+                if (!c.network.equals("UDP", ignoreCase = true) || c.destinationPort != "443") continue
+                if (c.active && entry.key.isNotBlank()) {
+                    toCloseIds.add(entry.key)
+                }
+                iter.remove()
+                prevConnBytes.remove(entry.key)
+            }
+        }
+        for (id in toCloseIds) {
+            CoreBridge.closeConnection(id)
+        }
+        if (toCloseIds.isNotEmpty() && CoreState.state.value.running) {
+            pollOnce()
+        }
+        return toCloseIds.size
+    }
+
     fun detectUdp443QuicSuggestions(
         connections: List<MihomoConnection>,
         logs: List<CoreLogItem>,
         rulesYaml: String,
         dismissedSuffixesLower: Set<String> = emptySet(),
+        quicBlockModeKey: String = "off",
+        quicBlockDomains: List<String> = emptyList(),
+        quicExcludeDomains: List<String> = emptyList(),
         nowMs: Long = System.currentTimeMillis()
     ): List<UdpQuicSuggestion> {
+        val managedMode = quicBlockModeKey.trim().lowercase(Locale.US)
+        val managedBlocked = quicBlockDomains.map { ProxyLinkParser.normalizeQuicDomain(it) }.filter { it.isNotEmpty() }.toSet()
+        val managedExcluded = quicExcludeDomains.map { ProxyLinkParser.normalizeQuicDomain(it) }.filter { it.isNotEmpty() }.toSet()
+        fun isCoveredByManagedQuic(suffix: String): Boolean = when (managedMode) {
+            "off" -> false
+            "all" -> managedExcluded.none { suffix == it || suffix.endsWith(".$it") }
+            else -> managedBlocked.any { suffix == it || suffix.endsWith(".$it") }
+        }
         data class Acc(
             val hosts: LinkedHashSet<String> = LinkedHashSet(),
             var sampleProcess: String = "",
@@ -516,7 +551,7 @@ object MihomoMonitor {
                 (acc.logErrors >= 1 && acc.failedConns >= 1) ||
                 acc.failedConns >= 2
             if (!triggered) continue
-            if (ProxyLinkParser.hasUdp443RejectRule(rulesYaml, suffix)) continue
+            if (isCoveredByManagedQuic(suffix) || ProxyLinkParser.hasUdp443RejectRule(rulesYaml, suffix)) continue
             val parts = mutableListOf<String>()
             if (acc.failedConns > 0) parts.add("${acc.failedConns} соед. UDP:443 без ответа")
             if (acc.logErrors > 0) parts.add("таймауты UDP:443 в логах (${acc.logErrors})")

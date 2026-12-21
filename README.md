@@ -304,14 +304,7 @@ if [ -d /etc/polkit-1/rules.d ]; then
   cat > /etc/polkit-1/rules.d/49-mwextendedroutes-resolved.rules << 'EOF_PR'
 polkit.addRule(function(action, subject) {
     if (subject.user === "$CUR_USER" &&
-        (action.id === "org.freedesktop.resolve1.set-dns-servers" ||
-         action.id === "org.freedesktop.resolve1.set-domains" ||
-         action.id === "org.freedesktop.resolve1.set-default-route" ||
-         action.id === "org.freedesktop.resolve1.set-dnssec" ||
-         action.id === "org.freedesktop.resolve1.set-dns-over-tls" ||
-         action.id === "org.freedesktop.resolve1.set-llmnr" ||
-         action.id === "org.freedesktop.resolve1.set-mdns" ||
-         action.id === "org.freedesktop.resolve1.revert")) {
+        action.id.indexOf("org.freedesktop.resolve1.") === 0) {
         return polkit.Result.YES;
     }
 });
@@ -322,12 +315,16 @@ if [ -d /etc/polkit-1/localauthority/50-local.d ]; then
   cat > /etc/polkit-1/localauthority/50-local.d/49-mwextendedroutes-resolved.pkla << 'EOF_PK'
 [mwExtendedRoutes systemd-resolved]
 Identity=unix-user:$CUR_USER
-Action=org.freedesktop.resolve1.set-dns-servers;org.freedesktop.resolve1.set-domains;org.freedesktop.resolve1.set-default-route;org.freedesktop.resolve1.set-dnssec;org.freedesktop.resolve1.set-dns-over-tls;org.freedesktop.resolve1.set-llmnr;org.freedesktop.resolve1.set-mdns;org.freedesktop.resolve1.revert
+Action=org.freedesktop.resolve1.*
 ResultAny=yes
 ResultInactive=yes
 ResultActive=yes
 EOF_PK
   chmod 644 /etc/polkit-1/localauthority/50-local.d/49-mwextendedroutes-resolved.pkla 2>/dev/null || true
+fi
+if [ -d /etc/polkit-1 ]; then
+  printf 'user=%s\nv=2\n' "$CUR_USER" > /etc/polkit-1/mwextendedroutes-resolved.ok 2>/dev/null || true
+  chmod 644 /etc/polkit-1/mwextendedroutes-resolved.ok 2>/dev/null || true
 fi"
   if [[ "$(id -u)" == "0" ]]; then
     /bin/sh -c "$PRIV_SCRIPT" 2>/dev/null || true

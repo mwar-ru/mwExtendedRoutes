@@ -912,8 +912,16 @@ class MwVpnService : VpnService() {
             }
         }
 
-        val priorityMode = CoreState.state.value.multiProxyMode == ru.mwar.extendedroutes.data.MultiProxyMode.PRIORITY
-        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(candidateYaml, priorityMode = priorityMode)
+        val uiForQuic = CoreState.state.value
+        val quicInjectedYaml = ProxyLinkParser.injectManagedQuicRules(
+            yaml = candidateYaml,
+            modeKey = uiForQuic.quicBlockMode.key,
+            domains = uiForQuic.quicBlockDomains,
+            excludes = uiForQuic.quicExcludeDomains
+        )
+
+        val priorityMode = uiForQuic.multiProxyMode == ru.mwar.extendedroutes.data.MultiProxyMode.PRIORITY
+        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(quicInjectedYaml, priorityMode = priorityMode)
         expanded.warnings.forEach { warn ->
             CoreState.appendLog("WARN", "Chain", warn)
         }

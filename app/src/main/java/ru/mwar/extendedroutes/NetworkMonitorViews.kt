@@ -140,6 +140,7 @@ internal fun AndroidUdpQuicSuggestionBanner(
     suggestions: List<UdpQuicSuggestion>,
     palette: MwPalette,
     onApply: (String) -> Unit,
+    onEnableGlobal: () -> Unit = {},
     onDismiss: (String) -> Unit
 ) {
     if (suggestions.isEmpty()) return
@@ -152,7 +153,7 @@ internal fun AndroidUdpQuicSuggestionBanner(
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 text = "⚡ Обнаружены зависания UDP:443 (QUIC)",
                 fontSize = 12.sp,
@@ -160,10 +161,17 @@ internal fun AndroidUdpQuicSuggestionBanner(
                 color = palette.warning
             )
             Text(
-                text = "Сброс QUIC правилом REJECT переключит домен на более стабильный TCP.",
+                text = "Правило добавится в 4-ю группу «Защита QUIC» (не захламляя config.yaml) и автоматически встанет выше правил доменов.",
                 fontSize = 10.5.sp,
                 color = palette.textSecondary
             )
+            OutlinedButton(
+                onClick = onEnableGlobal,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(28.dp)
+            ) {
+                Text("⚡ Блок весь QUIC (как Disable QUIC)", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.warning)
+            }
         }
         suggestions.take(6).forEach { s ->
             Column(
@@ -261,6 +269,7 @@ internal fun NetworkTopologyView(
     onCopyText: (String, String) -> Unit,
     udpQuicSuggestions: List<UdpQuicSuggestion> = emptyList(),
     onApplyUdpQuicSuggestion: (String) -> Unit = {},
+    onEnableGlobalQuicBlock: () -> Unit = {},
     onDismissUdpQuicSuggestion: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -377,6 +386,7 @@ internal fun NetworkTopologyView(
                     suggestions = udpQuicSuggestions,
                     palette = palette,
                     onApply = onApplyUdpQuicSuggestion,
+                    onEnableGlobal = onEnableGlobalQuicBlock,
                     onDismiss = onDismissUdpQuicSuggestion
                 )
             }

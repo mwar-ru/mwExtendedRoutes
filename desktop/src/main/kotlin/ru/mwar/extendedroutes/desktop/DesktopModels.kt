@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.4"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.5"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -60,6 +60,98 @@ object DesktopPlatform {
                 DesktopSingleInstanceGuard.release()
             }
             ok
+        }.getOrDefault(false)
+    }
+
+    @Volatile
+    var bootRenderApi: String = "AUTO"
+
+    fun resolveRelaunchCommand(extraArgs: List<String> = emptyList()): List<String>? {
+        val currentExe = runCatching { ProcessHandle.current().info().command().orElse("").trim() }.getOrDefault("")
+        val tailArgs = buildList {
+            add("--replace-instance")
+            addAll(extraArgs)
+        }
+        if (isWindows) {
+            val jpackageExe = File(DesktopDirs.appDir, "mwExtendedRoutes.exe")
+            if (jpackageExe.isFile) {
+                return listOf(jpackageExe.absolutePath) + tailArgs
+            }
+            if (currentExe.isNotBlank()) {
+                val exeName = File(currentExe).name.lowercase(Locale.US)
+                if (exeName == "java.exe" || exeName == "javaw.exe") {
+                    val cp = System.getProperty("java.class.path").orEmpty()
+                    if (cp.isNotBlank()) {
+                        return buildList {
+                            add(currentExe)
+                            add("-Dfile.encoding=UTF-8")
+                            add("-Dmw.app.version=$appVersion")
+                            add("-Dmw.github.owner=$githubOwner")
+                            add("-Dmw.github.repo=$githubRepo")
+                            add("-cp")
+                            add(cp)
+                            add("ru.mwar.extendedroutes.desktop.MainKt")
+                            addAll(tailArgs)
+                        }
+                    }
+                }
+                return listOf(currentExe) + tailArgs
+            }
+            return null
+        }
+        if (isLinux) {
+            val candidates = listOf(
+                File(DesktopDirs.appDir, "bin/mwExtendedRoutes"),
+                File("/opt/mwextendedroutes/bin/mwExtendedRoutes")
+            )
+            val packagedBin = candidates.firstOrNull { it.isFile && it.canExecute() }
+            if (packagedBin != null) {
+                return listOf(packagedBin.absolutePath) + tailArgs
+            }
+            if (currentExe.isNotBlank()) {
+                val exeName = File(currentExe).name.lowercase(Locale.US)
+                if (exeName == "java") {
+                    val cp = System.getProperty("java.class.path").orEmpty()
+                    if (cp.isNotBlank()) {
+                        return buildList {
+                            add(currentExe)
+                            add("-Dfile.encoding=UTF-8")
+                            add("-Dmw.app.version=$appVersion")
+                            add("-Dmw.github.owner=$githubOwner")
+                            add("-Dmw.github.repo=$githubRepo")
+                            add("-cp")
+                            add(cp)
+                            add("ru.mwar.extendedroutes.desktop.MainKt")
+                            addAll(tailArgs)
+                        }
+                    }
+                }
+                return listOf(currentExe) + tailArgs
+            }
+            return null
+        }
+        // macOS / fallback
+        val macBin = File(DesktopDirs.appDir, "mwExtendedRoutes")
+        if (macBin.isFile && macBin.canExecute()) {
+            return listOf(macBin.absolutePath) + tailArgs
+        }
+        return currentExe.takeIf { it.isNotBlank() }?.let { listOf(it) + tailArgs }
+    }
+
+    /**
+     * Перезапускает приложение с точным сохранением текущих прав процесса:
+     * дочерний процесс напрямую наследует токен Windows (Admin или обычный юзер) или UID/EUID на Linux —
+     * без повторного запроса UAC/polkit и без повышения/понижения прав.
+     */
+    fun relaunchSamePrivileges(extraArgs: List<String> = emptyList()): Boolean {
+        return runCatching {
+            val cmd = resolveRelaunchCommand(extraArgs) ?: return@runCatching false
+            val pb = ProcessBuilder(cmd)
+            if (DesktopDirs.appDir.isDirectory) {
+                pb.directory(DesktopDirs.appDir)
+            }
+            pb.start()
+            true
         }.getOrDefault(false)
     }
 

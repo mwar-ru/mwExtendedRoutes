@@ -527,6 +527,7 @@ fun main(args: Array<String>) {
     runCatching {
         val earlySettings = DesktopSettingsStore.load()
         val api = earlySettings.renderApi.uppercase(Locale.US)
+        DesktopPlatform.bootRenderApi = if (api in setOf("AUTO", "OPENGL", "SOFTWARE_FAST", "DIRECT3D")) api else "AUTO"
         if (api in setOf("OPENGL", "SOFTWARE_FAST", "DIRECT3D") && System.getProperty("skiko.renderApi").isNullOrBlank()) {
             System.setProperty("skiko.renderApi", api)
         }
@@ -551,6 +552,9 @@ fun main(args: Array<String>) {
         val trayIconPainter = remember(trayPainterCache, currentTrayState) { trayPainterCache.painterFor(currentTrayState) }
         val launchedMinimized = remember {
             args.any { it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true) }
+        }
+        val resumeRouterOnLaunch = remember {
+            args.any { it.equals("--resume-router", ignoreCase = true) }
         }
         var windowVisible by remember { mutableStateOf(!(launchedMinimized && isTraySupported)) }
         var activationSeq by remember { mutableIntStateOf(0) }
@@ -600,7 +604,7 @@ fun main(args: Array<String>) {
                     controller.addLog(lvl, "Linux", msg)
                 }
                 val s = controller.settings
-                if (s.autoStartRouter && !controller.running) {
+                if ((s.autoStartRouter || resumeRouterOnLaunch) && !controller.running) {
                     if (launchedMinimized) {
                         // При автозапуске вместе с ОС ждём готовности сетевых интерфейсов (Wi-Fi/Ethernet/DHCP),
                         // чтобы auto-detect-interface и TUN не падали на старте системы.

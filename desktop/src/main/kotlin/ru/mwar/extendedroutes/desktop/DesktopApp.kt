@@ -3480,6 +3480,36 @@ class DesktopAppController {
         coreClient.stopCore()
         coreClient.shutdown()
     }
+
+    /**
+     * Перезапускает десктопное приложение с теми же правами, с которыми оно запущено сейчас
+     * (администратор -> администратор без повторного UAC/пароля; обычный юзер -> обычный юзер).
+     * Если маршрутизатор был активен, передаёт --resume-router для автоматического переподключения.
+     */
+    fun restartAppSamePrivileges(): Boolean {
+        val wasRunning = running && !simModeActive
+        val extraArgs = if (wasRunning) listOf("--resume-router") else emptyList()
+        if (DesktopPlatform.resolveRelaunchCommand(extraArgs) == null) {
+            addLog("ERROR", "App", "Не удалось определить исполняемый файл для перезапуска приложения")
+            return false
+        }
+        addLog("INFO", "App", "Перезапуск программы с текущими правами (admin=${DesktopPlatform.isAdmin})...")
+        Thread({
+            runCatching { shutdown() }
+            runCatching { DesktopSingleInstanceGuard.release() }
+            val launched = DesktopPlatform.relaunchSamePrivileges(extraArgs)
+            if (launched) {
+                runCatching { DesktopSessionLogger.close() }
+                kotlin.system.exitProcess(0)
+            } else {
+                addLog("ERROR", "App", "Не удалось запустить новый процесс приложения при перезапуске")
+            }
+        }, "mw-app-relaunch").apply {
+            isDaemon = false
+            start()
+        }
+        return true
+    }
 }
 
 private val LocalCompactMode = compositionLocalOf { false }
@@ -15652,6 +15682,82 @@ private fun DesktopYamlCodeBlock(
         }
     )
 
+    var prevTrackedText by remember { mutableStateOf(value.text) }
+    var prevTrackedSelection by remember { mutableStateOf(value.selection) }
+    var prevTrackedFocused by remember { mutableStateOf(false) }
+
+    // Умный авто-скролл к курсору при перемещении с клавиатуры, вводе текста или Ctrl+Z/Ctrl+Y:
+    // при этом клик мышью и получение фокуса не вызывают скачков (LocalBringIntoViewSpec отключён).
+    LaunchedEffect(value.selection, value.text, isFieldFocused) {
+        val textChanged = value.text != prevTrackedText
+        val selChanged = value.selection != prevTrackedSelection
+        val wasFocused = prevTrackedFocused
+        prevTrackedText = value.text
+        prevTrackedSelection = value.selection
+        prevTrackedFocused = isFieldFocused
+
+        if (!isFieldFocused || (!textChanged && !selChanged)) return@LaunchedEffect
+        if (isPointerDragging) return@LaunchedEffect
+        val now = System.currentTimeMillis()
+        // Игнорируем смену фокуса по клику и установку курсора мышью в видимую точку
+        if (!textChanged && (!wasFocused || (now - lastPointerDownMs < 260L && value.selection.end == lastPointerDownOffset))) {
+            return@LaunchedEffect
+        }
+        // Ждём кадр после правки текста, чтобы localLayout пересчитал строки и координаты курсора
+        withFrameNanos { }
+        if (!isFieldFocused || isPointerDragging) return@LaunchedEffect
+        val lay = localLayout ?: return@LaunchedEffect
+        val cur = latestValue
+        val origOff = cur.selection.end.coerceIn(0, cur.text.length)
+        val tOff = latestOffsetMapping.originalToTransformed(origOff).coerceIn(0, lay.layoutInput.text.length)
+        val cursorRect = runCatching { lay.getCursorRect(tOff) }.getOrNull() ?: return@LaunchedEffect
+
+        val vp = getViewportCoords()?.takeIf { it.isAttached }
+        val fc = localFieldCoords?.takeIf { it.isAttached }
+        if (vp != null && fc != null) {
+            val vpHeight = vp.size.height.toFloat()
+            if (vpHeight > 20f) {
+                val fieldTopInVp = vp.localPositionOf(fc, Offset.Zero).y
+                val cursorTopInVp = fieldTopInVp + cursorRect.top
+                val cursorBottomInVp = fieldTopInVp + cursorRect.bottom
+                val marginY = with(density) { 28.dp.toPx() }.coerceAtMost(vpHeight * 0.25f)
+                if (cursorTopInVp < marginY) {
+                    val targetY = (yamlScrollState.value + (cursorTopInVp - marginY))
+                        .roundToInt()
+                        .coerceIn(0, yamlScrollState.maxValue)
+                    if (targetY != yamlScrollState.value) {
+                        yamlScrollState.scrollTo(targetY)
+                    }
+                } else if (cursorBottomInVp > vpHeight - marginY) {
+                    val targetY = (yamlScrollState.value + (cursorBottomInVp - (vpHeight - marginY)))
+                        .roundToInt()
+                        .coerceIn(0, yamlScrollState.maxValue)
+                    if (targetY != yamlScrollState.value) {
+                        yamlScrollState.scrollTo(targetY)
+                    }
+                }
+            }
+        }
+
+        val hb = hBoxCoords?.takeIf { it.isAttached }
+        if (hb != null && hScroll.maxValue > 0) {
+            val hbWidth = hb.size.width.toFloat()
+            val innerPadPx = with(density) { 12.dp.toPx() }
+            val visibleW = (hbWidth - innerPadPx).coerceAtLeast(40f)
+            val marginX = with(density) { 24.dp.toPx() }.coerceAtMost(visibleW * 0.25f)
+            val visLeft = hScroll.value.toFloat()
+            val visRight = visLeft + visibleW
+            val cx = cursorRect.left
+            if (cx < visLeft + marginX) {
+                val targetX = (cx - marginX).roundToInt().coerceIn(0, hScroll.maxValue)
+                if (targetX != hScroll.value) hScroll.scrollTo(targetX)
+            } else if (cx > visRight - marginX) {
+                val targetX = (cx - (visibleW - marginX)).roundToInt().coerceIn(0, hScroll.maxValue)
+                if (targetX != hScroll.value) hScroll.scrollTo(targetX)
+            }
+        }
+    }
+
     fun pinScrollDuringFocusTransition(pinnedScroll: Int, frames: Int = 6) {
         focusScrollGuardJob?.cancel()
         focusScrollGuardJob = blockScope.launch {
@@ -23499,13 +23605,13 @@ private fun DesktopSettingsSystemAndThemeSection(
                     ) {
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "Лёгкий режим интерфейса (экономия RAM / GPU)",
+                                text = "Лёгкий режим интерфейса (применяется сразу, без перезапуска)",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = palette.textPrimary
                             )
                             Text(
-                                text = "Отключает фоновые анимации и снижает частоту опроса интерфейса. Для ноутбуков со встройкой под высокой нагрузкой (LLM) также рекомендуется рендер «Программный (CPU)» ниже.",
+                                text = "Сразу отключает анимации пульсации/перелива и в 2 раза снижает частоту фоновых опросов UI. Если на ноутбуке со встройкой запущены локальные LLM — дополнительно переключите рендер ниже на «Программный (CPU)».",
                                 fontSize = 10.sp,
                                 color = palette.textMuted
                             )
@@ -23519,13 +23625,33 @@ private fun DesktopSettingsSystemAndThemeSection(
                     }
 
                     // Сворачиваемый блок рендеринга (Skiko API)
-                    var showSkikoAdvanced by remember { mutableStateOf(false) }
+                    val renderApiLabels = remember {
+                        mapOf(
+                            "AUTO" to "Авто",
+                            "OPENGL" to "OpenGL",
+                            "SOFTWARE_FAST" to "Программный (CPU)",
+                            "DIRECT3D" to "Direct3D"
+                        )
+                    }
+                    val currentRenderApiNorm = s.renderApi.uppercase(Locale.US)
+                    val bootRenderApiNorm = DesktopPlatform.bootRenderApi.uppercase(Locale.US)
+                    val renderApiRestartNeeded = currentRenderApiNorm != bootRenderApiNorm
+                    var appRestartBusy by remember { mutableStateOf(false) }
+                    var showSkikoAdvanced by remember { mutableStateOf(renderApiRestartNeeded) }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(9.dp))
                             .background(palette.editorBg)
-                            .border(1.dp, if (showSkikoAdvanced) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(9.dp))
+                            .border(
+                                1.dp,
+                                when {
+                                    renderApiRestartNeeded -> palette.warning.copy(alpha = 0.65f)
+                                    showSkikoAdvanced -> palette.primary.copy(alpha = 0.55f)
+                                    else -> palette.border
+                                },
+                                RoundedCornerShape(9.dp)
+                            )
                     ) {
                         Row(
                             modifier = Modifier
@@ -23542,11 +23668,19 @@ private fun DesktopSettingsSystemAndThemeSection(
                             ) {
                                 DesktopVectorIcon(kind = "sliders", color = if (showSkikoAdvanced) palette.primary else palette.textSecondary, size = 12.dp)
                                 Text(
-                                    text = "Расширенные · Рендеринг окна (Skiko API: ${s.renderApi})",
+                                    text = "Расширенные · Рендеринг окна (Skiko API: ${renderApiLabels[currentRenderApiNorm] ?: s.renderApi})",
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = if (showSkikoAdvanced) palette.primary else palette.textSecondary
                                 )
+                                if (renderApiRestartNeeded) {
+                                    Text(
+                                        text = "· нужен перезапуск",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.warning
+                                    )
+                                }
                             }
                             Text(
                                 text = if (showSkikoAdvanced) "Свернуть ▴" else "Развернуть ▾",
@@ -23561,7 +23695,7 @@ private fun DesktopSettingsSystemAndThemeSection(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "Если драйвер видеокарты (NVIDIA FXAA / AMD) размывает шрифты в Direct3D, переключите на OpenGL или Программный (CPU) и перезапустите программу.",
+                                    text = "Если драйвер видеокарты (NVIDIA FXAA / AMD) размывает шрифты в Direct3D или встройка занята локальными LLM — переключите на OpenGL или Программный (CPU). Смена рендера применяется после перезапуска программы.",
                                     fontSize = 10.sp,
                                     color = palette.textMuted
                                 )
@@ -23593,6 +23727,57 @@ private fun DesktopSettingsSystemAndThemeSection(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    if (renderApiRestartNeeded) {
+                        val privLabel = when {
+                            DesktopPlatform.isAdmin && DesktopPlatform.isWindows -> "Администратор (без повторного UAC)"
+                            DesktopPlatform.isAdmin -> "root (без повторного пароля)"
+                            else -> "обычный пользователь"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.warning.copy(alpha = 0.10f))
+                                .border(1.dp, palette.warning.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Требуется перезапуск программы",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.warning
+                                )
+                                Text(
+                                    text = "Рендеринг изменится: ${renderApiLabels[bootRenderApiNorm] ?: bootRenderApiNorm} → ${renderApiLabels[currentRenderApiNorm] ?: currentRenderApiNorm}. Права сохранятся: $privLabel.",
+                                    fontSize = 10.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Button(
+                                enabled = !appRestartBusy,
+                                onClick = {
+                                    appRestartBusy = true
+                                    val started = controller.restartAppSamePrivileges()
+                                    if (!started) appRestartBusy = false
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.warning,
+                                    contentColor = Color.Black
+                                ),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = if (appRestartBusy) "Перезапуск..." else "Перезапустить программу",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                     }

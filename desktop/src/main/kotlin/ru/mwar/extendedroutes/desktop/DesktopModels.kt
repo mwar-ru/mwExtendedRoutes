@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.3"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.4"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -1000,7 +1000,8 @@ data class DesktopSettings(
     val pwdttLastWorkingLink: String = "",
     val pwdttLastWorkingDeviceId: String = "",
     val pwdttKnownPairs: Map<String, String> = emptyMap(),
-    val deviceName: String = runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop"),
+    val deviceName: String = (System.getenv("COMPUTERNAME") ?: System.getenv("HOSTNAME"))
+        ?.trim()?.takeIf { it.isNotEmpty() } ?: "Desktop",
     val lanBypassEnabled: Boolean = true,
     val minimizeToTray: Boolean = true,
     val autoStartWithOs: Boolean = false,
@@ -1028,7 +1029,9 @@ data class DesktopSettings(
     val renderApi: String = "AUTO",
     val minimalUiMode: Boolean = false,
     val minimalModeMigratedV0911: Boolean = false,
-    val profilesEnabled: Boolean = false
+    val profilesEnabled: Boolean = false,
+    val pinnedSpeedChartTabs: List<String> = emptyList(),
+    val lowResourceUiMode: Boolean = false
 ) {
     val isZapretActiveStrategy: Boolean
         get() = dpiActiveEngine.equals("ZAPRET", ignoreCase = true)
@@ -1069,7 +1072,9 @@ data class DesktopSettings(
         )
 
         fun defaultDeviceName(): String =
-            runCatching { java.net.InetAddress.getLocalHost().hostName }.getOrDefault("Desktop")
+            System.getenv("COMPUTERNAME")?.takeIf { it.isNotBlank() }
+                ?: System.getenv("HOSTNAME")?.takeIf { it.isNotBlank() }
+                ?: "Desktop"
     }
 }
 
@@ -1481,7 +1486,11 @@ object DesktopSettingsStore {
                 } ?: "AUTO",
                 minimalUiMode = resolvedMinimalUiMode,
                 minimalModeMigratedV0911 = true,
-                profilesEnabled = j.optBoolean("profilesEnabled", false)
+                profilesEnabled = j.optBoolean("profilesEnabled", false),
+                pinnedSpeedChartTabs = j.optJSONArray("pinnedSpeedChartTabs")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }.distinct()
+                } ?: emptyList(),
+                lowResourceUiMode = j.optBoolean("lowResourceUiMode", false)
             )
             if (!alreadyMigratedV0911) {
                 runCatching { save(loadedSettings) }
@@ -1587,8 +1596,128 @@ object DesktopSettingsStore {
             put("minimalUiMode", s.minimalUiMode)
             put("minimalModeMigratedV0911", s.minimalModeMigratedV0911)
             put("profilesEnabled", s.profilesEnabled)
+            put("pinnedSpeedChartTabs", JSONArray(s.pinnedSpeedChartTabs))
+            put("lowResourceUiMode", s.lowResourceUiMode)
         }
         DesktopDirs.settingsFile.writeText(j.toString(2), Charsets.UTF_8)
+    }
+
+    data class DesktopBrowserQuicPolicyStatus(
+        val disabledInBrowsers: Boolean,
+        val activeBrowsers: List<String>,
+        val scopeLabel: String
+    )
+
+    object BrowserQuicPolicy {
+        private val winTargets = listOf(
+            "Chrome" to "Software\\Policies\\Google\\Chrome",
+            "Edge" to "Software\\Policies\\Microsoft\\Edge",
+            "Brave" to "Software\\Policies\\BraveSoftware\\Brave",
+            "Vivaldi" to "Software\\Policies\\Vivaldi",
+            "Yandex" to "Software\\Policies\\YandexBrowser"
+        )
+        private val linuxPolicyFiles = listOf(
+            "Chrome" to "/etc/opt/chrome/policies/managed/mw-disable-quic.json",
+            "Chromium" to "/etc/chromium/policies/managed/mw-disable-quic.json",
+            "Edge" to "/etc/opt/edge/policies/managed/mw-disable-quic.json",
+            "Brave" to "/etc/brave/policies/managed/mw-disable-quic.json"
+        )
+
+        fun queryStatus(): DesktopBrowserQuicPolicyStatus {
+            if (DesktopPlatform.isWindows) {
+                val active = mutableListOf<String>()
+                var hasMachine = false
+                for ((name, subKey) in winTargets) {
+                    val hklm = queryWinRegQuicZero("HKLM\\$subKey")
+                    val hkcu = if (!hklm) queryWinRegQuicZero("HKCU\\$subKey") else false
+                    if (hklm || hkcu) {
+                        active.add(name)
+                        if (hklm) hasMachine = true
+                    }
+                }
+                val scope = when {
+                    active.isEmpty() -> ""
+                    hasMachine -> "HKLM"
+                    else -> "HKCU"
+                }
+                return DesktopBrowserQuicPolicyStatus(active.isNotEmpty(), active, scope)
+            }
+            if (DesktopPlatform.isLinux) {
+                val active = mutableListOf<String>()
+                for ((name, path) in linuxPolicyFiles) {
+                    val f = File(path)
+                    if (f.exists()) {
+                        val txt = runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("")
+                        if (txt.contains("\"QuicAllowed\"") && txt.contains("false", ignoreCase = true)) {
+                            active.add(name)
+                        }
+                    }
+                }
+                return DesktopBrowserQuicPolicyStatus(active.isNotEmpty(), active, if (active.isNotEmpty()) "/etc/.../policies" else "")
+            }
+            return DesktopBrowserQuicPolicyStatus(false, emptyList(), "")
+        }
+
+        private fun queryWinRegQuicZero(fullKey: String): Boolean = runCatching {
+            val proc = ProcessBuilder("reg.exe", "query", fullKey, "/v", "QuicAllowed")
+                .redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+            proc.exitValue() == 0 && Regex("""QuicAllowed\s+REG_DWORD\s+0x0\b""", RegexOption.IGNORE_CASE).containsMatchIn(out)
+        }.getOrDefault(false)
+
+        fun setQuicDisabled(disableQuic: Boolean): Result<String> = runCatching {
+            if (DesktopPlatform.isWindows) {
+                val roots = if (DesktopPlatform.isAdmin) listOf("HKLM", "HKCU") else listOf("HKCU")
+                var okCount = 0
+                for (root in roots) {
+                    for ((_, subKey) in winTargets) {
+                        val fullKey = "$root\\$subKey"
+                        val args = if (disableQuic) {
+                            listOf("reg.exe", "add", fullKey, "/v", "QuicAllowed", "/t", "REG_DWORD", "/d", "0", "/f")
+                        } else {
+                            listOf("reg.exe", "delete", fullKey, "/v", "QuicAllowed", "/f")
+                        }
+                        val p = ProcessBuilder(args).redirectErrorStream(true).start()
+                        p.inputStream.bufferedReader().readText()
+                        p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
+                        if (p.exitValue() == 0) okCount++
+                    }
+                }
+                if (disableQuic && okCount == 0) error("Не удалось записать политику QuicAllowed в реестр Windows")
+                if (disableQuic) {
+                    val scopeHint = if (DesktopPlatform.isAdmin) "HKLM + HKCU" else "HKCU"
+                    "Политика QuicAllowed=0 применена ($scopeHint) для Chrome/Edge/Brave/Vivaldi/Yandex. Перезапустите браузер или нажмите «Обновить политики» на chrome://policy."
+                } else {
+                    "Политика QuicAllowed удалена — браузеры вернутся к стандартному QUIC после перезапуска."
+                }
+            } else if (DesktopPlatform.isLinux) {
+                val script = if (disableQuic) {
+                    linuxPolicyFiles.joinToString(" && ") { (_, p) ->
+                        val dir = p.substringBeforeLast('/')
+                        "mkdir -p '$dir' && printf '{\"QuicAllowed\": false}\\n' > '$p' && chmod 644 '$p'"
+                    }
+                } else {
+                    linuxPolicyFiles.joinToString("; ") { (_, p) -> "rm -f '$p'" } + "; true"
+                }
+                val cmd = if (DesktopPlatform.isAdmin) listOf("sh", "-c", script) else listOf("pkexec", "sh", "-c", script)
+                val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
+                val finished = p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)
+                if (!finished) {
+                    p.destroyForcibly()
+                    error("Таймаут применения политики браузеров")
+                }
+                if (p.exitValue() != 0) error(out.ifBlank { "Отменено или ошибка применения политики (код ${p.exitValue()})" })
+                if (disableQuic) {
+                    "Политика QuicAllowed=false записана для Chrome/Chromium/Edge/Brave. Перезапустите браузер или обновите chrome://policy."
+                } else {
+                    "Файлы политики QuicAllowed удалены — браузеры вернутся к стандартному QUIC."
+                }
+            } else {
+                error("Политика браузеров поддерживается на Windows и Linux")
+            }
+        }
     }
 
     fun resolveDownloadsDir(): File {

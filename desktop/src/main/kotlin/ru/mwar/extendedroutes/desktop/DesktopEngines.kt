@@ -779,7 +779,7 @@ object DesktopUpdateManager {
                 } else {
                     Start-Sleep -Milliseconds 1500
                 }
-                foreach (${'$'}procName in @('mwExtendedRoutes', 'mwcore-desktop', 'ciadpi', 'winws', 'winws2', 'pwdtt', 'tg-ws-proxy')) {
+                foreach (${'$'}procName in @('mwExtendedRoutes', 'mwcore-desktop', 'mihomo', 'ciadpi', 'winws', 'winws2', 'pwdtt', 'wdtt-plus', 'tg-ws-proxy')) {
                     Get-Process -Name ${'$'}procName -ErrorAction SilentlyContinue | ForEach-Object {
                         try {
                             ${'$'}pPath = ${'$'}_.Path
@@ -790,7 +790,24 @@ object DesktopUpdateManager {
                         } catch {}
                     }
                 }
+                ${'$'}dstNorm = ${'$'}dst.TrimEnd('\') + '\'
+                Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
+                    try {
+                        if (${'$'}_.Id -ne ${'$'}PID -and ${'$'}_.Path -and ${'$'}_.Path.StartsWith(${'$'}dstNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            LogMsg ("Остановка процесса из каталога установки: " + ${'$'}_.ProcessName + " (PID " + ${'$'}_.Id + ")")
+                            Stop-Process -Id ${'$'}_.Id -Force -ErrorAction SilentlyContinue
+                        }
+                    } catch {}
+                }
+                if (Test-Path -LiteralPath (Join-Path ${'$'}src 'zapret')) {
+                    foreach (${'$'}svcName in @('zapret', 'WinDivert', 'WinDivert14')) {
+                        try { & sc.exe stop ${'$'}svcName 2>${'$'}null | Out-Null } catch {}
+                    }
+                }
                 Start-Sleep -Milliseconds 800
+                Get-ChildItem -LiteralPath ${'$'}dst -Filter '*.mwold.*' -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                    try { Remove-Item -LiteralPath ${'$'}_.FullName -Force -ErrorAction SilentlyContinue } catch {}
+                }
                 ${'$'}srcAppDir = Join-Path ${'$'}src 'app'
                 ${'$'}dstAppDir = Join-Path ${'$'}dst 'app'
                 if ((Test-Path -LiteralPath ${'$'}srcAppDir) -and (Test-Path -LiteralPath ${'$'}dstAppDir)) {
@@ -801,7 +818,12 @@ object DesktopUpdateManager {
                                 Remove-Item -LiteralPath ${'$'}_.FullName -Force -ErrorAction Stop
                                 LogMsg ("Удалён старый JAR: " + ${'$'}_.Name)
                             } catch {
-                                LogMsg ("WARN: Не удалось удалить старый JAR " + ${'$'}_.Name + ": " + ${'$'}_.Exception.Message)
+                                try {
+                                    Move-Item -LiteralPath ${'$'}_.FullName -Destination (${'$'}_.FullName + '.mwold.' + ${'$'}PID) -Force -ErrorAction Stop
+                                    LogMsg ("Старый JAR переименован в .mwold: " + ${'$'}_.Name)
+                                } catch {
+                                    LogMsg ("WARN: Не удалось удалить старый JAR " + ${'$'}_.Name + ": " + ${'$'}_.Exception.Message)
+                                }
                             }
                         }
                     }
@@ -809,11 +831,11 @@ object DesktopUpdateManager {
                 ${'$'}copied = ${'$'}false
                 ${'$'}copyErrors = 0
                 ${'$'}robocopyExe = Join-Path ${'$'}env:SystemRoot 'System32\robocopy.exe'
-                for (${'$'}try = 1; ${'$'}try -le 5; ${'$'}try++) {
+                for (${'$'}try = 1; ${'$'}try -le 3; ${'$'}try++) {
                     try {
                         if (Test-Path -LiteralPath ${'$'}robocopyExe) {
                             Remove-Item -LiteralPath ${'$'}rcLog -Force -ErrorAction SilentlyContinue
-                            & ${'$'}robocopyExe (${'$'}src.TrimEnd('\')) (${'$'}dst.TrimEnd('\')) /E /IS /IT /R:4 /W:1 /NP /NFL /NDL /NJH /NJS /LOG:${'$'}rcLog | Out-Null
+                            & ${'$'}robocopyExe (${'$'}src.TrimEnd('\')) (${'$'}dst.TrimEnd('\')) /E /R:3 /W:1 /NP /NFL /NDL /NJH /NJS /LOG:${'$'}rcLog | Out-Null
                             ${'$'}rc = ${'$'}LASTEXITCODE
                             if (${'$'}rc -ge 0 -and ${'$'}rc -le 7) {
                                 ${'$'}copied = ${'$'}true
@@ -829,10 +851,10 @@ object DesktopUpdateManager {
                     } catch {
                         LogMsg ("WARN: Robocopy исключение (попытка " + ${'$'}try + "): " + ${'$'}_.Exception.Message)
                     }
-                    Start-Sleep -Milliseconds 1200
+                    Start-Sleep -Milliseconds 1000
                 }
                 if (-not ${'$'}copied) {
-                    LogMsg "Переход на пофайловое копирование Copy-Item..."
+                    LogMsg "Переход на умное пофайловое копирование (SHA256-пропуск + rename-aside .mwold)..."
                     ${'$'}copyErrors = 0
                     Get-ChildItem -LiteralPath ${'$'}src -Recurse -File | ForEach-Object {
                         ${'$'}rel = ${'$'}_.FullName.Substring(${'$'}src.Length).TrimStart('\', '/')
@@ -840,7 +862,26 @@ object DesktopUpdateManager {
                         try {
                             ${'$'}outParent = Split-Path -Path ${'$'}outPath -Parent
                             if (-not (Test-Path -LiteralPath ${'$'}outParent)) { New-Item -ItemType Directory -Path ${'$'}outParent -Force | Out-Null }
-                            Copy-Item -LiteralPath ${'$'}_.FullName -Destination ${'$'}outPath -Force -ErrorAction Stop
+                            if (Test-Path -LiteralPath ${'$'}outPath) {
+                                ${'$'}dstItem = Get-Item -LiteralPath ${'$'}outPath -ErrorAction SilentlyContinue
+                                if (${'$'}dstItem -and ${'$'}dstItem.Length -eq ${'$'}_.Length) {
+                                    ${'$'}h1 = (Get-FileHash -LiteralPath ${'$'}_.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+                                    ${'$'}h2 = (Get-FileHash -LiteralPath ${'$'}outPath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+                                    if (${'$'}h1 -and ${'$'}h1 -eq ${'$'}h2) { return }
+                                }
+                            }
+                            try {
+                                Copy-Item -LiteralPath ${'$'}_.FullName -Destination ${'$'}outPath -Force -ErrorAction Stop
+                            } catch {
+                                if (Test-Path -LiteralPath ${'$'}outPath) {
+                                    ${'$'}moved = ${'$'}outPath + '.mwold.' + ${'$'}PID
+                                    Move-Item -LiteralPath ${'$'}outPath -Destination ${'$'}moved -Force -ErrorAction Stop
+                                    Copy-Item -LiteralPath ${'$'}_.FullName -Destination ${'$'}outPath -Force -ErrorAction Stop
+                                    LogMsg ("Заменён через rename-aside (.mwold): " + ${'$'}rel)
+                                } else {
+                                    throw
+                                }
+                            }
                         } catch {
                             ${'$'}copyErrors++
                             LogMsg ("ERROR: Не удалось скопировать " + ${'$'}rel + ": " + ${'$'}_.Exception.Message)
@@ -848,7 +889,7 @@ object DesktopUpdateManager {
                     }
                     if (${'$'}copyErrors -eq 0) {
                         ${'$'}copied = ${'$'}true
-                        LogMsg "Пофайловое копирование завершено без ошибок"
+                        LogMsg "Умное пофайловое копирование завершено без ошибок"
                     } else {
                         LogMsg ("ERROR: Пофайловое копирование завершено с ошибками: " + ${'$'}copyErrors)
                     }
@@ -7735,6 +7776,11 @@ object DesktopYamlHelper {
 
         // 7. Программная защита QUIC (UDP:443 → TCP) из 4-й группы — инжектится только в runtime,
         //    строго после анти-петли и LAN DIRECT, но выше всех правил доменов и приложений (config.yaml остаётся чистым).
+        //    В режиме SELECTED дополнительно гарантируем QUIC-сниффинг в sniffer, чтобы UDP:443 пакеты на реальные IP
+        //    (из DNS HTTPS/SVCB ipv4hint) корректно определяли домен до оценки правил.
+        if (settings.quicBlockMode == DesktopQuicBlockMode.SELECTED && settings.quicBlockDomains.isNotEmpty()) {
+            yaml = ensureSnifferQuicEnabled(yaml)
+        }
         yaml = injectManagedQuicRules(
             yaml = yaml,
             mode = settings.quicBlockMode,
@@ -7743,6 +7789,57 @@ object DesktopYamlHelper {
         )
 
         return expandMultiHopRules(yaml, priorityMode = settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY)
+    }
+
+    private fun ensureSnifferQuicEnabled(yaml: String): String {
+        val lines = yaml.split("\n").toMutableList()
+        val snifferStart = lines.indexOfFirst {
+            it.isNotEmpty() && it[0] != ' ' && it[0] != '\t' && !it.trim().startsWith("#") && it.trim().startsWith("sniffer:")
+        }
+        if (snifferStart < 0) {
+            return yaml + "\nsniffer:\n  enable: true\n  sniff:\n    QUIC:\n      ports: [443]\n"
+        }
+        var snifferEnd = lines.size
+        for (i in (snifferStart + 1) until lines.size) {
+            val l = lines[i]
+            val t = l.trim()
+            if (l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                snifferEnd = i
+                break
+            }
+        }
+        var hasEnable = false
+        var sniffIdx = -1
+        var hasQuic = false
+        for (i in (snifferStart + 1) until snifferEnd) {
+            val t = lines[i].trim()
+            if (t.startsWith("#")) continue
+            if (t.startsWith("enable:")) {
+                hasEnable = true
+                if (t.substringAfter(":").trim().equals("false", ignoreCase = true)) {
+                    val ind = lines[i].takeWhile { it == ' ' || it == '\t' }
+                    lines[i] = "${ind}enable: true"
+                }
+            } else if (t == "sniff:" || t.startsWith("sniff:")) {
+                sniffIdx = i
+            } else if (t.startsWith("QUIC:")) {
+                hasQuic = true
+            }
+        }
+        if (!hasEnable) {
+            lines.add(snifferStart + 1, "  enable: true")
+            snifferEnd++
+            if (sniffIdx >= 0) sniffIdx++
+        }
+        if (!hasQuic) {
+            if (sniffIdx >= 0) {
+                val ind = lines[sniffIdx].takeWhile { it == ' ' || it == '\t' }
+                lines.addAll(sniffIdx + 1, listOf("${ind}  QUIC:", "${ind}    ports: [443]"))
+            } else {
+                lines.addAll(snifferEnd, listOf("  sniff:", "    QUIC:", "      ports: [443]"))
+            }
+        }
+        return lines.joinToString("\n")
     }
 
     private fun replaceTopLevelScalar(yaml: String, key: String, value: String): String {

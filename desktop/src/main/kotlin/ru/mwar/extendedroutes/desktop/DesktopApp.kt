@@ -17,6 +17,8 @@ import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -401,9 +403,9 @@ class DesktopAppController {
     var settings by mutableStateOf(DesktopSettingsStore.load())
     var configYaml by mutableStateOf(loadOrCreateConfig())
     var profiles by mutableStateOf(DesktopStoreManager.loadProfiles(configYaml))
-    var subscriptions by mutableStateOf(DesktopStoreManager.loadSubscriptions())
-    var proxyPatches by mutableStateOf(DesktopStoreManager.loadProxyPatches())
-    var syncHistory by mutableStateOf(DesktopStoreManager.loadSyncHistory())
+    var subscriptions by mutableStateOf<List<DesktopSubscriptionEntry>>(emptyList())
+    var proxyPatches by mutableStateOf<List<DesktopProxyPatchEntry>>(emptyList())
+    var syncHistory by mutableStateOf<List<DesktopSyncHistoryEntry>>(emptyList())
     var settingsSubTab by mutableIntStateOf(0) // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
     var logsSubTab by mutableIntStateOf(1) // 0: Журнал, 1: Топология, 2: Использование
     var running by mutableStateOf(false)
@@ -417,7 +419,7 @@ class DesktopAppController {
     var sessionHotVersionIds by mutableStateOf<List<String>>(emptyList())
     var hasHotReloadChanges by mutableStateOf(false)
     var hotReloadNotice by mutableStateOf("")
-    var pendingChange by mutableStateOf<DesktopPendingChangeRecord?>(DesktopPendingChangeStore.load())
+    var pendingChange by mutableStateOf<DesktopPendingChangeRecord?>(null)
     var dnsFlushNotice by mutableStateOf("")
     var pendingSyncConflict by mutableStateOf<DesktopSyncConflict?>(null)
     var syncBannerMsg by mutableStateOf("")
@@ -426,7 +428,28 @@ class DesktopAppController {
     var pendingTopologyReroutes by mutableStateOf<Map<String, DesktopTopologyPendingReroute>>(emptyMap())
     var topologyRerouteNotice by mutableStateOf("")
     var udpQuicSuggestions by mutableStateOf<List<DesktopUdpQuicSuggestion>>(emptyList())
-    var dismissedUdpQuicSuffixes by mutableStateOf(loadDismissedUdpQuicSuffixes())
+    var dismissedUdpQuicSuffixes by mutableStateOf<Set<String>>(emptySet())
+
+    fun hydrateDeferredStoresAsync() {
+        controllerScope.launch(Dispatchers.IO) {
+            val loadedSubs = runCatching { DesktopStoreManager.loadSubscriptions() }.getOrDefault(emptyList())
+            val loadedPatches = runCatching { DesktopStoreManager.loadProxyPatches() }.getOrDefault(emptyList())
+            val loadedHistory = runCatching { DesktopStoreManager.loadSyncHistory() }.getOrDefault(emptyList())
+            val loadedPending = runCatching { DesktopPendingChangeStore.load() }.getOrNull()
+            val loadedDismissed = runCatching { loadDismissedUdpQuicSuffixes() }.getOrDefault(emptySet())
+            subscriptions = loadedSubs
+            proxyPatches = loadedPatches
+            syncHistory = loadedHistory
+            pendingChange = loadedPending
+            dismissedUdpQuicSuffixes = loadedDismissed
+            // Удаляем возможные остаточные .mwold.* файлы после прошлого безопасного обновления на Windows
+            runCatching {
+                DesktopDirs.appDir.walkTopDown().maxDepth(4)
+                    .filter { it.isFile && it.name.contains(".mwold.") }
+                    .forEach { runCatching { it.delete() } }
+            }
+        }
+    }
     // Режим симуляции обезличенного JSON (песочница без записи на диск и без запуска реального ядра)
     var simModeActive by mutableStateOf(false)
     var simReport by mutableStateOf<DesktopSimValidationReport?>(null)
@@ -3707,8 +3730,13 @@ fun DesktopTooltipIconButton(
     }
 }
 
+private val LocalDesktopWindowActive = staticCompositionLocalOf { true }
+
 @Composable
-fun DesktopAppRoot(controller: DesktopAppController) {
+fun DesktopAppRoot(
+    controller: DesktopAppController,
+    isWindowActive: Boolean = true
+) {
     val s = controller.settings
     val isDark = when (s.themeMode) {
         DesktopThemeMode.DARK -> true
@@ -3740,16 +3768,22 @@ fun DesktopAppRoot(controller: DesktopAppController) {
     val scope = rememberCoroutineScope()
     val yamlScrollState = rememberScrollState()
     val yamlState = remember { DesktopYamlUiState(controller.configYaml) }
+    val latestWindowActive by rememberUpdatedState(isWindowActive)
 
     LaunchedEffect(controller.configYaml) {
         yamlState.syncFromExternalConfig(controller.configYaml)
-        controller.refreshUdpQuicSuggestions()
+        withContext(Dispatchers.IO) { controller.refreshUdpQuicSuggestions() }
     }
 
     LaunchedEffect(Unit) {
         while (true) {
-            controller.refreshEngineStates()
-            delay(4000)
+            withContext(Dispatchers.IO) { controller.refreshEngineStates() }
+            val stepMs = when {
+                !latestWindowActive -> 10_000L
+                controller.settings.lowResourceUiMode -> 7_000L
+                else -> 4_000L
+            }
+            delay(stepMs)
         }
     }
 
@@ -3768,35 +3802,62 @@ fun DesktopAppRoot(controller: DesktopAppController) {
     LaunchedEffect(controller.running, controller.simModeActive) {
         var tick = 0
         while (controller.running) {
-            val pollMs = if (tab == 0 || tab == 2) 1200L else 3500L
+            val winActive = latestWindowActive
+            val lowRes = controller.settings.lowResourceUiMode
+            val pinned = controller.settings.pinnedSpeedChartTabs
+            val speedChartVisible = when (tab) {
+                0 -> "home" in pinned
+                1 -> (if (controller.routesSubTab == 0) "routes_rules" else "routes_yaml") in pinned
+                2 -> controller.logsSubTab == 1 ||
+                    (controller.logsSubTab == 0 && "monitor_logs" in pinned) ||
+                    (controller.logsSubTab == 2 && "monitor_usage" in pinned)
+                3 -> "settings" in pinned
+                else -> false
+            }
+            val pollMs = when {
+                !winActive -> 6_500L
+                lowRes -> if (speedChartVisible || tab == 2) 2_400L else 5_500L
+                speedChartVisible || tab == 0 || tab == 2 -> 1_200L
+                else -> 3_500L
+            }
             if (controller.simModeActive) {
-                val baseDown = controller.snapshot.downSpeed.coerceAtLeast(12_000L)
-                val baseUp = controller.snapshot.upSpeed.coerceAtLeast(3_000L)
-                if (!controller.speedHistoryPaused) {
-                    val jitter = ((tick % 5) - 2) * 1400L
-                    controller.speedHistory = (controller.speedHistory + ((baseDown + jitter).coerceAtLeast(1024L) to baseUp)).takeLast(60)
+                if (winActive) {
+                    val baseDown = controller.snapshot.downSpeed.coerceAtLeast(12_000L)
+                    val baseUp = controller.snapshot.upSpeed.coerceAtLeast(3_000L)
+                    if (!controller.speedHistoryPaused) {
+                        val jitter = ((tick % 5) - 2) * 1400L
+                        controller.speedHistory = (controller.speedHistory + ((baseDown + jitter).coerceAtLeast(1024L) to baseUp)).takeLast(60)
+                    }
+                    if (tick % 4 == 0) {
+                        withContext(Dispatchers.IO) { controller.refreshUdpQuicSuggestions() }
+                    }
                 }
-                controller.refreshUdpQuicSuggestions()
                 tick++
                 delay(pollMs)
                 continue
             }
-            val snap = withContext(Dispatchers.IO) { controller.coreClient.getConnectionsSnapshot() }
             val coreLogs = withContext(Dispatchers.IO) { controller.coreClient.fetchLogs() }
-            controller.snapshot = snap
-            if (!controller.speedHistoryPaused) {
-                controller.speedHistory = (controller.speedHistory + (snap.downSpeed to snap.upSpeed)).takeLast(60)
-            }
             val currentLogLimit = controller.settings.logMaxLines.coerceIn(50, 20000)
             if (coreLogs.isNotEmpty()) {
-                DesktopSessionLogger.recordCoreLogs(coreLogs)
-                controller.logs = (coreLogs.reversed() + controller.logs).distinctBy { it.time + it.tag + it.message }.take(currentLogLimit)
-            } else if (controller.logs.size > currentLogLimit) {
+                withContext(Dispatchers.IO) { DesktopSessionLogger.recordCoreLogs(coreLogs) }
+                if (winActive) {
+                    controller.logs = (coreLogs.reversed() + controller.logs).distinctBy { it.time + it.tag + it.message }.take(currentLogLimit)
+                }
+            } else if (winActive && controller.logs.size > currentLogLimit) {
                 controller.logs = controller.logs.take(currentLogLimit)
             }
-            controller.refreshUdpQuicSuggestions()
-            if (tick % 3 == 0) {
-                controller.liveProxyGroups = withContext(Dispatchers.IO) { controller.coreClient.getProxyGroupsLive() }
+            if (winActive) {
+                val snap = withContext(Dispatchers.IO) { controller.coreClient.getConnectionsSnapshot() }
+                controller.snapshot = snap
+                if (!controller.speedHistoryPaused) {
+                    controller.speedHistory = (controller.speedHistory + (snap.downSpeed to snap.upSpeed)).takeLast(60)
+                }
+                if (tick % 4 == 0) {
+                    withContext(Dispatchers.IO) { controller.refreshUdpQuicSuggestions() }
+                }
+                if (tick % 3 == 0) {
+                    controller.liveProxyGroups = withContext(Dispatchers.IO) { controller.coreClient.getProxyGroupsLive() }
+                }
             }
             tick++
             delay(pollMs)
@@ -3884,6 +3945,7 @@ fun DesktopAppRoot(controller: DesktopAppController) {
                 LocalDesktopPalette provides palette,
                 LocalDesktopProxyColors provides proxyColors,
                 LocalCompactMode provides isCompact,
+                LocalDesktopWindowActive provides isWindowActive,
                 LocalDensity provides scaledDensity,
                 LocalTextStyle provides DesktopTypography.bodyMedium
             ) {
@@ -4916,6 +4978,11 @@ private fun DesktopRoutesCombinedTab(
                 }
             }
         }
+        DesktopPinnedSpeedChartIfEnabled(
+            controller = controller,
+            palette = palette,
+            tabKey = if (controller.routesSubTab == 0) "routes_rules" else "routes_yaml"
+        )
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (controller.routesSubTab == 0) {
                 DesktopProcessesTab(controller, palette, targetCandidates)
@@ -4954,6 +5021,8 @@ private fun DesktopDashboardTab(
         modifier = Modifier.fillMaxSize().verticalScroll(scroll),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        DesktopPinnedSpeedChartIfEnabled(controller, palette, "home")
+
         DesktopDashboardRoutingCard(
             controller = controller,
             palette = palette,
@@ -5441,16 +5510,20 @@ private fun DesktopDashboardRoutingCard(
         return String.format(Locale.US, "%02d:%02d:%02d", h, m, r)
     }
 
-    val pulseTransition = rememberInfiniteTransition(label = "desktopUnifiedHeroPulse")
-    val pulsePhase by pulseTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "desktopUnifiedHeroPhase"
-    )
+    val windowActive = LocalDesktopWindowActive.current
+    val pulsePhase = if ((controller.running || controller.restarting) && windowActive && !s.lowResourceUiMode) {
+        val pulseTransition = rememberInfiniteTransition(label = "desktopUnifiedHeroPulse")
+        val p by pulseTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "desktopUnifiedHeroPhase"
+        )
+        p
+    } else 0f
 
     val tunMissingLinux = DesktopPlatform.isLinux && !controller.isAdmin && !controller.linuxTunCapsReady && s.trafficMode == DesktopTrafficMode.TUN
     val tunMissingWindows = DesktopPlatform.isWindows && !controller.isAdmin && s.trafficMode == DesktopTrafficMode.TUN
@@ -13465,6 +13538,99 @@ private fun DesktopQuicManagedGroupCard(
                     }
                 }
             }
+
+            // Системная политика браузеров (QuicAllowed=0) — решает задержки Chromium из-за DNS HTTPS/SVCB (alpn=h3)
+            if (DesktopPlatform.isWindows || DesktopPlatform.isLinux) {
+                val policyScope = rememberCoroutineScope()
+                var browserPolicyStatus by remember { mutableStateOf<DesktopSettingsStore.DesktopBrowserQuicPolicyStatus?>(null) }
+                var browserPolicyBusy by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    browserPolicyStatus = withContext(Dispatchers.IO) { DesktopSettingsStore.BrowserQuicPolicy.queryStatus() }
+                }
+                val isBrowserQuicDisabled = browserPolicyStatus?.disabledInBrowsers == true
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (isBrowserQuicDisabled) palette.success.copy(alpha = 0.08f) else palette.editorBg)
+                        .border(1.dp, if (isBrowserQuicDisabled) palette.success.copy(alpha = 0.45f) else palette.divider, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = "Отключить QUIC в браузерах (политика QuicAllowed=0)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = if (isBrowserQuicDisabled) {
+                                    "Активно (${browserPolicyStatus?.scopeLabel.orEmpty()}): ${browserPolicyStatus?.activeBrowsers?.joinToString(", ").orEmpty()}"
+                                } else {
+                                    "Chromium может подвисать при тихом дропе UDP:443 из-за DNS HTTPS-записей (alpn=h3). Эта политика — системный аналог #enable-quic=Disabled."
+                                },
+                                fontSize = 9.5.sp,
+                                color = if (isBrowserQuicDisabled) palette.success else palette.textMuted
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    when {
+                                        browserPolicyBusy -> palette.surface
+                                        isBrowserQuicDisabled -> palette.danger.copy(alpha = 0.14f)
+                                        else -> palette.primary
+                                    }
+                                )
+                                .border(
+                                    1.dp,
+                                    when {
+                                        browserPolicyBusy -> palette.border
+                                        isBrowserQuicDisabled -> palette.danger.copy(alpha = 0.55f)
+                                        else -> palette.primary
+                                    },
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .clickable(enabled = !browserPolicyBusy) {
+                                    browserPolicyBusy = true
+                                    val targetDisable = !isBrowserQuicDisabled
+                                    policyScope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            DesktopSettingsStore.BrowserQuicPolicy.setQuicDisabled(targetDisable)
+                                        }
+                                        browserPolicyStatus = withContext(Dispatchers.IO) {
+                                            DesktopSettingsStore.BrowserQuicPolicy.queryStatus()
+                                        }
+                                        browserPolicyBusy = false
+                                        res.fold(
+                                            onSuccess = { msg -> onFeedback(msg) },
+                                            onFailure = { err -> onFeedback("Ошибка политики QUIC: ${err.message}") }
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    browserPolicyBusy -> "…"
+                                    isBrowserQuicDisabled -> "Вернуть QUIC"
+                                    else -> "Отключить QUIC"
+                                },
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isBrowserQuicDisabled) palette.danger else Color.White
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -15819,6 +15985,7 @@ private fun DesktopYamlCodeBlock(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DesktopYamlTab(
     controller: DesktopAppController,
@@ -17244,8 +17411,20 @@ private fun DesktopYamlTab(
             }
         }
 
+        // Отключаем встроенные авто-скачки BringIntoView у BasicTextField при первом клике/фокусе (как на Android)
+        val noBringIntoViewSpec = remember {
+            object : BringIntoViewSpec {
+                override fun calculateScrollDistance(
+                    offset: Float,
+                    size: Float,
+                    containerSize: Float
+                ): Float = 0f
+            }
+        }
+
         // Редактор конфига: либо 3 компактных аккордеона (1·2·3), либо единый сплошной YAML
         val defaultParts = remember { DesktopYamlHelper.splitYamlInto3Parts(DefaultDesktopConfig.defaultYaml) }
+        CompositionLocalProvider(LocalBringIntoViewSpec provides noBringIntoViewSpec) {
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -17582,6 +17761,7 @@ private fun DesktopYamlTab(
                 isCompact = isCompact,
                 onFeedback = { yamlFeedbackMsg = it }
             )
+        }
         }
     }
 
@@ -18521,6 +18701,25 @@ private fun DesktopLiveSpeedChartCard(
     }
 }
 
+@Composable
+private fun DesktopPinnedSpeedChartIfEnabled(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    tabKey: String
+) {
+    if (tabKey !in controller.settings.pinnedSpeedChartTabs) return
+    val snap = controller.snapshot
+    DesktopLiveSpeedChartCard(
+        history = controller.speedHistory,
+        currentDownBps = snap.downSpeed,
+        currentUpBps = snap.upSpeed,
+        paused = controller.speedHistoryPaused,
+        onTogglePause = { controller.speedHistoryPaused = !controller.speedHistoryPaused },
+        onReset = { controller.speedHistory = emptyList() },
+        palette = palette
+    )
+}
+
 private data class DesktopTopologyRuleChoiceState(
     val rightKey: String,
     val targetValue: String,
@@ -18648,6 +18847,12 @@ private fun DesktopLogAndTopologyTab(
                 onEnableGlobal = { controller.enableGlobalQuicBlock() },
                 onDismiss = { controller.dismissUdpQuicSuggestion(it) }
             )
+        }
+
+        if (mode == 0) {
+            DesktopPinnedSpeedChartIfEnabled(controller, palette, "monitor_logs")
+        } else if (mode == 2) {
+            DesktopPinnedSpeedChartIfEnabled(controller, palette, "monitor_usage")
         }
 
         when (mode) {
@@ -19212,16 +19417,20 @@ private fun DesktopLogAndTopologyTab(
                     rightCoords.keys.toList().forEach { k -> if (k !in valid) rightCoords.remove(k) }
                 }
 
-                val shimmerTransition = rememberInfiniteTransition(label = "desktop_topo_shimmer")
-                val shimmerAlpha by shimmerTransition.animateFloat(
-                    initialValue = 0.30f,
-                    targetValue = 1.0f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 820, easing = LinearEasing),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "desktop_topo_shimmer_alpha"
-                )
+                val topoWinActive = LocalDesktopWindowActive.current
+                val shimmerAlpha = if (topoWinActive && !controller.settings.lowResourceUiMode && controller.running) {
+                    val shimmerTransition = rememberInfiniteTransition(label = "desktop_topo_shimmer")
+                    val a by shimmerTransition.animateFloat(
+                        initialValue = 0.30f,
+                        targetValue = 1.0f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 820, easing = LinearEasing),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "desktop_topo_shimmer_alpha"
+                    )
+                    a
+                } else 0.72f
 
                 val latestExits by rememberUpdatedState(exits)
                 val latestRightItems by rememberUpdatedState(rightItems)
@@ -20865,6 +21074,8 @@ private fun DesktopSettingsTab(
                 }
             }
         }
+
+        DesktopPinnedSpeedChartIfEnabled(controller, palette, "settings")
 
         when (subTab) {
             0 -> {
@@ -23180,6 +23391,131 @@ private fun DesktopSettingsSystemAndThemeSection(
                                 }
                             }
                         }
+                    }
+
+                    // Закрепление графика скорости сети из Топологии на выбранных вкладках
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Закрепить график скорости сети во вкладках",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "График отображается на том же уровне, что и в Топологии, аккуратно смещая содержимое (включая кнопку VPN) ниже.",
+                                    fontSize = 10.sp,
+                                    color = palette.textMuted
+                                )
+                            }
+                        }
+                        val chartTabOptions = listOf(
+                            "home" to "Главная",
+                            "routes_rules" to "Правила",
+                            "routes_yaml" to "Конфиг (YAML)",
+                            "monitor_logs" to "Журнал",
+                            "monitor_usage" to "Использование",
+                            "settings" to "Настройки"
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.primarySoftBg)
+                                    .border(1.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Text("✓ Топология (всегда)", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
+                            }
+                            chartTabOptions.forEach { (key, lbl) ->
+                                val pinned = key in s.pinnedSpeedChartTabs
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (pinned) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (pinned) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            val next = if (pinned) s.pinnedSpeedChartTabs - key else (s.pinnedSpeedChartTabs + key).distinct()
+                                            controller.updateSettings(s.copy(pinnedSpeedChartTabs = next), writeSync = false)
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = (if (pinned) "✓ " else "+ ") + lbl,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (pinned) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (pinned) palette.secondaryActionContent else palette.textPrimary
+                                    )
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                enabled = s.pinnedSpeedChartTabs.size < chartTabOptions.size,
+                                onClick = {
+                                    controller.updateSettings(
+                                        s.copy(pinnedSpeedChartTabs = chartTabOptions.map { it.first }),
+                                        writeSync = false
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp)
+                            ) { Text("Закрепить везде", fontSize = 10.5.sp) }
+                            OutlinedButton(
+                                enabled = s.pinnedSpeedChartTabs.isNotEmpty(),
+                                onClick = {
+                                    controller.updateSettings(s.copy(pinnedSpeedChartTabs = emptyList()), writeSync = false)
+                                },
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp)
+                            ) { Text("Только Топология", fontSize = 10.5.sp) }
+                        }
+                    }
+
+                    // Экономный режим интерфейса (снижение нагрузки на RAM/CPU/встройку GPU, например при запуске локальных LLM)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (s.lowResourceUiMode) palette.primarySoftBg else palette.editorBg)
+                            .border(1.dp, if (s.lowResourceUiMode) palette.primary.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Лёгкий режим интерфейса (экономия RAM / GPU)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "Отключает фоновые анимации и снижает частоту опроса интерфейса. Для ноутбуков со встройкой под высокой нагрузкой (LLM) также рекомендуется рендер «Программный (CPU)» ниже.",
+                                fontSize = 10.sp,
+                                color = palette.textMuted
+                            )
+                        }
+                        Switch(
+                            checked = s.lowResourceUiMode,
+                            onCheckedChange = { enabled ->
+                                controller.updateSettings(s.copy(lowResourceUiMode = enabled), writeSync = false)
+                            }
+                        )
                     }
 
                     // Сворачиваемый блок рендеринга (Skiko API)

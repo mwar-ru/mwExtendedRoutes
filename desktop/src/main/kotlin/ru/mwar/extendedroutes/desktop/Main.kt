@@ -500,20 +500,21 @@ private class MultiResIconPainter(
     }
 }
 
-private fun buildTrayPaintersByState(
-    rawIcons: Map<Int, java.awt.image.BufferedImage>
-): Map<DesktopTrayConnectionState, Painter> {
-    if (rawIcons.isEmpty()) {
-        return DesktopTrayConnectionState.entries.associateWith { MwTrayIconPainter }
-    }
-    // Для трея достаточно размеров до 64px (16, 20, 24, 28, 30, 32, 36, 40, 48, 64), чтобы мгновенно генерировать все состояния
-    val traySubset = rawIcons.filterKeys { it <= 64 }.ifEmpty { rawIcons }
-    return DesktopTrayConnectionState.entries.associateWith { st ->
-        val map = LinkedHashMap<Int, ImageBitmap>()
-        for ((sz, raw) in traySubset) {
-            map[sz] = renderTrayIconWithContourAndBadge(raw, st.colorRgb).toComposeImageBitmap()
+private class LazyTrayPainterCache(
+    private val rawIcons: Map<Int, java.awt.image.BufferedImage>
+) {
+    private val traySubset = rawIcons.filterKeys { it <= 64 }.ifEmpty { rawIcons }
+    private val cache = mutableMapOf<DesktopTrayConnectionState, Painter>()
+
+    fun painterFor(state: DesktopTrayConnectionState): Painter {
+        if (traySubset.isEmpty()) return MwTrayIconPainter
+        return cache.getOrPut(state) {
+            val map = LinkedHashMap<Int, ImageBitmap>()
+            for ((sz, raw) in traySubset) {
+                map[sz] = renderTrayIconWithContourAndBadge(raw, state.colorRgb).toComposeImageBitmap()
+            }
+            MultiResIconPainter(map)
         }
-        MultiResIconPainter(map)
     }
 }
 
@@ -544,10 +545,10 @@ fun main(args: Array<String>) {
     application {
         val controller = remember { DesktopAppController() }
         val baseRawAwtIcons = remember { loadBaseRawAwtIcons() }
-        val trayPaintersByState = remember(baseRawAwtIcons) { buildTrayPaintersByState(baseRawAwtIcons) }
+        val trayPainterCache = remember(baseRawAwtIcons) { LazyTrayPainterCache(baseRawAwtIcons) }
         val multiResAwtIcons = remember { loadMultiResAwtIcons() }
         val currentTrayState = DesktopTrayConnectionState.resolve(controller)
-        val trayIconPainter = trayPaintersByState[currentTrayState] ?: MwTrayIconPainter
+        val trayIconPainter = remember(trayPainterCache, currentTrayState) { trayPainterCache.painterFor(currentTrayState) }
         val launchedMinimized = remember {
             args.any { it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true) }
         }
@@ -593,6 +594,7 @@ fun main(args: Array<String>) {
         }
 
         LaunchedEffect(Unit) {
+            controller.hydrateDeferredStoresAsync()
             withContext(Dispatchers.IO) {
                 DesktopLinuxMenuIntegration.ensureInstalled { lvl, msg ->
                     controller.addLog(lvl, "Linux", msg)
@@ -713,7 +715,7 @@ fun main(args: Array<String>) {
                         }
                     }
                 }
-                DesktopAppRoot(controller)
+                DesktopAppRoot(controller, isWindowActive = windowVisible && !windowState.isMinimized)
             }
         }
     }

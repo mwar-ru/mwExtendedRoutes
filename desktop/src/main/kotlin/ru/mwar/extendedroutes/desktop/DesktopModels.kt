@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.5"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.6"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -1995,6 +1995,18 @@ object DesktopSettingsStore {
                 DesktopPendingChangeStore.load()?.let { pending ->
                     put("pendingHotChange", pending.toJson())
                 }
+                val sharedNamedArr = DesktopStoreManager.serializeSharedNamedVersionsArray()
+                if (sharedNamedArr.length() > 0) {
+                    put("namedConfigVersions", sharedNamedArr)
+                }
+                val deletedNamedObj = DesktopStoreManager.serializeDeletedNamedVersionsObject()
+                if (deletedNamedObj.length() > 0) {
+                    put("deletedNamedConfigVersions", deletedNamedObj)
+                }
+                DesktopStoreManager.resolveActiveManualNamedSnapshot()?.let { activeNamed ->
+                    put("sourceActiveNamedVersionKey", activeNamed.id)
+                    put("sourceActiveNamedVersionTitle", activeNamed.label)
+                }
             })
         }
         return root.toString(2)
@@ -2263,8 +2275,16 @@ object DesktopSettingsStore {
             pwdttLastWorkingDeviceId = impPwdttLastDev,
             pwdttKnownPairs = impKnownPairs
         )
+        val namedMerge = DesktopStoreManager.mergeSharedNamedVersions(
+            incomingArr = extras?.optJSONArray("namedConfigVersions"),
+            incomingDeletedObj = extras?.optJSONObject("deletedNamedConfigVersions")
+        )
+        val localActiveNamed = DesktopStoreManager.resolveActiveManualNamedSnapshot()
+        val srcNamedKey = extras?.optString("sourceActiveNamedVersionKey", "")?.trim().orEmpty()
+        val srcNamedTitle = extras?.optString("sourceActiveNamedVersionTitle", "")?.trim().orEmpty()
+
         val sharedTop = root.optString("sharedConfigYaml", "").trim()
-        val importedYaml = if (sharedTop.isNotEmpty()) {
+        val rawImportedYaml = if (sharedTop.isNotEmpty()) {
             sharedTop
         } else {
             chosenProfile?.let { prof ->
@@ -2279,6 +2299,19 @@ object DesktopSettingsStore {
                     } else null
                 }
             }
+        }
+        // Если на устройстве выбрана конкретная именованная версия:
+        // 1) если в общих версиях обновилась именно ОНА — сразу подтягиваем её обновлённый YAML;
+        // 2) если другой девайс правил/активировал ДРУГУЮ именованную версию — текущий конфиг этого устройства НЕ трогаем (тихое обновление списка версий);
+        // 3) если оба устройства работают с ОДНОЙ и той же именованной версией — подтягиваем живые правки sharedConfigYaml.
+        val importedYaml: String? = when {
+            namedMerge.updatedActiveYaml != null -> namedMerge.updatedActiveYaml
+            localActiveNamed != null && (srcNamedKey.isNotEmpty() || srcNamedTitle.isNotEmpty()) -> {
+                val sameNamed = (srcNamedKey.isNotEmpty() && localActiveNamed.id == srcNamedKey) ||
+                    (srcNamedTitle.isNotEmpty() && localActiveNamed.label.trim().equals(srcNamedTitle, ignoreCase = true))
+                if (sameNamed) rawImportedYaml else null
+            }
+            else -> rawImportedYaml
         }
         return next to importedYaml
     }
@@ -3295,6 +3328,29 @@ object DesktopConfigAnonymizer {
                     }
                 }
             }
+            extras.optJSONArray("namedConfigVersions")?.let { nvArr ->
+                for (i in 0 until nvArr.length()) {
+                    val nv = nvArr.optJSONObject(i) ?: continue
+                    nv.put("syncKey", "ver-${i + 1}")
+                    nv.put("title", "Version${i + 1}")
+                    val fullNvYaml = nv.optString("yaml", "").ifBlank {
+                        DesktopYamlHelper.mergeYaml3Parts(
+                            nv.optString("baseYaml", ""),
+                            nv.optString("proxiesYaml", ""),
+                            nv.optString("rulesYaml", "")
+                        )
+                    }
+                    val anonNvYaml = anonymizeYaml(fullNvYaml, proxyMap, groupMap)
+                    val parts = DesktopYamlHelper.splitYamlInto3Parts(anonNvYaml)
+                    nv.put("yaml", anonNvYaml)
+                    nv.put("baseYaml", parts.first)
+                    nv.put("proxiesYaml", parts.second)
+                    nv.put("rulesYaml", parts.third)
+                }
+            }
+            extras.remove("deletedNamedConfigVersions")
+            if (extras.has("sourceActiveNamedVersionKey")) extras.put("sourceActiveNamedVersionKey", "ver-active")
+            if (extras.has("sourceActiveNamedVersionTitle")) extras.put("sourceActiveNamedVersionTitle", "ActiveVersion")
         }
 
         return root.toString(2)

@@ -423,6 +423,7 @@ class DesktopAppController {
     var dnsFlushNotice by mutableStateOf("")
     var pendingSyncConflict by mutableStateOf<DesktopSyncConflict?>(null)
     var syncBannerMsg by mutableStateOf("")
+    var yamlHistoryRevision by mutableIntStateOf(0)
     var syncLastError by mutableStateOf("")
     var pendingChangesFromExternalSync by mutableStateOf(false)
     var pendingTopologyReroutes by mutableStateOf<Map<String, DesktopTopologyPendingReroute>>(emptyMap())
@@ -3077,6 +3078,7 @@ class DesktopAppController {
         }
         syncLastError = ""
         syncHistory = DesktopStoreManager.loadSyncHistory()
+        yamlHistoryRevision++
         val (extSettings, extYaml) = parsed
         val resolvedExtYaml = extYaml ?: configYaml
         val refreshedProfiles = DesktopStoreManager.loadProfiles(resolvedExtYaml)
@@ -3112,6 +3114,18 @@ class DesktopAppController {
         }
     }
 
+    fun notifyNamedVersionsChanged() {
+        yamlHistoryRevision++
+        if (simModeActive) return
+        if (settings.autoSyncEnabled && settings.autoSyncFilePath.isNotBlank()) {
+            val s = settings
+            val yaml = configYaml
+            controllerScope.launch(Dispatchers.IO) {
+                runCatching { maybeWriteAutoSyncFile(s, yaml) }
+            }
+        }
+    }
+
     private fun applyExternalSyncPayload(
         rawJson: String,
         fileHash: String,
@@ -3130,7 +3144,15 @@ class DesktopAppController {
         DesktopSettingsStore.save(mergedSettings)
         configYaml = extYaml
         DesktopDirs.configFile.writeText(extYaml, Charsets.UTF_8)
-        DesktopStoreManager.recordYamlSnapshot(extYaml, "Внешняя синхронизация JSON")
+        val activeNamed = DesktopStoreManager.resolveActiveManualNamedSnapshot()
+        if (activeNamed != null &&
+            DesktopYamlHelper.normalizeYaml(activeNamed.yaml) == DesktopYamlHelper.normalizeYaml(extYaml)
+        ) {
+            DesktopStoreManager.saveActiveVersionId(activeNamed.id, preserveLastManual = false)
+        } else {
+            DesktopStoreManager.recordYamlSnapshot(extYaml, "Внешняя синхронизация JSON")
+        }
+        yamlHistoryRevision++
         lastSyncedFileHash = fileHash
         lastSyncedLocalFingerprint = computeRuntimeFingerprint(mergedSettings, extYaml)
         syncLastError = ""
@@ -3140,12 +3162,18 @@ class DesktopAppController {
         pendingTopologyReroutes = emptyMap()
         topologyRerouteNotice = ""
         refreshConfigNeedsRestart()
-        syncBannerMsg = if (running && configNeedsRestart) {
-            "Подтянуты внешние изменения из JSON — проверьте и перезапустите роутер"
-        } else {
-            "Подтянуты изменения из файла синхронизации"
+        val verTitle = activeNamed?.label?.takeIf { it.isNotBlank() }
+        syncBannerMsg = when {
+            running && configNeedsRestart && verTitle != null ->
+                "Версия «$verTitle» обновлена из синхронизации — проверьте и перезапустите роутер"
+            running && configNeedsRestart ->
+                "Подтянуты внешние изменения из JSON — проверьте и перезапустите роутер"
+            verTitle != null ->
+                "Версия «$verTitle» обновлена из синхронизации"
+            else ->
+                "Подтянуты изменения из файла синхронизации"
         }
-        addLog("INFO", "Sync", "Подтянуты внешние изменения из JSON (без авто-перезапуска)")
+        addLog("INFO", "Sync", if (verTitle != null) "Версия «$verTitle» обновлена из внешнего JSON (без авто-перезапуска)" else "Подтянуты внешние изменения из JSON (без авто-перезапуска)")
     }
 
     fun resolveSyncConflictAcceptExternal() {
@@ -17909,8 +17937,8 @@ private fun DesktopYamlTab(
                 isNamed = true
             )
         }
-        var historyList by remember(showSaveNamedDialog) { mutableStateOf(DesktopStoreManager.loadYamlHistory()) }
-        var activeVersionId by remember(showSaveNamedDialog, showHistoryDialog) {
+        var historyList by remember(showSaveNamedDialog, controller.yamlHistoryRevision) { mutableStateOf(DesktopStoreManager.loadYamlHistory()) }
+        var activeVersionId by remember(showSaveNamedDialog, showHistoryDialog, controller.yamlHistoryRevision) {
             mutableStateOf(DesktopStoreManager.loadActiveVersionId())
         }
         var historyFilter by remember { mutableIntStateOf(0) } // 0: Все, 1: 📌 Именованные, 2: Авто
@@ -18251,9 +18279,11 @@ private fun DesktopYamlTab(
                                                     .background(palette.surface)
                                                     .border(1.dp, palette.danger.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
                                                     .clickable {
+                                                        val wasNamed = DesktopStoreManager.isManualNamedSnapshot(snap)
                                                         DesktopStoreManager.deleteYamlSnapshot(snap.id)
                                                         historyList = DesktopStoreManager.loadYamlHistory()
                                                         activeVersionId = DesktopStoreManager.loadActiveVersionId()
+                                                        if (wasNamed) controller.notifyNamedVersionsChanged()
                                                     }
                                                     .padding(horizontal = 8.dp, vertical = 5.dp)
                                             ) {
@@ -18277,6 +18307,7 @@ private fun DesktopYamlTab(
                                                     DesktopStoreManager.renameYamlSnapshot(snap.id, renameSnapInput.trim())
                                                     historyList = DesktopStoreManager.loadYamlHistory()
                                                     renamingSnapId = null
+                                                    controller.notifyNamedVersionsChanged()
                                                 }
                                             ) { Text("ОК", fontSize = 10.sp) }
                                         }
@@ -18464,6 +18495,9 @@ private fun DesktopYamlTab(
                                         markActive = true
                                     )
                                     activeVersionId = DesktopStoreManager.loadActiveVersionId()
+                                    if (DesktopStoreManager.isManualNamedSnapshot(targetOverwriteSnap)) {
+                                        controller.notifyNamedVersionsChanged()
+                                    }
                                     yamlFeedbackMsg = "Версия «${targetOverwriteSnap.label}» перезаписана текущими настройками"
                                     overwritingSnap = null
                                 },
@@ -18571,6 +18605,7 @@ private fun DesktopYamlTab(
                         onClick = {
                             val merged = yamlState.composeFullYaml(splitBlocks)
                             DesktopStoreManager.recordYamlSnapshot(merged, namedSnapshotInput.trim(), isNamed = true)
+                            controller.notifyNamedVersionsChanged()
                             yamlFeedbackMsg = "Сохранена именованная версия «${namedSnapshotInput.trim()}»"
                             showSaveNamedDialog = false
                         }

@@ -1896,13 +1896,24 @@ class MainActivity : ComponentActivity() {
                         ConfigHistoryManager.listVersions(filesDir)
                     },
                     onRenameVersion = { version, newTitle ->
-                        ConfigHistoryManager.renameVersion(filesDir, version, newTitle)
+                        val res = ConfigHistoryManager.renameVersion(filesDir, version, newTitle)
+                        ProfileStore.notifyNamedVersionsChanged(this)
+                        res
                     },
                     onOverwriteVersion = { version, parts ->
-                        ConfigHistoryManager.overwriteVersion(filesDir, version, parts, markActive = true)
+                        val res = ConfigHistoryManager.overwriteVersion(filesDir, version, parts, markActive = true)
+                        if (ConfigHistoryManager.isManualNamed(version)) {
+                            ProfileStore.notifyNamedVersionsChanged(this)
+                        }
+                        res
                     },
                     onDeleteVersion = { version ->
-                        ConfigHistoryManager.deleteVersion(filesDir, version)
+                        val wasManual = ConfigHistoryManager.isManualNamed(version)
+                        val res = ConfigHistoryManager.deleteVersion(filesDir, version)
+                        if (wasManual) {
+                            ProfileStore.notifyNamedVersionsChanged(this)
+                        }
+                        res
                     },
                     onDismissMigration = {
                         ConfigHistoryManager.dismissMigrationNotice(filesDir)
@@ -4050,8 +4061,8 @@ private fun MwAppRoot(
                                 unifiedField = TextFieldValue(comb)
                                 lastUnifiedSyncedCombined = comb
                                 savedParts = loadedParts
-                                configVersions = ConfigHistoryManager.listVersions(context.filesDir)
                             }
+                            configVersions = ConfigHistoryManager.listVersions(context.filesDir)
                             profileCollection = imp.collection
                             ProfileStore.markSyncedState(
                                 context,
@@ -4059,14 +4070,21 @@ private fun MwAppRoot(
                                 ProfileStore.computeLocalFingerprint(context, loadedParts)
                             )
                             if (changedFromSaved) {
+                                val activeNamedTitle = ConfigHistoryManager.resolveActiveManualNamedVersion(context.filesDir)
+                                    ?.note?.trim().orEmpty()
+                                val syncSourceLabel = if (activeNamedTitle.isNotBlank()) {
+                                    "Версия «$activeNamedTitle» обновлена из синхронизации"
+                                } else {
+                                    "Подтянуты внешние изменения из JSON"
+                                }
                                 if (CoreState.state.value.running && changedFromApplied) {
                                     CoreState.setConfigNeedsRestart(true)
-                                    externalSyncBanner = "Подтянуты внешние изменения из JSON — проверьте и перезапустите VPN"
+                                    externalSyncBanner = "$syncSourceLabel — проверьте и перезапустите VPN"
                                 } else {
                                     if (CoreState.state.value.running && !changedFromApplied) {
                                         CoreState.setConfigNeedsRestart(false)
                                     }
-                                    externalSyncBanner = "Подтянуты внешние изменения из JSON"
+                                    externalSyncBanner = syncSourceLabel
                                 }
                                 syncConfig = ProfileStore.recordSyncStatus(context, "Подтянуто из файла", errorMsg = "")
                                 pendingTopologyReroutes = emptyMap()

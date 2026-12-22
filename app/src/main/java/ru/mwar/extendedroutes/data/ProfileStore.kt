@@ -1189,6 +1189,18 @@ object ProfileStore {
             CoreState.loadPendingChangeFromDisk(context)?.let { pending ->
                 extras.put("pendingHotChange", pending.toJson())
             }
+            val sharedNamedArr = ConfigHistoryManager.exportSharedNamedVersionsJson(context.filesDir)
+            if (sharedNamedArr.length() > 0) {
+                extras.put("namedConfigVersions", sharedNamedArr)
+            }
+            val deletedNamedObj = ConfigHistoryManager.exportDeletedNamedVersionsJson(context.filesDir)
+            if (deletedNamedObj.length() > 0) {
+                extras.put("deletedNamedConfigVersions", deletedNamedObj)
+            }
+            ConfigHistoryManager.resolveActiveManualNamedVersion(context.filesDir)?.let { activeNamed ->
+                extras.put("sourceActiveNamedVersionKey", activeNamed.syncKey.ifBlank { activeNamed.id })
+                extras.put("sourceActiveNamedVersionTitle", activeNamed.note)
+            }
             root.put("backupExtras", extras)
         }
         return root.toString(2)
@@ -1505,10 +1517,22 @@ object ProfileStore {
                 }
             }
 
+            val namedMerge = ConfigHistoryManager.mergeSharedNamedVersions(
+                filesDir = context.filesDir,
+                incomingArr = extras?.optJSONArray("namedConfigVersions"),
+                incomingDeletedObj = extras?.optJSONObject("deletedNamedConfigVersions")
+            )
+            val localActiveNamed = ConfigHistoryManager.resolveActiveManualNamedVersion(context.filesDir)
+            val srcNamedKey = extras?.optString("sourceActiveNamedVersionKey", "")?.trim().orEmpty()
+            val srcNamedTitle = extras?.optString("sourceActiveNamedVersionTitle", "")?.trim().orEmpty()
+
             val chosen = resolveProfileForDevice(finalCol, sync.deviceName, sync.activeProfileId)
-            // Применяем единый общий YAML из файла синхронизации (не затирая локальные правила профилей)
+            // Применяем единый общий YAML из файла синхронизации с учётом выбранной на устройстве именованной версии:
+            // 1) если в общих версиях обновилась именно активная на этом устройстве именованная версия — сразу применяем её;
+            // 2) если на этом устройстве выбрана своя именованная версия, а правки были в другой — рабочий конфиг не трогаем;
+            // 3) если оба устройства работают с одной и той же версией (или без именованной версии) — подтягиваем sharedConfigYaml.
             val sharedYamlRaw = root.optString("sharedConfigYaml", "").trim()
-            val importedSharedParts = if (sharedYamlRaw.isNotEmpty()) {
+            val rawImportedSharedParts = if (sharedYamlRaw.isNotEmpty()) {
                 val sp = parseModularYaml(sharedYamlRaw)
                 ConfigParts(
                     base = sp.first ?: CoreState.defaultBaseConfigYaml,
@@ -1518,8 +1542,29 @@ object ProfileStore {
             } else {
                 (importedCol.profiles.maxByOrNull { it.updatedAtMs } ?: chosen).toConfigParts()
             }
-            if (normYaml(importedSharedParts.combineToConfigYaml()) != normYaml(currentParts.combineToConfigYaml())) {
-                ConfigHistoryManager.saveParts(context.filesDir, importedSharedParts, "Синхронизация (единый YAML)", isNamed = false)
+            when {
+                namedMerge.updatedActiveParts != null -> {
+                    val upd = namedMerge.updatedActiveParts
+                    if (normYaml(upd.combineToConfigYaml()) != normYaml(currentParts.combineToConfigYaml())) {
+                        ConfigHistoryManager.writeActivePartsWithoutSnapshot(context.filesDir, upd)
+                        namedMerge.updatedActiveVersionId?.let { id ->
+                            ConfigHistoryManager.setActiveVersionId(context.filesDir, id, preserveLastManual = false)
+                        }
+                    }
+                }
+                localActiveNamed != null && (srcNamedKey.isNotEmpty() || srcNamedTitle.isNotEmpty()) -> {
+                    val localKey = localActiveNamed.syncKey.ifBlank { localActiveNamed.id }
+                    val sameNamed = (srcNamedKey.isNotEmpty() && localKey == srcNamedKey) ||
+                        (srcNamedTitle.isNotEmpty() && localActiveNamed.note.trim().equals(srcNamedTitle, ignoreCase = true))
+                    if (sameNamed && normYaml(rawImportedSharedParts.combineToConfigYaml()) != normYaml(currentParts.combineToConfigYaml())) {
+                        ConfigHistoryManager.saveParts(context.filesDir, rawImportedSharedParts, "Синхронизация (единый YAML)", isNamed = false)
+                    }
+                }
+                else -> {
+                    if (normYaml(rawImportedSharedParts.combineToConfigYaml()) != normYaml(currentParts.combineToConfigYaml())) {
+                        ConfigHistoryManager.saveParts(context.filesDir, rawImportedSharedParts, "Синхронизация (единый YAML)", isNamed = false)
+                    }
+                }
             }
             activateProfile(context, chosen.id, saveCurrentFirst = false)
 
@@ -1702,6 +1747,10 @@ object ProfileStore {
     }
 
     private fun maybeAutoWriteSharedFile(context: Context) {
+        scheduleAutoWriteSharedFile(context, partsOverride = null)
+    }
+
+    fun notifyNamedVersionsChanged(context: Context) {
         scheduleAutoWriteSharedFile(context, partsOverride = null)
     }
 
@@ -3296,6 +3345,29 @@ object ConfigAnonymizer {
                 }
                 extras.put("wdttKnownPairs", masked)
             }
+            extras.optJSONArray("namedConfigVersions")?.let { nvArr ->
+                for (i in 0 until nvArr.length()) {
+                    val nv = nvArr.optJSONObject(i) ?: continue
+                    nv.put("syncKey", "ver-${i + 1}")
+                    nv.put("title", "Version${i + 1}")
+                    val fullNvYaml = nv.optString("yaml", "").ifBlank {
+                        listOf(
+                            nv.optString("baseYaml", "").trim(),
+                            nv.optString("proxiesYaml", "").trim(),
+                            nv.optString("rulesYaml", "").trim()
+                        ).filter { it.isNotEmpty() }.joinToString("\n\n")
+                    }
+                    val anonNvYaml = anonymizeYaml(fullNvYaml, proxyMap, groupMap)
+                    val parts = ProfileStore.parseModularYaml(anonNvYaml)
+                    nv.put("yaml", anonNvYaml)
+                    nv.put("baseYaml", parts.first.orEmpty())
+                    nv.put("proxiesYaml", parts.second.orEmpty())
+                    nv.put("rulesYaml", parts.third.orEmpty())
+                }
+            }
+            extras.remove("deletedNamedConfigVersions")
+            if (extras.has("sourceActiveNamedVersionKey")) extras.put("sourceActiveNamedVersionKey", "ver-active")
+            if (extras.has("sourceActiveNamedVersionTitle")) extras.put("sourceActiveNamedVersionTitle", "ActiveVersion")
         }
 
         return root.toString(2)

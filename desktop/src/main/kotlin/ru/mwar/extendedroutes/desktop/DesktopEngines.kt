@@ -3861,7 +3861,16 @@ data class DesktopYamlSnapshot(
     val label: String,
     val timestamp: String,
     val yaml: String,
-    val isNamed: Boolean = false
+    val isNamed: Boolean = false,
+    val updatedAtMs: Long = 0L
+)
+
+data class DesktopNamedVersionsMergeResult(
+    val changed: Boolean = false,
+    val activeNamedKey: String? = null,
+    val activeNamedTitle: String? = null,
+    val updatedActiveYaml: String? = null,
+    val updatedActiveVersionId: String? = null
 )
 
 data class DesktopSyncHistoryEntry(
@@ -3901,6 +3910,7 @@ object DesktopStoreManager {
     private val lastManualVersionFile: File get() = File(DesktopDirs.dataDir, "yaml_last_manual_version.txt")
     private val proxyPatchesFile: File get() = File(DesktopDirs.dataDir, "proxy_patches.json")
     private val syncHistoryFile: File get() = File(DesktopDirs.dataDir, "sync_history.json")
+    private val deletedNamedVersionsFile: File get() = File(DesktopDirs.dataDir, "deleted_named_versions.json")
 
     fun loadSyncHistory(): List<DesktopSyncHistoryEntry> {
         if (!syncHistoryFile.exists()) return emptyList()
@@ -4344,18 +4354,272 @@ object DesktopStoreManager {
         return if (present.isEmpty()) "Geo-базы ещё не скачаны" else present.joinToString(" · ")
     }
 
+    private fun parseSnapshotTimestampMs(timestamp: String): Long {
+        if (timestamp.isBlank()) return 0L
+        return runCatching {
+            SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).parse(timestamp)?.time ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    private fun formatSnapshotTimestamp(ms: Long): String {
+        val safe = if (ms > 0L) ms else System.currentTimeMillis()
+        return SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date(safe))
+    }
+
+    fun isManualNamedSnapshot(s: DesktopYamlSnapshot): Boolean =
+        s.isNamed && !s.label.startsWith(SMART_RULES_VERSION_PREFIX)
+
+    fun resolveActiveManualNamedSnapshot(): DesktopYamlSnapshot? {
+        val list = loadYamlHistory()
+        val activeId = loadActiveVersionId()
+        if (!activeId.isNullOrBlank()) {
+            val active = list.firstOrNull { it.id == activeId }
+            if (active != null && isManualNamedSnapshot(active)) return active
+        }
+        val lastManualId = loadLastManualVersionId()
+        if (!lastManualId.isNullOrBlank()) {
+            val manual = list.firstOrNull { it.id == lastManualId }
+            if (manual != null && isManualNamedSnapshot(manual)) return manual
+        }
+        return null
+    }
+
+    private fun titleTombstoneKey(label: String): String =
+        "title:" + label.trim().lowercase(Locale.US)
+
+    private fun loadDeletedNamedVersions(): MutableMap<String, Long> {
+        if (!deletedNamedVersionsFile.exists()) return linkedMapOf()
+        return runCatching {
+            val obj = JSONObject(deletedNamedVersionsFile.readText(Charsets.UTF_8))
+            val out = linkedMapOf<String, Long>()
+            val cutoff = System.currentTimeMillis() - 90L * 24L * 3600L * 1000L
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                val ts = obj.optLong(k, 0L)
+                if (k.isNotEmpty() && ts >= cutoff) out[k] = ts
+            }
+            out
+        }.getOrDefault(linkedMapOf())
+    }
+
+    private fun saveDeletedNamedVersions(map: Map<String, Long>) {
+        val cutoff = System.currentTimeMillis() - 90L * 24L * 3600L * 1000L
+        val trimmed = map.entries
+            .filter { it.key.isNotBlank() && it.value >= cutoff }
+            .sortedByDescending { it.value }
+            .take(200)
+        val obj = JSONObject()
+        trimmed.forEach { (k, v) -> obj.put(k, v) }
+        runCatching { deletedNamedVersionsFile.writeText(obj.toString(2), Charsets.UTF_8) }
+    }
+
+    private fun clearNamedTombstones(id: String?, label: String?) {
+        val map = loadDeletedNamedVersions()
+        if (map.isEmpty()) return
+        var changed = false
+        if (!id.isNullOrBlank() && map.remove(id.trim()) != null) changed = true
+        if (!label.isNullOrBlank() && map.remove(titleTombstoneKey(label)) != null) changed = true
+        if (changed) saveDeletedNamedVersions(map)
+    }
+
+    private fun recordNamedTombstone(id: String, label: String, nowMs: Long = System.currentTimeMillis()) {
+        val map = loadDeletedNamedVersions()
+        if (id.isNotBlank()) map[id.trim()] = maxOf(map[id.trim()] ?: 0L, nowMs)
+        if (label.isNotBlank()) {
+            val tk = titleTombstoneKey(label)
+            map[tk] = maxOf(map[tk] ?: 0L, nowMs)
+        }
+        saveDeletedNamedVersions(map)
+    }
+
+    fun serializeSharedNamedVersionsArray(): JSONArray {
+        val arr = JSONArray()
+        loadYamlHistory()
+            .filter { isManualNamedSnapshot(it) }
+            .forEach { s ->
+                val parts = DesktopYamlHelper.splitYamlInto3Parts(s.yaml)
+                val tsMs = if (s.updatedAtMs > 0L) s.updatedAtMs else parseSnapshotTimestampMs(s.timestamp)
+                arr.put(JSONObject().apply {
+                    put("syncKey", s.id)
+                    put("title", s.label)
+                    put("yaml", s.yaml)
+                    put("baseYaml", parts.first)
+                    put("proxiesYaml", parts.second)
+                    put("rulesYaml", parts.third)
+                    put("updatedAtMs", tsMs)
+                })
+            }
+        return arr
+    }
+
+    fun serializeDeletedNamedVersionsObject(): JSONObject {
+        val obj = JSONObject()
+        loadDeletedNamedVersions().forEach { (k, v) -> obj.put(k, v) }
+        return obj
+    }
+
+    fun mergeSharedNamedVersions(
+        incomingArr: JSONArray?,
+        incomingDeletedObj: JSONObject?
+    ): DesktopNamedVersionsMergeResult {
+        if (incomingArr == null && incomingDeletedObj == null) {
+            val active = resolveActiveManualNamedSnapshot()
+            return DesktopNamedVersionsMergeResult(
+                changed = false,
+                activeNamedKey = active?.id,
+                activeNamedTitle = active?.label
+            )
+        }
+        val tombstones = loadDeletedNamedVersions()
+        var tombstonesChanged = false
+        if (incomingDeletedObj != null) {
+            val keys = incomingDeletedObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                val ts = incomingDeletedObj.optLong(k, 0L)
+                if (k.isNotEmpty() && ts > (tombstones[k] ?: 0L)) {
+                    tombstones[k] = ts
+                    tombstonesChanged = true
+                }
+            }
+        }
+        if (tombstonesChanged) {
+            saveDeletedNamedVersions(tombstones)
+        }
+
+        val current = loadYamlHistory().toMutableList()
+        val localActive = resolveActiveManualNamedSnapshot()
+        var listChanged = false
+        var updatedActiveYaml: String? = null
+        var updatedActiveVersionId: String? = null
+        var activeTitle = localActive?.label
+        var activeKey = localActive?.id
+
+        // 1. Применяем tombstones к локальным именованным версиям (без изменения текущего рабочего конфига!)
+        if (tombstones.isNotEmpty()) {
+            val iter = current.iterator()
+            while (iter.hasNext()) {
+                val snap = iter.next()
+                if (!isManualNamedSnapshot(snap)) continue
+                val snapTs = if (snap.updatedAtMs > 0L) snap.updatedAtMs else parseSnapshotTimestampMs(snap.timestamp)
+                val delTs = maxOf(tombstones[snap.id] ?: 0L, tombstones[titleTombstoneKey(snap.label)] ?: 0L)
+                if (delTs > snapTs) {
+                    iter.remove()
+                    listChanged = true
+                    if (loadActiveVersionId() == snap.id) saveActiveVersionId(null, preserveLastManual = true)
+                    if (loadLastManualVersionId() == snap.id) {
+                        runCatching { if (lastManualVersionFile.exists()) lastManualVersionFile.delete() }
+                    }
+                }
+            }
+        }
+
+        // 2. Мержим входящие именованные версии (по syncKey или по названию без учёта регистра)
+        if (incomingArr != null) {
+            for (i in 0 until incomingArr.length()) {
+                val o = incomingArr.optJSONObject(i) ?: continue
+                val incTitle = o.optString("title", "").replace('\n', ' ').replace('\r', ' ').trim().take(240)
+                if (incTitle.isEmpty() || incTitle.startsWith(SMART_RULES_VERSION_PREFIX)) continue
+                val incYamlRaw = o.optString("yaml", "").trim().ifBlank {
+                    val p1 = o.optString("baseYaml", "").trim()
+                    val p2 = o.optString("proxiesYaml", "").trim()
+                    val p3 = o.optString("rulesYaml", "").trim()
+                    if (p1.isNotEmpty() || p2.isNotEmpty() || p3.isNotEmpty()) {
+                        DesktopYamlHelper.mergeYaml3Parts(p1, p2, p3)
+                    } else ""
+                }
+                if (incYamlRaw.isBlank()) continue
+                val incYaml = DesktopYamlHelper.normalizeYaml(incYamlRaw)
+                val incKey = o.optString("syncKey", "").trim().ifBlank { UUID.randomUUID().toString() }
+                val incTs = o.optLong("updatedAtMs", 0L).let { if (it > 0L) it else System.currentTimeMillis() }
+
+                val delTs = maxOf(tombstones[incKey] ?: 0L, tombstones[titleTombstoneKey(incTitle)] ?: 0L)
+                if (delTs > incTs) continue
+
+                val existingIdx = current.indexOfFirst { s ->
+                    isManualNamedSnapshot(s) && (s.id == incKey || s.label.trim().equals(incTitle, ignoreCase = true))
+                }
+                if (existingIdx >= 0) {
+                    val prev = current[existingIdx]
+                    val prevTs = if (prev.updatedAtMs > 0L) prev.updatedAtMs else parseSnapshotTimestampMs(prev.timestamp)
+                    val prevNorm = DesktopYamlHelper.normalizeYaml(prev.yaml)
+                    val isLocalActive = localActive != null && (prev.id == localActive.id || prev.label.trim().equals(localActive.label.trim(), ignoreCase = true))
+                    if (incTs > prevTs || (incTs == prevTs && incYaml != prevNorm) || (prev.id != incKey && incTs >= prevTs)) {
+                        val mergedSnap = prev.copy(
+                            id = incKey,
+                            label = incTitle,
+                            timestamp = formatSnapshotTimestamp(incTs),
+                            yaml = incYaml,
+                            isNamed = true,
+                            updatedAtMs = incTs
+                        )
+                        current[existingIdx] = mergedSnap
+                        listChanged = true
+                        if (isLocalActive) {
+                            if (prev.id != incKey) {
+                                if (loadActiveVersionId() == prev.id) saveActiveVersionId(incKey, preserveLastManual = true)
+                                if (loadLastManualVersionId() == prev.id) {
+                                    runCatching { lastManualVersionFile.writeText(incKey, Charsets.UTF_8) }
+                                }
+                            }
+                            activeKey = incKey
+                            activeTitle = incTitle
+                            if (incYaml != prevNorm) {
+                                updatedActiveYaml = incYaml
+                                updatedActiveVersionId = incKey
+                            }
+                        }
+                    }
+                } else {
+                    current.add(
+                        0,
+                        DesktopYamlSnapshot(
+                            id = incKey,
+                            label = incTitle,
+                            timestamp = formatSnapshotTimestamp(incTs),
+                            yaml = incYaml,
+                            isNamed = true,
+                            updatedAtMs = incTs
+                        )
+                    )
+                    listChanged = true
+                }
+            }
+        }
+
+        if (listChanged) {
+            val named = current.filter { it.isNamed }.sortedByDescending {
+                if (it.updatedAtMs > 0L) it.updatedAtMs else parseSnapshotTimestampMs(it.timestamp)
+            }
+            val auto = current.filter { !it.isNamed }.take(25)
+            saveYamlHistoryList(named + auto)
+        }
+
+        return DesktopNamedVersionsMergeResult(
+            changed = listChanged,
+            activeNamedKey = activeKey,
+            activeNamedTitle = activeTitle,
+            updatedActiveYaml = updatedActiveYaml,
+            updatedActiveVersionId = updatedActiveVersionId
+        )
+    }
+
     fun loadYamlHistory(): List<DesktopYamlSnapshot> {
         if (!historyFile.exists()) return emptyList()
         return runCatching {
             val arr = JSONArray(historyFile.readText(Charsets.UTF_8))
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val tsStr = o.optString("timestamp", "")
+                val tsMs = o.optLong("updatedAtMs", 0L).let { if (it > 0L) it else parseSnapshotTimestampMs(tsStr) }
                 DesktopYamlSnapshot(
                     id = o.optString("id", "snap-$i"),
                     label = o.optString("label", "Сохранение"),
-                    timestamp = o.optString("timestamp", ""),
+                    timestamp = tsStr,
                     yaml = o.optString("yaml", ""),
-                    isNamed = o.optBoolean("isNamed", false)
+                    isNamed = o.optBoolean("isNamed", false),
+                    updatedAtMs = tsMs
                 )
             }
         }.getOrDefault(emptyList())
@@ -4364,12 +4628,14 @@ object DesktopStoreManager {
     private fun saveYamlHistoryList(list: List<DesktopYamlSnapshot>) {
         val arr = JSONArray()
         list.forEach { s ->
+            val tsMs = if (s.updatedAtMs > 0L) s.updatedAtMs else parseSnapshotTimestampMs(s.timestamp)
             arr.put(JSONObject().apply {
                 put("id", s.id)
                 put("label", s.label)
                 put("timestamp", s.timestamp)
                 put("yaml", s.yaml)
                 put("isNamed", s.isNamed)
+                put("updatedAtMs", tsMs)
             })
         }
         runCatching { historyFile.writeText(arr.toString(2), Charsets.UTF_8) }
@@ -4418,16 +4684,20 @@ object DesktopStoreManager {
             if (markActive) saveActiveVersionId(latestAuto.id, preserveLastManual = true)
             return null
         }
-        val ts = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
+        val nowMs = System.currentTimeMillis()
+        val ts = formatSnapshotTimestamp(nowMs)
         val newId = UUID.randomUUID().toString()
-        current.add(0, DesktopYamlSnapshot(newId, label, ts, yaml, isNamed = isNamed))
+        val isManualNamed = isNamed && !label.startsWith(SMART_RULES_VERSION_PREFIX)
+        if (isManualNamed) {
+            clearNamedTombstones(newId, label)
+        }
+        current.add(0, DesktopYamlSnapshot(newId, label, ts, yaml, isNamed = isNamed, updatedAtMs = nowMs))
         // Сохраняем все именованные версии + до 25 авто-снимков
         val named = current.filter { it.isNamed }
         val auto = current.filter { !it.isNamed }.take(25)
         val merged = current.filter { it in named || it in auto }
         saveYamlHistoryList(merged)
         if (markActive) {
-            val isManualNamed = isNamed && !label.startsWith(SMART_RULES_VERSION_PREFIX)
             saveActiveVersionId(newId, preserveLastManual = !isManualNamed)
         }
         return newId
@@ -4437,9 +4707,10 @@ object DesktopStoreManager {
         val current = loadYamlHistory()
             .filterNot { it.isNamed && it.label.startsWith(prefix) }
             .toMutableList()
-        val ts = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
+        val nowMs = System.currentTimeMillis()
+        val ts = formatSnapshotTimestamp(nowMs)
         val newId = UUID.randomUUID().toString()
-        current.add(0, DesktopYamlSnapshot(newId, label, ts, yaml, isNamed = true))
+        current.add(0, DesktopYamlSnapshot(newId, label, ts, yaml, isNamed = true, updatedAtMs = nowMs))
         val named = current.filter { it.isNamed }
         val auto = current.filter { !it.isNamed }.take(25)
         val merged = current.filter { it in named || it in auto }
@@ -4451,8 +4722,14 @@ object DesktopStoreManager {
     fun renameYamlSnapshot(id: String, newLabel: String): List<DesktopYamlSnapshot> {
         val clean = newLabel.trim()
         if (clean.isEmpty()) return loadYamlHistory()
+        val nowMs = System.currentTimeMillis()
         val updated = loadYamlHistory().map { s ->
-            if (s.id == id) s.copy(label = clean, isNamed = true) else s
+            if (s.id == id) {
+                if (!clean.startsWith(SMART_RULES_VERSION_PREFIX)) {
+                    clearNamedTombstones(s.id, clean)
+                }
+                s.copy(label = clean, isNamed = true, updatedAtMs = nowMs)
+            } else s
         }
         saveYamlHistoryList(updated)
         if (loadActiveVersionId() == id && !clean.startsWith(SMART_RULES_VERSION_PREFIX)) {
@@ -4462,9 +4739,13 @@ object DesktopStoreManager {
     }
 
     fun overwriteYamlSnapshot(id: String, newYaml: String, markActive: Boolean = true): List<DesktopYamlSnapshot> {
-        val ts = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
+        val nowMs = System.currentTimeMillis()
+        val ts = formatSnapshotTimestamp(nowMs)
         val updated = loadYamlHistory().map { s ->
-            if (s.id == id) s.copy(yaml = newYaml, timestamp = ts) else s
+            if (s.id == id) {
+                if (isManualNamedSnapshot(s)) clearNamedTombstones(s.id, s.label)
+                s.copy(yaml = newYaml, timestamp = ts, updatedAtMs = nowMs)
+            } else s
         }
         saveYamlHistoryList(updated)
         if (markActive) {
@@ -4474,7 +4755,12 @@ object DesktopStoreManager {
     }
 
     fun deleteYamlSnapshot(id: String): List<DesktopYamlSnapshot> {
-        val updated = loadYamlHistory().filterNot { it.id == id }
+        val existing = loadYamlHistory()
+        val victim = existing.firstOrNull { it.id == id }
+        if (victim != null && isManualNamedSnapshot(victim)) {
+            recordNamedTombstone(victim.id, victim.label)
+        }
+        val updated = existing.filterNot { it.id == id }
         saveYamlHistoryList(updated)
         if (loadActiveVersionId() == id) {
             saveActiveVersionId(null, preserveLastManual = true)

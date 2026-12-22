@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.7"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.8"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -1292,7 +1292,10 @@ data class DesktopPendingChangeRecord(
     val beforeGlobalChain: List<String> = emptyList(),
     val beforeAppsOnlyBlacklist: Boolean = false,
     val beforeAppsOnlyProxyTarget: String = "",
-    val beforeAppsOnlyBlacklistPackages: List<String> = emptyList()
+    val beforeAppsOnlyBlacklistPackages: List<String> = emptyList(),
+    val beforeQuicBlockMode: String? = null,
+    val beforeQuicBlockDomains: List<String>? = null,
+    val beforeQuicExcludeDomains: List<String>? = null
 ) {
     fun formattedDateTime(): String = runCatching {
         java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(java.util.Date(timestampMs))
@@ -1317,6 +1320,9 @@ data class DesktopPendingChangeRecord(
         put("beforeAppsOnlyBlacklist", beforeAppsOnlyBlacklist)
         put("beforeAppsOnlyProxyTarget", beforeAppsOnlyProxyTarget)
         put("beforeAppsOnlyBlacklistPackages", JSONArray(beforeAppsOnlyBlacklistPackages))
+        if (beforeQuicBlockMode != null) put("beforeQuicBlockMode", beforeQuicBlockMode)
+        if (beforeQuicBlockDomains != null) put("beforeQuicBlockDomains", JSONArray(beforeQuicBlockDomains))
+        if (beforeQuicExcludeDomains != null) put("beforeQuicExcludeDomains", JSONArray(beforeQuicExcludeDomains))
     }
 
     companion object {
@@ -1338,6 +1344,15 @@ data class DesktopPendingChangeRecord(
                     blArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { blPkgs.add(it) }
                 }
             }
+            val qMode = if (obj.has("beforeQuicBlockMode")) obj.optString("beforeQuicBlockMode", "").takeIf { it.isNotBlank() } else null
+            val qDomains = if (obj.has("beforeQuicBlockDomains")) {
+                val arr = obj.optJSONArray("beforeQuicBlockDomains")
+                if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotEmpty) } else emptyList()
+            } else null
+            val qExcludes = if (obj.has("beforeQuicExcludeDomains")) {
+                val arr = obj.optJSONArray("beforeQuicExcludeDomains")
+                if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotEmpty) } else emptyList()
+            } else null
             return DesktopPendingChangeRecord(
                 requiresRestart = obj.optBoolean("requiresRestart", false),
                 timestampMs = ts,
@@ -1353,7 +1368,10 @@ data class DesktopPendingChangeRecord(
                 beforeGlobalChain = chain,
                 beforeAppsOnlyBlacklist = obj.optBoolean("beforeAppsOnlyBlacklist", false),
                 beforeAppsOnlyProxyTarget = obj.optString("beforeAppsOnlyProxyTarget", ""),
-                beforeAppsOnlyBlacklistPackages = blPkgs
+                beforeAppsOnlyBlacklistPackages = blPkgs,
+                beforeQuicBlockMode = qMode,
+                beforeQuicBlockDomains = qDomains,
+                beforeQuicExcludeDomains = qExcludes
             )
         }
     }

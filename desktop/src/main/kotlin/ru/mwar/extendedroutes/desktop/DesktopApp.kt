@@ -1764,6 +1764,24 @@ class DesktopAppController {
         if (s.byeDpiEnabled) appendLine("# DPI: ${if (s.isZapretActiveStrategy) "Zapret (${s.zapretStrategy})" else "ByeDPI (${s.byeDpiSni})"}")
         if (s.tgWsEnabled) appendLine("# TG-WS: :${s.tgWsPort}")
         if (s.pwdttEnabled) appendLine("# WDTT: :${s.pwdttPort}")
+        appendLine("# QUIC (UDP:443 → TCP): ${s.quicBlockMode.label}")
+        when (s.quicBlockMode) {
+            DesktopQuicBlockMode.SELECTED -> if (s.quicBlockDomains.isNotEmpty()) {
+                s.quicBlockDomains.sortedBy { it.lowercase(Locale.US) }.forEach { dom ->
+                    appendLine("# QUIC-блок: $dom")
+                }
+            } else {
+                appendLine("# QUIC-блок: (пусто)")
+            }
+            DesktopQuicBlockMode.ALL -> if (s.quicExcludeDomains.isNotEmpty()) {
+                s.quicExcludeDomains.sortedBy { it.lowercase(Locale.US) }.forEach { dom ->
+                    appendLine("# QUIC-исключение: $dom")
+                }
+            } else {
+                appendLine("# QUIC-исключение: (нет)")
+            }
+            DesktopQuicBlockMode.OFF -> Unit
+        }
     }
 
     private fun activeProfileName(): String = if (settings.profilesEnabled) {
@@ -1789,7 +1807,10 @@ class DesktopAppController {
             globalProxyChain = pc.beforeGlobalChain,
             appsOnlyBlacklist = pc.beforeAppsOnlyBlacklist,
             appsOnlyProxyTarget = pc.beforeAppsOnlyProxyTarget,
-            appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages
+            appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages,
+            quicBlockMode = pc.beforeQuicBlockMode?.let { DesktopQuicBlockMode.fromKey(it) } ?: targetSettings.quicBlockMode,
+            quicBlockDomains = pc.beforeQuicBlockDomains ?: targetSettings.quicBlockDomains,
+            quicExcludeDomains = pc.beforeQuicExcludeDomains ?: targetSettings.quicExcludeDomains
         )
         if (hotSettingsKey(targetSettings) != hotSettingsKey(beforeSet)) return false
         val baseS = sessionBaselineSettings ?: appliedSettings
@@ -1854,7 +1875,10 @@ class DesktopAppController {
                 beforeGlobalChain = beforeSet.globalProxyChain,
                 beforeAppsOnlyBlacklist = beforeSet.appsOnlyBlacklist,
                 beforeAppsOnlyProxyTarget = beforeSet.appsOnlyProxyTarget,
-                beforeAppsOnlyBlacklistPackages = beforeSet.appsOnlyBlacklistProcesses
+                beforeAppsOnlyBlacklistPackages = beforeSet.appsOnlyBlacklistProcesses,
+                beforeQuicBlockMode = beforeSet.quicBlockMode.key,
+                beforeQuicBlockDomains = beforeSet.quicBlockDomains,
+                beforeQuicExcludeDomains = beforeSet.quicExcludeDomains
             )
         }
         pendingChange = rec
@@ -1883,7 +1907,10 @@ class DesktopAppController {
                 globalProxyChain = pc.beforeGlobalChain,
                 appsOnlyBlacklist = pc.beforeAppsOnlyBlacklist,
                 appsOnlyProxyTarget = pc.beforeAppsOnlyProxyTarget,
-                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages
+                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages,
+                quicBlockMode = pc.beforeQuicBlockMode?.let { DesktopQuicBlockMode.fromKey(it) } ?: settings.quicBlockMode,
+                quicBlockDomains = pc.beforeQuicBlockDomains ?: settings.quicBlockDomains,
+                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains
             )
         } else {
             appliedSettings ?: settings
@@ -1903,7 +1930,10 @@ class DesktopAppController {
                 globalProxyChain = pc.beforeGlobalChain,
                 appsOnlyBlacklist = pc.beforeAppsOnlyBlacklist,
                 appsOnlyProxyTarget = pc.beforeAppsOnlyProxyTarget,
-                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages
+                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages,
+                quicBlockMode = pc.beforeQuicBlockMode?.let { DesktopQuicBlockMode.fromKey(it) } ?: settings.quicBlockMode,
+                quicBlockDomains = pc.beforeQuicBlockDomains ?: settings.quicBlockDomains,
+                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains
             )
         } else appliedSettings?.copy(routingMode = settings.routingMode)
         if (prevYaml == null && prevSettings == null) {
@@ -2001,7 +2031,7 @@ class DesktopAppController {
             quicExcludeDomains = cleanExcludes
         )
         if (next == settings) return
-        updateSettings(next, save = true, writeSync = true)
+        updateSettings(next, save = true, writeSync = true, reloadReason = reason)
         addLog(
             "INFO",
             "QUIC-Fix",
@@ -2319,7 +2349,10 @@ class DesktopAppController {
                 globalProxyChain = pc.beforeGlobalChain,
                 appsOnlyBlacklist = pc.beforeAppsOnlyBlacklist,
                 appsOnlyProxyTarget = pc.beforeAppsOnlyProxyTarget,
-                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages
+                appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages,
+                quicBlockMode = pc.beforeQuicBlockMode?.let { DesktopQuicBlockMode.fromKey(it) } ?: settings.quicBlockMode,
+                quicBlockDomains = pc.beforeQuicBlockDomains ?: settings.quicBlockDomains,
+                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains
             )
         } else if (baseS != null) {
             settings.copy(
@@ -2330,7 +2363,10 @@ class DesktopAppController {
                 globalTunnelProcesses = baseS.globalTunnelProcesses,
                 appsOnlyBlacklist = baseS.appsOnlyBlacklist,
                 appsOnlyProxyTarget = baseS.appsOnlyProxyTarget,
-                appsOnlyBlacklistProcesses = baseS.appsOnlyBlacklistProcesses
+                appsOnlyBlacklistProcesses = baseS.appsOnlyBlacklistProcesses,
+                quicBlockMode = baseS.quicBlockMode,
+                quicBlockDomains = baseS.quicBlockDomains,
+                quicExcludeDomains = baseS.quicExcludeDomains
             )
         } else settings
         settings = restoredSettings
@@ -2825,7 +2861,8 @@ class DesktopAppController {
         next: DesktopSettings,
         save: Boolean = true,
         writeSync: Boolean = true,
-        recordChange: Boolean = true
+        recordChange: Boolean = true,
+        reloadReason: String = "настройки маршрутизации"
     ) {
         if (simModeActive) {
             settings = next
@@ -2855,7 +2892,7 @@ class DesktopAppController {
             }
         }
         if (running && computeRuntimeFingerprint(next, configYaml) != prevFp) {
-            applyHotReloadIfPossible("настройки маршрутизации", recordChange = recordChange)
+            applyHotReloadIfPossible(reloadReason, recordChange = recordChange)
         } else {
             refreshConfigNeedsRestart()
         }

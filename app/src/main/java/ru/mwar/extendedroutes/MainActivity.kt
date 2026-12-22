@@ -2847,17 +2847,54 @@ private fun AndroidTopStatusBar(
     }
 }
 
+private fun buildAndroidQuicDiffSummary(
+    mode: QuicBlockMode,
+    domains: List<String>,
+    excludes: List<String>
+): String = buildString {
+    appendLine("# QUIC (UDP:443 → TCP): ${mode.label}")
+    when (mode) {
+        QuicBlockMode.SELECTED -> if (domains.isNotEmpty()) {
+            domains.sortedBy { it.lowercase(Locale.US) }.forEach { dom ->
+                appendLine("# QUIC-блок: $dom")
+            }
+        } else {
+            appendLine("# QUIC-блок: (пусто)")
+        }
+        QuicBlockMode.ALL -> if (excludes.isNotEmpty()) {
+            excludes.sortedBy { it.lowercase(Locale.US) }.forEach { dom ->
+                appendLine("# QUIC-исключение: $dom")
+            }
+        } else {
+            appendLine("# QUIC-исключение: (нет)")
+        }
+        QuicBlockMode.OFF -> Unit
+    }
+}
+
 @Composable
 private fun AndroidGlobalHotReloadBanner(
     palette: MwPalette,
     pendingChange: PendingChangeRecord,
     rulesYamlKey: String,
+    currentQuicMode: QuicBlockMode = QuicBlockMode.OFF,
+    currentQuicDomains: List<String> = emptyList(),
+    currentQuicExcludes: List<String> = emptyList(),
     onAcceptHotChanges: () -> Unit,
     onDismissHotChanges: () -> Unit,
     onRollbackHotChanges: () -> Unit
 ) {
     val ctx = LocalContext.current
     var showHotDiff by remember { mutableStateOf(false) }
+    val hotDiff = remember(pendingChange, rulesYamlKey, currentQuicMode, currentQuicDomains, currentQuicExcludes) {
+        val currentYaml = ConfigHistoryManager.loadOrMigrate(ctx.filesDir).parts.combineToConfigYaml()
+        val oldQuicMode = pendingChange.beforeQuicBlockMode?.let { QuicBlockMode.fromKey(it) } ?: currentQuicMode
+        val oldQuicDomains = pendingChange.beforeQuicBlockDomains ?: currentQuicDomains
+        val oldQuicExcludes = pendingChange.beforeQuicExcludeDomains ?: currentQuicExcludes
+        val oldDoc = buildAndroidQuicDiffSummary(oldQuicMode, oldQuicDomains, oldQuicExcludes) + "\n" + pendingChange.beforeCombinedYaml()
+        val newDoc = buildAndroidQuicDiffSummary(currentQuicMode, currentQuicDomains, currentQuicExcludes) + "\n" + currentYaml
+        computeConfigLineDiff(oldDoc, newDoc)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2874,9 +2911,9 @@ private fun AndroidGlobalHotReloadBanner(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        if (pendingChange.summary.isNotBlank()) {
+        if (pendingChange.summary.isNotBlank() || hotDiff.hasChanges) {
             Text(
-                text = pendingChange.summary,
+                text = pendingChange.summary + if (hotDiff.hasChanges) " (+${hotDiff.addedCount} / -${hotDiff.removedCount})" else "",
                 fontSize = 10.sp,
                 color = palette.textSecondary,
                 maxLines = 1,
@@ -2930,10 +2967,6 @@ private fun AndroidGlobalHotReloadBanner(
         }
     }
     if (showHotDiff) {
-        val hotDiff = remember(pendingChange, rulesYamlKey) {
-            val currentYaml = ConfigHistoryManager.loadOrMigrate(ctx.filesDir).parts.combineToConfigYaml()
-            computeConfigLineDiff(pendingChange.beforeCombinedYaml(), currentYaml)
-        }
         CompactModalDialog(
             title = "Горячие изменения · ${pendingChange.formattedDateTime()} (${pendingChange.profileName})",
             palette = palette,
@@ -3049,12 +3082,22 @@ private fun AndroidRestartNeededBanner(
     oldYaml: String,
     newYaml: String,
     pendingRecord: PendingChangeRecord? = null,
+    currentQuicMode: QuicBlockMode = QuicBlockMode.OFF,
+    currentQuicDomains: List<String> = emptyList(),
+    currentQuicExcludes: List<String> = emptyList(),
     onRestartVpn: () -> Unit,
     onRevertChanges: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showDiffModal by remember { mutableStateOf(false) }
-    val diff = remember(oldYaml, newYaml) { computeConfigLineDiff(oldYaml, newYaml) }
+    val diff = remember(oldYaml, newYaml, pendingRecord, currentQuicMode, currentQuicDomains, currentQuicExcludes) {
+        val oldQuicMode = pendingRecord?.beforeQuicBlockMode?.let { QuicBlockMode.fromKey(it) } ?: currentQuicMode
+        val oldQuicDomains = pendingRecord?.beforeQuicBlockDomains ?: currentQuicDomains
+        val oldQuicExcludes = pendingRecord?.beforeQuicExcludeDomains ?: currentQuicExcludes
+        val oldDoc = buildAndroidQuicDiffSummary(oldQuicMode, oldQuicDomains, oldQuicExcludes) + "\n" + oldYaml
+        val newDoc = buildAndroidQuicDiffSummary(currentQuicMode, currentQuicDomains, currentQuicExcludes) + "\n" + newYaml
+        computeConfigLineDiff(oldDoc, newDoc)
+    }
     val metaText = if (pendingRecord != null) {
         " · ${pendingRecord.formattedDateTime()} · ${pendingRecord.profileName.ifBlank { "Основной" }}"
     } else ""
@@ -3870,9 +3913,32 @@ private fun MwAppRoot(
 
     val applyManagedQuicUpdate: (QuicBlockMode, List<String>, List<String>, String, Boolean, String) -> Unit =
         { nextMode, nextDomains, nextExcludes, logMsg, closeAllUdp443, closeSuffix ->
+            val prevSt = CoreState.state.value
+            val prevMode = prevSt.quicBlockMode
+            val prevDomains = prevSt.quicBlockDomains
+            val prevExcludes = prevSt.quicExcludeDomains
             CoreState.setQuicBlockConfig(context, nextMode, nextDomains, nextExcludes)
             CoreState.appendLog("INFO", "QUIC-Fix", "$logMsg — config.yaml не изменён")
             if (CoreState.state.value.running) {
+                val activeProfName = profileCollection.profiles
+                    .firstOrNull { it.id == syncConfig.activeProfileId }?.name
+                    ?.takeIf { it.isNotBlank() } ?: "Основной"
+                val baseline = CoreState.getSessionBaseline()
+                CoreState.recordPendingChange(
+                    context = context,
+                    requiresRestart = false,
+                    beforeParts = baseline?.parts ?: savedParts,
+                    profileId = syncConfig.activeProfileId,
+                    profileName = activeProfName,
+                    summary = logMsg,
+                    beforeMultiProxyMode = baseline?.multiProxyMode ?: prevSt.multiProxyMode,
+                    beforeGlobalGroup = baseline?.globalProxyGroup ?: prevSt.globalProxyGroup,
+                    beforeGlobalChain = baseline?.globalProxyChain ?: prevSt.globalProxyChain,
+                    beforeQuicBlockMode = prevMode,
+                    beforeQuicBlockDomains = prevDomains,
+                    beforeQuicExcludeDomains = prevExcludes,
+                    currentParts = savedParts
+                )
                 runCatching {
                     context.startService(
                         Intent(context, MwVpnService::class.java).setAction(MwVpnService.ACTION_RELOAD)
@@ -4133,6 +4199,15 @@ private fun MwAppRoot(
             CoreState.setAppsOnlyBlacklist(context, pc.beforeAppsOnlyBlacklist)
             CoreState.setAppsOnlyProxyTarget(context, pc.beforeAppsOnlyProxyTarget)
             CoreState.setAppsOnlyBlacklistPackages(context, pc.beforeAppsOnlyBlacklistPackages)
+            if (pc.beforeQuicBlockMode != null || pc.beforeQuicBlockDomains != null || pc.beforeQuicExcludeDomains != null) {
+                val cur = CoreState.state.value
+                CoreState.setQuicBlockConfig(
+                    context = context,
+                    mode = pc.beforeQuicBlockMode?.let { QuicBlockMode.fromKey(it) } ?: cur.quicBlockMode,
+                    domains = pc.beforeQuicBlockDomains ?: cur.quicBlockDomains,
+                    excludes = pc.beforeQuicExcludeDomains ?: cur.quicExcludeDomains
+                )
+            }
         } else if (CoreState.state.value.multiProxyMode != appliedMultiProxyMode) {
             CoreState.setMultiProxyMode(context, appliedMultiProxyMode)
         }
@@ -4367,6 +4442,15 @@ private fun MwAppRoot(
                         CoreState.setAppsOnlyBlacklist(context, pc.beforeAppsOnlyBlacklist)
                         CoreState.setAppsOnlyProxyTarget(context, pc.beforeAppsOnlyProxyTarget)
                         CoreState.setAppsOnlyBlacklistPackages(context, pc.beforeAppsOnlyBlacklistPackages)
+                        if (pc.beforeQuicBlockMode != null || pc.beforeQuicBlockDomains != null || pc.beforeQuicExcludeDomains != null) {
+                            val cur = CoreState.state.value
+                            CoreState.setQuicBlockConfig(
+                                context = context,
+                                mode = pc.beforeQuicBlockMode?.let { QuicBlockMode.fromKey(it) } ?: cur.quicBlockMode,
+                                domains = pc.beforeQuicBlockDomains ?: cur.quicBlockDomains,
+                                excludes = pc.beforeQuicExcludeDomains ?: cur.quicExcludeDomains
+                            )
+                        }
                     } else if (base != null) {
                         CoreState.setMultiProxyMode(context, base.multiProxyMode)
                         CoreState.setGlobalProxyGroup(context, base.globalProxyGroup)
@@ -4549,6 +4633,9 @@ private fun MwAppRoot(
                     oldYaml = appliedYamlText,
                     newYaml = currentSavedYamlText,
                     pendingRecord = coreState.pendingChange,
+                    currentQuicMode = coreState.quicBlockMode,
+                    currentQuicDomains = coreState.quicBlockDomains,
+                    currentQuicExcludes = coreState.quicExcludeDomains,
                     onRestartVpn = {
                         externalSyncBanner = ""
                         onRestartVpn()
@@ -4563,6 +4650,9 @@ private fun MwAppRoot(
                     palette = palette,
                     pendingChange = globalHotPending,
                     rulesYamlKey = rulesField.text,
+                    currentQuicMode = coreState.quicBlockMode,
+                    currentQuicDomains = coreState.quicBlockDomains,
+                    currentQuicExcludes = coreState.quicExcludeDomains,
                     onAcceptHotChanges = { handleAcceptHotChanges() },
                     onDismissHotChanges = { handleDismissHotChanges() },
                     onRollbackHotChanges = { handleRollbackHotChanges() }

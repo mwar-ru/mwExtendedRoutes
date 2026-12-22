@@ -28,7 +28,10 @@ data class PendingChangeRecord(
     val beforeGlobalChain: List<String> = emptyList(),
     val beforeAppsOnlyBlacklist: Boolean = true,
     val beforeAppsOnlyProxyTarget: String = "",
-    val beforeAppsOnlyBlacklistPackages: List<String> = emptyList()
+    val beforeAppsOnlyBlacklistPackages: List<String> = emptyList(),
+    val beforeQuicBlockMode: String? = null,
+    val beforeQuicBlockDomains: List<String>? = null,
+    val beforeQuicExcludeDomains: List<String>? = null
 ) {
     fun formattedDateTime(): String = runCatching {
         SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))
@@ -53,6 +56,9 @@ data class PendingChangeRecord(
         put("beforeAppsOnlyBlacklist", beforeAppsOnlyBlacklist)
         put("beforeAppsOnlyProxyTarget", beforeAppsOnlyProxyTarget)
         put("beforeAppsOnlyBlacklistPackages", JSONArray(beforeAppsOnlyBlacklistPackages))
+        if (beforeQuicBlockMode != null) put("beforeQuicBlockMode", beforeQuicBlockMode)
+        if (beforeQuicBlockDomains != null) put("beforeQuicBlockDomains", JSONArray(beforeQuicBlockDomains))
+        if (beforeQuicExcludeDomains != null) put("beforeQuicExcludeDomains", JSONArray(beforeQuicExcludeDomains))
     }
 
     companion object {
@@ -74,6 +80,15 @@ data class PendingChangeRecord(
                     blArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { blPkgs.add(it) }
                 }
             }
+            val qMode = if (obj.has("beforeQuicBlockMode")) obj.optString("beforeQuicBlockMode", "").takeIf { it.isNotBlank() } else null
+            val qDomains = if (obj.has("beforeQuicBlockDomains")) {
+                val arr = obj.optJSONArray("beforeQuicBlockDomains")
+                if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotEmpty) } else emptyList()
+            } else null
+            val qExcludes = if (obj.has("beforeQuicExcludeDomains")) {
+                val arr = obj.optJSONArray("beforeQuicExcludeDomains")
+                if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotEmpty) } else emptyList()
+            } else null
             return PendingChangeRecord(
                 requiresRestart = obj.optBoolean("requiresRestart", false),
                 timestampMs = ts,
@@ -89,7 +104,10 @@ data class PendingChangeRecord(
                 beforeGlobalChain = chain,
                 beforeAppsOnlyBlacklist = obj.optBoolean("beforeAppsOnlyBlacklist", true),
                 beforeAppsOnlyProxyTarget = obj.optString("beforeAppsOnlyProxyTarget", ""),
-                beforeAppsOnlyBlacklistPackages = blPkgs
+                beforeAppsOnlyBlacklistPackages = blPkgs,
+                beforeQuicBlockMode = qMode,
+                beforeQuicBlockDomains = qDomains,
+                beforeQuicExcludeDomains = qExcludes
             )
         }
     }
@@ -444,6 +462,9 @@ object CoreState {
         if (st.appsOnlyBlacklist != pc.beforeAppsOnlyBlacklist) return false
         if (st.appsOnlyProxyTarget != pc.beforeAppsOnlyProxyTarget) return false
         if (st.appsOnlyBlacklistPackages != pc.beforeAppsOnlyBlacklistPackages) return false
+        if (pc.beforeQuicBlockMode != null && st.quicBlockMode != QuicBlockMode.fromKey(pc.beforeQuicBlockMode)) return false
+        if (pc.beforeQuicBlockDomains != null && st.quicBlockDomains != pc.beforeQuicBlockDomains) return false
+        if (pc.beforeQuicExcludeDomains != null && st.quicExcludeDomains != pc.beforeQuicExcludeDomains) return false
         return true
     }
 
@@ -478,6 +499,9 @@ object CoreState {
         beforeAppsOnlyBlacklist: Boolean = _state.value.appsOnlyBlacklist,
         beforeAppsOnlyProxyTarget: String = _state.value.appsOnlyProxyTarget,
         beforeAppsOnlyBlacklistPackages: List<String> = _state.value.appsOnlyBlacklistPackages,
+        beforeQuicBlockMode: QuicBlockMode = _state.value.quicBlockMode,
+        beforeQuicBlockDomains: List<String> = _state.value.quicBlockDomains,
+        beforeQuicExcludeDomains: List<String> = _state.value.quicExcludeDomains,
         currentParts: ru.mwar.extendedroutes.data.ConfigParts? = null
     ) {
         val existing = _state.value.pendingChange ?: loadPendingChangeFromDisk(context)
@@ -490,7 +514,10 @@ object CoreState {
                 timestampMs = System.currentTimeMillis(),
                 profileId = profileId.ifBlank { existing.profileId },
                 profileName = profileName.ifBlank { existing.profileName },
-                summary = summary.ifBlank { existing.summary }
+                summary = summary.ifBlank { existing.summary },
+                beforeQuicBlockMode = existing.beforeQuicBlockMode ?: beforeQuicBlockMode.key,
+                beforeQuicBlockDomains = existing.beforeQuicBlockDomains ?: beforeQuicBlockDomains,
+                beforeQuicExcludeDomains = existing.beforeQuicExcludeDomains ?: beforeQuicExcludeDomains
             )
         } else {
             PendingChangeRecord(
@@ -508,7 +535,10 @@ object CoreState {
                 beforeGlobalChain = beforeGlobalChain,
                 beforeAppsOnlyBlacklist = beforeAppsOnlyBlacklist,
                 beforeAppsOnlyProxyTarget = beforeAppsOnlyProxyTarget,
-                beforeAppsOnlyBlacklistPackages = beforeAppsOnlyBlacklistPackages
+                beforeAppsOnlyBlacklistPackages = beforeAppsOnlyBlacklistPackages,
+                beforeQuicBlockMode = beforeQuicBlockMode.key,
+                beforeQuicBlockDomains = beforeQuicBlockDomains,
+                beforeQuicExcludeDomains = beforeQuicExcludeDomains
             )
         }
         persistPendingChange(context, merged)

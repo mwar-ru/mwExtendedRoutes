@@ -105,7 +105,8 @@ data class CoreLogItem(
 data class CoreErrorBannerEvent(
     val seq: Long,
     val source: String,
-    val message: String
+    val message: String,
+    val configLine: Int? = null
 )
 
 enum class RoutingMode(val key: String, val label: String) {
@@ -1024,17 +1025,17 @@ object CoreState {
         }
     }
 
-    fun reportErrorBanner(source: String, message: String) {
+    fun reportErrorBanner(source: String, message: String, configLine: Int? = null) {
         val cleanSource = source.trim().ifEmpty { "Прокси" }
         val cleanMessage = message
             .lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString(" · ")
-            .take(360)
+            .take(420)
             .ifEmpty { "Неизвестная ошибка запуска" }
         val seq = errorBannerCounter.incrementAndGet()
-        val event = CoreErrorBannerEvent(seq = seq, source = cleanSource, message = cleanMessage)
+        val event = CoreErrorBannerEvent(seq = seq, source = cleanSource, message = cleanMessage, configLine = configLine)
         _errorBanner.value = event
         _state.update {
             it.copy(errorBanner = event)

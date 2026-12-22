@@ -329,8 +329,9 @@ class MwVpnService : VpnService() {
             // чтобы значок VPN (ключик) в статус-баре Android сразу исчезал.
             val err = CoreBridge.nativeStartCore(coreTunFd, filesDir.absolutePath, runtimeYaml)
             if (err.isNotEmpty()) {
-                CoreState.appendLog("ERROR", "mihomo", "Ошибка запуска: $err")
-                CoreState.reportErrorBanner("mihomo", err)
+                val diag = ru.mwar.extendedroutes.ui.YamlValidatorAndSimulator.explainMihomoConfigError(err, rawYaml, runtimeYaml)
+                CoreState.appendLog("ERROR", "mihomo", "Ошибка запуска: ${diag.userMessage} [raw: $err]")
+                CoreState.reportErrorBanner("mihomo", diag.userMessage, configLine = diag.primaryLine)
                 stopEngine("Ошибка YAML / ядра")
                 teardownForeground()
                 return
@@ -456,8 +457,9 @@ class MwVpnService : VpnService() {
             tgWsManager.startIfActive(TgWsPrefs.load(this), rawYaml)
             val err = CoreBridge.nativeReloadYaml(runtimeYaml)
             if (err.isNotEmpty()) {
-                CoreState.appendLog("ERROR", "mihomo", "ReloadYaml ошибка: $err")
-                CoreState.reportErrorBanner("mihomo", err)
+                val diag = ru.mwar.extendedroutes.ui.YamlValidatorAndSimulator.explainMihomoConfigError(err, rawYaml, runtimeYaml)
+                CoreState.appendLog("ERROR", "mihomo", "ReloadYaml ошибка: ${diag.userMessage} [raw: $err]")
+                CoreState.reportErrorBanner("mihomo", diag.userMessage, configLine = diag.primaryLine)
             } else {
                 CoreState.setConfigNeedsRestart(false)
                 val modeLabel = uiState.routingMode.label
@@ -927,9 +929,10 @@ class MwVpnService : VpnService() {
         }
         val err = expanded.errorMessage
         if (!err.isNullOrBlank()) {
-            CoreState.appendLog("ERROR", "Chain", err)
-            CoreState.reportErrorBanner(if (priorityMode) "Приоритет прокси" else "Цепочка прокси", err)
-            throw IllegalStateException(err)
+            val diag = ru.mwar.extendedroutes.ui.YamlValidatorAndSimulator.explainMihomoConfigError(err, rawYaml, quicInjectedYaml)
+            CoreState.appendLog("ERROR", "Chain", "${diag.userMessage} [raw: $err]")
+            CoreState.reportErrorBanner(if (priorityMode) "Приоритет прокси" else "Цепочка прокси", diag.userMessage, configLine = diag.primaryLine)
+            throw IllegalStateException(diag.userMessage)
         }
         if (expanded.expandedChainsCount > 0) {
             val modeInfo = if (priorityMode) "приоритетных групп (fallback)" else "цепочек прокси (dialer-proxy)"

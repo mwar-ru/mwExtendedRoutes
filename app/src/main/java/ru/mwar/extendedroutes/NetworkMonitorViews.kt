@@ -82,6 +82,7 @@ import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.MihomoConnection
 import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.MihomoMonitorState
+import ru.mwar.extendedroutes.data.MultiProxyMode
 import ru.mwar.extendedroutes.data.ProxyLinkParser
 import ru.mwar.extendedroutes.data.RoutingMode
 import ru.mwar.extendedroutes.data.SpeedSample
@@ -107,6 +108,74 @@ internal data class AndroidTopologyPendingReroute(
     val appliedHot: Boolean = false
 )
 
+private data class PriorityChainDisplay(
+    val priorityHeader: String,
+    val activeProxyPath: String,
+    val leafProxy: String,
+    val isLiveFallbackNow: Boolean
+)
+
+private fun isPriorityNodeName(token: String): Boolean =
+    token.startsWith("Приоритет ·") || token.startsWith("Приоритет:")
+
+private fun resolveLiveBranchAndroid(startGroup: String, liveGroupNow: Map<String, String>): List<String> {
+    if (liveGroupNow.isEmpty()) return emptyList()
+    val liveLower = liveGroupNow.entries.associate { (k, v) -> k.trim().lowercase(Locale.US) to v }
+    val out = mutableListOf<String>()
+    val visited = HashSet<String>()
+    var cur = startGroup.trim()
+    visited.add(cur.lowercase(Locale.US))
+    var steps = 0
+    while (steps < 6) {
+        val next = liveGroupNow[cur]?.takeIf { it.isNotBlank() }
+            ?: liveLower[cur.lowercase(Locale.US)]?.takeIf { it.isNotBlank() }
+            ?: break
+        if (!visited.add(next.lowercase(Locale.US))) break
+        out.add(next)
+        cur = next
+        steps++
+    }
+    return out
+}
+
+private fun parsePriorityChainDisplay(
+    chainPath: String,
+    liveGroupNow: Map<String, String> = emptyMap()
+): PriorityChainDisplay? {
+    val parts = chainPath.split("→").map { it.trim() }.filter { it.isNotEmpty() }
+    val prioIdx = parts.indexOfFirst { isPriorityNodeName(it) }
+    if (prioIdx < 0) return null
+    val prioHeader = parts.take(prioIdx + 1).joinToString(" → ")
+    val tail = parts.drop(prioIdx + 1)
+    if (tail.isNotEmpty()) {
+        return PriorityChainDisplay(
+            priorityHeader = prioHeader,
+            activeProxyPath = tail.joinToString(" → "),
+            leafProxy = tail.last(),
+            isLiveFallbackNow = false
+        )
+    }
+    val liveBranch = resolveLiveBranchAndroid(parts[prioIdx], liveGroupNow)
+    if (liveBranch.isNotEmpty()) {
+        return PriorityChainDisplay(
+            priorityHeader = prioHeader,
+            activeProxyPath = liveBranch.joinToString(" → "),
+            leafProxy = liveBranch.last(),
+            isLiveFallbackNow = true
+        )
+    }
+    val fallbackCandidate = parts[prioIdx]
+        .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
+        .replace(Regex("""\s+#\d+$"""), "")
+        .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: parts[prioIdx]
+    return PriorityChainDisplay(
+        priorityHeader = prioHeader,
+        activeProxyPath = "",
+        leafProxy = fallbackCandidate,
+        isLiveFallbackNow = false
+    )
+}
+
 private fun nodeAccentColor(
     nodeName: String,
     palette: MwPalette,
@@ -118,7 +187,7 @@ private fun nodeAccentColor(
             .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
             .replace(Regex("\\s+#\\d+$"), "")
             .split("»").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: clean
-        clean.startsWith("Приоритет ·") || clean.startsWith("Приоритет:") -> clean
+        isPriorityNodeName(clean) -> clean
             .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
             .replace(Regex("\\s+#\\d+$"), "")
             .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: clean
@@ -291,15 +360,20 @@ internal fun NetworkTopologyView(
         combinedYaml,
         coreState.routingMode,
         coreState.globalProxyGroup,
-        coreState.globalProxyChain
+        coreState.globalProxyChain,
+        coreState.multiProxyMode,
+        monitor.liveGroupNow
     ) {
+        val isPrioMode = coreState.multiProxyMode == MultiProxyMode.PRIORITY
         simTargets.map { addr ->
             YamlValidatorAndSimulator.simulateRoute(
                 combinedYaml = combinedYaml,
                 rawAddress = addr,
                 routingModeKey = coreState.routingMode.key,
                 globalGroup = coreState.globalProxyGroup,
-                globalChain = coreState.globalProxyChain
+                globalChain = coreState.globalProxyChain,
+                liveGroupNow = monitor.liveGroupNow,
+                priorityMode = isPrioMode
             )
         }
     }
@@ -645,11 +719,13 @@ internal fun NetworkTopologyView(
                             activeConnections = monitor.activeConnections,
                             exits = monitor.topologyExits,
                             configuredTargets = configuredTargets,
+                            liveGroupNow = monitor.liveGroupNow,
                             simulatedRoutes = activeSimRoutes,
                             combinedYaml = combinedYaml,
                             routingModeKey = coreState.routingMode.key,
                             globalGroup = coreState.globalProxyGroup,
                             globalChain = coreState.globalProxyChain,
+                            priorityMode = coreState.multiProxyMode == MultiProxyMode.PRIORITY,
                             isRulesMode = coreState.routingMode == RoutingMode.RULE,
                             pendingReroutes = pendingReroutes,
                             rerouteNotice = rerouteNotice,
@@ -679,7 +755,12 @@ internal fun NetworkTopologyView(
                     ) {
                         monitor.topologyExits.forEach { exit ->
                             val isSelected = selectedChainFilter == exit.chainPath
-                            val accent = nodeAccentColor(exit.finalNode, palette, proxyColors)
+                            val prioInfo = parsePriorityChainDisplay(exit.chainPath, monitor.liveGroupNow)
+                            val accent = nodeAccentColor(
+                                prioInfo?.leafProxy?.ifBlank { exit.finalNode } ?: exit.finalNode,
+                                palette,
+                                proxyColors
+                            )
                             Column(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
@@ -705,13 +786,30 @@ internal fun NetworkTopologyView(
                                             .clip(CircleShape)
                                             .background(accent)
                                     )
-                                    Text(
-                                        text = exit.chainPath,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.textPrimary,
-                                        maxLines = 1
-                                    )
+                                    if (prioInfo != null && prioInfo.activeProxyPath.isNotEmpty()) {
+                                        Text(
+                                            text = prioInfo.priorityHeader,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.textSecondary,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = "→ ${prioInfo.activeProxyPath}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = accent,
+                                            maxLines = 1
+                                        )
+                                    } else {
+                                        Text(
+                                            text = exit.chainPath,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
                                     Text(
                                         text = "(${exit.activeCount})",
                                         fontSize = 10.sp,
@@ -1326,11 +1424,13 @@ private fun LiveTopologyCanvasCard(
     activeConnections: List<MihomoConnection>,
     exits: List<TopologyExitNode>,
     configuredTargets: List<String>,
+    liveGroupNow: Map<String, String> = emptyMap(),
     simulatedRoutes: List<SimulatedRouteResult> = emptyList(),
     combinedYaml: String = "",
     routingModeKey: String = "rule",
     globalGroup: String = "",
     globalChain: List<String> = emptyList(),
+    priorityMode: Boolean = false,
     isRulesMode: Boolean,
     pendingReroutes: Map<String, AndroidTopologyPendingReroute>,
     rerouteNotice: String,
@@ -1368,6 +1468,7 @@ private fun LiveTopologyCanvasCard(
         exits,
         activeConnections,
         configuredTargets,
+        liveGroupNow,
         simulatedRoutes,
         pendingReroutes,
         dragFromSide,
@@ -1380,7 +1481,20 @@ private fun LiveTopologyCanvasCard(
             if (sim.resolvedChain.size > 1) sim.resolvedChain.joinToString(" → ") else sim.targetProxy
         }.distinct()
         val pendingNeeded = pendingReroutes.values.map { it.newLeftChainHint.ifBlank { it.newTargetProxy } }.distinct()
-        val idle = (simNeeded + pendingNeeded + configuredTargets)
+        val liveGroupsNeeded = liveGroupNow.keys.map { grp ->
+            val branch = resolveLiveBranchAndroid(grp, liveGroupNow)
+            if (branch.isNotEmpty()) "$grp → ${branch.joinToString(" → ")}" else grp
+        }
+        val expandedConfigured = configuredTargets.map { t ->
+            val clean = t.trim()
+            if (clean.contains("→")) {
+                clean
+            } else {
+                val branch = resolveLiveBranchAndroid(clean, liveGroupNow)
+                if (branch.isNotEmpty()) "$clean → ${branch.joinToString(" → ")}" else clean
+            }
+        }
+        val idle = (simNeeded + pendingNeeded + liveGroupsNeeded + expandedConfigured)
             .distinct()
             .filter { t ->
                 val clean = t.trim()
@@ -1389,6 +1503,7 @@ private fun LiveTopologyCanvasCard(
                     clean !in existingChains &&
                     head !in existingEntries
             }
+            .distinctBy { it.substringBefore(" → ").trim().lowercase(Locale.US) }
             .take(16)
             .map { t ->
                 TopologyExitNode(
@@ -1610,7 +1725,9 @@ private fun LiveTopologyCanvasCard(
                     rawAddress = draggedRightRawVal,
                     routingModeKey = routingModeKey,
                     globalGroup = globalGroup,
-                    globalChain = globalChain
+                    globalChain = globalChain,
+                    liveGroupNow = liveGroupNow,
+                    priorityMode = priorityMode
                 )
             } else {
                 val fallbackChain = draggedRightOldChains.firstOrNull().orEmpty().ifBlank { "DIRECT" }
@@ -2269,7 +2386,12 @@ private fun LiveTopologyCanvasCard(
                 ) {
                     displayExits.forEach { exit ->
                         key(exit.chainPath) {
-                            val accent = nodeAccentColor(exit.finalNode, palette, topoProxyColors)
+                            val prioInfo = parsePriorityChainDisplay(exit.chainPath, liveGroupNow)
+                            val accent = nodeAccentColor(
+                                prioInfo?.leafProxy?.ifBlank { exit.finalNode } ?: exit.finalNode,
+                                palette,
+                                topoProxyColors
+                            )
                             val isSelected = selectedChain == exit.chainPath
                             val isDragSource = dragFromSide == 0 && dragFromKey == exit.chainPath
                             val isDragHovered = dragFromSide == 1 && dragHoverOppositeKey == exit.chainPath
@@ -2354,15 +2476,54 @@ private fun LiveTopologyCanvasCard(
                                     .padding(start = 6.dp, end = if (isRulesMode) 2.dp else 6.dp, top = 4.dp, bottom = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (hasChainArrow) exit.chainPath else exit.finalNode,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = accent,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (prioInfo != null) {
+                                        Text(
+                                            text = prioInfo.priorityHeader,
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(accent.copy(alpha = if (palette.isDark) 0.18f else 0.12f))
+                                                .border(0.7.dp, accent.copy(alpha = 0.50f), RoundedCornerShape(4.dp))
+                                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(4.5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(accent)
+                                            )
+                                            Text(
+                                                text = when {
+                                                    prioInfo.activeProxyPath.isNotEmpty() && exit.activeCount > 0 -> "через: ${prioInfo.activeProxyPath}"
+                                                    prioInfo.activeProxyPath.isNotEmpty() -> "сейчас: ${prioInfo.activeProxyPath}"
+                                                    else -> "ожидание выбора"
+                                                },
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = accent,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            text = if (hasChainArrow) exit.chainPath else exit.finalNode,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = accent,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Text(
                                         text = if (exit.activeCount > 0) {
                                             "${exit.activeCount} соед. · ${MihomoMonitor.formatSpeed(exit.downSpeed + exit.upSpeed)}"
@@ -2657,7 +2818,11 @@ private fun LiveTopologyCanvasCard(
                                             )
                                         }
                                     }
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    val prioDisplays = item.chainPaths
+                                        .mapNotNull { parsePriorityChainDisplay(it, liveGroupNow) }
+                                        .filter { it.activeProxyPath.isNotEmpty() }
+                                        .distinctBy { it.activeProxyPath }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(3.dp)
@@ -2715,8 +2880,41 @@ private fun LiveTopologyCanvasCard(
                                                 )
                                             }
                                         }
+                                        if (pending == null && prioDisplays.isNotEmpty()) {
+                                            val firstPrio = prioDisplays.first()
+                                            val badgeColor = nodeAccentColor(firstPrio.leafProxy, palette, topoProxyColors)
+                                            val badgeText = "Приоритет → " + prioDisplays.joinToString(", ") { it.activeProxyPath }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .background(badgeColor.copy(alpha = if (palette.isDark) 0.16f else 0.11f))
+                                                    .border(0.7.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                                    .padding(horizontal = 4.dp, vertical = 0.5.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(4.5.dp)
+                                                        .clip(CircleShape)
+                                                        .background(badgeColor)
+                                                )
+                                                Text(
+                                                    text = badgeText,
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = badgeColor,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
                                         Text(
-                                            text = pending?.let { (if (it.appliedHot) "✓ → " else "→ ") + it.newTargetProxy } ?: item.subtitle,
+                                            text = when {
+                                                pending != null -> (if (pending.appliedHot) "✓ → " else "→ ") + pending.newTargetProxy
+                                                isSim && prioDisplays.isNotEmpty() -> "Правило: ${item.simRoute?.ruleText.orEmpty()}"
+                                                else -> item.subtitle
+                                            },
                                             fontSize = 8.sp,
                                             fontFamily = FontFamily.Monospace,
                                             color = when {

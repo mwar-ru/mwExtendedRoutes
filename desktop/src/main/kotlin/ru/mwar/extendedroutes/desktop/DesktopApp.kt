@@ -744,6 +744,8 @@ class DesktopAppController {
     }
     var coreInfo by mutableStateOf("mwcore-desktop (mihomo + tg-ws v1.12.0)")
     var bannerText by mutableStateOf("")
+    var bannerJumpLine by mutableStateOf<Int?>(null)
+    var pendingYamlJumpLine by mutableStateOf<Int?>(null)
     var snapshot by mutableStateOf(DesktopConnectionsSnapshot())
     var liveProxyGroups by mutableStateOf<List<DesktopProxyGroupLive>>(emptyList())
     var proxyDelays by mutableStateOf<Map<String, Int>>(emptyMap())
@@ -2241,6 +2243,7 @@ class DesktopAppController {
                 )
                 coreClient.reloadCore(runtimeYaml).fold(
                     onSuccess = {
+                        bannerJumpLine = null
                         appliedConfigYaml = targetYaml
                         appliedSettings = targetSettings
                         appliedRuntimeFingerprint = targetFp
@@ -2280,16 +2283,19 @@ class DesktopAppController {
                     onFailure = { err ->
                         pendingCloseRerouteTargets.clear()
                         configNeedsRestart = true
+                        val rawMsg = err.message ?: "неизвестная ошибка"
+                        val diag = DesktopYamlHelper.explainMihomoConfigError(rawMsg, targetYaml, runtimeYaml)
                         if (recordChange) {
                             recordPendingChange(
                                 requiresRestart = true,
-                                summary = "Ошибка горячего применения: ${err.message ?: "нужен перезапуск"}",
+                                summary = "Ошибка горячего применения: ${diag.userMessage}",
                                 beforeYaml = baseBeforeYaml,
                                 beforeSet = baseBeforeSet
                             )
                         }
-                        bannerText = "Ошибка горячего применения: ${err.message ?: "неизвестная ошибка"}"
-                        addLog("ERROR", "Router", bannerText)
+                        bannerText = "Ошибка горячего применения: ${diag.userMessage}"
+                        bannerJumpLine = diag.primaryLine
+                        addLog("ERROR", "Router", "$bannerText [raw: $rawMsg]")
                     }
                 )
             }
@@ -3352,9 +3358,12 @@ class DesktopAppController {
                     coreClient.flushWindowsDnsCacheAsync()
                 }
                 if (lastTunErr != null) {
-                    bannerText = "Ошибка ядра mihomo: ${lastTunErr.message}"
+                    val diag = DesktopYamlHelper.explainMihomoConfigError(lastTunErr.message, configYaml, runtimeYaml)
+                    bannerText = "Ошибка ядра mihomo: ${diag.userMessage}"
+                    bannerJumpLine = diag.primaryLine
                 } else if (s.trafficMode != DesktopTrafficMode.TUN || (DesktopPlatform.isWindows && isAdmin) || (DesktopPlatform.isLinux && (isAdmin || linuxTunCapsReady))) {
                     bannerText = ""
+                    bannerJumpLine = null
                 }
                 liveProxyGroups = coreClient.getProxyGroupsLive()
                 appliedRuntimeFingerprint = appliedFp
@@ -3394,8 +3403,11 @@ class DesktopAppController {
                 running = false
                 connectedSinceMs = 0L
                 statusText = "Ошибка запуска"
-                bannerText = err.message ?: "Не удалось запустить ядро"
-                addLog("ERROR", "Router", bannerText)
+                val rawErr = err.message ?: "Не удалось запустить ядро"
+                val diag = DesktopYamlHelper.explainMihomoConfigError(rawErr, configYaml, runtimeYaml)
+                bannerText = "Ошибка запуска: ${diag.userMessage}"
+                bannerJumpLine = diag.primaryLine
+                addLog("ERROR", "Router", "$bannerText [raw: $rawErr]")
                 false
             }
         )
@@ -4106,7 +4118,19 @@ fun DesktopAppRoot(
                                             Text("🛡 Выдать права TUN (setcap)", fontSize = 10.sp)
                                         }
                                     }
-                                    TextButton(onClick = { controller.bannerText = "" }) {
+                                    controller.bannerJumpLine?.let { jumpLine ->
+                                        OutlinedButton(onClick = {
+                                            tab = 1
+                                            controller.routesSubTab = 1
+                                            controller.pendingYamlJumpLine = jumpLine
+                                        }) {
+                                            Text("📍 К строке $jumpLine", fontSize = 10.sp)
+                                        }
+                                    }
+                                    TextButton(onClick = {
+                                        controller.bannerText = ""
+                                        controller.bannerJumpLine = null
+                                    }) {
                                         Text("Скрыть", fontSize = 11.sp, color = palette.danger)
                                     }
                                 }
@@ -4122,6 +4146,15 @@ fun DesktopAppRoot(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(controller.bannerText, fontSize = 11.sp, color = palette.danger, modifier = Modifier.weight(1f))
+                                controller.bannerJumpLine?.let { jumpLine ->
+                                    OutlinedButton(onClick = {
+                                        tab = 1
+                                        controller.routesSubTab = 1
+                                        controller.pendingYamlJumpLine = jumpLine
+                                    }) {
+                                        Text("📍 К строке $jumpLine", fontSize = 10.sp)
+                                    }
+                                }
                                 if (DesktopPlatform.isWindows && !controller.isAdmin) {
                                     OutlinedButton(onClick = {
                                         scope.launch(Dispatchers.IO) {
@@ -4142,7 +4175,10 @@ fun DesktopAppRoot(
                                         Text("🛡 Выдать права TUN (setcap)", fontSize = 10.sp)
                                     }
                                 }
-                                TextButton(onClick = { controller.bannerText = "" }) {
+                                TextButton(onClick = {
+                                    controller.bannerText = ""
+                                    controller.bannerJumpLine = null
+                                }) {
                                     Text("Скрыть", fontSize = 11.sp, color = palette.danger)
                                 }
                             }
@@ -16493,6 +16529,13 @@ private fun DesktopYamlTab(
         }
     }
 
+    LaunchedEffect(controller.pendingYamlJumpLine) {
+        val jumpLine = controller.pendingYamlJumpLine ?: return@LaunchedEffect
+        controller.pendingYamlJumpLine = null
+        delay(60L)
+        jumpToYamlLine(jumpLine)
+    }
+
     val executeSaveYaml = {
         val merged = yamlState.composeFullYaml(splitBlocks)
         if (!splitBlocks) {
@@ -19263,8 +19306,10 @@ private fun DesktopLogAndTopologyTab(
                     controller.settings.routingMode,
                     controller.settings.globalSelectedGroup,
                     controller.settings.globalProxyChain,
-                    controller.liveProxyGroups
+                    controller.liveProxyGroups,
+                    controller.settings.multiProxyMode
                 ) {
+                    val isPrioMode = controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY
                     simTargets.map { addr ->
                         DesktopYamlHelper.simulateRoute(
                             yaml = controller.configYaml,
@@ -19272,7 +19317,8 @@ private fun DesktopLogAndTopologyTab(
                             routingMode = controller.settings.routingMode,
                             globalGroup = controller.settings.globalSelectedGroup,
                             globalChain = controller.settings.globalProxyChain,
-                            liveGroups = controller.liveProxyGroups
+                            liveGroups = controller.liveProxyGroups,
+                            priorityMode = isPrioMode
                         )
                     }
                 }
@@ -19292,9 +19338,35 @@ private fun DesktopLogAndTopologyTab(
                 var dragCurPos by remember { mutableStateOf(Offset.Zero) }
                 var dragHoverOppositeKey by remember { mutableStateOf<String?>(null) }
 
+                val liveNowByName = remember(controller.liveProxyGroups) {
+                    controller.liveProxyGroups.associateBy({ it.name }, { it.now })
+                }
+                val liveNowByLower = remember(controller.liveProxyGroups) {
+                    controller.liveProxyGroups.associateBy({ it.name.trim().lowercase(Locale.US) }, { it.now })
+                }
+                fun resolveLiveBranch(startGroup: String): List<String> {
+                    val out = mutableListOf<String>()
+                    val visited = HashSet<String>()
+                    var cur = startGroup.trim()
+                    visited.add(cur.lowercase(Locale.US))
+                    var steps = 0
+                    while (steps < 6) {
+                        val next = liveNowByName[cur]?.takeIf { it.isNotBlank() }
+                            ?: liveNowByLower[cur.lowercase(Locale.US)]?.takeIf { it.isNotBlank() }
+                            ?: break
+                        if (!visited.add(next.lowercase(Locale.US))) break
+                        out.add(next)
+                        cur = next
+                        steps++
+                    }
+                    return out
+                }
                 val configuredTargets = remember(controller.configYaml, controller.liveProxyGroups, activeSimRoutes, pendingReroutes) {
                     val fromYaml = DesktopYamlHelper.extractAllTargetsForPicker(controller.configYaml)
-                    val fromLive = controller.liveProxyGroups.map { grp -> "${grp.name} → ${grp.now}" }
+                    val fromLive = controller.liveProxyGroups.map { grp ->
+                        val branch = resolveLiveBranch(grp.name)
+                        if (branch.isNotEmpty()) "${grp.name} → ${branch.joinToString(" → ")}" else grp.name
+                    }
                     val fromSim = activeSimRoutes.map { sim ->
                         if (sim.resolvedChain.size > 1) sim.resolvedChain.joinToString(" → ") else sim.targetProxy
                     }
@@ -19496,7 +19568,8 @@ private fun DesktopLogAndTopologyTab(
                                 routingMode = controller.settings.routingMode,
                                 globalGroup = controller.settings.globalSelectedGroup,
                                 globalChain = controller.settings.globalProxyChain,
-                                liveGroups = controller.liveProxyGroups
+                                liveGroups = controller.liveProxyGroups,
+                                priorityMode = controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY
                             )
                         } else {
                             val fallbackChain = draggedRightOldChains.firstOrNull().orEmpty().ifBlank { "DIRECT" }
@@ -20054,14 +20127,40 @@ private fun DesktopLogAndTopologyTab(
 
                         // Авто-расширяемый блок схемы без фиксированной высоты и без обрезки
                         val topoProxyColors = LocalDesktopProxyColors.current
+                        fun isPriorityToken(tok: String): Boolean =
+                            tok.startsWith("Приоритет ·") || tok.startsWith("Приоритет:")
+
+                        // Возвращает Triple(priorityHeader, activeProxyPath, isLiveFallbackNow) или null, если маршрут не является правилом «Приоритет»
+                        fun parsePriorityChain(chainStr: String): Triple<String, String, Boolean>? {
+                            val parts = chainStr.split("→").map { it.trim() }.filter { it.isNotEmpty() }
+                            val prioIdx = parts.indexOfFirst { isPriorityToken(it) }
+                            if (prioIdx < 0) return null
+                            val prioHeader = parts.take(prioIdx + 1).joinToString(" → ")
+                            val tail = parts.drop(prioIdx + 1)
+                            if (tail.isNotEmpty()) {
+                                return Triple(prioHeader, tail.joinToString(" → "), false)
+                            }
+                            val liveBranch = resolveLiveBranch(parts[prioIdx])
+                            return if (liveBranch.isNotEmpty()) {
+                                Triple(prioHeader, liveBranch.joinToString(" → "), true)
+                            } else {
+                                Triple(prioHeader, "", false)
+                            }
+                        }
+
                         fun chainPrimaryColor(chainStr: String): Color {
-                            val rawToken = chainStr.split("→").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: chainStr
+                            val prio = parsePriorityChain(chainStr)
+                            val rawToken = if (prio != null && prio.second.isNotEmpty()) {
+                                prio.second.split("→").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: chainStr
+                            } else {
+                                chainStr.split("→").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: chainStr
+                            }
                             val token = when {
                                 rawToken.startsWith("Цепочка ·") || rawToken.startsWith("Цепочка:") -> rawToken
                                     .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
                                     .replace(Regex("\\s+#\\d+$"), "")
                                     .split("»").map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: rawToken
-                                rawToken.startsWith("Приоритет ·") || rawToken.startsWith("Приоритет:") -> rawToken
+                                isPriorityToken(rawToken) -> rawToken
                                     .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
                                     .replace(Regex("\\s+#\\d+$"), "")
                                     .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: rawToken
@@ -20359,8 +20458,53 @@ private fun DesktopLogAndTopologyTab(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(displayChain, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = nodeColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                val prioInfo = parsePriorityChain(chain)
+                                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    if (prioInfo != null) {
+                                                        val (prioHeader, rawActiveProxy, isLiveNow) = prioInfo
+                                                        val activeProxyDisplay = if (rawActiveProxy == "ByeDPI" || rawActiveProxy.endsWith("→ ByeDPI")) {
+                                                            val modeTag = if (controller.settings.isZapretActiveStrategy) "Zapret" else "ByeDPI"
+                                                            "$rawActiveProxy [$modeTag]"
+                                                        } else rawActiveProxy
+                                                        Text(
+                                                            text = prioHeader,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = palette.textSecondary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(4.dp))
+                                                                .background(nodeColor.copy(alpha = if (palette.isDark) 0.18f else 0.12f))
+                                                                .border(0.8.dp, nodeColor.copy(alpha = 0.50f), RoundedCornerShape(4.dp))
+                                                                .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                                        ) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(5.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(nodeColor)
+                                                            )
+                                                            Text(
+                                                                text = when {
+                                                                    activeProxyDisplay.isNotEmpty() && totalCnt > 0 -> "через: $activeProxyDisplay"
+                                                                    activeProxyDisplay.isNotEmpty() -> "сейчас: $activeProxyDisplay"
+                                                                    else -> "ожидание выбора"
+                                                                },
+                                                                fontSize = 10.5.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = nodeColor,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                    } else {
+                                                        Text(displayChain, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = nodeColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                    }
                                                     Text(
                                                         text = if (totalCnt > 0) {
                                                             "Акт: $activeCnt / Всего: $totalCnt · ${formatBytesDesktop(totalBytes)}"
@@ -20528,7 +20672,20 @@ private fun DesktopLogAndTopologyTab(
                                                             )
                                                     )
                                                 }
-                                                Column(modifier = Modifier.weight(1f)) {
+                                                val simPrioInfo = simRoute?.let { parsePriorityChain(it.resolvedChain.joinToString(" → ")) }
+                                                val realPrioRoutes = if (simRoute == null) {
+                                                    list.mapNotNull { c ->
+                                                        val p = parsePriorityChain(c.chainPath)
+                                                        if (p != null && p.second.isNotEmpty()) Triple(p.second, c.chainPath, c.isActive) else null
+                                                    }.groupBy { it.first }
+                                                        .entries
+                                                        .sortedWith(
+                                                            compareByDescending<Map.Entry<String, List<Triple<String, String, Boolean>>>> { e -> e.value.count { it.third } }
+                                                                .thenByDescending { it.value.size }
+                                                        )
+                                                        .map { it.key to it.value.first().second }
+                                                } else emptyList()
+                                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
                                                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -20590,6 +20747,7 @@ private fun DesktopLogAndTopologyTab(
                                                             Text(
                                                                 text = when {
                                                                     pending != null -> (if (pending.appliedHot) "✓ → " else "→ ") + pending.newTargetProxy
+                                                                    simPrioInfo != null && simPrioInfo.second.isNotEmpty() -> "→ ${simPrioInfo.second}"
                                                                     simRoute != null -> "→ ${simRoute.resolvedChain.joinToString(" → ")}"
                                                                     activeCnt > 0 -> "● $activeCnt акт."
                                                                     else -> "закр. (${list.size})"
@@ -20613,6 +20771,47 @@ private fun DesktopLogAndTopologyTab(
                                                                     modifier = Modifier.clickable { controller.dismissTopologyReroute(rKey) }
                                                                 )
                                                             }
+                                                        }
+                                                    }
+                                                    if (pending == null && (realPrioRoutes.isNotEmpty() || (simPrioInfo != null && simPrioInfo.second.isNotEmpty()))) {
+                                                        val badgeLabel = if (simPrioInfo != null) {
+                                                            "Приоритет → ${simPrioInfo.second}"
+                                                        } else {
+                                                            "Приоритет → " + realPrioRoutes.joinToString(", ") { (px, _) ->
+                                                                if (px == "ByeDPI" || px.endsWith("→ ByeDPI")) {
+                                                                    val modeTag = if (controller.settings.isZapretActiveStrategy) "Zapret" else "ByeDPI"
+                                                                    "$px [$modeTag]"
+                                                                } else px
+                                                            }
+                                                        }
+                                                        val badgeColor = if (simPrioInfo != null) {
+                                                            simAccent
+                                                        } else {
+                                                            chainPrimaryColor(realPrioRoutes.first().second)
+                                                        }
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(4.dp))
+                                                                .background(badgeColor.copy(alpha = if (palette.isDark) 0.16f else 0.11f))
+                                                                .border(0.7.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                        ) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(5.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(badgeColor)
+                                                            )
+                                                            Text(
+                                                                text = badgeLabel,
+                                                                fontSize = 9.5.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = badgeColor,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
                                                         }
                                                     }
                                                     val protoBadge = list.map { it.network.trim().uppercase(Locale.US) }

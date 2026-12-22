@@ -3802,6 +3802,7 @@ private fun MwAppRoot(
     // Баннер конкретных ошибок запуска/перезапуска прокси в шапке всех экранов с управлением прокси (Главная, Приложения, Конфиг):
     // держится минимум 5 секунд, затем исчезает при первом тапе вне его области (как уведомление в Конфиге).
     val activeErrorBanner by CoreState.errorBanner.collectAsState()
+    var pendingConfigJumpLine by remember { mutableStateOf<Int?>(null) }
     var errorBannerReadyToDismiss by remember { mutableStateOf(false) }
     var errorBannerBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
     var appRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -4572,6 +4573,14 @@ private fun MwAppRoot(
                 ProxyErrorBanner(
                     banner = currentErrorBanner,
                     palette = palette,
+                    onJumpToConfigLine = currentErrorBanner.configLine?.let { targetLine ->
+                        {
+                            tab = 1
+                            routesSubTab = 1
+                            pendingConfigJumpLine = targetLine
+                            CoreState.clearErrorBanner(currentErrorBanner.seq)
+                        }
+                    },
                     onOpenLogs = {
                         tab = 2
                     },
@@ -5511,7 +5520,9 @@ private fun MwAppRoot(
                     onDismissMigration = {
                         migrationWarning = false
                         onDismissMigration()
-                    }
+                    },
+                    pendingJumpLine = pendingConfigJumpLine,
+                    onConsumePendingJumpLine = { pendingConfigJumpLine = null }
                 )
                         }
                     }
@@ -16771,6 +16782,7 @@ private fun AppsTab(
 private fun ProxyErrorBanner(
     banner: CoreErrorBannerEvent,
     palette: MwPalette,
+    onJumpToConfigLine: (() -> Unit)? = null,
     onOpenLogs: () -> Unit,
     onDismiss: () -> Unit,
     onBoundsChanged: (Rect) -> Unit
@@ -16809,6 +16821,19 @@ private fun ProxyErrorBanner(
                 color = palette.textPrimary,
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (onJumpToConfigLine != null && banner.configLine != null) {
+            Text(
+                text = "Стр. ${banner.configLine}",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accentRed,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .border(1.dp, palette.danger.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                    .clickable(onClick = onJumpToConfigLine)
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
             )
         }
         Text(
@@ -16963,7 +16988,9 @@ private fun ConfigTab(
     onDeleteVersion: (ConfigVersion) -> Unit,
     onResetAllToDefault: () -> Unit,
     onResetSectionToDefault: (Int) -> Unit,
-    onDismissMigration: () -> Unit
+    onDismissMigration: () -> Unit,
+    pendingJumpLine: Int? = null,
+    onConsumePendingJumpLine: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -17711,6 +17738,12 @@ private fun ConfigTab(
                 activeScrollJob?.cancel()
                 activeScrollJob = scope.launch { scrollToOffsetInSection(targetSec, off) }
             }
+        }
+        LaunchedEffect(pendingJumpLine) {
+            val line = pendingJumpLine ?: return@LaunchedEffect
+            onConsumePendingJumpLine()
+            delay(80L)
+            jumpToYamlLine(line)
         }
         fun triggerSaveWithValidation() {
             val fresh = YamlValidatorAndSimulator.validateYaml(currentComposedYaml)

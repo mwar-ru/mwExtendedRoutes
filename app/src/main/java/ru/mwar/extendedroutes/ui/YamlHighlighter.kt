@@ -993,6 +993,12 @@ data class SimulatedRouteResult(
     val resolvedChain: List<String>
 )
 
+data class MihomoConfigErrorDiagnosis(
+    val userMessage: String,
+    val primaryLine: Int? = null,
+    val detail: String = ""
+)
+
 object YamlValidatorAndSimulator {
     fun extractStructuralCoreFingerprint(baseYaml: String): String {
         val out = StringBuilder()
@@ -1124,14 +1130,54 @@ object YamlValidatorAndSimulator {
                     val parts = body.split(",").map { it.trim() }
                     val rType = parts.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
                     if (rType == "AND" || rType == "OR" || rType == "NOT" || rType == "SUB-RULE") continue
+                    val localOnlyNames = setOf("byedpi", "wdtt", "tg-ws", "zapret")
+                    fun checkMultiHopSemantics(modeTok: String, hops: List<String>) {
+                        if (hops.size < 2) return
+                        val isPrio = modeTok in setOf("PRIO", "PRIORITY", "FALLBACK")
+                        if (isPrio) {
+                            if (hops.first().equals("DIRECT", ignoreCase = true)) {
+                                issues.add(
+                                    YamlValidationIssue(
+                                        lineNo,
+                                        YamlIssueSeverity.WARNING,
+                                        "«DIRECT» первым в «Приоритете» (fallback): mihomo проверяет gstatic.com и почти всегда выберет DIRECT даже если сам сайт заблокирован"
+                                    )
+                                )
+                            }
+                        } else {
+                            if (hops.any { it.equals("DIRECT", ignoreCase = true) || it.equals("REJECT", ignoreCase = true) }) {
+                                issues.add(
+                                    YamlValidationIssue(
+                                        lineNo,
+                                        YamlIssueSeverity.WARNING,
+                                        "«DIRECT»/«REJECT» в многоузловом правиле: в режиме «Цепочка» он не нужен — уберите его или укажите режим PRIO,..."
+                                    )
+                                )
+                            }
+                            for (hIdx in 1 until hops.size) {
+                                val h = hops[hIdx]
+                                if (h.lowercase(java.util.Locale.US) in localOnlyNames) {
+                                    issues.add(
+                                        YamlValidationIssue(
+                                            lineNo,
+                                            YamlIssueSeverity.WARNING,
+                                            "Локальный прокси «$h» (127.0.0.1) стоит ${hIdx + 1}-м в цепочке: «${hops[hIdx - 1]}» не достучится до вашего 127.0.0.1. Поставьте «$h» первым или переключите правило в PRIO,..."
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (rType == "MATCH") {
                         if (matchLineIdx < 0) matchLineIdx = lineNo
                         val tailRaw = parts.drop(1).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
                         val firstToken = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
-                        val hops = if (firstToken in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tailRaw.drop(1) else tailRaw
+                        val hasMode = firstToken in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")
+                        val hops = if (hasMode) tailRaw.drop(1) else tailRaw
                         if (hops.isEmpty() || hops.first().isBlank()) {
                             issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "В правиле MATCH не указана цель"))
                         } else {
+                            checkMultiHopSemantics(if (hasMode) firstToken else "", hops)
                             hops.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop)) }
                         }
                     } else {
@@ -1140,10 +1186,12 @@ object YamlValidatorAndSimulator {
                         } else {
                             val tailRaw = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
                             val firstToken = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
-                            val hops = if (firstToken in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tailRaw.drop(1) else tailRaw
+                            val hasMode = firstToken in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")
+                            val hops = if (hasMode) tailRaw.drop(1) else tailRaw
                             if (hops.isEmpty()) {
                                 issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.ERROR, "После режима $firstToken не указана цель в правиле «$body»"))
                             } else {
+                                checkMultiHopSemantics(if (hasMode) firstToken else "", hops)
                                 hops.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop)) }
                             }
                         }
@@ -1161,6 +1209,297 @@ object YamlValidatorAndSimulator {
             }
         }
         return issues.sortedWith(compareBy<YamlValidationIssue> { it.severity.ordinal }.thenBy { it.line })
+    }
+
+    /**
+     * Преобразует техническую ошибку парсинга/перезагрузки mihomo в понятное описание
+     * с указанием раздела и точного номера строки в пользовательском config.yaml.
+     */
+    fun explainMihomoConfigError(
+        rawError: String,
+        userYaml: String,
+        runtimeYaml: String = userYaml
+    ): MihomoConfigErrorDiagnosis {
+        val cleanRaw = rawError.replace("\r\n", "\n").trim()
+        if (cleanRaw.isEmpty()) {
+            return MihomoConfigErrorDiagnosis("Неизвестная ошибка конфигурации ядра mihomo")
+        }
+        val stripped = cleanRaw
+            .replace(Regex("""^(?:reload\s+)?(?:parse\s+config\.yaml\s*:\s*)+""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        val userLines = userYaml.replace("\r\n", "\n").split("\n")
+        val runtimeLines = runtimeYaml.replace("\r\n", "\n").split("\n")
+
+        fun sectionTitleForLine(lines: List<String>, oneBasedLine: Int): String {
+            var sec = "1. База"
+            val limit = oneBasedLine.coerceAtMost(lines.size)
+            for (i in 0 until limit) {
+                val l = lines[i]
+                val t = l.trim()
+                if (l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                    val key = t.substringBefore(":").trim().lowercase(java.util.Locale.US)
+                    sec = when (key) {
+                        "proxies", "proxy-providers" -> "2. Прокси"
+                        "proxy-groups", "rules", "rule-providers" -> "3. Группы и правила"
+                        else -> if (sec == "1. База") "1. База" else sec
+                    }
+                }
+            }
+            return sec
+        }
+
+        fun snippetAt(lines: List<String>, oneBasedLine: Int): String =
+            lines.getOrNull(oneBasedLine - 1)?.trim()?.take(72).orEmpty()
+
+        fun stripQuotes(v: String): String =
+            v.trim().removeSurrounding("\"").removeSurrounding("'").trim()
+
+        data class NamedDecl(val name: String, val line: Int, val section: String, val isGroup: Boolean)
+
+        fun collectNamedDecls(lines: List<String>): List<NamedDecl> {
+            val out = mutableListOf<NamedDecl>()
+            var sec = ""
+            for (idx in lines.indices) {
+                val raw = lines[idx]
+                val t = raw.trim()
+                if (t.isEmpty() || t.startsWith("#")) continue
+                if (raw[0] != ' ' && raw[0] != '\t' && t.contains(":")) {
+                    sec = t.substringBefore(":").trim().lowercase(java.util.Locale.US)
+                    continue
+                }
+                if (sec == "proxies" || sec == "proxy-groups") {
+                    val m = Regex("""^-\s*(?:\{\s*)?name\s*:\s*([^,}#]+)""").find(t)
+                        ?: Regex("""^name\s*:\s*([^,}#]+)""").find(t)
+                    if (m != null) {
+                        val nm = stripQuotes(m.groupValues[1])
+                        if (nm.isNotBlank()) {
+                            out.add(
+                                NamedDecl(
+                                    name = nm,
+                                    line = idx + 1,
+                                    section = if (sec == "proxies") "2. Прокси" else "3. Группы и правила",
+                                    isGroup = sec == "proxy-groups"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        fun extractRuleHopsLower(rawRuleLine: String): List<String> {
+            val body = stripQuotes(rawRuleLine.trim().removePrefix("-").trim())
+            val parts = body.split(",").map { it.trim() }
+            val rType = parts.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+            val targetStart = if (rType == "MATCH") 1 else 2
+            if (parts.size <= targetStart) return emptyList()
+            val tail = parts.drop(targetStart).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+            val firstTok = tail.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+            val hops = if (firstTok in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tail.drop(1) else tail
+            return hops.map { it.trim().lowercase(java.util.Locale.US) }.filter { it.isNotEmpty() }
+        }
+
+        fun findRuleLinesMentioningHops(lines: List<String>, hops: List<String>): List<Int> {
+            val expected = hops.map { it.trim().lowercase(java.util.Locale.US) }.filter { it.isNotEmpty() }
+            if (expected.isEmpty()) return emptyList()
+            val found = mutableListOf<Int>()
+            var inRules = false
+            for (idx in lines.indices) {
+                val raw = lines[idx]
+                val t = raw.trim()
+                if (t.isEmpty() || t.startsWith("#")) continue
+                if (raw[0] != ' ' && raw[0] != '\t' && t.contains(":")) {
+                    inRules = t.startsWith("rules:")
+                    continue
+                }
+                if (!inRules || !t.startsWith("-")) continue
+                val parsedHops = extractRuleHopsLower(t)
+                if (parsedHops == expected ||
+                    (parsedHops.size >= expected.size && parsedHops.take(expected.size) == expected)
+                ) {
+                    found.add(idx + 1)
+                }
+            }
+            return found
+        }
+
+        fun findLinesReferencingTarget(lines: List<String>, targetName: String): List<Int> {
+            val wantLower = targetName.trim().lowercase(java.util.Locale.US)
+            if (wantLower.isEmpty()) return emptyList()
+            val found = mutableListOf<Int>()
+            var sec = ""
+            for (idx in lines.indices) {
+                val raw = lines[idx]
+                val t = raw.trim()
+                if (t.isEmpty() || t.startsWith("#")) continue
+                if (raw[0] != ' ' && raw[0] != '\t' && t.contains(":")) {
+                    sec = t.substringBefore(":").trim().lowercase(java.util.Locale.US)
+                    continue
+                }
+                if (sec == "rules" && t.startsWith("-")) {
+                    if (extractRuleHopsLower(t).any { it == wantLower }) found.add(idx + 1)
+                } else if (sec == "proxy-groups" && t.startsWith("-")) {
+                    val item = stripQuotes(t.removePrefix("-").substringBefore("#").trim())
+                    if (item.equals(wantLower, ignoreCase = true)) found.add(idx + 1)
+                }
+            }
+            return found
+        }
+
+        val userDecls = collectNamedDecls(userLines)
+
+        // 1. Дубликат имени прокси / группы
+        val dupRx = Regex("""(?:proxy\s+group|proxy)\s+(.+?)\s+is\s+the\s+duplicate\s+name""", RegexOption.IGNORE_CASE)
+        dupRx.find(stripped)?.let { m ->
+            val dupName = stripQuotes(m.groupValues[1])
+            val matches = userDecls.filter { it.name.equals(dupName, ignoreCase = true) }
+            val isSynthetic = dupName.startsWith("Цепочка ·") || dupName.startsWith("Приоритет ·")
+            val synthRuleLines = if (isSynthetic) {
+                val hopsStr = dupName
+                    .removePrefix("Цепочка ·")
+                    .removePrefix("Приоритет ·")
+                    .replace(Regex("""\s+#\d+$"""), "")
+                    .trim()
+                val hops = hopsStr.split(Regex("""\s*(?:»>|»|\|)\s*""")).map { it.trim() }.filter { it.isNotEmpty() }
+                findRuleLinesMentioningHops(userLines, hops)
+            } else emptyList()
+
+            val primaryLine = when {
+                matches.size >= 2 -> matches[1].line
+                matches.size == 1 -> matches[0].line
+                synthRuleLines.isNotEmpty() -> synthRuleLines.first()
+                else -> null
+            }
+            val msg = when {
+                matches.size >= 2 -> {
+                    val locs = matches.take(4).joinToString(", ") { "стр. ${it.line} (${it.section})" }
+                    "Дубликат имени «$dupName»: встречается в $locs — переименуйте или удалите лишнюю запись"
+                }
+                matches.size == 1 && synthRuleLines.isNotEmpty() -> {
+                    val ruleLocs = synthRuleLines.take(3).joinToString(", ") { "стр. $it" }
+                    "Конфликт имени «$dupName»: объявлено в стр. ${matches[0].line} (${matches[0].section}) и совпадает с автоцепочкой из правил ($ruleLocs)"
+                }
+                synthRuleLines.isNotEmpty() -> {
+                    val ruleLocs = synthRuleLines.take(3).joinToString(", ") { "стр. $it" }
+                    val preview = snippetAt(userLines, synthRuleLines.first())
+                    val tail = if (preview.isNotEmpty()) " («$preview»)" else ""
+                    "Дубликат автоцепочки «$dupName» из правил (3. Группы и правила, $ruleLocs$tail)"
+                }
+                matches.size == 1 -> {
+                    "Дубликат имени «$dupName» (стр. ${matches[0].line}, ${matches[0].section})"
+                }
+                else -> {
+                    "Дубликат имени прокси/группы «$dupName» — проверьте разделы «2. Прокси» и «3. Группы и правила»"
+                }
+            }
+            return MihomoConfigErrorDiagnosis(msg, primaryLine, cleanRaw)
+        }
+
+        // 2. Ссылка на несуществующий прокси/группу (включая ошибки развёртывания цепочек)
+        val notFoundRx = Regex("""(?:proxy|group)\s*(?:\[([^\]]+)\]|"([^"]+)"|'([^']+)'|([^\s:]+))\s+(?:not\s+found|does\s+not\s+exist)|«([^»]+)»\s+не\s+найден""", RegexOption.IGNORE_CASE)
+        notFoundRx.find(stripped)?.let { m ->
+            val missing = (1..5).firstNotNullOfOrNull { idx -> m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() } }?.trim().orEmpty()
+            if (missing.isNotEmpty()) {
+                val refLines = findLinesReferencingTarget(userLines, missing)
+                val firstLine = refLines.firstOrNull()
+                val modHint = if (missing.lowercase(java.util.Locale.US) in setOf("wdtt", "byedpi", "tg-ws", "zapret")) {
+                    " (возможно, модуль выключен на Главной)"
+                } else ""
+                val msg = if (firstLine != null) {
+                    val locs = refLines.take(3).joinToString(", ") { "стр. $it" }
+                    val sec = sectionTitleForLine(userLines, firstLine)
+                    val preview = snippetAt(userLines, firstLine)
+                    val tail = if (preview.isNotEmpty()) " («$preview»)" else ""
+                    "Не найден прокси/группа «$missing»$modHint — используется в $sec ($locs$tail)"
+                } else {
+                    "Не найден прокси/группа «$missing»$modHint — проверьте разделы «2. Прокси» и «3. Группы и правила»"
+                }
+                return MihomoConfigErrorDiagnosis(msg, firstLine, cleanRaw)
+            }
+        }
+
+        // 3. Ошибка прокси/группы по индексу (0-based): "proxy 3: REALITY requires TLS"
+        val indexedRx = Regex("""^(proxy\s+group|proxy)\s+(\d+)\s*:\s*(.+)$""", RegexOption.IGNORE_CASE)
+        indexedRx.find(stripped)?.let { m ->
+            val isGroup = m.groupValues[1].contains("group", ignoreCase = true)
+            val idx0 = m.groupValues[2].toIntOrNull()
+            val reason = m.groupValues[3].trim()
+            if (idx0 != null) {
+                val rtDecls = collectNamedDecls(runtimeLines).filter { it.isGroup == isGroup }
+                val rtMatch = rtDecls.getOrNull(idx0)
+                val userMatch = rtMatch?.let { rt ->
+                    userDecls.firstOrNull { it.isGroup == isGroup && it.name.equals(rt.name, ignoreCase = true) }
+                } ?: userDecls.filter { it.isGroup == isGroup }.getOrNull(idx0)
+                val kindLabel = if (isGroup) "Группа" else "Прокси"
+                val secLabel = if (isGroup) "3. Группы и правила" else "2. Прокси"
+                val resolvedName = userMatch?.name ?: rtMatch?.name
+                val lineNo = userMatch?.line
+                val msg = when {
+                    resolvedName != null && lineNo != null -> "$kindLabel «$resolvedName» (стр. $lineNo, $secLabel): $reason"
+                    resolvedName != null -> "$kindLabel «$resolvedName» ($secLabel): $reason"
+                    else -> "$kindLabel #${idx0 + 1} ($secLabel): $reason"
+                }
+                return MihomoConfigErrorDiagnosis(msg, lineNo, cleanRaw)
+            }
+        }
+
+        // 4. Синтаксическая ошибка YAML с номером строки
+        val yamlLineRx = Regex("""(?:yaml:\s*)?line\s+(\d+)\s*:\s*(.+)""", RegexOption.IGNORE_CASE)
+        yamlLineRx.find(stripped)?.let { m ->
+            val rtLineNo = m.groupValues[1].toIntOrNull()
+            val reason = m.groupValues[2].lines().firstOrNull()?.trim().orEmpty()
+            if (rtLineNo != null && rtLineNo > 0) {
+                val rtText = runtimeLines.getOrNull(rtLineNo - 1)?.trim().orEmpty()
+                val mappedUserLine = if (rtText.isNotEmpty()) {
+                    userLines.indexOfFirst { it.trim() == rtText }.takeIf { it >= 0 }?.plus(1)
+                } else null
+                val finalLine = mappedUserLine ?: rtLineNo.coerceAtMost(userLines.size.coerceAtLeast(1))
+                val sec = sectionTitleForLine(userLines, finalLine)
+                val preview = snippetAt(userLines, finalLine)
+                val tail = if (preview.isNotEmpty()) " («$preview»)" else ""
+                return MihomoConfigErrorDiagnosis("Ошибка YAML (стр. $finalLine, $sec): $reason$tail", finalLine, cleanRaw)
+            }
+        }
+
+        // 5. Ошибка правила по индексу
+        val ruleIdxRx = Regex("""rules?(?:\[(\d+)\]|\s+(\d+))\s*[:\-]\s*(.+)""", RegexOption.IGNORE_CASE)
+        ruleIdxRx.find(stripped)?.let { m ->
+            val rIdx = (m.groupValues[1].ifEmpty { m.groupValues[2] }).toIntOrNull()
+            val reason = m.groupValues[3].trim()
+            if (rIdx != null) {
+                val rtRules = mutableListOf<String>()
+                var inR = false
+                for (l in runtimeLines) {
+                    val t = l.trim()
+                    if (t.isEmpty() || t.startsWith("#")) continue
+                    if (l[0] != ' ' && l[0] != '\t' && t.contains(":")) { inR = t.startsWith("rules:"); continue }
+                    if (inR && t.startsWith("-")) rtRules.add(t)
+                }
+                val targetRuleText = rtRules.getOrNull(rIdx).orEmpty()
+                val userRuleLine = if (targetRuleText.isNotEmpty()) {
+                    userLines.indexOfFirst { it.trim() == targetRuleText }.takeIf { it >= 0 }?.plus(1)
+                } else null
+                val msg = if (userRuleLine != null) {
+                    "Ошибка в правиле (стр. $userRuleLine, 3. Группы и правила): $reason («${targetRuleText.take(64)}»)"
+                } else {
+                    "Ошибка в правиле #${rIdx + 1} (3. Группы и правила): $reason"
+                }
+                return MihomoConfigErrorDiagnosis(msg, userRuleLine, cleanRaw)
+            }
+        }
+
+        val firstErr = validateYaml(userYaml).firstOrNull { it.severity == YamlIssueSeverity.ERROR }
+        return if (firstErr != null) {
+            val sec = sectionTitleForLine(userLines, firstErr.line)
+            MihomoConfigErrorDiagnosis(
+                userMessage = "$stripped · вероятная причина: стр. ${firstErr.line} ($sec) — ${firstErr.message}",
+                primaryLine = firstErr.line,
+                detail = cleanRaw
+            )
+        } else {
+            MihomoConfigErrorDiagnosis(stripped.ifEmpty { cleanRaw }, null, cleanRaw)
+        }
     }
 
     private fun ipv4ToLong(ip: String): Long? {
@@ -1191,9 +1530,10 @@ object YamlValidatorAndSimulator {
         routingModeKey: String,
         globalGroup: String,
         globalChain: List<String>,
-        liveGroupNow: Map<String, String> = emptyMap()
+        liveGroupNow: Map<String, String> = emptyMap(),
+        priorityMode: Boolean = false
     ): SimulatedRouteResult = runCatching {
-        simulateRouteInternal(combinedYaml, rawAddress, routingModeKey, globalGroup, globalChain, liveGroupNow)
+        simulateRouteInternal(combinedYaml, rawAddress, routingModeKey, globalGroup, globalChain, liveGroupNow, priorityMode)
     }.getOrElse {
         val safeHost = rawAddress.trim().take(80).ifBlank { "invalid" }
         SimulatedRouteResult(safeHost, "Ошибка разбора", "DIRECT", listOf("DIRECT"))
@@ -1205,7 +1545,8 @@ object YamlValidatorAndSimulator {
         routingModeKey: String,
         globalGroup: String,
         globalChain: List<String>,
-        liveGroupNow: Map<String, String> = emptyMap()
+        liveGroupNow: Map<String, String> = emptyMap(),
+        priorityMode: Boolean = false
     ): SimulatedRouteResult {
         val cleanInput = rawAddress.trim()
             .trim { it == '"' || it == '\'' || it == '{' || it == '}' || it == '[' || it == ']' || it == '(' || it == ')' || it == ',' || it == ';' }
@@ -1223,6 +1564,7 @@ object YamlValidatorAndSimulator {
         val hostLower = hostOnly.lowercase(java.util.Locale.US)
         val isIpv4 = ipv4ToLong(hostOnly) != null
 
+        val liveNowLower = liveGroupNow.entries.associate { (k, v) -> k.trim().lowercase(java.util.Locale.US) to v }
         val staticGroupFirst = linkedMapOf<String, String>()
         run {
             var inGroups = false
@@ -1272,11 +1614,42 @@ object YamlValidatorAndSimulator {
             val visited = HashSet<String>()
             while (cur.isNotBlank() && visited.add(cur)) {
                 out.add(cur)
-                val next = liveGroupNow[cur]?.takeIf { it.isNotBlank() } ?: staticGroupFirst[cur]
+                val next = liveGroupNow[cur]?.takeIf { it.isNotBlank() }
+                    ?: liveNowLower[cur.lowercase(java.util.Locale.US)]?.takeIf { it.isNotBlank() }
+                    ?: staticGroupFirst[cur]
                 if (next.isNullOrBlank() || next == cur) break
                 cur = next
             }
             return out
+        }
+
+        fun resolveMultiHop(tailRaw: List<String>): Pair<String, List<String>> {
+            val firstTok = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
+            val explicitPrio = firstTok in setOf("PRIO", "PRIORITY", "FALLBACK")
+            val explicitChain = firstTok == "CHAIN"
+            val explicitDefault = firstTok == "DEFAULT"
+            val hops = (if (explicitPrio || explicitChain || explicitDefault) tailRaw.drop(1) else tailRaw)
+                .filter { it.isNotBlank() }
+            if (hops.isEmpty()) return "DIRECT" to listOf("DIRECT")
+            if (hops.size == 1) {
+                val single = hops.first()
+                return single to expandChain(single)
+            }
+            val effectivePriority = when {
+                explicitPrio -> true
+                explicitChain -> false
+                else -> priorityMode
+            }
+            return if (effectivePriority) {
+                val prioName = "Приоритет · " + hops.joinToString(" | ")
+                val liveSelected = liveGroupNow[prioName]?.takeIf { it.isNotBlank() }
+                    ?: liveNowLower[prioName.lowercase(java.util.Locale.US)]?.takeIf { it.isNotBlank() }
+                    ?: hops.first()
+                val branch = expandChain(liveSelected)
+                prioName to (listOf(prioName) + branch)
+            } else {
+                hops.first() to hops
+            }
         }
 
         if (routingModeKey.equals("direct", true)) {
@@ -1307,19 +1680,13 @@ object YamlValidatorAndSimulator {
             val rType = parts.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
             if (rType == "MATCH") {
                 val tailRaw = parts.drop(1).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
-                val firstTok = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
-                val hops = if (firstTok in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tailRaw.drop(1) else tailRaw
-                val target = hops.firstOrNull().orEmpty().ifBlank { "DIRECT" }
-                val chain = if (hops.size >= 2) hops else expandChain(target)
+                val (target, chain) = resolveMultiHop(tailRaw)
                 return SimulatedRouteResult(hostOnly, "MATCH", target, chain)
             }
             if (parts.size < 3) continue
             val rVal = parts[1]
             val rValLower = rVal.lowercase(java.util.Locale.US)
             val tailRaw = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
-            val firstTok = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
-            val tail = if (firstTok in setOf("DEFAULT", "CHAIN", "PRIO", "PRIORITY", "FALLBACK")) tailRaw.drop(1) else tailRaw
-            val target = tail.firstOrNull().orEmpty().ifBlank { "DIRECT" }
             val matched = when (rType) {
                 "DOMAIN" -> hostLower == rValLower
                 "DOMAIN-SUFFIX" -> hostLower == rValLower || hostLower.endsWith(".$rValLower")
@@ -1336,7 +1703,7 @@ object YamlValidatorAndSimulator {
                 else -> false
             }
             if (matched) {
-                val chain = if (tail.size >= 2) tail else expandChain(target)
+                val (target, chain) = resolveMultiHop(tailRaw)
                 return SimulatedRouteResult(hostOnly, "$rType,$rVal", target, chain)
             }
         }

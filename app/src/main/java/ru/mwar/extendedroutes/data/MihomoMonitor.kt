@@ -128,6 +128,7 @@ data class MihomoMonitorState(
     val topologySources: List<TopologySourceNode> = emptyList(),
     val topologyExits: List<TopologyExitNode> = emptyList(),
     val topologyLinks: List<TopologyFlowLink> = emptyList(),
+    val liveGroupNow: Map<String, String> = emptyMap(),
     val sessionStartedMs: Long = 0L,
     val oldestConnMs: Long = 0L,
     val lastUpdatedMs: Long = 0L,
@@ -146,10 +147,39 @@ object MihomoMonitor {
     private val prevConnBytes = HashMap<String, Pair<Long, Long>>()
     private val speedSamples = ArrayDeque<SpeedSample>(MAX_HISTORY_SAMPLES + 2)
     private var lastPollMs: Long = 0L
+    private var lastProxiesPollMs: Long = 0L
+    private var cachedLiveGroupNow: Map<String, String> = emptyMap()
     private var lastTotalUp: Long = 0L
     private var lastTotalDown: Long = 0L
     private var sessionStartedMs: Long = 0L
     private var stoppedSinceLastSession: Boolean = false
+
+    private fun refreshLiveGroupNowIfNeeded(nowMs: Long): Map<String, String> {
+        if (cachedLiveGroupNow.isNotEmpty() && nowMs - lastProxiesPollMs < 3_000L) {
+            return cachedLiveGroupNow
+        }
+        lastProxiesPollMs = nowMs
+        val parsed = runCatching {
+            val rawProxies = CoreBridge.getProxiesJson()
+            if (rawProxies.isBlank() || rawProxies == "{}") return@runCatching emptyMap<String, String>()
+            val root = JSONObject(rawProxies)
+            val proxiesObj = root.optJSONObject("proxies") ?: root
+            val map = LinkedHashMap<String, String>()
+            val keys = proxiesObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val item = proxiesObj.optJSONObject(key) ?: continue
+                val now = item.optString("now", "").trim()
+                if (now.isNotEmpty()) {
+                    val name = item.optString("name", key).trim().ifBlank { key }
+                    map[name] = now
+                }
+            }
+            map
+        }.getOrDefault(cachedLiveGroupNow)
+        cachedLiveGroupNow = parsed
+        return parsed
+    }
 
     fun pollOnce() {
         val raw = CoreBridge.getConnectionsSnapshotJson()
@@ -157,6 +187,7 @@ object MihomoMonitor {
         if (raw.isBlank() || raw == "{}") {
             return
         }
+        val liveNowSnapshot = refreshLiveGroupNowIfNeeded(nowMs)
         try {
             val env = JSONObject(raw)
             val snap = env.optJSONObject("snapshot") ?: env
@@ -362,6 +393,7 @@ object MihomoMonitor {
                     topologySources = topoSources,
                     topologyExits = topoExits,
                     topologyLinks = topoLinks,
+                    liveGroupNow = liveNowSnapshot,
                     sessionStartedMs = sessionStartedMs,
                     oldestConnMs = oldestConnMs,
                     lastUpdatedMs = nowMs,
@@ -610,6 +642,8 @@ object MihomoMonitor {
             trackedById.putAll(updated)
             prevConnBytes.clear()
             lastPollMs = 0L
+            lastProxiesPollMs = 0L
+            cachedLiveGroupNow = emptyMap()
             lastTotalUp = 0L
             lastTotalDown = 0L
             _state.value = _state.value.copy(
@@ -619,7 +653,8 @@ object MihomoMonitor {
                 closedConnections = trackedById.values.filter { !it.active }.sortedByDescending { it.closedAtMs }.take(MAX_CLOSED_CONNECTIONS),
                 topologySources = emptyList(),
                 topologyExits = emptyList(),
-                topologyLinks = emptyList()
+                topologyLinks = emptyList(),
+                liveGroupNow = emptyMap()
             )
         }
     }

@@ -2,6 +2,16 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v1.2.0] — TARVIS v23, улучшения роутинга и качества соединения, выбор TUN-стека и исправление пиктограмм «?»
+### Добавлено и исправлено (дельта относительно v1.1.8)
+- **TARVIS (`Ivan4537/WDTT-Plus`) обновлён до `v23` (`build-desktop-linux.sh`, `build-desktop-windows.ps1`, `DesktopEngines.kt`, `PwdttManager.kt`, `MainActivity.kt`)**: добавлен `GOTOOLCHAIN=auto`, обновлён фильтр физического адаптера и `-underlay-dns` на Windows под требования `v23` и добавлен перевод новых кодов ошибок VK (`VK_7`, `VK_15`, `VK_1051`, `AUTH_REQUIRED`, `SESSION_RECOVERY_WAIT`).
+- **Стек TUN на ПК и `endpoint-independent-nat` (`DesktopModels.kt`, `DesktopEngines.kt`, `DesktopApp.kt`, `core-go/main.go`)**: добавлен выбор стека TUN в Настройках Desktop (`gVisor` по умолчанию / `Mixed`) и включён `endpoint-independent-nat: true` на ПК и Android.
+- **Устойчивый DNS, `direct-nameserver` и `keep-alive` (`DesktopModels.kt`, `CoreState.kt`)**: добавлены `keep-alive-idle/interval: 15`, `respect-rules: true`, `direct-nameserver`, Quad9 в fallback DNS и расширенный `fake-ip-filter` для NTP/STUN/TURN/VK Calls.
+- **Сброс зависших сокетов при reload и смене сети (`DesktopApp.kt`, `MwVpnService.kt`)**: сброс активных соединений при горячем reload на ПК и Android, а также при переключении `Wi-Fi ↔ Мобильная` на Android (с перепривязкой сети и перезапуском активного WDTT).
+- **Защита от IPv6-утечек и задержек на Android (`CoreState.kt`, `MwVpnService.kt`, `SettingsViews.kt`, `MainActivity.kt`, `ProfileStore.kt`)**: перехват IPv6 в TUN при `ipv6: false` с переключателем в Настройках, поддержкой LAN bypass, diff и отката.
+- **Ускоренное переключение групп «Приоритет» (`DesktopEngines.kt`, `ProxyLinkParser.kt`)**: `expected-status: 204`, `interval: 25`, `timeout: 2500`, `max-failed-times: 2`, `lazy: true`.
+- **Центрирование пиктограмм подсказок «?» (`DesktopApp.kt`, `MainActivity.kt`)**: исправлено смещение символа `?` вниз внутри круглых кнопок подсказок.
+
 ## [v1.1.8] — Активный прокси «Приоритета» в Топологии и отображение изменений QUIC в diff
 ### Добавлено и исправлено (дельта относительно v1.1.7)
 - **Активный прокси правил «Приоритет» в Топологии (`DesktopApp.kt`, `DesktopEngines.kt`, `MihomoMonitor.kt`, `NetworkMonitorViews.kt`, `YamlValidatorAndSimulator.kt`)**: на ПК и Android в левой колонке, быстрых фильтрах и на карточках хостов/приложений справа выделяется конкретный выбранный прокси из `fallback`-группы (`через: <прокси>` / `Приоритет → <прокси>`), а симуляция подтягивает живой текущий выбор группы.

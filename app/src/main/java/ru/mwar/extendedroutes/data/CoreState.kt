@@ -31,7 +31,8 @@ data class PendingChangeRecord(
     val beforeAppsOnlyBlacklistPackages: List<String> = emptyList(),
     val beforeQuicBlockMode: String? = null,
     val beforeQuicBlockDomains: List<String>? = null,
-    val beforeQuicExcludeDomains: List<String>? = null
+    val beforeQuicExcludeDomains: List<String>? = null,
+    val beforeIpv6Intercept: Boolean? = null
 ) {
     fun formattedDateTime(): String = runCatching {
         SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))
@@ -59,6 +60,7 @@ data class PendingChangeRecord(
         if (beforeQuicBlockMode != null) put("beforeQuicBlockMode", beforeQuicBlockMode)
         if (beforeQuicBlockDomains != null) put("beforeQuicBlockDomains", JSONArray(beforeQuicBlockDomains))
         if (beforeQuicExcludeDomains != null) put("beforeQuicExcludeDomains", JSONArray(beforeQuicExcludeDomains))
+        if (beforeIpv6Intercept != null) put("beforeIpv6Intercept", beforeIpv6Intercept)
     }
 
     companion object {
@@ -89,6 +91,7 @@ data class PendingChangeRecord(
                 val arr = obj.optJSONArray("beforeQuicExcludeDomains")
                 if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotEmpty) } else emptyList()
             } else null
+            val bIpv6 = if (obj.has("beforeIpv6Intercept")) obj.optBoolean("beforeIpv6Intercept", true) else null
             return PendingChangeRecord(
                 requiresRestart = obj.optBoolean("requiresRestart", false),
                 timestampMs = ts,
@@ -107,7 +110,8 @@ data class PendingChangeRecord(
                 beforeAppsOnlyBlacklistPackages = blPkgs,
                 beforeQuicBlockMode = qMode,
                 beforeQuicBlockDomains = qDomains,
-                beforeQuicExcludeDomains = qExcludes
+                beforeQuicExcludeDomains = qExcludes,
+                beforeIpv6Intercept = bIpv6
             )
         }
     }
@@ -203,6 +207,7 @@ data class CoreUiState(
     val autoStartOnOpen: Boolean = false,
     val autoStartOnBoot: Boolean = false,
     val lanBypassEnabled: Boolean = true,
+    val ipv6InterceptEnabled: Boolean = true,
     val activeNetworkLabel: String = "",
     val routingMode: RoutingMode = RoutingMode.RULE,
     val dnsEnhancedMode: DnsEnhancedMode = DnsEnhancedMode.FAKE_IP,
@@ -258,6 +263,7 @@ object CoreState {
     private const val KEY_AUTO_START_ON_OPEN = "auto_start_on_open"
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
     private const val KEY_LAN_BYPASS_ENABLED = "lan_bypass_enabled"
+    private const val KEY_IPV6_INTERCEPT_ENABLED = "ipv6_intercept_enabled"
     private const val KEY_THEME_MODE = "app_theme_mode"
     private const val KEY_USE_DYNAMIC_COLORS = "use_dynamic_colors"
     private const val KEY_ACCENT_COLOR_HEX = "accent_color_hex"
@@ -332,6 +338,7 @@ object CoreState {
         val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_ON_OPEN, false)
         val savedAutoStartBoot = prefs.getBoolean(KEY_AUTO_START_ON_BOOT, false)
         val savedLanBypass = prefs.getBoolean(KEY_LAN_BYPASS_ENABLED, true)
+        val savedIpv6Intercept = prefs.getBoolean(KEY_IPV6_INTERCEPT_ENABLED, true)
         val savedThemeMode = AppThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.key))
         val savedDynamicColors = prefs.getBoolean(KEY_USE_DYNAMIC_COLORS, true)
         val savedAccentHex = normalizeAccentHex(prefs.getString(KEY_ACCENT_COLOR_HEX, "").orEmpty())
@@ -391,6 +398,7 @@ object CoreState {
                 autoStartOnOpen = savedAutoStart,
                 autoStartOnBoot = savedAutoStartBoot,
                 lanBypassEnabled = savedLanBypass,
+                ipv6InterceptEnabled = savedIpv6Intercept,
                 themeMode = savedThemeMode,
                 useDynamicColors = savedDynamicColors,
                 accentColorHex = savedAccentHex,
@@ -465,6 +473,7 @@ object CoreState {
         if (pc.beforeQuicBlockMode != null && st.quicBlockMode != QuicBlockMode.fromKey(pc.beforeQuicBlockMode)) return false
         if (pc.beforeQuicBlockDomains != null && st.quicBlockDomains != pc.beforeQuicBlockDomains) return false
         if (pc.beforeQuicExcludeDomains != null && st.quicExcludeDomains != pc.beforeQuicExcludeDomains) return false
+        if (pc.beforeIpv6Intercept != null && st.ipv6InterceptEnabled != pc.beforeIpv6Intercept) return false
         return true
     }
 
@@ -502,6 +511,7 @@ object CoreState {
         beforeQuicBlockMode: QuicBlockMode = _state.value.quicBlockMode,
         beforeQuicBlockDomains: List<String> = _state.value.quicBlockDomains,
         beforeQuicExcludeDomains: List<String> = _state.value.quicExcludeDomains,
+        beforeIpv6Intercept: Boolean = _state.value.ipv6InterceptEnabled,
         currentParts: ru.mwar.extendedroutes.data.ConfigParts? = null
     ) {
         val existing = _state.value.pendingChange ?: loadPendingChangeFromDisk(context)
@@ -517,7 +527,8 @@ object CoreState {
                 summary = summary.ifBlank { existing.summary },
                 beforeQuicBlockMode = existing.beforeQuicBlockMode ?: beforeQuicBlockMode.key,
                 beforeQuicBlockDomains = existing.beforeQuicBlockDomains ?: beforeQuicBlockDomains,
-                beforeQuicExcludeDomains = existing.beforeQuicExcludeDomains ?: beforeQuicExcludeDomains
+                beforeQuicExcludeDomains = existing.beforeQuicExcludeDomains ?: beforeQuicExcludeDomains,
+                beforeIpv6Intercept = existing.beforeIpv6Intercept ?: beforeIpv6Intercept
             )
         } else {
             PendingChangeRecord(
@@ -538,7 +549,8 @@ object CoreState {
                 beforeAppsOnlyBlacklistPackages = beforeAppsOnlyBlacklistPackages,
                 beforeQuicBlockMode = beforeQuicBlockMode.key,
                 beforeQuicBlockDomains = beforeQuicBlockDomains,
-                beforeQuicExcludeDomains = beforeQuicExcludeDomains
+                beforeQuicExcludeDomains = beforeQuicExcludeDomains,
+                beforeIpv6Intercept = beforeIpv6Intercept
             )
         }
         persistPendingChange(context, merged)
@@ -713,6 +725,14 @@ object CoreState {
             .putBoolean(KEY_LAN_BYPASS_ENABLED, enabled)
             .apply()
         _state.update { it.copy(lanBypassEnabled = enabled) }
+    }
+
+    fun setIpv6InterceptEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_IPV6_INTERCEPT_ENABLED, enabled)
+            .apply()
+        _state.update { it.copy(ipv6InterceptEnabled = enabled) }
     }
 
     fun setActiveNetworkLabel(label: String) {
@@ -1106,6 +1126,8 @@ allow-lan: false
 log-level: info
 ipv6: false
 tcp-concurrent: true
+keep-alive-idle: 15
+keep-alive-interval: 15
 find-process-mode: strict
 unified-delay: false
 
@@ -1120,6 +1142,7 @@ dns:
   listen: 127.0.0.1:1053
   ipv6: false
   use-hosts: true
+  respect-rules: true
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter-mode: blacklist
@@ -1127,29 +1150,43 @@ dns:
     # Локальные и системные домены
     - "*.lan"
     - "*.local"
+    - "+.localdomain"
     - "+.home.arpa"
     - "+.msftconnecttest.com"
     - "+.msftncsi.com"
+    - "dns.msftncsi.com"
     - "connectivitycheck.gstatic.com"
     - "time.*.com"
     - "ntp.*.com"
+    - "+.pool.ntp.org"
     - "stun.*.*"
     - "stun.*.*.*"
-    # Игры / Xbox / Teredo
+    - "+.stun.*"
+    - "+.turn.*"
+    # Игры / Xbox / Teredo / звонки
     - "+.xboxlive.com"
     - "+.forza.net"
+    - "calls.vk.com"
+    - "+.myteam.mail.ru"
     # Исключения
     - "+.r2.cloudflarestorage.com"
     - "+.cmdf5.ru"
     - "+.pythonhosted.org"
   default-nameserver:
+    - 77.88.8.8
     - 1.1.1.1
     - 8.8.8.8
+  direct-nameserver:
+    - 77.88.8.8
+    - system
   proxy-server-nameserver:
+    - 77.88.8.8
+    - https://dns.quad9.net/dns-query
     - 1.1.1.1
     - 8.8.8.8
   nameserver:
     - tls://1.1.1.1:853
+    - https://dns.quad9.net/dns-query
     - https://dns.google/dns-query
 
 # Sniffer (извлекает реальные домены из TLS/HTTP/QUIC для правил)
@@ -1175,6 +1212,7 @@ sniffer:
 tun:
   enable: true
   stack: gvisor
+  endpoint-independent-nat: true
   dns-hijack:
     - "any:53"
     - "tcp://any:53"

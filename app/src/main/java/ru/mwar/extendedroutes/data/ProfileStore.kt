@@ -1147,6 +1147,7 @@ object ProfileStore {
                 "systemSettings",
                 JSONObject().apply {
                     put("lanBypassEnabled", uiState.lanBypassEnabled)
+                    put("ipv6InterceptEnabled", uiState.ipv6InterceptEnabled)
                     put("autoStartOnOpen", uiState.autoStartOnOpen)
                     put("autoStartOnBoot", uiState.autoStartOnBoot)
                     put("autoCheckUpdates", uiState.autoCheckUpdates)
@@ -1407,6 +1408,7 @@ object ProfileStore {
                 }
                 extras.optJSONObject("systemSettings")?.let { sys ->
                     if (sys.has("lanBypassEnabled")) CoreState.setLanBypassEnabled(context, sys.optBoolean("lanBypassEnabled", true))
+                    if (sys.has("ipv6InterceptEnabled")) CoreState.setIpv6InterceptEnabled(context, sys.optBoolean("ipv6InterceptEnabled", true))
                     if (sys.has("autoStartOnOpen")) CoreState.setAutoStartOnOpen(context, sys.optBoolean("autoStartOnOpen", false))
                     if (sys.has("autoStartOnBoot")) CoreState.setAutoStartOnBoot(context, sys.optBoolean("autoStartOnBoot", false))
                     if (sys.has("autoCheckUpdates")) CoreState.setAutoCheckUpdates(context, sys.optBoolean("autoCheckUpdates", true))

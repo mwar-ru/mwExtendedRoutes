@@ -83,10 +83,25 @@ class MwVpnService : VpnService() {
                 val prev = lastTransportTag
                 lastTransportTag = nextTag
                 if (prev.isNotEmpty() && prev != nextTag && CoreState.state.value.running) {
-                    // При смене сети (Wi-Fi ↔ Мобильная) мгновенно запускаем подбор по Топ-20 и разрешаем внеочередной скан (не чаще 1 раза/час)
+                    // При смене сети (Wi-Fi ↔ Мобильная) перепривязываем VPN к новой базовой сети и сбрасываем подвисшие сокеты,
+                    // чтобы приложения не ждали таймаутов старого интерфейса.
+                    runCatching { setUnderlyingNetworks(null) }
+                    if (CoreBridge.isNativeLoaded()) {
+                        runCatching { CoreBridge.nativeCloseAllConnections() }
+                    }
+                    CoreState.appendLog("INFO", "VpnService", "Смена сети ($prev → $nextTag): сброшены зависшие соединения и обновлён underlying network")
                     smartPendingNetworkChange = true
                     wakeSmartWatchdog(forceCheck = true)
-                    executor.execute { maybeAutoSwitchProfileOnNetwork(isWifi, nextTag) }
+                    executor.execute {
+                        maybeAutoSwitchProfileOnNetwork(isWifi, nextTag)
+                        if (CoreState.state.value.running && CoreState.state.value.pwdttRunning) {
+                            runCatching { Thread.sleep(350) }
+                            if (CoreState.state.value.running) {
+                                CoreState.appendLog("INFO", "WDTT", "Смена сети ($prev → $nextTag): перезапуск активного WDTT-туннеля")
+                                restartPwdttOnly()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -268,6 +283,19 @@ class MwVpnService : VpnService() {
                 builder.addRoute("0.0.0.0", 0)
             }
 
+            // Защита от IPv6-утечек и 15–30с задержек Happy Eyeballs: если в конфиге ipv6: false,
+            // перехватываем глобальный IPv6 в TUN (с сохранением локального LAN при включённом LAN bypass),
+            // чтобы приложения сразу переходили на IPv4 вместо попыток обхода VPN по IPv6.
+            val ipv6InterceptActive = uiState.ipv6InterceptEnabled && !isYamlIpv6Enabled(runtimeYaml)
+            if (ipv6InterceptActive) {
+                runCatching { builder.addAddress("fdfe:dcba:9876::1", 126) }
+                if (uiState.lanBypassEnabled) {
+                    runCatching { builder.addRoute("2000::", 3) }
+                } else {
+                    runCatching { builder.addRoute("::", 0) }
+                }
+            }
+
             // На уровне Android VpnService.Builder полностью изолируем DIRECT-приложения (и белый список в режиме Приложения):
             // 1) Режим «Только выбранные приложения» (Белый список): через addAllowedApplication в tun0 идут ТОЛЬКО не-DIRECT приложения;
             //    наше приложение и все DIRECT-приложения автоматически идут напрямую в обход VPN.
@@ -322,7 +350,8 @@ class MwVpnService : VpnService() {
 
             CoreState.setCoreInfo(CoreBridge.nativeGetCoreInfo())
             val lanTag = if (uiState.lanBypassEnabled) "LAN bypass ON" else "LAN bypass OFF"
-            CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, $lanTag, $osBypassSummary, режим: $modeLabel)")
+            val ipv6Tag = if (ipv6InterceptActive) "IPv6-guard ON" else "IPv6-guard OFF"
+            CoreState.appendLog("INFO", "VpnService", "tun0 создан (fd=$coreTunFd, $lanTag, $ipv6Tag, $osBypassSummary, режим: $modeLabel)")
 
             // При ошибке парсинга Go сам закрывает coreTunFd (syscall.Close),
             // а здесь мы закрываем tunInterface и полностью завершаем foreground-сервис,
@@ -461,11 +490,12 @@ class MwVpnService : VpnService() {
                 CoreState.appendLog("ERROR", "mihomo", "ReloadYaml ошибка: ${diag.userMessage} [raw: $err]")
                 CoreState.reportErrorBanner("mihomo", diag.userMessage, configLine = diag.primaryLine)
             } else {
+                runCatching { CoreBridge.nativeCloseAllConnections() }
                 CoreState.setConfigNeedsRestart(false)
                 val modeLabel = uiState.routingMode.label
                 CoreState.setRunning(true, "Активен · $modeLabel · tun0")
                 updateNotification(buildActiveNotificationText(modeLabel, uiState.byeDpiRunning, uiState.pwdttRunning, uiState.tgWsRunning))
-                CoreState.appendLog("INFO", "mihomo", "Конфигурация применена на горячую ($modeLabel)")
+                CoreState.appendLog("INFO", "mihomo", "Конфигурация применена на горячую ($modeLabel, активные соединения сброшены)")
                 syncSmartWatchdogForState(forceImmediate = true)
             }
         } catch (t: Throwable) {
@@ -473,6 +503,18 @@ class MwVpnService : VpnService() {
             CoreState.appendLog("ERROR", "mihomo", "ReloadYaml сбой: $errText")
             CoreState.reportErrorBanner("mihomo", errText)
         }
+    }
+
+    private fun isYamlIpv6Enabled(yaml: String): Boolean {
+        for (line in yaml.replace("\r\n", "\n").lines()) {
+            if (line.isEmpty() || line[0] == ' ' || line[0] == '\t') continue
+            val t = line.substringBefore("#").trim()
+            if (t.startsWith("ipv6:", ignoreCase = true)) {
+                val value = t.substringAfter(":").trim().lowercase(Locale.US)
+                return value == "true" || value == "yes" || value == "1"
+            }
+        }
+        return false
     }
 
     private fun stopEngine(

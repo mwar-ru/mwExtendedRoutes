@@ -3132,17 +3132,23 @@ class DesktopPwdttManager {
         fun detectWindowsUnderlay(): Pair<Int, String>? {
             if (!DesktopPlatform.isWindows) return null
             return runCatching {
+                // В TARVIS v23 go_client ужесточил валидацию -underlay-dns: запрещены 0.*, 127.*, multicast (224..255.*),
+                // APIPA 169.254.*, FakeIP 198.18.* и placeholder IPv6 fec0:0:0:ffff::1..3.
                 val script =
                     "\$routes = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric; " +
                     "\$picked = \$null; " +
                     "foreach (\$strict in @(\$true, \$false)) { " +
                     "  foreach (\$r in \$routes) { " +
                     "    \$a = Get-NetAdapter -InterfaceIndex \$r.InterfaceIndex -ErrorAction SilentlyContinue; " +
-                    "    if (\$null -eq \$a) { continue }; " +
+                    "    if (\$null -eq \$a -or \$a.Status -ne 'Up') { continue }; " +
                     "    \$txt = (\$a.Name + ' ' + \$a.InterfaceDescription).ToLower(); " +
-                    "    if (\$txt -match 'wintun|mihomo|mwar|loopback') { continue }; " +
+                    "    if (\$txt -match 'wintun|mihomo|mwar|tarvis|loopback') { continue }; " +
                     "    if (\$strict -and \$txt -match 'wireguard|tailscale|zerotier|tap-windows|openvpn|vethernet|hyper-v|vpn') { continue }; " +
-                    "    \$dns = (Get-DnsClientServerAddress -InterfaceIndex \$r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { \$_ -and \$_ -match '^\\d+\\.\\d+\\.\\d+\\.\\d+$' -and \$_ -notmatch '^127\\.' -and \$_ -notmatch '^198\\.18\\.' -and \$_ -ne '0.0.0.0' } | Select-Object -First 1; " +
+                    "    \$dns = (Get-DnsClientServerAddress -InterfaceIndex \$r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { " +
+                    "      \$_ -and \$_ -match '^\\d+\\.\\d+\\.\\d+\\.\\d+$' -and " +
+                    "      \$_ -notmatch '^(0|127)\\.' -and \$_ -notmatch '^169\\.254\\.' -and " +
+                    "      \$_ -notmatch '^198\\.18\\.' -and \$_ -notmatch '^(22[4-9]|23[0-9]|24[0-9]|25[0-5])\\.' " +
+                    "    } | Select-Object -First 1; " +
                     "    if (-not \$dns) { \$dns = '77.88.8.8' }; " +
                     "    \$picked = (\$r.InterfaceIndex.ToString() + '|' + \$dns); break " +
                     "  }; " +
@@ -3157,7 +3163,14 @@ class DesktopPwdttManager {
                 p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
                 val line = out.lines().map { it.trim() }.firstOrNull { it.contains('|') } ?: return@runCatching null
                 val idx = line.substringBefore('|').trim().toIntOrNull() ?: return@runCatching null
-                val dns = line.substringAfter('|').trim().ifBlank { "77.88.8.8" }
+                val rawDns = line.substringAfter('|').trim()
+                val dns = if (
+                    rawDns.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) &&
+                    !rawDns.startsWith("0.") &&
+                    !rawDns.startsWith("127.") &&
+                    !rawDns.startsWith("169.254.") &&
+                    !rawDns.startsWith("198.18.")
+                ) rawDns else "77.88.8.8"
                 if (idx in 1..0xffffff) idx to dns else null
             }.getOrNull()
         }
@@ -3192,8 +3205,10 @@ class DesktopPwdttManager {
                 line.startsWith("VK_ACCOUNT_V1|") -> {
                     when (line.substringAfter("VK_ACCOUNT_V1|").trim()) {
                         "ANON_BLOCKED" -> "VK отклонил анонимный вход по хешу (используйте режим «Без аккаунта»)"
-                        "CALL_UNAVAILABLE" -> "Ссылка VK-звонка недействительна"
+                        "CALL_UNAVAILABLE" -> "VK не разрешил присоединиться к звонку (повторите позже или смените ссылку)"
                         "CALL_FULL" -> "VK-звонок переполнен"
+                        "VK_7", "VK_15", "VK_1051", "AUTH_REQUIRED" -> "VK не разрешил действие; проверьте вход или включите «Без аккаунта · VK Teams»"
+                        "SESSION_RECOVERY_WAIT" -> "Восстановление сессии звонков VK (ожидание паузы)"
                         else -> "Ошибка VK (${line.substringAfter("VK_ACCOUNT_V1|").trim()})"
                     }
                 }
@@ -3697,7 +3712,7 @@ object DesktopModuleVersionChecker {
     const val DEFAULT_TGWS_VERSION = DesktopTgWsManager.RECOMMENDED_VERSION
     const val DEFAULT_BYEDPI_VERSION = "0.17.3"
     const val DEFAULT_ZAPRET_VERSION = ZapretManager.RECOMMENDED_VERSION
-    const val DEFAULT_PWDTT_VERSION = "22"
+    const val DEFAULT_PWDTT_VERSION = "23"
 
     private val REPO_BY_ID = mapOf(
         "mihomo" to "MetaCubeX/mihomo",
@@ -7961,6 +7976,7 @@ object DesktopYamlHelper {
         yaml = upsertDesktopTunBlock(
             yaml = yaml,
             enabled = settings.trafficMode == DesktopTrafficMode.TUN,
+            tunStack = settings.tunStack,
             excludeIps = tgWsExcludeIps
         )
         if (settings.tgWsEnabled) {
@@ -8277,7 +8293,12 @@ object DesktopYamlHelper {
         return lines.joinToString("\n")
     }
 
-    private fun upsertDesktopTunBlock(yaml: String, enabled: Boolean, excludeIps: List<String> = emptyList()): String {
+    private fun upsertDesktopTunBlock(
+        yaml: String,
+        enabled: Boolean,
+        tunStack: DesktopTunStack = DesktopTunStack.GVISOR,
+        excludeIps: List<String> = emptyList()
+    ): String {
         val lines = yaml.split("\n")
         val out = mutableListOf<String>()
         var skipping = false
@@ -8302,7 +8323,8 @@ object DesktopYamlHelper {
             // На Linux ядро ограничивает имя сетевого интерфейса (IFNAMSIZ - 1) 15 символами:
             // имя "mwExtendedRoutes" (16 символов) вызывает ioctl(TUNSETIFF) ERANGE ("numerical result out of range").
             val tunDevice = if (DesktopPlatform.isLinux) "mwar0" else "mwExtendedRoutes"
-            "\ntun:\n  enable: true\n  device: $tunDevice\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n    - \"tcp://any:53\"\n$excl"
+            val stackKey = tunStack.key
+            "\ntun:\n  enable: true\n  device: $tunDevice\n  stack: $stackKey\n  endpoint-independent-nat: true\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n    - \"any:53\"\n    - \"tcp://any:53\"\n$excl"
         } else {
             "\ntun:\n  enable: false\n"
         }
@@ -8672,8 +8694,10 @@ object DesktopYamlHelper {
                         append("  - name: ${yamlQuoteSafe(synthGroup)}\n")
                         append("    type: fallback\n")
                         append("    url: https://www.gstatic.com/generate_204\n")
-                        append("    interval: 60\n")
-                        append("    timeout: 3000\n")
+                        append("    expected-status: 204\n")
+                        append("    interval: 25\n")
+                        append("    timeout: 2500\n")
+                        append("    max-failed-times: 2\n")
                         append("    lazy: true\n")
                         append("    proxies:\n")
                         append(membersYaml)

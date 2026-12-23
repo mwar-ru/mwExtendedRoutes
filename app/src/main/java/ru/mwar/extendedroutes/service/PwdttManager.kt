@@ -647,8 +647,10 @@ class PwdttManager(private val context: Context) {
                                         trimmed.startsWith("VK_ACCOUNT_V1|") -> {
                                             when (trimmed.substringAfter("VK_ACCOUNT_V1|").trim()) {
                                                 "ANON_BLOCKED" -> "VK отклонил анонимный вход по хешу (включите режим «Без аккаунта · VK Teams»)"
-                                                "CALL_UNAVAILABLE" -> "Ссылка VK-звонка недействительна"
+                                                "CALL_UNAVAILABLE" -> "VK не разрешил присоединиться к звонку (повторите позже или смените ссылку)"
                                                 "CALL_FULL" -> "VK-звонок переполнен"
+                                                "VK_7", "VK_15", "VK_1051", "AUTH_REQUIRED" -> "VK не разрешил действие; проверьте вход или включите «Без аккаунта · VK Teams»"
+                                                "SESSION_RECOVERY_WAIT" -> "Восстановление сессии звонков VK (ожидание паузы)"
                                                 else -> "Ошибка VK (${trimmed.substringAfter("VK_ACCOUNT_V1|").trim()})"
                                             }
                                         }

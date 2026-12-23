@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.1.8"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.2.0"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -1006,6 +1006,15 @@ enum class DesktopTrafficMode(val key: String, val label: String) {
     }
 }
 
+enum class DesktopTunStack(val key: String, val label: String) {
+    GVISOR("gvisor", "gVisor (по умолч.)"),
+    MIXED("mixed", "Mixed (быстрее TCP)");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key.equals(k?.trim(), ignoreCase = true) } ?: GVISOR
+    }
+}
+
 enum class DesktopThemeMode(val key: String, val label: String) {
     SYSTEM("system", "Системная"),
     LIGHT("light", "Светлая"),
@@ -1038,6 +1047,7 @@ data class DesktopSettings(
     val dnsEnhancedMode: DesktopDnsEnhancedMode = DesktopDnsEnhancedMode.FAKE_IP,
     val multiProxyMode: DesktopMultiProxyMode = DesktopMultiProxyMode.CHAIN,
     val trafficMode: DesktopTrafficMode = DesktopTrafficMode.SYSTEM_PROXY,
+    val tunStack: DesktopTunStack = DesktopTunStack.GVISOR,
     val mixedPort: Int = 7897,
     val globalSelectedGroup: String = "PROXY",
     val globalProxyChain: List<String> = emptyList(),
@@ -1295,7 +1305,8 @@ data class DesktopPendingChangeRecord(
     val beforeAppsOnlyBlacklistPackages: List<String> = emptyList(),
     val beforeQuicBlockMode: String? = null,
     val beforeQuicBlockDomains: List<String>? = null,
-    val beforeQuicExcludeDomains: List<String>? = null
+    val beforeQuicExcludeDomains: List<String>? = null,
+    val beforeTunStack: String? = null
 ) {
     fun formattedDateTime(): String = runCatching {
         java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(java.util.Date(timestampMs))
@@ -1323,6 +1334,7 @@ data class DesktopPendingChangeRecord(
         if (beforeQuicBlockMode != null) put("beforeQuicBlockMode", beforeQuicBlockMode)
         if (beforeQuicBlockDomains != null) put("beforeQuicBlockDomains", JSONArray(beforeQuicBlockDomains))
         if (beforeQuicExcludeDomains != null) put("beforeQuicExcludeDomains", JSONArray(beforeQuicExcludeDomains))
+        if (beforeTunStack != null) put("beforeTunStack", beforeTunStack)
     }
 
     companion object {
@@ -1353,6 +1365,7 @@ data class DesktopPendingChangeRecord(
                 val arr = obj.optJSONArray("beforeQuicExcludeDomains")
                 if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotEmpty) } else emptyList()
             } else null
+            val tStack = if (obj.has("beforeTunStack")) obj.optString("beforeTunStack", "").takeIf { it.isNotBlank() } else null
             return DesktopPendingChangeRecord(
                 requiresRestart = obj.optBoolean("requiresRestart", false),
                 timestampMs = ts,
@@ -1371,7 +1384,8 @@ data class DesktopPendingChangeRecord(
                 beforeAppsOnlyBlacklistPackages = blPkgs,
                 beforeQuicBlockMode = qMode,
                 beforeQuicBlockDomains = qDomains,
-                beforeQuicExcludeDomains = qExcludes
+                beforeQuicExcludeDomains = qExcludes,
+                beforeTunStack = tStack
             )
         }
     }
@@ -1497,6 +1511,7 @@ object DesktopSettingsStore {
                 dnsEnhancedMode = DesktopDnsEnhancedMode.fromKey(j.optString("dnsEnhancedMode", "fake-ip")),
                 multiProxyMode = DesktopMultiProxyMode.fromKey(j.optString("multiProxyMode", "chain")),
                 trafficMode = DesktopTrafficMode.fromKey(j.optString("trafficMode")),
+                tunStack = DesktopTunStack.fromKey(j.optString("tunStack", DesktopTunStack.GVISOR.key)),
                 mixedPort = j.optInt("mixedPort", 7897).coerceIn(1024, 65535),
                 globalSelectedGroup = j.optString("globalSelectedGroup", "PROXY").ifBlank { "PROXY" },
                 globalProxyChain = chain,
@@ -1615,6 +1630,7 @@ object DesktopSettingsStore {
             put("dnsEnhancedMode", s.dnsEnhancedMode.key)
             put("multiProxyMode", s.multiProxyMode.key)
             put("trafficMode", s.trafficMode.key)
+            put("tunStack", s.tunStack.key)
             put("mixedPort", s.mixedPort)
             put("globalSelectedGroup", s.globalSelectedGroup)
             put("globalProxyChain", JSONArray(s.globalProxyChain))
@@ -3388,6 +3404,8 @@ ipv6: false
 tcp-concurrent: true
 find-process-mode: strict
 unified-delay: false
+keep-alive-idle: 15
+keep-alive-interval: 15
 
 profile:
   store-selected: true
@@ -3399,6 +3417,7 @@ dns:
   listen: 127.0.0.1:1053
   ipv6: false
   use-hosts: true
+  respect-rules: true
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter-mode: blacklist
@@ -3406,29 +3425,43 @@ dns:
     # Локальные и системные домены
     - "*.lan"
     - "*.local"
+    - "+.localdomain"
     - "+.home.arpa"
     - "+.msftconnecttest.com"
     - "+.msftncsi.com"
+    - "dns.msftncsi.com"
     - "connectivitycheck.gstatic.com"
     - "time.*.com"
     - "ntp.*.com"
+    - "+.pool.ntp.org"
     - "stun.*.*"
     - "stun.*.*.*"
+    - "+.stun.*"
+    - "+.turn.*"
     # Игры / Xbox / Teredo
     - "+.xboxlive.com"
     - "+.forza.net"
-    # Исключения
+    # TARVIS (VK Teams / звонки) и служебные исключения
+    - "calls.vk.com"
+    - "+.myteam.mail.ru"
     - "+.r2.cloudflarestorage.com"
     - "+.pythonhosted.org"
   default-nameserver:
+    - 77.88.8.8
     - 1.1.1.1
     - 8.8.8.8
   proxy-server-nameserver:
+    - 77.88.8.8
+    - https://dns.quad9.net/dns-query
     - 1.1.1.1
     - 8.8.8.8
+  direct-nameserver:
+    - 77.88.8.8
+    - system
   nameserver:
     - tls://1.1.1.1:853
     - https://dns.google/dns-query
+    - https://dns.quad9.net/dns-query
 
 sniffer:
   enable: true

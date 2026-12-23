@@ -74,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,6 +82,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -1727,6 +1729,7 @@ class DesktopAppController {
             append("|rm=").append(s.routingMode.name)
             append("|mpm=").append(s.multiProxyMode.name)
             append("|tm=").append(s.trafficMode.name)
+            append("|ts=").append(s.tunStack.key)
             append("|gsg=").append(s.globalSelectedGroup)
             append("|gpc=").append(s.globalProxyChain.joinToString(","))
             append("|gta=").append(s.globalTunnelAppsOnly).append(":").append(s.globalTunnelProcesses.joinToString(","))
@@ -1755,6 +1758,7 @@ class DesktopAppController {
 
     fun buildSettingsDiffSummary(s: DesktopSettings): String = buildString {
         appendLine("# Трафик: ${s.trafficMode.label}")
+        appendLine("# Стек TUN: ${s.tunStack.label}")
         appendLine("# DNS: ${s.dnsEnhancedMode.label}")
         appendLine("# Мульти-прокси: ${s.multiProxyMode.label}")
         if (s.globalSelectedGroup.isNotBlank()) appendLine("# Global-прокси: ${s.globalSelectedGroup}")
@@ -1810,9 +1814,11 @@ class DesktopAppController {
             appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages,
             quicBlockMode = pc.beforeQuicBlockMode?.let { DesktopQuicBlockMode.fromKey(it) } ?: targetSettings.quicBlockMode,
             quicBlockDomains = pc.beforeQuicBlockDomains ?: targetSettings.quicBlockDomains,
-            quicExcludeDomains = pc.beforeQuicExcludeDomains ?: targetSettings.quicExcludeDomains
+            quicExcludeDomains = pc.beforeQuicExcludeDomains ?: targetSettings.quicExcludeDomains,
+            tunStack = pc.beforeTunStack?.let { DesktopTunStack.fromKey(it) } ?: targetSettings.tunStack
         )
         if (hotSettingsKey(targetSettings) != hotSettingsKey(beforeSet)) return false
+        if (pc.beforeTunStack != null && targetSettings.tunStack != DesktopTunStack.fromKey(pc.beforeTunStack)) return false
         val baseS = sessionBaselineSettings ?: appliedSettings
         if (pc.requiresRestart && baseS != null && requiresFullRestart(baseS, targetSettings, beforeYaml, targetYaml)) {
             return false
@@ -1856,7 +1862,8 @@ class DesktopAppController {
                 requiresRestart = existing.requiresRestart || requiresRestart,
                 timestampMs = now,
                 profileName = profName,
-                summary = summary.ifBlank { existing.summary }
+                summary = summary.ifBlank { existing.summary },
+                beforeTunStack = existing.beforeTunStack ?: beforeSet.tunStack.key
             )
         } else {
             val parts = DesktopYamlHelper.splitYamlInto3Parts(beforeYaml)
@@ -1878,7 +1885,8 @@ class DesktopAppController {
                 beforeAppsOnlyBlacklistPackages = beforeSet.appsOnlyBlacklistProcesses,
                 beforeQuicBlockMode = beforeSet.quicBlockMode.key,
                 beforeQuicBlockDomains = beforeSet.quicBlockDomains,
-                beforeQuicExcludeDomains = beforeSet.quicExcludeDomains
+                beforeQuicExcludeDomains = beforeSet.quicExcludeDomains,
+                beforeTunStack = beforeSet.tunStack.key
             )
         }
         pendingChange = rec
@@ -1910,7 +1918,8 @@ class DesktopAppController {
                 appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages,
                 quicBlockMode = pc.beforeQuicBlockMode?.let { DesktopQuicBlockMode.fromKey(it) } ?: settings.quicBlockMode,
                 quicBlockDomains = pc.beforeQuicBlockDomains ?: settings.quicBlockDomains,
-                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains
+                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains,
+                tunStack = pc.beforeTunStack?.let { DesktopTunStack.fromKey(it) } ?: settings.tunStack
             )
         } else {
             appliedSettings ?: settings
@@ -1933,7 +1942,8 @@ class DesktopAppController {
                 appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages,
                 quicBlockMode = pc.beforeQuicBlockMode?.let { DesktopQuicBlockMode.fromKey(it) } ?: settings.quicBlockMode,
                 quicBlockDomains = pc.beforeQuicBlockDomains ?: settings.quicBlockDomains,
-                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains
+                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains,
+                tunStack = pc.beforeTunStack?.let { DesktopTunStack.fromKey(it) } ?: settings.tunStack
             )
         } else appliedSettings?.copy(routingMode = settings.routingMode)
         if (prevYaml == null && prevSettings == null) {
@@ -2177,6 +2187,7 @@ class DesktopAppController {
         nextYaml: String
     ): Boolean {
         if (prevS.trafficMode != nextS.trafficMode) return true
+        if (prevS.tunStack != nextS.tunStack && (prevS.trafficMode == DesktopTrafficMode.TUN || nextS.trafficMode == DesktopTrafficMode.TUN)) return true
         if (prevS.dnsEnhancedMode != nextS.dnsEnhancedMode) return true
         if (prevS.mixedPort != nextS.mixedPort) return true
         if (prevS.lanBypassEnabled != nextS.lanBypassEnabled) return true
@@ -2288,6 +2299,10 @@ class DesktopAppController {
                                 coreClient.closeAndPurgeConnectionsMatching(tv, isProc)
                             }
                             snapshot = coreClient.getConnectionsSnapshot()
+                        } else {
+                            // Сбрасываем устаревшие открытые сокеты, чтобы обновлённые правила, прокси и QUIC вступили в силу мгновенно
+                            runCatching { coreClient.closeAllConnections() }
+                            snapshot = coreClient.getConnectionsSnapshot()
                         }
                         pendingTopologyReroutes = pendingTopologyReroutes
                             .filterKeys { !it.startsWith("sim:") }
@@ -2352,7 +2367,8 @@ class DesktopAppController {
                 appsOnlyBlacklistProcesses = pc.beforeAppsOnlyBlacklistPackages,
                 quicBlockMode = pc.beforeQuicBlockMode?.let { DesktopQuicBlockMode.fromKey(it) } ?: settings.quicBlockMode,
                 quicBlockDomains = pc.beforeQuicBlockDomains ?: settings.quicBlockDomains,
-                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains
+                quicExcludeDomains = pc.beforeQuicExcludeDomains ?: settings.quicExcludeDomains,
+                tunStack = pc.beforeTunStack?.let { DesktopTunStack.fromKey(it) } ?: settings.tunStack
             )
         } else if (baseS != null) {
             settings.copy(
@@ -2366,7 +2382,8 @@ class DesktopAppController {
                 appsOnlyBlacklistProcesses = baseS.appsOnlyBlacklistProcesses,
                 quicBlockMode = baseS.quicBlockMode,
                 quicBlockDomains = baseS.quicBlockDomains,
-                quicExcludeDomains = baseS.quicExcludeDomains
+                quicExcludeDomains = baseS.quicExcludeDomains,
+                tunStack = baseS.tunStack
             )
         } else settings
         settings = restoredSettings
@@ -3743,6 +3760,46 @@ private val DESKTOP_VECTOR_ICON_KEYS = setOf(
     "home", "routes", "monitor", "settings", "dns_flush", "restart", "rollback", "sliders", "bolt", "shield",
     "🧹", "📊", "⚙", "↻", "🔄", "↩", "⚡", "🛡", "⌂", "⊞"
 )
+
+/**
+ * Единая круглая пиктограмма подсказки «?» с точным оптическим центрированием в Skiko/Compose Desktop:
+ * явный lineHeight = fontSize и LineHeightStyle(Center, Trim.Both) исключают смещение глифа вниз от Material3 bodyLarge.
+ */
+@Composable
+fun DesktopHelpBadge(
+    palette: DesktopPalette,
+    size: Dp = 18.dp,
+    fontSize: TextUnit = 10.sp,
+    color: Color = palette.secondary,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(palette.surface)
+            .border(1.dp, palette.border, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "?",
+            style = LocalTextStyle.current.copy(
+                fontSize = fontSize,
+                lineHeight = fontSize,
+                fontWeight = FontWeight.Bold,
+                color = color,
+                textAlign = TextAlign.Center,
+                lineHeightStyle = LineHeightStyle(
+                    alignment = LineHeightStyle.Alignment.Center,
+                    trim = LineHeightStyle.Trim.Both
+                )
+            ),
+            softWrap = false,
+            maxLines = 1
+        )
+    }
+}
 
 @Composable
 fun DesktopTooltipIconButton(
@@ -6001,17 +6058,13 @@ private fun DesktopDashboardRoutingCard(
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text("DNS", fontSize = 9.5.sp, color = palette.textMuted)
-                            Box(
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, CircleShape)
-                                    .clickable { showDesktopDnsTooltip = true },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("?", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
-                            }
+                            DesktopHelpBadge(
+                                palette = palette,
+                                size = 16.dp,
+                                fontSize = 9.5.sp,
+                                color = palette.secondary,
+                                onClick = { showDesktopDnsTooltip = true }
+                            )
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             DesktopDnsEnhancedMode.entries.forEach { dm ->
@@ -6048,17 +6101,13 @@ private fun DesktopDashboardRoutingCard(
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text("Несколько прокси", fontSize = 9.5.sp, color = palette.textMuted)
-                            Box(
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, CircleShape)
-                                    .clickable { showMultiProxyTooltip = true },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("?", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
-                            }
+                            DesktopHelpBadge(
+                                palette = palette,
+                                size = 16.dp,
+                                fontSize = 9.5.sp,
+                                color = palette.secondary,
+                                onClick = { showMultiProxyTooltip = true }
+                            )
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             DesktopMultiProxyMode.entries.forEach { mp ->
@@ -6610,17 +6659,13 @@ private fun DesktopDashboardRoutingCard(
                         ) {
                             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("DNS:", fontSize = 11.sp, color = palette.textSecondary)
-                                Box(
-                                    modifier = Modifier
-                                        .size(20.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.surface)
-                                        .border(1.dp, palette.border, CircleShape)
-                                        .clickable { showDesktopDnsTooltip = true },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
-                                }
+                                DesktopHelpBadge(
+                                    palette = palette,
+                                    size = 20.dp,
+                                    fontSize = 11.sp,
+                                    color = palette.secondary,
+                                    onClick = { showDesktopDnsTooltip = true }
+                                )
                                 DesktopDnsEnhancedMode.entries.forEach { dm ->
                                     val active = s.dnsEnhancedMode == dm
                                     Box(
@@ -6642,17 +6687,13 @@ private fun DesktopDashboardRoutingCard(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("Несколько прокси:", fontSize = 11.sp, color = palette.textSecondary)
-                                Box(
-                                    modifier = Modifier
-                                        .size(20.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.surface)
-                                        .border(1.dp, palette.border, CircleShape)
-                                        .clickable { showMultiProxyTooltip = true },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("?", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.secondary)
-                                }
+                                DesktopHelpBadge(
+                                    palette = palette,
+                                    size = 20.dp,
+                                    fontSize = 11.sp,
+                                    color = palette.secondary,
+                                    onClick = { showMultiProxyTooltip = true }
+                                )
                                 DesktopMultiProxyMode.entries.forEach { mp ->
                                     val active = s.multiProxyMode == mp
                                     Box(
@@ -6718,17 +6759,13 @@ private fun DesktopDashboardRoutingCard(
                     color = palette.textPrimary,
                     modifier = Modifier.weight(1f)
                 )
-                Box(
-                    modifier = Modifier
-                        .size(19.dp)
-                        .clip(CircleShape)
-                        .background(palette.surface)
-                        .border(1.dp, palette.border, CircleShape)
-                        .clickable { showGlobalAppTooltip = true },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("?", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.primary)
-                }
+                DesktopHelpBadge(
+                    palette = palette,
+                    size = 19.dp,
+                    fontSize = 10.sp,
+                    color = palette.primary,
+                    onClick = { showGlobalAppTooltip = true }
+                )
             }
         }
 
@@ -8609,17 +8646,13 @@ private fun DesktopDashboardTgWsCard(
                                     .background(palette.primarySoftBg, RoundedCornerShape(4.dp))
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             )
-                            Box(
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.surface)
-                                    .border(1.dp, palette.border, CircleShape)
-                                    .clickable { showTgWsHowToDialog = true },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("?", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.primary)
-                            }
+                            DesktopHelpBadge(
+                                palette = palette,
+                                size = 18.dp,
+                                fontSize = 10.sp,
+                                color = palette.primary,
+                                onClick = { showTgWsHowToDialog = true }
+                            )
                         }
                         Text(
                             text = if (s.tgWsEnabled) controller.tgWsStatus else "Telegram WSS · выключен (ресурсы не расходуются)",
@@ -23540,6 +23573,96 @@ private fun DesktopSettingsSystemAndThemeSection(
                             )
                             Button(onClick = saveSysParams) { Text("Сохранить", fontSize = 11.sp) }
                         }
+                    }
+                    var showTunStackTooltip by remember { mutableStateOf(false) }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Стек TUN (Windows / Linux):", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            DesktopHelpBadge(
+                                palette = palette,
+                                size = 18.dp,
+                                fontSize = 10.sp,
+                                color = palette.secondary,
+                                onClick = { showTunStackTooltip = true }
+                            )
+                            Text(
+                                text = "endpoint-independent-nat: вкл",
+                                fontSize = 10.sp,
+                                fontFamily = DesktopMonoFont,
+                                color = palette.textMuted
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            DesktopTunStack.entries.forEach { st ->
+                                val active = s.tunStack == st
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (active) palette.secondaryActionBrush else SolidColor(palette.surface))
+                                        .border(1.dp, if (active) palette.secondaryActionBorderBrush else SolidColor(palette.border), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (s.tunStack != st) {
+                                                controller.updateSettings(
+                                                    s.copy(tunStack = st),
+                                                    reloadReason = "Стек TUN: ${st.label}"
+                                                )
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = st.label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) palette.secondaryActionContent else palette.textPrimary
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = "gVisor — максимальная совместимость с файрволами. Mixed — нативный TCP-стек ОС + gVisor UDP (выше скорость и ниже CPU в режиме TUN).",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
+                    }
+                    if (showTunStackTooltip) {
+                        AlertDialog(
+                            onDismissRequest = { showTunStackTooltip = false },
+                            title = { Text("Стек TUN: gVisor или Mixed", fontSize = 14.sp, fontWeight = FontWeight.Bold) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        "• gVisor (по умолчанию) — полностью пользовательский TCP/UDP-стек внутри mihomo. Максимально совместим со сторонними антивирусами и брандмауэрами Windows.",
+                                        fontSize = 11.5.sp
+                                    )
+                                    Text(
+                                        "• Mixed — использует системный TCP-стек ОС и gVisor для UDP. Снижает нагрузку на CPU и заметно ускоряет скачивание/потоковое видео на быстрых каналах.",
+                                        fontSize = 11.5.sp
+                                    )
+                                    Text(
+                                        "Для обоих режимов автоматически включён endpoint-independent-nat (full-cone NAT), улучшающий стабильность UDP, игр и голосовых звонков. Смена стека при активном TUN требует перезапуска маршрутизатора.",
+                                        fontSize = 11.sp,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { showTunStackTooltip = false }) { Text("Понятно") }
+                            }
+                        )
                     }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(16.dp),

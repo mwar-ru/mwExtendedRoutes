@@ -2848,6 +2848,47 @@ private fun SettingsSystemAndThemeSubTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
+                Text("Перехват IPv6 (защита от утечек и задержек)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                Text("При ipv6: false перехватывает глобальный IPv6 в TUN для мгновенного перехода на IPv4 без зависаний", fontSize = 10.sp, color = palette.textMuted)
+            }
+            Switch(
+                checked = state.ipv6InterceptEnabled,
+                onCheckedChange = { enabled ->
+                    val prevIpv6 = state.ipv6InterceptEnabled
+                    if (prevIpv6 != enabled) {
+                        CoreState.setIpv6InterceptEnabled(context, enabled)
+                        if (state.running) {
+                            val parts = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts
+                            val sync = ProfileStore.loadSyncConfig(context)
+                            val profName = ProfileStore.loadCollection(context)
+                                ?.profiles
+                                ?.firstOrNull { it.id == sync.activeProfileId }
+                                ?.name
+                                .orEmpty()
+                            CoreState.recordPendingChange(
+                                context = context,
+                                requiresRestart = true,
+                                beforeParts = parts,
+                                profileId = sync.activeProfileId,
+                                profileName = profName.ifBlank { "Основной" },
+                                summary = "Перехват IPv6: " + if (enabled) "Вкл" else "Выкл",
+                                beforeIpv6Intercept = prevIpv6,
+                                currentParts = parts
+                            )
+                        }
+                    }
+                }
+            )
+        }
+
+        HorizontalDivider(color = palette.divider)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text("Автозапуск при открытии приложения", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
                 Text("Поднимать VPN автоматически при входе в mwExtendedRoutes", fontSize = 10.sp, color = palette.textMuted)
             }

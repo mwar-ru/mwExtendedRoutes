@@ -942,7 +942,7 @@ func injectAndroidTunBlock(yamlText string, tunFd int) string {
 	}
 
 	tunBlock := fmt.Sprintf(
-		"\ntun:\n  enable: true\n  stack: gvisor\n  auto-route: false\n  auto-redirect: false\n  auto-detect-interface: false\n  strict-route: false\n  mtu: 9000\n  file-descriptor: %d\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n",
+		"\ntun:\n  enable: true\n  stack: gvisor\n  endpoint-independent-nat: true\n  auto-route: false\n  auto-redirect: false\n  auto-detect-interface: false\n  strict-route: false\n  mtu: 9000\n  file-descriptor: %d\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n",
 		tunFd,
 	)
 	return strings.Join(out, "\n") + tunBlock

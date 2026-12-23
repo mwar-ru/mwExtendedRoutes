@@ -18,7 +18,7 @@ go build -tags "with_gvisor" -trimpath -ldflags "-s -w -buildid= -X github.com/m
 Pop-Location
 
 $ByedpiVer = "0.17.3"
-$PwdttVer = "22"
+$PwdttVer = "23"
 $TmpDir = Join-Path $env:TEMP ("mw_build_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
@@ -75,6 +75,7 @@ try {
         }
     }
     Push-Location (Join-Path $PwdttDir "go_client")
+    $env:GOTOOLCHAIN = "auto"
     $env:CGO_ENABLED = "0"
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"

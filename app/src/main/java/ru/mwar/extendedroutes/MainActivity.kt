@@ -174,6 +174,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -2850,8 +2851,12 @@ private fun AndroidTopStatusBar(
 private fun buildAndroidQuicDiffSummary(
     mode: QuicBlockMode,
     domains: List<String>,
-    excludes: List<String>
+    excludes: List<String>,
+    ipv6Intercept: Boolean? = null
 ): String = buildString {
+    if (ipv6Intercept != null) {
+        appendLine("# Перехват IPv6: ${if (ipv6Intercept) "Вкл" else "Выкл"}")
+    }
     appendLine("# QUIC (UDP:443 → TCP): ${mode.label}")
     when (mode) {
         QuicBlockMode.SELECTED -> if (domains.isNotEmpty()) {
@@ -2880,19 +2885,21 @@ private fun AndroidGlobalHotReloadBanner(
     currentQuicMode: QuicBlockMode = QuicBlockMode.OFF,
     currentQuicDomains: List<String> = emptyList(),
     currentQuicExcludes: List<String> = emptyList(),
+    currentIpv6Intercept: Boolean = true,
     onAcceptHotChanges: () -> Unit,
     onDismissHotChanges: () -> Unit,
     onRollbackHotChanges: () -> Unit
 ) {
     val ctx = LocalContext.current
     var showHotDiff by remember { mutableStateOf(false) }
-    val hotDiff = remember(pendingChange, rulesYamlKey, currentQuicMode, currentQuicDomains, currentQuicExcludes) {
+    val hotDiff = remember(pendingChange, rulesYamlKey, currentQuicMode, currentQuicDomains, currentQuicExcludes, currentIpv6Intercept) {
         val currentYaml = ConfigHistoryManager.loadOrMigrate(ctx.filesDir).parts.combineToConfigYaml()
         val oldQuicMode = pendingChange.beforeQuicBlockMode?.let { QuicBlockMode.fromKey(it) } ?: currentQuicMode
         val oldQuicDomains = pendingChange.beforeQuicBlockDomains ?: currentQuicDomains
         val oldQuicExcludes = pendingChange.beforeQuicExcludeDomains ?: currentQuicExcludes
-        val oldDoc = buildAndroidQuicDiffSummary(oldQuicMode, oldQuicDomains, oldQuicExcludes) + "\n" + pendingChange.beforeCombinedYaml()
-        val newDoc = buildAndroidQuicDiffSummary(currentQuicMode, currentQuicDomains, currentQuicExcludes) + "\n" + currentYaml
+        val oldIpv6 = pendingChange.beforeIpv6Intercept ?: currentIpv6Intercept
+        val oldDoc = buildAndroidQuicDiffSummary(oldQuicMode, oldQuicDomains, oldQuicExcludes, oldIpv6) + "\n" + pendingChange.beforeCombinedYaml()
+        val newDoc = buildAndroidQuicDiffSummary(currentQuicMode, currentQuicDomains, currentQuicExcludes, currentIpv6Intercept) + "\n" + currentYaml
         computeConfigLineDiff(oldDoc, newDoc)
     }
     Column(
@@ -3085,17 +3092,19 @@ private fun AndroidRestartNeededBanner(
     currentQuicMode: QuicBlockMode = QuicBlockMode.OFF,
     currentQuicDomains: List<String> = emptyList(),
     currentQuicExcludes: List<String> = emptyList(),
+    currentIpv6Intercept: Boolean = true,
     onRestartVpn: () -> Unit,
     onRevertChanges: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showDiffModal by remember { mutableStateOf(false) }
-    val diff = remember(oldYaml, newYaml, pendingRecord, currentQuicMode, currentQuicDomains, currentQuicExcludes) {
+    val diff = remember(oldYaml, newYaml, pendingRecord, currentQuicMode, currentQuicDomains, currentQuicExcludes, currentIpv6Intercept) {
         val oldQuicMode = pendingRecord?.beforeQuicBlockMode?.let { QuicBlockMode.fromKey(it) } ?: currentQuicMode
         val oldQuicDomains = pendingRecord?.beforeQuicBlockDomains ?: currentQuicDomains
         val oldQuicExcludes = pendingRecord?.beforeQuicExcludeDomains ?: currentQuicExcludes
-        val oldDoc = buildAndroidQuicDiffSummary(oldQuicMode, oldQuicDomains, oldQuicExcludes) + "\n" + oldYaml
-        val newDoc = buildAndroidQuicDiffSummary(currentQuicMode, currentQuicDomains, currentQuicExcludes) + "\n" + newYaml
+        val oldIpv6 = pendingRecord?.beforeIpv6Intercept ?: currentIpv6Intercept
+        val oldDoc = buildAndroidQuicDiffSummary(oldQuicMode, oldQuicDomains, oldQuicExcludes, oldIpv6) + "\n" + oldYaml
+        val newDoc = buildAndroidQuicDiffSummary(currentQuicMode, currentQuicDomains, currentQuicExcludes, currentIpv6Intercept) + "\n" + newYaml
         computeConfigLineDiff(oldDoc, newDoc)
     }
     val metaText = if (pendingRecord != null) {
@@ -4208,6 +4217,7 @@ private fun MwAppRoot(
                     excludes = pc.beforeQuicExcludeDomains ?: cur.quicExcludeDomains
                 )
             }
+            pc.beforeIpv6Intercept?.let { CoreState.setIpv6InterceptEnabled(context, it) }
         } else if (CoreState.state.value.multiProxyMode != appliedMultiProxyMode) {
             CoreState.setMultiProxyMode(context, appliedMultiProxyMode)
         }
@@ -4451,6 +4461,7 @@ private fun MwAppRoot(
                                 excludes = pc.beforeQuicExcludeDomains ?: cur.quicExcludeDomains
                             )
                         }
+                        pc.beforeIpv6Intercept?.let { CoreState.setIpv6InterceptEnabled(context, it) }
                     } else if (base != null) {
                         CoreState.setMultiProxyMode(context, base.multiProxyMode)
                         CoreState.setGlobalProxyGroup(context, base.globalProxyGroup)
@@ -4636,6 +4647,7 @@ private fun MwAppRoot(
                     currentQuicMode = coreState.quicBlockMode,
                     currentQuicDomains = coreState.quicBlockDomains,
                     currentQuicExcludes = coreState.quicExcludeDomains,
+                    currentIpv6Intercept = coreState.ipv6InterceptEnabled,
                     onRestartVpn = {
                         externalSyncBanner = ""
                         onRestartVpn()
@@ -4653,6 +4665,7 @@ private fun MwAppRoot(
                     currentQuicMode = coreState.quicBlockMode,
                     currentQuicDomains = coreState.quicBlockDomains,
                     currentQuicExcludes = coreState.quicExcludeDomains,
+                    currentIpv6Intercept = coreState.ipv6InterceptEnabled,
                     onAcceptHotChanges = { handleAcceptHotChanges() },
                     onDismissHotChanges = { handleDismissHotChanges() },
                     onRollbackHotChanges = { handleRollbackHotChanges() }
@@ -8641,8 +8654,17 @@ private fun DashboardTgWsRow(
                         Text(
                             text = "?",
                             fontSize = 10.sp,
+                            lineHeight = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            color = palette.primary
+                            color = palette.primary,
+                            textAlign = TextAlign.Center,
+                            style = TextStyle(
+                                lineHeight = 10.sp,
+                                lineHeightStyle = LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.Both
+                                )
+                            )
                         )
                     }
                     if (settings.enabled) {
@@ -9951,8 +9973,17 @@ private fun DashboardVpnRoutingCard(
                         Text(
                             text = "?",
                             fontSize = 11.sp,
+                            lineHeight = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = palette.primary
+                            color = palette.primary,
+                            textAlign = TextAlign.Center,
+                            style = TextStyle(
+                                lineHeight = 11.sp,
+                                lineHeightStyle = LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.Both
+                                )
+                            )
                         )
                     }
                 }
@@ -10051,8 +10082,17 @@ private fun DashboardVpnRoutingCard(
                         Text(
                             text = "?",
                             fontSize = 11.sp,
+                            lineHeight = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = palette.primary
+                            color = palette.primary,
+                            textAlign = TextAlign.Center,
+                            style = TextStyle(
+                                lineHeight = 11.sp,
+                                lineHeightStyle = LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.Both
+                                )
+                            )
                         )
                     }
                 }
@@ -10475,8 +10515,17 @@ private fun DashboardVpnRoutingCard(
                         Text(
                             text = "?",
                             fontSize = 12.sp,
+                            lineHeight = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            color = palette.primary
+                            color = palette.primary,
+                            textAlign = TextAlign.Center,
+                            style = TextStyle(
+                                lineHeight = 12.sp,
+                                lineHeightStyle = LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.Both
+                                )
+                            )
                         )
                     }
                 }
@@ -12062,7 +12111,7 @@ private fun AndroidEmbeddedComponentsCard(
                 AndroidComponentVersionRow("mihomo", "Mihomo (libmwcore)", "1.19.35", "MetaCubeX/mihomo"),
                 AndroidComponentVersionRow("byedpi", "ByeDPI (libciadpi)", "0.17.3", "hufrea/byedpi"),
                 AndroidComponentVersionRow("tgws", "TG-WS Proxy", "1.12.0", "Flowseal/tg-ws-proxy"),
-                AndroidComponentVersionRow("pwdtt", "WDTT-Plus (TARVIS)", "22", "Ivan4537/WDTT-Plus")
+                AndroidComponentVersionRow("pwdtt", "WDTT-Plus (TARVIS)", "23", "Ivan4537/WDTT-Plus")
             )
         )
     }

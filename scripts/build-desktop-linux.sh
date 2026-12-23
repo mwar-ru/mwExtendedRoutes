@@ -44,11 +44,11 @@ if [[ -z "$PWDTT_VER" ]]; then
   PWDTT_VER=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/Ivan4537/WDTT-Plus.git 2>/dev/null | head -n 1 | sed 's|.*/||' || true)
 fi
 if [[ -z "$PWDTT_VER" ]]; then
-  PWDTT_VER="22"
+  PWDTT_VER="23"
 fi
 (
   cd "$BUILD_DIR/wdtt-plus/go_client"
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath \
+  GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath \
     -ldflags="-checklinkname=0 -s -w -buildid=" \
     -o "$OUT_DIR/bin/pwdtt" .
   chmod +x "$OUT_DIR/bin/pwdtt"

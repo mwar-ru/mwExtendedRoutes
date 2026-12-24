@@ -388,7 +388,7 @@ data class DesktopSyncConflict(
     val externalHash: String
 )
 
-class DesktopAppController {
+class DesktopAppController(initialSettings: DesktopSettings? = null) {
     val coreClient = DesktopCoreClient()
     val byeDpiManager = DesktopByeDpiManager()
     val zapretManager = ZapretManager()
@@ -402,7 +402,7 @@ class DesktopAppController {
         DesktopUpdateManager.bindLogger { lvl, msg -> addLog(lvl, "Updater", msg) }
     }
 
-    var settings by mutableStateOf(DesktopSettingsStore.load())
+    var settings by mutableStateOf(initialSettings ?: DesktopSettingsStore.load())
     var configYaml by mutableStateOf(loadOrCreateConfig())
     var profiles by mutableStateOf(DesktopStoreManager.loadProfiles(configYaml))
     var subscriptions by mutableStateOf<List<DesktopSubscriptionEntry>>(emptyList())
@@ -432,6 +432,12 @@ class DesktopAppController {
     var topologyRerouteNotice by mutableStateOf("")
     var udpQuicSuggestions by mutableStateOf<List<DesktopUdpQuicSuggestion>>(emptyList())
     var dismissedUdpQuicSuffixes by mutableStateOf<Set<String>>(emptySet())
+
+    fun ensureProxyPatchesLoadedForStartup() {
+        if (proxyPatches.isEmpty() && settings.profilesEnabled) {
+            proxyPatches = runCatching { DesktopStoreManager.loadProxyPatches() }.getOrDefault(emptyList())
+        }
+    }
 
     fun hydrateDeferredStoresAsync() {
         controllerScope.launch(Dispatchers.IO) {
@@ -23689,7 +23695,7 @@ private fun DesktopSettingsSystemAndThemeSection(
                                 }
                             )
                             Text(
-                                if (DesktopPlatform.isWindows) "Автозапуск с системой (Windows: Планировщик с правами админа — без UAC)" else "Автозапуск с системой (Linux)",
+                                if (DesktopPlatform.isWindows) "Автозапуск с системой (Windows: высокий приоритет, права админа — без UAC)" else "Автозапуск с системой (Linux)",
                                 fontSize = 12.sp,
                                 color = palette.textPrimary
                             )

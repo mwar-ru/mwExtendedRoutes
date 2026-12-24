@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.2.0"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.2.1"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -341,7 +341,7 @@ object DesktopPlatform {
                 found
             }.getOrDefault(false)
             if (ready) return true
-            runCatching { Thread.sleep(500L) }
+            runCatching { Thread.sleep(150L) }
         }
         return false
     }
@@ -436,6 +436,23 @@ object DesktopAutoStartManager {
         }
     }.getOrDefault(false)
 
+    fun upgradeExistingTaskPriorityIfAdmin(): String? {
+        if (DesktopPlatform.os != DesktopOs.WINDOWS || !DesktopPlatform.isAdmin) return null
+        return runCatching {
+            val p = ProcessBuilder("schtasks.exe", "/Query", "/TN", WIN_TASK_NAME, "/XML")
+                .redirectErrorStream(true).start()
+            val xml = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val finished = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished || p.exitValue() != 0 || xml.isBlank()) return@runCatching null
+            val prioVal = Regex("<Priority>\\s*(\\d+)\\s*</Priority>", RegexOption.IGNORE_CASE)
+                .find(xml)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val hasAutostartArg = xml.contains("--autostart", ignoreCase = true)
+            if (prioVal != null && prioVal <= 2 && hasAutostartArg) return@runCatching null
+            val minimized = xml.contains("--minimized", ignoreCase = true)
+            setEnabled(true, minimized).getOrNull()
+        }.getOrNull()
+    }
+
     fun setEnabled(enabled: Boolean, startMinimized: Boolean): Result<String> = runCatching {
         when (DesktopPlatform.os) {
             DesktopOs.WINDOWS -> {
@@ -445,7 +462,7 @@ object DesktopAutoStartManager {
                     val safeExe = exe.absolutePath.replace("'", "''")
                     val safeDir = DesktopDirs.appDir.absolutePath.replace("'", "''")
                     val safeUser = currentWindowsUserId().replace("'", "''")
-                    val argLine = if (startMinimized) " -Argument '--minimized'" else ""
+                    val argLine = if (startMinimized) " -Argument '--autostart --minimized'" else " -Argument '--autostart'"
                     val ps = buildString {
                         appendLine("\$ErrorActionPreference = 'Stop'")
                         appendLine("Remove-ItemProperty -Path '$WIN_LEGACY_REG_PATH' -Name '$WIN_LEGACY_REG_NAME' -ErrorAction SilentlyContinue")
@@ -454,13 +471,14 @@ object DesktopAutoStartManager {
                         appendLine("\$action = New-ScheduledTaskAction -Execute '$safeExe'$argLine -WorkingDirectory '$safeDir'")
                         appendLine("\$trigger = New-ScheduledTaskTrigger -AtLogOn -User \$userId")
                         appendLine("\$principal = New-ScheduledTaskPrincipal -UserId \$userId -LogonType Interactive -RunLevel Highest")
-                        appendLine("\$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew")
+                        appendLine("\$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew")
+                        appendLine("\$settings.Priority = 2")
                         appendLine("Register-ScheduledTask -TaskName '$WIN_TASK_NAME' -Action \$action -Trigger \$trigger -Principal \$principal -Settings \$settings -Force | Out-Null")
                     }
                     val (code, out) = runWindowsElevatedPsScript(ps)
                     if (code == 1223) error("Отменено пользователем (для задачи без UAC нужно однократное подтверждение прав администратора)")
                     if (code != 0) error(out.ifBlank { "Не удалось создать задачу автозапуска в Планировщике Windows (код $code)" })
-                    if (startMinimized) "Автозапуск Windows включён (с правами админа, без UAC, в трей)" else "Автозапуск Windows включён (с правами админа, без UAC)"
+                    if (startMinimized) "Автозапуск Windows включён (высокий приоритет, без UAC, в трей)" else "Автозапуск Windows включён (высокий приоритет, без UAC)"
                 } else {
                     val ps = buildString {
                         appendLine("Remove-ItemProperty -Path '$WIN_LEGACY_REG_PATH' -Name '$WIN_LEGACY_REG_NAME' -ErrorAction SilentlyContinue")

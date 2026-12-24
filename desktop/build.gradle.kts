@@ -27,7 +27,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.0"
+val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.1"
 val jpackageVersion = run {
     val parts = appVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
     val maj = (parts.getOrNull(0) ?: 1).coerceAtLeast(1)
@@ -531,6 +531,7 @@ compose.desktop {
             "-XX:+G1PeriodicGCInvokesConcurrent",
             "-XX:SoftRefLRUPolicyMSPerMB=0",
             "-XX:CICompilerCount=2",
+            "-Xshare:auto",
             "-Dfile.encoding=UTF-8",
             "-Dsun.java2d.dpiaware=true",
             "-Dsun.java2d.uiScale.enabled=true",

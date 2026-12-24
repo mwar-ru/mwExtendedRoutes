@@ -76,26 +76,28 @@ object DesktopSingleInstanceGuard {
             return
         }
 
-        // 1. Если активный экземпляр отвечает по loopback IPC (работает даже между обычным юзером и UAC Admin) —
-        // он сам разворачивает своё окно на передний план, а текущий дубликат сразу закрывается.
+        // 1. Сначала мгновенно пытаемся захватить эксклюзивный OS FileLock (<1 мс):
+        // при обычном запуске и после сбоя это полностью исключает ожидание таймаута мёртвого порта.
+        if (tryAcquireFileLock()) {
+            runCatching { if (portFile.exists()) portFile.delete() }
+            startIpcServer()
+            return
+        }
+
+        // 2. Файл занят активным экземпляром — просим его показать окно по loopback IPC
+        // (работает даже между обычным пользователем и UAC Admin).
         if (sendIpcCommand("SHOW", timeoutMs = 600)) {
             kotlin.system.exitProcess(0)
         }
 
-        // 2. Пытаемся захватить эксклюзивный OS FileLock
-        if (!tryAcquireFileLock()) {
-            // Другой экземпляр прямо сейчас стартует — подождём появления порта и попросим его показать окно
-            repeat(8) {
-                Thread.sleep(100)
-                if (sendIpcCommand("SHOW", timeoutMs = 400)) {
-                    kotlin.system.exitProcess(0)
-                }
+        // 3. Другой экземпляр прямо сейчас стартует — подождём появления порта и попросим его показать окно
+        repeat(8) {
+            Thread.sleep(100)
+            if (sendIpcCommand("SHOW", timeoutMs = 400)) {
+                kotlin.system.exitProcess(0)
             }
-            kotlin.system.exitProcess(0)
         }
-
-        // 3. Мы — единственный основной экземпляр: поднимаем локальный IPC-сервер активации окна
-        startIpcServer()
+        kotlin.system.exitProcess(0)
     }
 
     private fun tryAcquireFileLock(): Boolean {
@@ -265,17 +267,13 @@ private fun loadResourceImage(name: String): java.awt.image.BufferedImage? = run
  * + 4x SSAA векторный шилдик #8924C4. Windows/Linux подбирает точный размер под текущий DPI (100%..300%)
  * для панели задач, заголовка окна и Alt-Tab без замыливания и искажений.
  */
-private fun loadMultiResAwtIcons(): List<Image> {
-    val imgs = DESKTOP_ICON_MIPMAP_SIZES.mapNotNull { sz -> loadResourceImage("icon-$sz.png") }
-    if (imgs.isNotEmpty()) return imgs
-    val fallback = loadResourceImage("icon.png")
-        ?: runCatching { File(DesktopDirs.appDir, "Icon.png").takeIf { it.exists() }?.let { ImageIO.read(it) } }.getOrNull()
-    return if (fallback != null) listOf(fallback) else emptyList()
-}
-
-private fun loadBaseRawAwtIcons(): Map<Int, java.awt.image.BufferedImage> {
-    val map = LinkedHashMap<Int, java.awt.image.BufferedImage>()
+private fun loadBaseRawAwtIcons(
+    maxSize: Int = Int.MAX_VALUE,
+    existing: Map<Int, java.awt.image.BufferedImage> = emptyMap()
+): Map<Int, java.awt.image.BufferedImage> {
+    val map = LinkedHashMap<Int, java.awt.image.BufferedImage>(existing)
     for (sz in DESKTOP_ICON_MIPMAP_SIZES) {
+        if (sz > maxSize || map.containsKey(sz)) continue
         val img = loadResourceImage("icon-$sz.png")
         if (img != null) {
             map[sz] = img
@@ -524,17 +522,14 @@ fun main(args: Array<String>) {
     System.setProperty("sun.java2d.uiScale.enabled", "true")
     System.setProperty("awt.useSystemAAFontSettings", "lcd")
     System.setProperty("swing.aatext", "true")
+    val earlySettings = runCatching { DesktopSettingsStore.load() }.getOrElse { DesktopSettings() }
     runCatching {
-        val earlySettings = DesktopSettingsStore.load()
         val api = earlySettings.renderApi.uppercase(Locale.US)
         DesktopPlatform.bootRenderApi = if (api in setOf("AUTO", "OPENGL", "SOFTWARE_FAST", "DIRECT3D")) api else "AUTO"
         if (api in setOf("OPENGL", "SOFTWARE_FAST", "DIRECT3D") && System.getProperty("skiko.renderApi").isNullOrBlank()) {
             System.setProperty("skiko.renderApi", api)
         }
     }
-
-    // На Linux задаём WM_CLASS до инициализации AWT/Swing окна для корректной привязки к .desktop ярлыку
-    DesktopLinuxMenuIntegration.initWmClass()
 
     // Инициализируем безлимитное логирование последней сессии (logs/session-warns.log и logs/session-errors.log)
     DesktopSessionLogger.init()
@@ -543,24 +538,96 @@ fun main(args: Array<String>) {
     // разворачиваем существующее окно на передний план и сразу завершаем дублирующий процесс.
     DesktopSingleInstanceGuard.acquireOrForwardAndExit(args)
 
+    val launchedMinimized = args.any { it.equals("--minimized", ignoreCase = true) }
+    val launchedFromAutostart = args.any { it.equals("--autostart", ignoreCase = true) } || launchedMinimized
+    val resumeRouterOnLaunch = args.any { it.equals("--resume-router", ignoreCase = true) }
+    val willAutoStartRouter = earlySettings.autoStartRouter || resumeRouterOnLaunch
+
+    // Создаём контроллер ОДИН раз (без повторного чтения settings.json).
+    val controller = DesktopAppController(initialSettings = earlySettings)
+
+    // Если во время тихого старта бэкенда пользователь снова откроет ярлык — запоминаем, чтобы сразу показать окно
+    val pendingRestoreOnUiReady = java.util.concurrent.atomic.AtomicBoolean(false)
+    DesktopSingleInstanceGuard.onActivateWindow = {
+        pendingRestoreOnUiReady.set(true)
+    }
+    DesktopSingleInstanceGuard.onQuitRequested = {
+        DesktopSingleInstanceGuard.release()
+        controller.shutdown()
+        DesktopSessionLogger.close()
+        kotlin.system.exitProcess(0)
+    }
+    val earlyShutdownHook = Thread {
+        DesktopSingleInstanceGuard.release()
+        controller.shutdown()
+        DesktopSessionLogger.close()
+    }
+    Runtime.getRuntime().addShutdownHook(earlyShutdownHook)
+
+    // Приоритетный старт бэкенда и VPN в тихом headless-режиме ДО инициализации AWT/Swing/Skiko/трея/окна:
+    // используется и при автозагрузке Windows, и при штатном запуске, если включено автовключение VPN.
+    if (willAutoStartRouter) {
+        val prevPriority = Thread.currentThread().priority
+        runCatching { Thread.currentThread().priority = Thread.MAX_PRIORITY }
+        controller.addLog("INFO", "Router", "Приоритетный старт бэкенда (UI/трей загрузятся после поднятия VPN)...")
+        val backendThread = Thread({
+            runCatching {
+                controller.ensureProxyPatchesLoadedForStartup()
+                if (launchedFromAutostart) {
+                    val t0 = System.currentTimeMillis()
+                    controller.addLog("INFO", "Router", "Автозапуск с ОС: быстрая проверка готовности сети...")
+                    val netReady = DesktopPlatform.waitForNetworkReady(15_000L)
+                    if (netReady && System.currentTimeMillis() - t0 > 200L) {
+                        Thread.sleep(250L)
+                    }
+                }
+                if (!controller.running) {
+                    controller.startAll()
+                }
+            }.onFailure { err ->
+                controller.addLog("ERROR", "Router", "Ошибка приоритетного старта бэкенда: ${err.message}")
+            }
+        }, "mw-priority-backend-start").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+        // Ждём завершения запуска бэкенда (с защитным лимитом, чтобы UI всё равно поднялся при зависании драйвера)
+        runCatching { backendThread.join(25_000L) }
+        runCatching { Thread.currentThread().priority = prevPriority }
+    }
+
+    // Отложенная подгрузка остальных сторов (история/подписки/очистка) выполняется уже после старта VPN
+    controller.hydrateDeferredStoresAsync()
+
+    // На Linux задаём WM_CLASS только перед инициализацией AWT/Swing окна (чтобы не грузить Toolkit раньше бэкенда)
+    DesktopLinuxMenuIntegration.initWmClass()
+
     application {
-        val controller = remember { DesktopAppController() }
-        val baseRawAwtIcons = remember { loadBaseRawAwtIcons() }
-        val trayPainterCache = remember(baseRawAwtIcons) { LazyTrayPainterCache(baseRawAwtIcons) }
-        val multiResAwtIcons = remember { loadMultiResAwtIcons() }
+        val trayRawIcons = remember {
+            if (launchedMinimized && isTraySupported) loadBaseRawAwtIcons(maxSize = 64) else loadBaseRawAwtIcons()
+        }
+        var fullRawIcons by remember { mutableStateOf(trayRawIcons) }
+        val trayPainterCache = remember(trayRawIcons) { LazyTrayPainterCache(trayRawIcons) }
+        val multiResAwtIcons: List<Image> = remember(fullRawIcons) { fullRawIcons.values.toList() }
         val currentTrayState = DesktopTrayConnectionState.resolve(controller)
         val trayIconPainter = remember(trayPainterCache, currentTrayState) { trayPainterCache.painterFor(currentTrayState) }
-        val launchedMinimized = remember {
-            args.any { it.equals("--minimized", ignoreCase = true) || it.equals("--autostart", ignoreCase = true) }
+        var windowVisible by remember {
+            mutableStateOf(pendingRestoreOnUiReady.get() || !(launchedMinimized && isTraySupported))
         }
-        val resumeRouterOnLaunch = remember {
-            args.any { it.equals("--resume-router", ignoreCase = true) }
-        }
-        var windowVisible by remember { mutableStateOf(!(launchedMinimized && isTraySupported)) }
-        var activationSeq by remember { mutableIntStateOf(0) }
+        var activationSeq by remember { mutableIntStateOf(if (pendingRestoreOnUiReady.getAndSet(false)) 1 else 0) }
         val windowState = rememberWindowState(width = 1040.dp, height = 720.dp)
         var awtWindowRef by remember { mutableStateOf<Window?>(null) }
         val scope = rememberCoroutineScope()
+
+        LaunchedEffect(windowVisible) {
+            if (windowVisible && fullRawIcons.keys.maxOrNull().let { it == null || it < 256 }) {
+                val expanded = withContext(Dispatchers.IO) { loadBaseRawAwtIcons(existing = fullRawIcons) }
+                if (expanded.size > fullRawIcons.size) {
+                    fullRawIcons = expanded
+                }
+            }
+        }
 
         val restoreAndFocusWindow = remember {
             {
@@ -574,6 +641,7 @@ fun main(args: Array<String>) {
         }
 
         DisposableEffect(Unit) {
+            runCatching { Runtime.getRuntime().removeShutdownHook(earlyShutdownHook) }
             DesktopSingleInstanceGuard.onActivateWindow = { restoreAndFocusWindow() }
             DesktopSingleInstanceGuard.onQuitRequested = {
                 SwingUtilities.invokeLater {
@@ -598,22 +666,9 @@ fun main(args: Array<String>) {
         }
 
         LaunchedEffect(Unit) {
-            controller.hydrateDeferredStoresAsync()
             withContext(Dispatchers.IO) {
-                DesktopLinuxMenuIntegration.ensureInstalled { lvl, msg ->
-                    controller.addLog(lvl, "Linux", msg)
-                }
                 val s = controller.settings
-                if ((s.autoStartRouter || resumeRouterOnLaunch) && !controller.running) {
-                    if (launchedMinimized) {
-                        // При автозапуске вместе с ОС ждём готовности сетевых интерфейсов (Wi-Fi/Ethernet/DHCP),
-                        // чтобы auto-detect-interface и TUN не падали на старте системы.
-                        controller.addLog("INFO", "Router", "Автозапуск с ОС: ожидание готовности сетевого интерфейса...")
-                        DesktopPlatform.waitForNetworkReady(15_000L)
-                        delay(1_500L)
-                    }
-                    controller.startAll()
-                } else {
+                if (!willAutoStartRouter) {
                     // Убираем возможные осиротевшие ciadpi.exe с прошлого запуска, если маршрутизатор не запущен
                     controller.byeDpiManager.stop()
                     controller.byeDpiRunning = false
@@ -628,6 +683,12 @@ fun main(args: Array<String>) {
                     if (s.byeDpiEnabled && s.isZapretActiveStrategy && !controller.zapretRunning) {
                         controller.syncZapret(s)
                     }
+                }
+                DesktopLinuxMenuIntegration.ensureInstalled { lvl, msg ->
+                    controller.addLog(lvl, "Linux", msg)
+                }
+                DesktopAutoStartManager.upgradeExistingTaskPriorityIfAdmin()?.let { msg ->
+                    controller.addLog("INFO", "Autostart", "Задача автозапуска Windows обновлена до высокого приоритета: $msg")
                 }
                 controller.refreshModuleVersions()
                 val geoDays = s.geoAutoUpdateDays

@@ -93,15 +93,21 @@ class DesktopCoreClient {
         return fileName.removeSuffix(".exe")
     }
 
-    private fun isWindowsServiceRunning(serviceName: String): Boolean {
-        if (!DesktopPlatform.isWindows) return false
+    private fun findRunningConflictingWindowsServices(candidates: List<String>): List<String> {
+        if (!DesktopPlatform.isWindows || candidates.isEmpty()) return emptyList()
         return runCatching {
-            val p = ProcessBuilder("sc.exe", "query", serviceName)
+            // Один вызов sc.exe вместо 7 последовательных — экономит 500-2000 мс на холодном старте Windows
+            val p = ProcessBuilder("sc.exe", "query", "type=", "service", "state=", "active")
                 .redirectErrorStream(true).start()
             val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
-            out.contains("RUNNING", ignoreCase = true)
-        }.getOrDefault(false)
+            val activeNames = out.lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("SERVICE_NAME:", ignoreCase = true) || it.startsWith("DISPLAY_NAME:", ignoreCase = true) }
+                .map { it.substringAfter(':').trim().lowercase(Locale.US) }
+                .toSet()
+            candidates.filter { it.lowercase(Locale.US) in activeNames }
+        }.getOrDefault(emptyList())
     }
 
     /**
@@ -135,15 +141,17 @@ class DesktopCoreClient {
         }
 
         val runningServices = if (DesktopPlatform.isWindows) {
-            listOf(
-                "clash_verge_service",
-                "Clash Verge Service",
-                "MihomoPartyService",
-                "ClashMetaService",
-                "mihomo",
-                "mihomo-service",
-                "clash-verge-service"
-            ).filter { isWindowsServiceRunning(it) }
+            findRunningConflictingWindowsServices(
+                listOf(
+                    "clash_verge_service",
+                    "Clash Verge Service",
+                    "MihomoPartyService",
+                    "ClashMetaService",
+                    "mihomo",
+                    "mihomo-service",
+                    "clash-verge-service"
+                )
+            )
         } else {
             emptyList()
         }

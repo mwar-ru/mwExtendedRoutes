@@ -388,6 +388,81 @@ data class DesktopSyncConflict(
     val externalHash: String
 )
 
+private fun persistedBoolState(key: String, default: Boolean): kotlin.properties.ReadWriteProperty<Any?, Boolean> =
+    object : kotlin.properties.ReadWriteProperty<Any?, Boolean> {
+        private val state = mutableStateOf(DesktopUiStateStore.getBool(key, default))
+        override fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>): Boolean = state.value
+        override fun setValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>, value: Boolean) {
+            if (state.value != value) {
+                state.value = value
+                DesktopUiStateStore.setBool(key, value)
+            }
+        }
+    }
+
+private fun persistedIntState(key: String, default: Int): kotlin.properties.ReadWriteProperty<Any?, Int> =
+    object : kotlin.properties.ReadWriteProperty<Any?, Int> {
+        private val state = mutableIntStateOf(DesktopUiStateStore.getInt(key, default))
+        override fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>): Int = state.intValue
+        override fun setValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>, value: Int) {
+            if (state.intValue != value) {
+                state.intValue = value
+                DesktopUiStateStore.setInt(key, value)
+            }
+        }
+    }
+
+@Composable
+private fun rememberPersistedBool(key: String, default: Boolean): MutableState<Boolean> = remember(key) {
+    val backing = mutableStateOf(DesktopUiStateStore.getBool(key, default))
+    object : MutableState<Boolean> {
+        override var value: Boolean
+            get() = backing.value
+            set(v) {
+                if (backing.value != v) {
+                    backing.value = v
+                    DesktopUiStateStore.setBool(key, v)
+                }
+            }
+        override fun component1(): Boolean = value
+        override fun component2(): (Boolean) -> Unit = { value = it }
+    }
+}
+
+@Composable
+private fun rememberPersistedInt(key: String, default: Int): MutableState<Int> = remember(key) {
+    val backing = mutableIntStateOf(DesktopUiStateStore.getInt(key, default))
+    object : MutableState<Int> {
+        override var value: Int
+            get() = backing.intValue
+            set(v) {
+                if (backing.intValue != v) {
+                    backing.intValue = v
+                    DesktopUiStateStore.setInt(key, v)
+                }
+            }
+        override fun component1(): Int = value
+        override fun component2(): (Int) -> Unit = { value = it }
+    }
+}
+
+@Composable
+private fun rememberPersistedString(key: String, default: String): MutableState<String> = remember(key) {
+    val backing = mutableStateOf(DesktopUiStateStore.getString(key, default))
+    object : MutableState<String> {
+        override var value: String
+            get() = backing.value
+            set(v) {
+                if (backing.value != v) {
+                    backing.value = v
+                    DesktopUiStateStore.setString(key, v)
+                }
+            }
+        override fun component1(): String = value
+        override fun component2(): (String) -> Unit = { value = it }
+    }
+}
+
 class DesktopAppController(initialSettings: DesktopSettings? = null) {
     val coreClient = DesktopCoreClient()
     val byeDpiManager = DesktopByeDpiManager()
@@ -404,12 +479,14 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
 
     var settings by mutableStateOf(initialSettings ?: DesktopSettingsStore.load())
     var configYaml by mutableStateOf(loadOrCreateConfig())
-    var profiles by mutableStateOf(DesktopStoreManager.loadProfiles(configYaml))
+    var profiles by mutableStateOf(
+        if (settings.profilesEnabled) DesktopStoreManager.loadProfiles(configYaml) else emptyList()
+    )
     var subscriptions by mutableStateOf<List<DesktopSubscriptionEntry>>(emptyList())
     var proxyPatches by mutableStateOf<List<DesktopProxyPatchEntry>>(emptyList())
     var syncHistory by mutableStateOf<List<DesktopSyncHistoryEntry>>(emptyList())
-    var settingsSubTab by mutableIntStateOf(0) // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
-    var logsSubTab by mutableIntStateOf(1) // 0: Журнал, 1: Топология, 2: Использование
+    var settingsSubTab by persistedIntState("settings_sub_tab", 0) // 0: Профили и синхронизация, 1: Подписки и Geo-базы, 2: Система и тема
+    var logsSubTab by persistedIntState("logs_sub_tab", 1) // 0: Журнал, 1: Топология, 2: Использование
     var running by mutableStateOf(false)
     var connectedSinceMs by mutableLongStateOf(0L)
     var restarting by mutableStateOf(false)
@@ -441,16 +518,40 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
 
     fun hydrateDeferredStoresAsync() {
         controllerScope.launch(Dispatchers.IO) {
+            if (profiles.isEmpty()) {
+                val loadedProfiles = runCatching { DesktopStoreManager.loadProfiles(configYaml) }.getOrDefault(emptyList())
+                if (loadedProfiles.isNotEmpty()) profiles = loadedProfiles
+            }
             val loadedSubs = runCatching { DesktopStoreManager.loadSubscriptions() }.getOrDefault(emptyList())
             val loadedPatches = runCatching { DesktopStoreManager.loadProxyPatches() }.getOrDefault(emptyList())
             val loadedHistory = runCatching { DesktopStoreManager.loadSyncHistory() }.getOrDefault(emptyList())
             val loadedPending = runCatching { DesktopPendingChangeStore.load() }.getOrNull()
             val loadedDismissed = runCatching { loadDismissedUdpQuicSuffixes() }.getOrDefault(emptySet())
+            val loadedDpiCache = runCatching { DesktopDpiTestCacheStore.load() }.getOrNull()
+            val loadedDpiHistory = runCatching { DesktopDpiHistoryStore.load() }.getOrNull()
+            val loadedModules = runCatching {
+                DesktopModuleVersionChecker.initialModules(
+                    zapretManager = zapretManager,
+                    zapretDir = zapretManager.resolveEffectiveDir(settings.resolvedZapretDir()),
+                    coreInfo = coreInfo
+                )
+            }.getOrNull()
             subscriptions = loadedSubs
             proxyPatches = loadedPatches
             syncHistory = loadedHistory
             pendingChange = loadedPending
             dismissedUdpQuicSuffixes = loadedDismissed
+            if (loadedDpiCache != null && lastDpiTestResults.isEmpty() && loadedDpiCache.results.isNotEmpty()) {
+                lastDpiTestResults = loadedDpiCache.results
+                lastDpiSniScores = loadedDpiCache.sniScores
+                lastDpiTestSavedAtMs = loadedDpiCache.savedAtMs
+            }
+            if (loadedDpiHistory != null && dpiHistoryData.records.isEmpty() && loadedDpiHistory.records.isNotEmpty()) {
+                dpiHistoryData = loadedDpiHistory
+            }
+            if (loadedModules != null && !moduleVersionsChecking && moduleVersions.none { it.checked }) {
+                moduleVersions = loadedModules
+            }
             // Удаляем возможные остаточные .mwold.* файлы после прошлого безопасного обновления на Windows
             runCatching {
                 DesktopDirs.appDir.walkTopDown().maxDepth(4)
@@ -772,7 +873,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
     var byeDpiStatus by mutableStateOf("Остановлен")
     var activeMixedPort by mutableIntStateOf(settings.mixedPort)
     var activeDnsPort by mutableIntStateOf(1053)
-    val isAdmin: Boolean = DesktopPlatform.isAdmin
+    val isAdmin: Boolean get() = DesktopPlatform.isAdmin
     var linuxTunCapsReady by mutableStateOf(!DesktopPlatform.isLinux || DesktopPlatform.hasLinuxTunCapabilities())
     private val coreLifecycleLock = Any()
 
@@ -847,13 +948,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
         }
     }
 
-    var moduleVersions by mutableStateOf(
-        DesktopModuleVersionChecker.initialModules(
-            zapretManager = zapretManager,
-            zapretDir = zapretManager.resolveEffectiveDir(settings.resolvedZapretDir()),
-            coreInfo = coreInfo
-        )
-    )
+    var moduleVersions by mutableStateOf(DesktopModuleVersionChecker.fastPlaceholderModules())
     var moduleVersionsChecking by mutableStateOf(false)
     var moduleVersionsError by mutableStateOf("")
     var zapretUpdatingInline by mutableStateOf(false)
@@ -932,10 +1027,9 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
         }
     }
 
-    private val initialDpiTestCache = DesktopDpiTestCacheStore.load()
-    var lastDpiTestResults by mutableStateOf(initialDpiTestCache.results)
-    var lastDpiSniScores by mutableStateOf(initialDpiTestCache.sniScores)
-    var lastDpiTestSavedAtMs by mutableStateOf(initialDpiTestCache.savedAtMs)
+    var lastDpiTestResults by mutableStateOf<List<DesktopUnifiedDpiResult>>(emptyList())
+    var lastDpiSniScores by mutableStateOf<Map<String, Int>>(emptyMap())
+    var lastDpiTestSavedAtMs by mutableStateOf(0L)
 
     // Живое состояние тестера DPI (сохраняется при переключении вкладок)
     var dpiTesting by mutableStateOf(false)
@@ -947,14 +1041,14 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
     var dpiTestScope by mutableStateOf(DesktopUnifiedTestScope.ALL)
     var dpiSniMode by mutableStateOf(DesktopByeDpiSniMode.CURRENT)
     var dpiSpeedTop by mutableIntStateOf(5)
-    var dpiResultsTab by mutableIntStateOf(0)
+    var dpiResultsTab by persistedIntState("dpi_results_tab", 0)
     var dpiResultsSort by mutableStateOf(DesktopDpiResultSort.SCORE)
     var dpiResultsEngineFilter by mutableStateOf<DesktopDpiEngineType?>(null)
     var dpiRequiredSites by mutableStateOf<Set<String>>(emptySet())
     var dpiLiveLeaderLabel by mutableStateOf("")
     var dpiWatchdogStatus by mutableStateOf("")
     var dpiManualFilter by mutableStateOf(DesktopManualScanFilter())
-    var dpiHistoryData by mutableStateOf(DesktopDpiHistoryStore.load())
+    var dpiHistoryData by mutableStateOf(DesktopDpiHistoryData())
     var dpiExpandedResultKey by mutableStateOf<String?>(null)
     var dpiExpandedSniKey by mutableStateOf<String?>(null)
     private var dpiCancelFlag = AtomicBoolean(false)
@@ -1080,20 +1174,20 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
         simSavedLogs = null
     }
 
-    // Сохранение состояния сворачивания блоков главной страницы при переключении вкладок
-    var homeProxiesCardExpanded by mutableStateOf(false)
-    var homeGroupsBlockExpanded by mutableStateOf(false)
-    var homeProxiesListExpanded by mutableStateOf(true)
-    var homeAddProxyExpanded by mutableStateOf(false)
-    var homeBuiltinCardExpanded by mutableStateOf(true)
+    // Локальное сохранение состояния сворачивания блоков и подвкладок между перезапусками (не синхронизируется)
+    var homeProxiesCardExpanded by persistedBoolState("home_proxies_card_expanded", false)
+    var homeGroupsBlockExpanded by persistedBoolState("home_groups_block_expanded", false)
+    var homeProxiesListExpanded by persistedBoolState("home_proxies_list_expanded", true)
+    var homeAddProxyExpanded by persistedBoolState("home_add_proxy_expanded", false)
+    var homeBuiltinCardExpanded by persistedBoolState("home_builtin_card_expanded", true)
     var activeHomeModuleModal by mutableStateOf<String?>(null) // null | "DPI" | "TG_WS" | "WDTT"
-    var routesSubTab by mutableIntStateOf(0) // 0: Приложения, 1: Конфиг (YAML)
-    var homeByeDpiExpanded by mutableStateOf(false)
-    var homeStrategiesExpanded by mutableStateOf(false)
-    var homeSniListExpanded by mutableStateOf(false)
-    var homeTesterExpanded by mutableStateOf(false)
-    var homeTestSitesExpanded by mutableStateOf(false)
-    var homeTestResultsExpanded by mutableStateOf(true)
+    var routesSubTab by persistedIntState("routes_sub_tab", 0) // 0: Приложения, 1: Конфиг (YAML)
+    var homeByeDpiExpanded by persistedBoolState("home_byedpi_expanded", false)
+    var homeStrategiesExpanded by persistedBoolState("home_strategies_expanded", false)
+    var homeSniListExpanded by persistedBoolState("home_sni_list_expanded", false)
+    var homeTesterExpanded by persistedBoolState("home_tester_expanded", false)
+    var homeTestSitesExpanded by persistedBoolState("home_test_sites_expanded", false)
+    var homeTestResultsExpanded by persistedBoolState("home_test_results_expanded", true)
 
     fun saveDpiTestCache(results: List<DesktopUnifiedDpiResult>, sniScores: Map<String, Int>) {
         val now = System.currentTimeMillis()
@@ -3579,6 +3673,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
         byeDpiRunning = false
         coreClient.stopCore()
         coreClient.shutdown()
+        DesktopUiStateStore.flushNow()
     }
 
     /**
@@ -3934,7 +4029,7 @@ fun DesktopAppRoot(
         DesktopProxyColorPalette.buildColorMapFromYaml(controller.configYaml, isDark)
     }
 
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by rememberPersistedInt("main_tab", 0)
     val scope = rememberCoroutineScope()
     val yamlScrollState = rememberScrollState()
     val yamlState = remember { DesktopYamlUiState(controller.configYaml) }
@@ -3942,10 +4037,12 @@ fun DesktopAppRoot(
 
     LaunchedEffect(controller.configYaml) {
         yamlState.syncFromExternalConfig(controller.configYaml)
+        delay(450L)
         withContext(Dispatchers.IO) { controller.refreshUdpQuicSuggestions() }
     }
 
     LaunchedEffect(Unit) {
+        delay(900L)
         while (true) {
             withContext(Dispatchers.IO) { controller.refreshEngineStates() }
             val stepMs = when {
@@ -5512,7 +5609,7 @@ private fun DesktopDashboardRoutingCard(
     var showGlobalAppTooltip by remember { mutableStateOf(false) }
     var showDesktopDnsTooltip by remember { mutableStateOf(false) }
     var showMultiProxyTooltip by remember { mutableStateOf(false) }
-    var showAdvancedParams by remember { mutableStateOf(false) }
+    var showAdvancedParams by rememberPersistedBool("home_advanced_expanded", false)
     var showServerMenu by remember { mutableStateOf(false) }
     var pingingAll by remember { mutableStateOf(false) }
 
@@ -7289,7 +7386,7 @@ private fun DesktopDashboardProxiesCard(
     var pingingAll by remember { mutableStateOf(false) }
     var pingingSingleName by remember { mutableStateOf<String?>(null) }
     // Чистая навигация внутри «Прокси и подключения»: 0 = Прокси, 1 = WDTT-Plus, 2 = Группы
-    var activeSectionTab by remember { mutableStateOf(0) }
+    var activeSectionTab by rememberPersistedInt("home_proxies_sub_tab", 0)
     var proxyFilterQuery by remember { mutableStateOf("") }
 
     // Модальные окна настроек прокси/группы (по шестерёнке ⚙), YAML-блоков, QR и перенаправления правил
@@ -8872,20 +8969,26 @@ private fun DesktopDashboardByeDpiCard(
 ) {
     val s = controller.settings
     val scope = rememberCoroutineScope()
-    var showZapretFolderPanel by remember { mutableStateOf(false) }
-    var showManualArgsPanel by remember { mutableStateOf(false) }
+    var showZapretFolderPanel by rememberPersistedBool("dpi_zapret_folder_expanded", false)
+    var showManualArgsPanel by rememberPersistedBool("dpi_manual_args_expanded", false)
     val effZapretDir = remember(s.zapretDirPath) { controller.zapretManager.resolveEffectiveDir(s.resolvedZapretDir()) }
     var zapretPathInput by remember(s.zapretDirPath) { mutableStateOf(s.zapretDirPath.ifBlank { effZapretDir.absolutePath }) }
     var zapretVersionInfo by remember(s.zapretDirPath) {
-        mutableStateOf(
-            ZapretVersionInfo(
+        mutableStateOf(ZapretVersionInfo(installedVersion = "", folderExists = true))
+    }
+    var zapretStrategies by remember(s.zapretDirPath) {
+        mutableStateOf<List<ZapretStrategyItem>>(emptyList())
+    }
+    LaunchedEffect(effZapretDir) {
+        val (verInfo, strats) = withContext(Dispatchers.IO) {
+            val info = ZapretVersionInfo(
                 installedVersion = controller.zapretManager.readInstalledVersion(effZapretDir),
                 folderExists = effZapretDir.exists()
             )
-        )
-    }
-    var zapretStrategies by remember(s.zapretDirPath, zapretVersionInfo.installedVersion) {
-        mutableStateOf(controller.zapretManager.listStrategies(effZapretDir))
+            info to controller.zapretManager.listStrategies(effZapretDir)
+        }
+        zapretVersionInfo = verInfo
+        zapretStrategies = strats
     }
 
     var localActionMsg by remember { mutableStateOf("") }
@@ -9241,7 +9344,7 @@ private fun DesktopDashboardByeDpiCard(
 
             // Универсальный умный режим выбора стратегий (ByeDPI + Zapret) для ВСЕХ режимов маршрутизации:
             // приоритетные группы целей (Приоритет №1, №2...), скорость/35%-пинг, Top-20 из последних 3 сканов, ЧС и авто-наблюдатель (30м / 8ч / 1ч при смене сети).
-            var smartTargetsExpanded by remember { mutableStateOf(false) }
+            var smartTargetsExpanded by rememberPersistedBool("dpi_smart_targets_expanded", false)
             var newSmartTargetInput by remember { mutableStateOf("") }
             var selectedPriorityTierIdx by remember { mutableIntStateOf(0) }
             val priorityGroups = remember(s.dpiSmartPriorityGroups, s.dpiSmartTargets) { s.resolvedSmartPriorityGroups() }
@@ -9898,7 +10001,7 @@ private fun DesktopByeDpiStrategiesSection(
     onToggleZapretEnabled: (String) -> Unit
 ) {
     val s = controller.settings
-    var strategyListFilter by remember { mutableIntStateOf(0) } // 0=Все, 1=Включённые, 2=ByeDPI, 3=Zapret, 4=Недавние
+    var strategyListFilter by rememberPersistedInt("dpi_strategy_list_filter", 0) // 0=Все, 1=Включённые, 2=ByeDPI, 3=Zapret, 4=Недавние
     var strategySearchQuery by remember { mutableStateOf("") }
     val totalCount = allPresets.size + zapretStrategies.size
     val enabledCount = enabledByePresets.size + enabledZapretStrategies.size
@@ -12893,7 +12996,7 @@ private fun DesktopDashboardUpdateCard(
 ) {
     val scope = rememberCoroutineScope()
     // Карточка «Обновление приложения (GitHub Releases)» — автообновление ПК в 1 клик + Markdown-описание релиза
-    var releaseNotesExpanded by remember { mutableStateOf(false) }
+    var releaseNotesExpanded by rememberPersistedBool("settings_release_notes_expanded", false)
     var checkingAppUpdate by remember { mutableStateOf(false) }
     val isCompact = LocalCompactMode.current
     Column(
@@ -14953,9 +15056,9 @@ private fun DesktopProcessesTab(
     val scope = rememberCoroutineScope()
     val globalPriorityMode = controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY
     var search by remember { mutableStateOf("") }
-    var sectionFilter by remember { mutableIntStateOf(0) } // 0=Все, 1=Пути, 2=Недавние, 3=Приложения
-    var sortMode by remember { mutableIntStateOf(2) } // 0: А→Я, 1: Я→А, 2: ★ А→Я, 3: ★ Я→А
-    var onlyWithRules by remember { mutableStateOf(false) }
+    var sectionFilter by rememberPersistedInt("rules_section_filter", 0) // 0=Все, 1=Пути, 2=Недавние, 3=Приложения
+    var sortMode by rememberPersistedInt("rules_sort_mode", 2) // 0: А→Я, 1: Я→А, 2: ★ А→Я, 3: ★ Я→А
+    var onlyWithRules by rememberPersistedBool("rules_only_with_rules", false)
     var processes by remember { mutableStateOf<List<RunningProcessItem>>(emptyList()) }
     var editingProc by remember { mutableStateOf<String?>(null) }
     var editingRuleTarget by remember { mutableStateOf<DesktopRuleEntry?>(null) }
@@ -18997,16 +19100,16 @@ private fun DesktopLogAndTopologyTab(
 ) {
     val isCompact = LocalCompactMode.current
     val mode = controller.logsSubTab // 0: Журнал, 1: Топология, 2: Использование
-    var rightMode by remember { mutableIntStateOf(0) } // 0: Адреса, 1: Приложения
-    var includeRecentClosed by remember { mutableStateOf(true) }
+    var rightMode by rememberPersistedInt("topology_right_mode", 0) // 0: Адреса, 1: Приложения
+    var includeRecentClosed by rememberPersistedBool("topology_include_recent_closed", true)
     var selectedChain by remember { mutableStateOf<String?>(null) }
     var logFilterText by remember { mutableStateOf("") }
-    var logLevelFilter by remember { mutableStateOf("ALL") }
+    var logLevelFilter by rememberPersistedString("logs_level_filter", "ALL")
     var topoFilterText by remember { mutableStateOf("") }
     var connSearchText by remember { mutableStateOf("") }
     var pendingRuleChoice by remember { mutableStateOf<DesktopTopologyRuleChoiceState?>(null) }
     var selectedChoiceRuleIdx by remember { mutableIntStateOf(0) }
-    var usageSlice by remember { mutableIntStateOf(0) } // 0: Цепочки, 1: Приложения, 2: Хосты, 3: Правила, 4: Все соединения
+    var usageSlice by rememberPersistedInt("usage_slice_tab", 0) // 0: Цепочки, 1: Приложения, 2: Хосты, 3: Правила, 4: Все соединения
     val snap = controller.snapshot
     val combinedConns = remember(snap.connections, snap.closedConnections, includeRecentClosed) {
         if (includeRecentClosed) (snap.connections + snap.closedConnections) else snap.connections
@@ -22574,7 +22677,7 @@ private fun DesktopSettingsSyncSection(
                         )
                     }
                     HorizontalDivider(color = palette.divider)
-                    var showSyncAdvanced by remember { mutableStateOf(false) }
+                    var showSyncAdvanced by rememberPersistedBool("settings_sync_advanced_expanded", false)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -23124,7 +23227,7 @@ private fun DesktopSettingsSubsAndGeoSection(
                     }
 
                     // Сворачиваемый интерактивный конструктор Geo-правил (GEOSITE / GEOIP)
-                    var showGeoBuilderAdvanced by remember { mutableStateOf(false) }
+                    var showGeoBuilderAdvanced by rememberPersistedBool("settings_geo_advanced_expanded", false)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -24251,7 +24354,7 @@ private fun DesktopSettingsSystemAndThemeSection(
                         }
                     }
 
-                    var showAccentAdvanced by remember { mutableStateOf(false) }
+                    var showAccentAdvanced by rememberPersistedBool("settings_accent_advanced_expanded", false)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

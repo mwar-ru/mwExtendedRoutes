@@ -8,8 +8,9 @@ OUT_DIR="../app/src/main/jniLibs"
 cd core-go
 rm -f jni_bridge.h
 
-echo "[0/2] Установка MetaCubeX/mihomo v1.19.35 (поддержка AmneziaWG 2.0)..."
-go get github.com/metacubex/mihomo@v1.19.35
+export GOTOOLCHAIN=auto
+echo "[0/2] Установка MetaCubeX/mihomo v1.19.36 (поддержка AmneziaWG 2.0)..."
+go get github.com/metacubex/mihomo@v1.19.36
 go mod tidy
 MIHOMO_VER=$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)
 echo "Используется MetaCubeX/mihomo: $MIHOMO_VER (Go: $(go version))"

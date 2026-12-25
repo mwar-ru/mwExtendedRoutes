@@ -8,7 +8,8 @@ mkdir -p "$OUT_DIR/bin" "$OUT_DIR/zapret"
 echo "[1/4] Сборка mwcore-desktop (mihomo + tg-ws-proxy v1.12.0) для linux/amd64..."
 (
   cd "$ROOT_DIR/core-go"
-  go get github.com/metacubex/mihomo@v1.19.35
+  export GOTOOLCHAIN=auto
+  go get github.com/metacubex/mihomo@v1.19.36
   go mod tidy
   MIHOMO_VER=$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
@@ -76,7 +77,7 @@ else
 fi
 printf "%s\n" "$ZAPRET_VER" > "$OUT_DIR/zapret/zapret.version"
 
-MIHOMO_BUILT_VER=$(cd "$ROOT_DIR/core-go" && go list -m -f '{{.Version}}' github.com/metacubex/mihomo 2>/dev/null || echo "v1.19.35")
+MIHOMO_BUILT_VER=$(cd "$ROOT_DIR/core-go" && GOTOOLCHAIN=auto go list -m -f '{{.Version}}' github.com/metacubex/mihomo 2>/dev/null || echo "v1.19.36")
 cat > "$OUT_DIR/bin/modules.version.json" <<EOF
 {
   "mihomo": "${MIHOMO_BUILT_VER#v}",

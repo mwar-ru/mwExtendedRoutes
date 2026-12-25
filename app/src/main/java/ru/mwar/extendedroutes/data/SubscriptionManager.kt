@@ -394,7 +394,7 @@ object SubscriptionManager {
                     connectTimeout = 15_000
                     readTimeout = 45_000
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "mwExtendedRoutes-Android/1.2.1")
+                    setRequestProperty("User-Agent", "mwExtendedRoutes-Android/1.2.2")
                 }
                 val code = conn.responseCode
                 if (code !in 200..299) {

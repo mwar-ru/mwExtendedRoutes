@@ -1521,7 +1521,7 @@ internal fun SettingsTab(
 
                         HorizontalDivider(color = palette.divider)
 
-                        var showSyncAdvanced by remember { mutableStateOf(false) }
+                        var showSyncAdvanced by rememberUiPersistedBool(UiPersistPrefs.KEY_SETTINGS_SYNC_ADVANCED_EXPANDED, false)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2401,7 +2401,7 @@ private fun SettingsSubscriptionsAndGeoSubTab(
 
         HorizontalDivider(color = palette.divider)
 
-        var showGeoBuilderAdvanced by remember { mutableStateOf(false) }
+        var showGeoBuilderAdvanced by rememberUiPersistedBool(UiPersistPrefs.KEY_SETTINGS_GEO_ADVANCED_EXPANDED, false)
         Column(
             modifier = Modifier
                 .fillMaxWidth()

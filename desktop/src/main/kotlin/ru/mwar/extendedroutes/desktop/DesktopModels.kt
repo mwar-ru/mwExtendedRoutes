@@ -20,24 +20,40 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.2.1"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.2.2"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
 
-    val isAdmin: Boolean by lazy {
-        runCatching {
-            if (isWindows) {
-                val p = ProcessBuilder("net", "session").redirectErrorStream(true).start()
-                p.inputStream.use { it.readBytes() }
-                p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
-            } else {
-                val p = ProcessBuilder("id", "-u").redirectErrorStream(true).start()
-                val out = p.inputStream.bufferedReader().use { it.readText().trim() }
-                p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && out == "0"
-            }
-        }.getOrDefault(false)
+    private val adminFuture: java.util.concurrent.CompletableFuture<Boolean> by lazy {
+        val fut = java.util.concurrent.CompletableFuture<Boolean>()
+        Thread({
+            val res = runCatching {
+                if (isWindows) {
+                    val p = ProcessBuilder("net", "session").redirectErrorStream(true).start()
+                    p.inputStream.use { it.readBytes() }
+                    p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
+                } else {
+                    val p = ProcessBuilder("id", "-u").redirectErrorStream(true).start()
+                    val out = p.inputStream.bufferedReader().use { it.readText().trim() }
+                    p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && out == "0"
+                }
+            }.getOrDefault(false)
+            fut.complete(res)
+        }, "mw-admin-probe").apply {
+            isDaemon = true
+            start()
+        }
+        fut
     }
+
+    /** Запускает проверку прав администратора в фоне с первых миллисекунд старта, не блокируя главный поток. */
+    fun prefetchAdminAsync() {
+        adminFuture
+    }
+
+    val isAdmin: Boolean
+        get() = runCatching { adminFuture.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
 
     fun relaunchAsAdmin(): Boolean {
         if (!isWindows) return false
@@ -1430,6 +1446,125 @@ object DesktopPendingChangeStore {
                 f.writeText(record.toJson().toString(2), Charsets.UTF_8)
             }
         }
+    }
+}
+
+/**
+ * Локальное хранилище состояния UI (~/.mwExtendedRoutes/ui_state.json):
+ * развёрнутость карточек/блоков и последние открытые вкладки/подвкладки.
+ * Хранится строго локально на устройстве и НИКОГДА не попадает в общий JSON-файл синхронизации.
+ */
+object DesktopUiStateStore {
+    private val file: File get() = File(DesktopDirs.dataDir, "ui_state.json")
+    private val ioLock = Any()
+    private val values = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    @Volatile
+    private var loaded = false
+    @Volatile
+    private var dirty = false
+    private val scheduler by lazy {
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "mw-ui-state-writer").apply { isDaemon = true }
+        }
+    }
+    @Volatile
+    private var pendingFlush: java.util.concurrent.ScheduledFuture<*>? = null
+
+    private fun ensureLoaded() {
+        if (loaded) return
+        synchronized(ioLock) {
+            if (loaded) return
+            runCatching {
+                val f = file
+                if (f.isFile) {
+                    val obj = JSONObject(f.readText(Charsets.UTF_8))
+                    val it = obj.keys()
+                    while (it.hasNext()) {
+                        val k = it.next()
+                        val v = obj.opt(k)
+                        if (v is Boolean || v is Int || v is Number || v is String) {
+                            values[k] = when (v) {
+                                is Boolean -> v
+                                is Int -> v
+                                is Number -> v.toInt()
+                                else -> v.toString()
+                            }
+                        }
+                    }
+                }
+            }
+            loaded = true
+        }
+    }
+
+    private fun scheduleFlush() {
+        dirty = true
+        runCatching {
+            pendingFlush?.cancel(false)
+            pendingFlush = scheduler.schedule({ flushNow() }, 200L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+    }
+
+    fun flushNow() {
+        if (!dirty) return
+        synchronized(ioLock) {
+            if (!dirty) return
+            dirty = false
+            runCatching {
+                val obj = JSONObject()
+                for ((k, v) in values) {
+                    obj.put(k, v)
+                }
+                val f = file
+                f.parentFile?.mkdirs()
+                f.writeText(obj.toString(2), Charsets.UTF_8)
+            }
+        }
+    }
+
+    fun getBool(key: String, default: Boolean): Boolean {
+        ensureLoaded()
+        return when (val v = values[key]) {
+            is Boolean -> v
+            is String -> v.toBooleanStrictOrNull() ?: default
+            else -> default
+        }
+    }
+
+    fun setBool(key: String, value: Boolean) {
+        ensureLoaded()
+        if (values[key] == value) return
+        values[key] = value
+        scheduleFlush()
+    }
+
+    fun getInt(key: String, default: Int): Int {
+        ensureLoaded()
+        return when (val v = values[key]) {
+            is Int -> v
+            is Number -> v.toInt()
+            is String -> v.toIntOrNull() ?: default
+            else -> default
+        }
+    }
+
+    fun setInt(key: String, value: Int) {
+        ensureLoaded()
+        if (values[key] == value) return
+        values[key] = value
+        scheduleFlush()
+    }
+
+    fun getString(key: String, default: String): String {
+        ensureLoaded()
+        return (values[key] as? String) ?: default
+    }
+
+    fun setString(key: String, value: String) {
+        ensureLoaded()
+        if (values[key] == value) return
+        values[key] = value
+        scheduleFlush()
     }
 }
 

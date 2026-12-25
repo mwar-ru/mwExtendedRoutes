@@ -267,6 +267,20 @@ private fun loadResourceImage(name: String): java.awt.image.BufferedImage? = run
  * + 4x SSAA векторный шилдик #8924C4. Windows/Linux подбирает точный размер под текущий DPI (100%..300%)
  * для панели задач, заголовка окна и Alt-Tab без замыливания и искажений.
  */
+/**
+ * Быстрая загрузка только 2 базовых иконок (32px + 48px) для мгновенного старта окна и трея (< 2 мс).
+ * Полный стек мипмапов (16..256px) догружается асинхронно на Dispatchers.IO уже после первого кадра.
+ */
+private fun loadFastStartupAwtIcons(): Map<Int, java.awt.image.BufferedImage> {
+    val map = LinkedHashMap<Int, java.awt.image.BufferedImage>(2)
+    for (sz in listOf(32, 48)) {
+        val img = loadResourceImage("icon-$sz.png")
+        if (img != null) map[sz] = img
+    }
+    if (map.isNotEmpty()) return map
+    return loadBaseRawAwtIcons(maxSize = 64)
+}
+
 private fun loadBaseRawAwtIcons(
     maxSize: Int = Int.MAX_VALUE,
     existing: Map<Int, java.awt.image.BufferedImage> = emptyMap()
@@ -464,25 +478,35 @@ private fun renderTrayIconWithContourAndBadge(
 }
 
 /**
- * Адаптивный Painter для системного трея: в момент отрисовки выбирает точный пред-рендеренный мипмап
- * под реальный физический размер холста (16/20/24/28/30/32/36/40/48/64/72/96/128/256px) и при
- * совпадении 1:1 рисует побитово без ресемплинга (FilterQuality.None), полностью исключая мыло.
+ * Ленивый адаптивный Painter для системного трея: рендерит 4x SSAA + контурное свечение ТОЛЬКО для того
+ * физического размера (например, 16/24/32px), который реально запросила ОС в onDraw(), вместо 10-кратного
+ * синхронного рендера всех мипмапов на EDT при запуске и смене состояния.
  */
-private class MultiResIconPainter(
-    private val bitmapsBySize: Map<Int, ImageBitmap>
+private class LazyMultiResTrayIconPainter(
+    private val rawBySizeProvider: () -> Map<Int, java.awt.image.BufferedImage>,
+    private val stateColorRgb: Int
 ) : Painter() {
-    private val sortedSizes = bitmapsBySize.keys.sorted()
-    override val intrinsicSize: Size = Size(
-        (sortedSizes.lastOrNull() ?: 32).toFloat(),
-        (sortedSizes.lastOrNull() ?: 32).toFloat()
-    )
+    private val renderedCache = java.util.concurrent.ConcurrentHashMap<Int, ImageBitmap>()
+
+    override val intrinsicSize: Size
+        get() {
+            val maxSz = rawBySizeProvider().keys.maxOrNull() ?: 32
+            return Size(maxSz.toFloat(), maxSz.toFloat())
+        }
 
     override fun DrawScope.onDraw() {
+        val rawMap = rawBySizeProvider()
+        val sortedSizes = rawMap.keys.sorted()
         val dw = size.width.roundToInt().coerceAtLeast(1)
         val dh = size.height.roundToInt().coerceAtLeast(1)
         val targetPx = maxOf(dw, dh)
         val bestSize = sortedSizes.firstOrNull { it >= targetPx } ?: sortedSizes.lastOrNull()
-        val bmp = bestSize?.let { bitmapsBySize[it] }
+        val bmp = bestSize?.let { sz ->
+            renderedCache.computeIfAbsent(sz) {
+                val raw = rawMap[sz]!!
+                renderTrayIconWithContourAndBadge(raw, stateColorRgb).toComposeImageBitmap()
+            }
+        }
         if (bmp != null) {
             val exactMatch = bmp.width == dw && bmp.height == dh
             drawImage(
@@ -499,24 +523,34 @@ private class MultiResIconPainter(
 }
 
 private class LazyTrayPainterCache(
-    private val rawIcons: Map<Int, java.awt.image.BufferedImage>
+    initialRawIcons: Map<Int, java.awt.image.BufferedImage>
 ) {
-    private val traySubset = rawIcons.filterKeys { it <= 64 }.ifEmpty { rawIcons }
+    @Volatile
+    private var traySubset: Map<Int, java.awt.image.BufferedImage> =
+        initialRawIcons.filterKeys { it <= 64 }.ifEmpty { initialRawIcons }
     private val cache = mutableMapOf<DesktopTrayConnectionState, Painter>()
+
+    fun updateRawIcons(allIcons: Map<Int, java.awt.image.BufferedImage>) {
+        val next = allIcons.filterKeys { it <= 64 }.ifEmpty { allIcons }
+        if (next.size > traySubset.size) {
+            traySubset = next
+        }
+    }
 
     fun painterFor(state: DesktopTrayConnectionState): Painter {
         if (traySubset.isEmpty()) return MwTrayIconPainter
         return cache.getOrPut(state) {
-            val map = LinkedHashMap<Int, ImageBitmap>()
-            for ((sz, raw) in traySubset) {
-                map[sz] = renderTrayIconWithContourAndBadge(raw, state.colorRgb).toComposeImageBitmap()
-            }
-            MultiResIconPainter(map)
+            LazyMultiResTrayIconPainter(
+                rawBySizeProvider = { traySubset },
+                stateColorRgb = state.colorRgb
+            )
         }
     }
 }
 
 fun main(args: Array<String>) {
+    // Запускаем фоновую проверку прав администратора с первых миллисекунд, не блокируя старт
+    DesktopPlatform.prefetchAdminAsync()
     // Гарантируем честный Per-Monitor HiDPI и субпиксельное сглаживание шрифтов ДО инициализации AWT/Skiko
     System.setProperty("sun.java2d.dpiaware", "true")
     System.setProperty("sun.java2d.uiScale.enabled", "true")
@@ -604,11 +638,10 @@ fun main(args: Array<String>) {
     DesktopLinuxMenuIntegration.initWmClass()
 
     application {
-        val trayRawIcons = remember {
-            if (launchedMinimized && isTraySupported) loadBaseRawAwtIcons(maxSize = 64) else loadBaseRawAwtIcons()
-        }
-        var fullRawIcons by remember { mutableStateOf(trayRawIcons) }
-        val trayPainterCache = remember(trayRawIcons) { LazyTrayPainterCache(trayRawIcons) }
+        // Синхронно грузим только 2 крошечные иконки (32/48px, <2 мс); весь 14-уровневый стек подтянется асинхронно
+        val fastRawIcons = remember { loadFastStartupAwtIcons() }
+        var fullRawIcons by remember { mutableStateOf(fastRawIcons) }
+        val trayPainterCache = remember { LazyTrayPainterCache(fastRawIcons) }
         val multiResAwtIcons: List<Image> = remember(fullRawIcons) { fullRawIcons.values.toList() }
         val currentTrayState = DesktopTrayConnectionState.resolve(controller)
         val trayIconPainter = remember(trayPainterCache, currentTrayState) { trayPainterCache.painterFor(currentTrayState) }
@@ -621,9 +654,13 @@ fun main(args: Array<String>) {
         val scope = rememberCoroutineScope()
 
         LaunchedEffect(windowVisible) {
-            if (windowVisible && fullRawIcons.keys.maxOrNull().let { it == null || it < 256 }) {
-                val expanded = withContext(Dispatchers.IO) { loadBaseRawAwtIcons(existing = fullRawIcons) }
+            val targetMax = if (windowVisible) Int.MAX_VALUE else 64
+            if (fullRawIcons.size < (if (windowVisible) DESKTOP_ICON_MIPMAP_SIZES.size else 10)) {
+                val expanded = withContext(Dispatchers.IO) {
+                    loadBaseRawAwtIcons(maxSize = targetMax, existing = fullRawIcons)
+                }
                 if (expanded.size > fullRawIcons.size) {
+                    trayPainterCache.updateRawIcons(expanded)
                     fullRawIcons = expanded
                 }
             }
@@ -684,6 +721,8 @@ fun main(args: Array<String>) {
                         controller.syncZapret(s)
                     }
                 }
+                // Отдаём приоритет первому кадру интерфейса перед фоновым обслуживанием (проверка обновлений, автозапуск, GeoDB)
+                delay(1400L)
                 DesktopLinuxMenuIntegration.ensureInstalled { lvl, msg ->
                     controller.addLog(lvl, "Linux", msg)
                 }

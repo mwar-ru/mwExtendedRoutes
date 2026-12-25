@@ -2,6 +2,12 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v1.2.2] — Mihomo v1.19.36, локальное сохранение состояния интерфейса и ускорение открытия UI
+### Добавлено и исправлено (дельта относительно v1.2.1)
+- **Обновление `MetaCubeX/mihomo` до `v1.19.36` (`core-go/go.mod`, `build-core.sh`, `build-desktop-linux.sh`, `build-desktop-windows.ps1`, `DesktopEngines.kt`, `MainActivity.kt`)**: актуализирована встроенная версия ядра на Android, Windows и Linux с `GOTOOLCHAIN=auto`.
+- **Локальное запоминание вкладок и развёрнутости блоков (`DesktopModels.kt`, `DesktopApp.kt`, `MainActivity.kt`, `SettingsViews.kt`, `DashboardByeDpiViews.kt`, `NetworkMonitorUi.kt`)**: добавлено локальное хранилище `~/.mwExtendedRoutes/ui_state.json` на ПК и расширен `UiPersistPrefs` на Android (без попадания в общий конфиг синхронизации) — запоминаются главная вкладка, все подвкладки (Маршруты, Топология, Использование, Настройки, Прокси/WDTT/Группы) и развёрнутость всех сворачиваемых блоков, сохраняя стандартный вид при первом запуске.
+- **Оптимизация скорости открытия UI и холодного старта (`build.gradle.kts`, `DesktopModels.kt`, `DesktopEngines.kt`, `DesktopApp.kt`, `Main.kt`, `MainActivity.kt`)**: ленивый 1-размерный 4x SSAA рендер иконки трея + синхронная загрузка только `32/48px`, замена 7 вызовов `sc.exe` на один `sc.exe query type= service state= active`, асинхронный префетч `isAdmin` с первых мс, вынос чтения кэша/истории DPI, версий модулей и скана Zapret с EDT на `Dispatchers.IO`, снятие `-XX:CICompilerCount=2` и отложенный запуск фоновых задач после первого кадра.
+
 ## [v1.2.1] — Ускоренная загрузка и приоритетный автозапуск Windows
 ### Добавлено и исправлено (дельта относительно v1.2.0)
 - **Приоритетный автозапуск Windows (`DesktopEngines.kt`, `DesktopApp.kt`)**: задача Планировщика создаётся с `Priority = 2` (Above Normal вместо `7` Below Normal по умолчанию), `-StartWhenAvailable` и `--autostart`; существующая задача обновляется автоматически при запуске от администратора без UAC.

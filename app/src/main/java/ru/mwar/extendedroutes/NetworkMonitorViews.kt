@@ -345,7 +345,7 @@ internal fun NetworkTopologyView(
     var search by remember { mutableStateOf("") }
     var showClosed by remember { mutableStateOf(false) }
     // 0: Скорость, 1: Трафик, 2: Новые
-    var sortMode by remember { mutableIntStateOf(0) }
+    var sortMode by rememberUiPersistedInt(UiPersistPrefs.KEY_CONNECTIONS_SORT_MODE, 0)
     var selectedChainFilter by remember { mutableStateOf<String?>(null) }
     var expandedConnId by remember { mutableStateOf<String?>(null) }
     var actionHint by remember { mutableStateOf("") }
@@ -1444,7 +1444,7 @@ private fun LiveTopologyCanvasCard(
     onSelectTargetFilter: (String) -> Unit
 ) {
     // 0: Адреса (хост + приложение), 1: Приложения (пакет + домены)
-    var rightMode by remember { mutableIntStateOf(0) }
+    var rightMode by rememberUiPersistedInt(UiPersistPrefs.KEY_TOPOLOGY_RIGHT_MODE, 0)
     var showAllTargets by remember { mutableStateOf(false) }
     var pendingRuleChoice by remember { mutableStateOf<AndroidTopologyRuleChoiceState?>(null) }
     var selectedChoiceRuleIdx by remember { mutableIntStateOf(0) }
@@ -2973,7 +2973,7 @@ internal fun NetworkUsageView(
     onCopyText: (String, String) -> Unit
 ) {
     // 0: Прокси/Цепочки, 1: Приложения, 2: Домены, 3: Правила, 4: Все соединения
-    var breakdownTab by remember { mutableIntStateOf(0) }
+    var breakdownTab by rememberUiPersistedInt(UiPersistPrefs.KEY_USAGE_BREAKDOWN_TAB, 0)
     var usageSearch by remember { mutableStateOf("") }
     var copyHint by remember { mutableStateOf("") }
     val usageProxyColors = LocalProxyColors.current

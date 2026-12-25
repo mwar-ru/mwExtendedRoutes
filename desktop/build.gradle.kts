@@ -27,7 +27,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.1"
+val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.2"
 val jpackageVersion = run {
     val parts = appVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
     val maj = (parts.getOrNull(0) ?: 1).coerceAtLeast(1)
@@ -521,7 +521,7 @@ compose.desktop {
         mainClass = "ru.mwar.extendedroutes.desktop.MainKt"
 
         jvmArgs += listOf(
-            "-Xms48m",
+            "-Xms64m",
             "-Xmx256m",
             "-XX:+UseG1GC",
             "-XX:MaxGCPauseMillis=25",
@@ -530,7 +530,6 @@ compose.desktop {
             "-XX:G1PeriodicGCInterval=30000",
             "-XX:+G1PeriodicGCInvokesConcurrent",
             "-XX:SoftRefLRUPolicyMSPerMB=0",
-            "-XX:CICompilerCount=2",
             "-Xshare:auto",
             "-Dfile.encoding=UTF-8",
             "-Dsun.java2d.dpiaware=true",

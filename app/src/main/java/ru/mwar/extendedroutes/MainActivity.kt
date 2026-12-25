@@ -103,6 +103,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
@@ -2383,6 +2384,21 @@ internal object UiPersistPrefs {
     const val KEY_SETTINGS_SUB_TAB = "settings_sub_tab"
     const val KEY_ROUTES_SUB_TAB = "routes_sub_tab"
     const val KEY_LIVE_GROUPS_EXPANDED = "live_groups_expanded"
+    const val KEY_MAIN_TAB = "main_tab"
+    const val KEY_APPS_SORT_MODE = "apps_sort_mode"
+    const val KEY_HOME_ADVANCED_EXPANDED = "home_advanced_expanded"
+    const val KEY_HOME_TGWS_ROUTING_EXPANDED = "home_tgws_routing_expanded"
+    const val KEY_PROXIES_SUB_TAB = "proxies_sub_tab"
+    const val KEY_RULES_SECTION_FILTER = "rules_section_filter"
+    const val KEY_TOPOLOGY_RIGHT_MODE = "topology_right_mode"
+    const val KEY_CONNECTIONS_SORT_MODE = "connections_sort_mode"
+    const val KEY_USAGE_BREAKDOWN_TAB = "usage_breakdown_tab"
+    const val KEY_LOG_LEVEL_FILTER = "log_level_filter"
+    const val KEY_SETTINGS_SYNC_ADVANCED_EXPANDED = "settings_sync_advanced_expanded"
+    const val KEY_SETTINGS_GEO_ADVANCED_EXPANDED = "settings_geo_advanced_expanded"
+    const val KEY_SETTINGS_ACCENT_ADVANCED_EXPANDED = "settings_accent_advanced_expanded"
+    const val KEY_BYEDPI_SMART_TARGETS_EXPANDED = "byedpi_smart_targets_expanded"
+    const val KEY_BYEDPI_STRATEGY_FILTER_TAB = "byedpi_strategy_filter_tab"
     const val KEY_ANDROID_MINIMAL_MODE = "android_minimal_mode"
     const val KEY_MINIMAL_V0911_MIGRATED = "minimal_mode_v0911_migrated"
     const val KEY_DISMISSED_UDP_QUIC_SUFFIXES = "dismissed_udp_quic_suffixes"
@@ -2408,6 +2424,13 @@ internal object UiPersistPrefs {
 
     fun setInt(context: Context, key: String, value: Int) {
         prefs(context).edit().putInt(key, value).apply()
+    }
+
+    fun getString(context: Context, key: String, default: String): String =
+        prefs(context).getString(key, default) ?: default
+
+    fun setString(context: Context, key: String, value: String) {
+        prefs(context).edit().putString(key, value).apply()
     }
 
     fun loadDismissedUdpQuicSuffixes(context: Context): Set<String> {
@@ -2463,6 +2486,66 @@ internal object UiPersistPrefs {
             return true
         }
         return false
+    }
+}
+
+@Composable
+internal fun rememberUiPersistedBool(key: String, default: Boolean): MutableState<Boolean> {
+    val context = LocalContext.current
+    return remember(key) {
+        val backing = mutableStateOf(UiPersistPrefs.getBool(context, key, default))
+        object : MutableState<Boolean> {
+            override var value: Boolean
+                get() = backing.value
+                set(v) {
+                    if (backing.value != v) {
+                        backing.value = v
+                        UiPersistPrefs.setBool(context, key, v)
+                    }
+                }
+            override fun component1(): Boolean = value
+            override fun component2(): (Boolean) -> Unit = { value = it }
+        }
+    }
+}
+
+@Composable
+internal fun rememberUiPersistedInt(key: String, default: Int): MutableState<Int> {
+    val context = LocalContext.current
+    return remember(key) {
+        val backing = mutableIntStateOf(UiPersistPrefs.getInt(context, key, default))
+        object : MutableState<Int> {
+            override var value: Int
+                get() = backing.intValue
+                set(v) {
+                    if (backing.intValue != v) {
+                        backing.intValue = v
+                        UiPersistPrefs.setInt(context, key, v)
+                    }
+                }
+            override fun component1(): Int = value
+            override fun component2(): (Int) -> Unit = { value = it }
+        }
+    }
+}
+
+@Composable
+internal fun rememberUiPersistedString(key: String, default: String): MutableState<String> {
+    val context = LocalContext.current
+    return remember(key) {
+        val backing = mutableStateOf(UiPersistPrefs.getString(context, key, default))
+        object : MutableState<String> {
+            override var value: String
+                get() = backing.value
+                set(v) {
+                    if (backing.value != v) {
+                        backing.value = v
+                        UiPersistPrefs.setString(context, key, v)
+                    }
+                }
+            override fun component1(): String = value
+            override fun component2(): (String) -> Unit = { value = it }
+        }
     }
 }
 
@@ -3274,7 +3357,7 @@ private fun MwAppRoot(
     onCopyText: (String, String) -> Unit
 ) {
     val context = LocalContext.current
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var tab by rememberUiPersistedInt(UiPersistPrefs.KEY_MAIN_TAB, 0)
     var migrationWarning by remember { mutableStateOf(initialMigrationWarning) }
 
     var savedParts by remember { mutableStateOf(initialParts) }
@@ -3513,12 +3596,13 @@ private fun MwAppRoot(
     var appsLoading by remember { mutableStateOf(true) }
     var appsSearch by rememberSaveable { mutableStateOf("") }
     var appsShowSystem by rememberSaveable { mutableStateOf(false) }
-    var appsSortMode by rememberSaveable { mutableIntStateOf(2) }
+    var appsSortMode by rememberUiPersistedInt(UiPersistPrefs.KEY_APPS_SORT_MODE, 2)
     var hasAutoCheckedUpdate by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         if (!hasAutoCheckedUpdate) {
             hasAutoCheckedUpdate = true
+            delay(850L)
             if (CoreState.state.value.autoCheckUpdates) {
                 runUpdateCheck(force = false)
             } else if (updateInfo == null) {
@@ -8599,7 +8683,7 @@ private fun DashboardTgWsRow(
     var portInput by remember(settings.port) { mutableStateOf(settings.port.toString()) }
     var dcIpsInput by remember(settings.dcIps) { mutableStateOf(settings.dcIps) }
     var verboseInput by remember(settings.verbose) { mutableStateOf(settings.verbose) }
-    var routingExpanded by remember { mutableStateOf(false) }
+    var routingExpanded by rememberUiPersistedBool(UiPersistPrefs.KEY_HOME_TGWS_ROUTING_EXPANDED, false)
     var showHowToDialog by remember { mutableStateOf(false) }
 
     val tgColor = ProxyColorPalette.colorFor(TgWsSettings.PROXY_NAME, LocalProxyColors.current, palette.isDark)
@@ -9336,7 +9420,7 @@ private fun DashboardVpnRoutingCard(
 ) {
     val proxyColors = LocalProxyColors.current
     var showServerMenu by remember { mutableStateOf(false) }
-    var showAdvancedParams by remember { mutableStateOf(false) }
+    var showAdvancedParams by rememberUiPersistedBool(UiPersistPrefs.KEY_HOME_ADVANCED_EXPANDED, false)
 
     val activeServerName = when (state.routingMode) {
         RoutingMode.GLOBAL -> state.globalProxyChain.takeIf { it.isNotEmpty() }?.joinToString(" → ")
@@ -11047,7 +11131,7 @@ internal fun DashboardThemeAndUpdateSection(
     onDownloadOrInstall: () -> Unit
 ) {
     var accentPickerTarget by remember { mutableStateOf(0) } // 0 = скрыт, 1 = Акцент 1, 2 = Акцент 2
-    var showAccentAdvanced by remember { mutableStateOf(false) }
+    var showAccentAdvanced by rememberUiPersistedBool(UiPersistPrefs.KEY_SETTINGS_ACCENT_ADVANCED_EXPANDED, false)
 
     Column(
         modifier = Modifier
@@ -12108,7 +12192,7 @@ private fun AndroidEmbeddedComponentsCard(
     var rows by remember {
         mutableStateOf(
             listOf(
-                AndroidComponentVersionRow("mihomo", "Mihomo (libmwcore)", "1.19.35", "MetaCubeX/mihomo"),
+                AndroidComponentVersionRow("mihomo", "Mihomo (libmwcore)", "1.19.36", "MetaCubeX/mihomo"),
                 AndroidComponentVersionRow("byedpi", "ByeDPI (libciadpi)", "0.17.3", "hufrea/byedpi"),
                 AndroidComponentVersionRow("tgws", "TG-WS Proxy", "1.12.0", "Flowseal/tg-ws-proxy"),
                 AndroidComponentVersionRow("pwdtt", "WDTT-Plus (TARVIS)", "23", "Ivan4537/WDTT-Plus")
@@ -12290,7 +12374,7 @@ private fun DashboardInlineProxiesCard(
     onHint: (String) -> Unit,
     onMutateRulesYaml: (String, String) -> Unit
 ) {
-    var activeSubTab by remember { mutableIntStateOf(0) } // 0 = Прокси, 1 = WDTT-Plus, 2 = Группы
+    var activeSubTab by rememberUiPersistedInt(UiPersistPrefs.KEY_PROXIES_SUB_TAB, 0) // 0 = Прокси, 1 = WDTT-Plus, 2 = Группы
     val activeProxyNames = remember(nonPwdttYamlProxies, pwdttProfiles) {
         nonPwdttYamlProxies.filter { it.enabled }.map { it.name } +
             pwdttProfiles.filter { it.enabled }.map { it.proxyName }
@@ -15974,7 +16058,7 @@ private fun AppsTab(
     onMutateRulesAndSave: (String, String) -> Unit
 ) {
     var bannerText by remember { mutableStateOf("") }
-    var sectionFilter by remember { mutableStateOf(0) } // 0=Все, 1=Пути, 2=Недавние, 3=Приложения
+    var sectionFilter by rememberUiPersistedInt(UiPersistPrefs.KEY_RULES_SECTION_FILTER, 0) // 0=Все, 1=Пути, 2=Недавние, 3=Приложения
     var proxyPickerApp by remember { mutableStateOf<DeviceAppItem?>(null) }
     var proxyPickerRule by remember { mutableStateOf<EditableRuleEntry?>(null) }
     var proxyPickerRecent by remember { mutableStateOf<RecentMatchPathCandidate?>(null) }
@@ -21512,7 +21596,7 @@ private fun LogsTab(
         when (logsSubTab) {
             0 -> {
                 var logFilterText by remember { mutableStateOf("") }
-                var logLevelFilter by remember { mutableStateOf("ALL") }
+                var logLevelFilter by rememberUiPersistedString(UiPersistPrefs.KEY_LOG_LEVEL_FILTER, "ALL")
                 val logProxyColors = LocalProxyColors.current
                 val filteredLogs = remember(state.logs, logFilterText, logLevelFilter) {
                     val q = logFilterText.trim()

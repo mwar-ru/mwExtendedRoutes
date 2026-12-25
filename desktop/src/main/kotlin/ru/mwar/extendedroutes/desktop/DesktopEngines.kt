@@ -3708,7 +3708,7 @@ data class DesktopModuleVersionItem(
 )
 
 object DesktopModuleVersionChecker {
-    const val DEFAULT_MIHOMO_VERSION = "1.19.35"
+    const val DEFAULT_MIHOMO_VERSION = "1.19.36"
     const val DEFAULT_TGWS_VERSION = DesktopTgWsManager.RECOMMENDED_VERSION
     const val DEFAULT_BYEDPI_VERSION = "0.17.3"
     const val DEFAULT_ZAPRET_VERSION = ZapretManager.RECOMMENDED_VERSION
@@ -3727,6 +3727,15 @@ object DesktopModuleVersionChecker {
         if (repo.isBlank()) return ""
         return if (latest) "https://github.com/$repo/releases/latest" else "https://github.com/$repo/releases"
     }
+
+    /** Мгновенный список версий без файлового I/O на холодном старте (реальные версии подтягиваются в IO-потоке). */
+    fun fastPlaceholderModules(): List<DesktopModuleVersionItem> = listOf(
+        DesktopModuleVersionItem(id = "mihomo", title = "mihomo", currentVersion = DEFAULT_MIHOMO_VERSION, releaseUrl = releasesUrlFor("mihomo")),
+        DesktopModuleVersionItem(id = "tgws", title = "tg-ws", currentVersion = DEFAULT_TGWS_VERSION, releaseUrl = releasesUrlFor("tgws")),
+        DesktopModuleVersionItem(id = "byedpi", title = "byedpi", currentVersion = DEFAULT_BYEDPI_VERSION, releaseUrl = releasesUrlFor("byedpi")),
+        DesktopModuleVersionItem(id = "zapret", title = "zapret", currentVersion = DEFAULT_ZAPRET_VERSION, canSelfUpdate = true, releaseUrl = releasesUrlFor("zapret")),
+        DesktopModuleVersionItem(id = "pwdtt", title = "wdtt-plus", currentVersion = DEFAULT_PWDTT_VERSION, releaseUrl = releasesUrlFor("pwdtt"))
+    )
 
     private fun readBundledManifest(): Map<String, String> {
         val candidates = listOf(

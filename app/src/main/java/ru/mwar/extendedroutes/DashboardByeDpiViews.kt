@@ -1137,7 +1137,7 @@ private fun ByeDpiSmartModeSection(
     actions: DashboardByeDpiActions,
     compact: Boolean
 ) {
-    var targetsEditorExpanded by remember { mutableStateOf(false) }
+    var targetsEditorExpanded by rememberUiPersistedBool(UiPersistPrefs.KEY_BYEDPI_SMART_TARGETS_EXPANDED, false)
     val priorityGroups = remember(ui.smartPriorityGroups) {
         ui.smartPriorityGroups.filter { it.isNotEmpty() }.ifEmpty { ByeDpiSettings.DEFAULT_SMART_PRIORITY_GROUPS }
     }
@@ -1652,7 +1652,7 @@ private fun ByeDpiStrategiesSection(
             .distinctBy { ByeDpiSettings.normalizeStrategyTemplate(it.args) }
     }
     val customPresetTitles = remember(ui.customPresets) { ui.customPresets.map { it.title }.toSet() }
-    var strategyFilterTab by remember { mutableIntStateOf(0) }
+    var strategyFilterTab by rememberUiPersistedInt(UiPersistPrefs.KEY_BYEDPI_STRATEGY_FILTER_TAB, 0)
     var strategySearchQuery by remember { mutableStateOf("") }
 
     Column(

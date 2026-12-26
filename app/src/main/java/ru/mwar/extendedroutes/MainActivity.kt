@@ -5708,7 +5708,7 @@ private fun MwAppRoot(
                     },
                     onApplyQuickConfigYaml = { nextFullYaml, snapshotTitle ->
                         pushUndoSnapshot(currentSnapshot())
-                        val next = splitFullConfigToParts(nextFullYaml)
+                        val next = ConfigParts.splitFromConfigYaml(nextFullYaml)
                         baseField = TextFieldValue(next.base)
                         proxiesField = TextFieldValue(next.proxies)
                         rulesField = TextFieldValue(next.rules)
@@ -17967,6 +17967,16 @@ private fun ConfigTab(
         )
     }
 
+    val currentComposedYaml = remember(isViewingDefault, splitBlocks, unifiedField.text, effBaseField.text, effProxiesField.text, effRulesField.text) {
+        if (!splitBlocks && !isViewingDefault) {
+            unifiedField.text
+        } else {
+            listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -18034,15 +18044,6 @@ private fun ConfigTab(
     ) {
         var showValidationIssues by remember { mutableStateOf(false) }
         var showSaveErrorConfirm by remember { mutableStateOf(false) }
-        val currentComposedYaml = remember(isViewingDefault, splitBlocks, unifiedField.text, effBaseField.text, effProxiesField.text, effRulesField.text) {
-            if (!splitBlocks && !isViewingDefault) {
-                unifiedField.text
-            } else {
-                listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
-                    .filter { it.isNotEmpty() }
-                    .joinToString("\n")
-            }
-        }
         var yamlValidationIssues by remember { mutableStateOf<List<YamlValidationIssue>>(emptyList()) }
         LaunchedEffect(currentComposedYaml) {
             delay(240)

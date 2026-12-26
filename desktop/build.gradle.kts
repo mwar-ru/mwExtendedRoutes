@@ -27,7 +27,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.2"
+val appVersion = System.getenv("DESKTOP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.3.0"
 val jpackageVersion = run {
     val parts = appVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
     val maj = (parts.getOrNull(0) ?: 1).coerceAtLeast(1)

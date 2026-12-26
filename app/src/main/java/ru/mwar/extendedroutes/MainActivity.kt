@@ -2388,6 +2388,8 @@ internal object UiPersistPrefs {
     const val KEY_APPS_SORT_MODE = "apps_sort_mode"
     const val KEY_HOME_ADVANCED_EXPANDED = "home_advanced_expanded"
     const val KEY_HOME_TGWS_ROUTING_EXPANDED = "home_tgws_routing_expanded"
+    const val KEY_HOME_GLOBAL_EXTRA_EXPANDED = "home_global_extra_expanded"
+    const val KEY_HOME_APPS_ONLY_EXPANDED = "home_apps_only_expanded"
     const val KEY_PROXIES_SUB_TAB = "proxies_sub_tab"
     const val KEY_RULES_SECTION_FILTER = "rules_section_filter"
     const val KEY_TOPOLOGY_RIGHT_MODE = "topology_right_mode"
@@ -5704,6 +5706,19 @@ private fun MwAppRoot(
                         migrationWarning = false
                         configVersions = onSaveParts(next, true, "Сброс раздела", false)
                     },
+                    onApplyQuickConfigYaml = { nextFullYaml, snapshotTitle ->
+                        pushUndoSnapshot(currentSnapshot())
+                        val next = splitFullConfigToParts(nextFullYaml)
+                        baseField = TextFieldValue(next.base)
+                        proxiesField = TextFieldValue(next.proxies)
+                        rulesField = TextFieldValue(next.rules)
+                        val comb = next.combineToConfigYaml()
+                        unifiedField = TextFieldValue(comb)
+                        lastUnifiedSyncedCombined = comb
+                        savedParts = next
+                        migrationWarning = false
+                        configVersions = onSaveParts(next, true, snapshotTitle, false)
+                    },
                     onDismissMigration = {
                         migrationWarning = false
                         onDismissMigration()
@@ -6854,7 +6869,7 @@ private fun DashboardTab(
 
     // Все состояния сворачиваемых блоков загружаются и сохраняются навсегда в SharedPreferences
     var globalListExpanded by remember {
-        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_GLOBAL_LIST_EXPANDED, true))
+        mutableStateOf(UiPersistPrefs.getBool(context, UiPersistPrefs.KEY_GLOBAL_LIST_EXPANDED, false))
     }
     var showGlobalAppsTooltip by remember { mutableStateOf(false) }
     var showGlobalChainPicker by remember { mutableStateOf(false) }
@@ -9787,8 +9802,8 @@ private fun DashboardVpnRoutingCard(
                 color = palette.textMuted
             )
 
-            // Выбор сервера / быстрый вход в прокси и группы + живые select-группы
-            if (state.routingMode == RoutingMode.GLOBAL || state.routingMode == RoutingMode.APPS_ONLY) {
+            // Выбор сервера (в режиме Весь трафик или в Чёрном списке Приложений)
+            if (state.routingMode == RoutingMode.GLOBAL || (state.routingMode == RoutingMode.APPS_ONLY && state.appsOnlyBlacklist)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -10257,10 +10272,56 @@ private fun DashboardVpnRoutingCard(
             }
 
             if (state.routingMode == RoutingMode.GLOBAL) {
+                var globalExtraExpanded by rememberUiPersistedBool(UiPersistPrefs.KEY_HOME_GLOBAL_EXTRA_EXPANDED, false)
+                val activeGlobalChain = state.globalProxyChain
+                val globalSummary = buildList {
+                    if (activeGlobalChain.size >= 2) add("цепь: ${activeGlobalChain.joinToString(" → ")}")
+                    else if (activeGlobalGroup.isNotEmpty()) add("группа: $activeGlobalGroup")
+                    if (state.globalSelectedAppsOnly) add("прил.: $activeNonDirectAppCount")
+                }.joinToString(" · ").ifBlank { "группы, цепочка и фильтр приложений" }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(palette.editorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 9.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { globalExtraExpanded = !globalExtraExpanded },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Настройки режима «Весь трафик»",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = globalSummary,
+                                fontSize = 10.sp,
+                                color = if (activeGlobalChain.size >= 2 || state.globalSelectedAppsOnly) palette.primary else palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = if (globalExtraExpanded) "Свернуть ▴" else "Развернуть ▾",
+                            fontSize = 10.5.sp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.padding(start = 6.dp)
+                        )
+                    }
+                    if (globalExtraExpanded) {
+                        HorizontalDivider(color = palette.divider)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surface, RoundedCornerShape(8.dp))
                         .border(1.dp, palette.border, RoundedCornerShape(8.dp))
                 ) {
                     Row(
@@ -10380,7 +10441,6 @@ private fun DashboardVpnRoutingCard(
                         yamlProxies.filter { it.enabled }.forEach { add(it.name) }
                     }.distinct()
                 }
-                val activeGlobalChain = state.globalProxyChain
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -10613,10 +10673,13 @@ private fun DashboardVpnRoutingCard(
                         )
                     }
                 }
+                    }
+                }
             }
 
             if (state.routingMode == RoutingMode.APPS_ONLY) {
                 val context = LocalContext.current
+                var appsOnlyExpanded by rememberUiPersistedBool(UiPersistPrefs.KEY_HOME_APPS_ONLY_EXPANDED, false)
                 var showAddAppModal by remember { mutableStateOf(false) }
                 var editingAppPkg by remember { mutableStateOf<String?>(null) }
                 var showBlacklistTargetPicker by remember { mutableStateOf(false) }
@@ -10640,6 +10703,14 @@ private fun DashboardVpnRoutingCard(
                 }
                 val activeBlacklistTarget = state.appsOnlyProxyTarget.takeIf { it.isNotBlank() }
                     ?: activeGlobalGroup.ifBlank { chainHopCandidates.firstOrNull().orEmpty() }
+                val blacklistDirectCount = remember(state.appsOnlyBlacklistPackages, appRuleStatuses) {
+                    (state.appsOnlyBlacklistPackages + appRuleStatuses.filter { it.value.target.equals("DIRECT", ignoreCase = true) }.keys).distinct().size
+                }
+                val appsSummaryText = if (!state.appsOnlyBlacklist) {
+                    "Белый список · приложений в прокси: ${whitelistEntries.size}"
+                } else {
+                    "Чёрный список · исключений DIRECT: $blacklistDirectCount · маршрут: ${activeBlacklistTarget.ifBlank { "авто" }}"
+                }
 
                 Column(
                     modifier = Modifier
@@ -10649,6 +10720,37 @@ private fun DashboardVpnRoutingCard(
                         .padding(9.dp),
                     verticalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { appsOnlyExpanded = !appsOnlyExpanded },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Настройка режима «Приложения»",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = appsSummaryText,
+                                fontSize = 10.sp,
+                                color = palette.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = if (appsOnlyExpanded) "Свернуть ▴" else "Развернуть ▾",
+                            fontSize = 10.5.sp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.padding(start = 6.dp)
+                        )
+                    }
+                    if (appsOnlyExpanded) {
+                        HorizontalDivider(color = palette.divider)
                     // Переключатель «Белый список» / «Чёрный список»
                     Row(
                         modifier = Modifier
@@ -10946,6 +11048,7 @@ private fun DashboardVpnRoutingCard(
                                 color = palette.primary
                             )
                         }
+                    }
                     }
 
                     if (showBlacklistTargetPicker) {
@@ -12195,7 +12298,7 @@ private fun AndroidEmbeddedComponentsCard(
                 AndroidComponentVersionRow("mihomo", "Mihomo (libmwcore)", "1.19.36", "MetaCubeX/mihomo"),
                 AndroidComponentVersionRow("byedpi", "ByeDPI (libciadpi)", "0.17.3", "hufrea/byedpi"),
                 AndroidComponentVersionRow("tgws", "TG-WS Proxy", "1.12.0", "Flowseal/tg-ws-proxy"),
-                AndroidComponentVersionRow("pwdtt", "WDTT-Plus (TARVIS)", "23", "Ivan4537/WDTT-Plus")
+                AndroidComponentVersionRow("pwdtt", "WDTT-Plus (TARVIS)", "24", "Ivan4537/WDTT-Plus")
             )
         )
     }
@@ -17211,6 +17314,7 @@ private fun ConfigTab(
     onDeleteVersion: (ConfigVersion) -> Unit,
     onResetAllToDefault: () -> Unit,
     onResetSectionToDefault: (Int) -> Unit,
+    onApplyQuickConfigYaml: (String, String) -> Unit = { _, _ -> },
     onDismissMigration: () -> Unit,
     pendingJumpLine: Int? = null,
     onConsumePendingJumpLine: () -> Unit = {}
@@ -17269,6 +17373,19 @@ private fun ConfigTab(
     var showSaveNamedDialog by remember { mutableStateOf(false) }
     var namedSnapshotInput by remember { mutableStateOf("") }
     var showResetConfirm by remember { mutableStateOf(false) }
+    var resetStep by remember { mutableIntStateOf(0) }
+    var rdBase by remember { mutableStateOf(true) }
+    var rdFakeIp by remember { mutableStateOf(true) }
+    var rdProxies by remember { mutableStateOf(true) }
+    var rdProxyGroups by remember { mutableStateOf(true) }
+    var rdRules by remember { mutableStateOf(true) }
+    var showQuickClearDialog by remember { mutableStateOf(false) }
+    var quickClearStep by remember { mutableIntStateOf(0) }
+    var qcRules by remember { mutableStateOf(true) }
+    var qcProxies by remember { mutableStateOf(true) }
+    var qcProxyGroups by remember { mutableStateOf(true) }
+    var qcFakeIp by remember { mutableStateOf(false) }
+    var jumpedIssueHighlight by remember { mutableStateOf<Triple<Int, TextRange, Boolean>?>(null) }
     var renamingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var overwritingVersion by remember { mutableStateOf<ConfigVersion?>(null) }
@@ -17798,43 +17915,55 @@ private fun ConfigTab(
 
     val configProxyColors = LocalProxyColors.current
 
-    val vt0 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded0, undoRedoHighlight, isViewingDefault, palette.isDark, configProxyColors) {
+    val vt0 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded0, undoRedoHighlight, jumpedIssueHighlight, isViewingDefault, palette.isDark, configProxyColors) {
         val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || effExpanded0)
+        val ih = jumpedIssueHighlight?.takeIf { it.first == 0 }
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 0) activeMatch.range else null,
             changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 0) undoRedoHighlight.range else null,
             isDark = palette.isDark,
-            proxyColors = configProxyColors
+            proxyColors = configProxyColors,
+            issueHighlightRange = ih?.second,
+            issueHighlightIsError = ih?.third == true
         )
     }
-    val vt1 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded1, undoRedoHighlight, isViewingDefault, palette.isDark, configProxyColors) {
+    val vt1 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded1, undoRedoHighlight, jumpedIssueHighlight, isViewingDefault, palette.isDark, configProxyColors) {
         val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || effExpanded1)
+        val ih = jumpedIssueHighlight?.takeIf { it.first == 1 }
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 1) activeMatch.range else null,
             changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 1) undoRedoHighlight.range else null,
             isDark = palette.isDark,
-            proxyColors = configProxyColors
+            proxyColors = configProxyColors,
+            issueHighlightRange = ih?.second,
+            issueHighlightIsError = ih?.third == true
         )
     }
-    val vt2 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded2, undoRedoHighlight, isViewingDefault, palette.isDark, configProxyColors) {
+    val vt2 = remember(searchQuery, activeMatch, searchHighlightsActive, searchExpandedOnly, effExpanded2, undoRedoHighlight, jumpedIssueHighlight, isViewingDefault, palette.isDark, configProxyColors) {
         val searchEnabled = searchHighlightsActive && (!searchExpandedOnly || effExpanded2)
+        val ih = jumpedIssueHighlight?.takeIf { it.first == 2 }
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchEnabled) searchQuery else "",
             activeMatchRange = if (searchEnabled && activeMatch?.section == 2) activeMatch.range else null,
             changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 2) undoRedoHighlight.range else null,
             isDark = palette.isDark,
-            proxyColors = configProxyColors
+            proxyColors = configProxyColors,
+            issueHighlightRange = ih?.second,
+            issueHighlightIsError = ih?.third == true
         )
     }
-    val vtUnified = remember(searchQuery, activeMatch, searchHighlightsActive, undoRedoHighlight, isViewingDefault, palette.isDark, configProxyColors) {
+    val vtUnified = remember(searchQuery, activeMatch, searchHighlightsActive, undoRedoHighlight, jumpedIssueHighlight, isViewingDefault, palette.isDark, configProxyColors) {
+        val ih = jumpedIssueHighlight?.takeIf { it.first == 0 }
         YamlSyntaxVisualTransformation(
             searchQuery = if (searchHighlightsActive) searchQuery else "",
             activeMatchRange = if (searchHighlightsActive && activeMatch?.section == 0) activeMatch.range else null,
             changeHighlightRange = if (!isViewingDefault && undoRedoHighlight?.section == 0) undoRedoHighlight.range else null,
             isDark = palette.isDark,
-            proxyColors = configProxyColors
+            proxyColors = configProxyColors,
+            issueHighlightRange = ih?.second,
+            issueHighlightIsError = ih?.third == true
         )
     }
 
@@ -17926,23 +18055,46 @@ private fun ConfigTab(
         val yamlWarnCount = remember(yamlValidationIssues) {
             yamlValidationIssues.count { it.severity == YamlIssueSeverity.WARNING }
         }
-        fun jumpToYamlLine(oneBasedLine: Int) {
+        LaunchedEffect(currentComposedYaml) {
+            jumpedIssueHighlight = null
+        }
+        fun formatYamlIssueLocation(oneBasedGlobalLine: Int): String {
+            val targetLineIdx = (oneBasedGlobalLine - 1).coerceAtLeast(0)
+            if (!splitBlocks && !isViewingDefault) return "стр. $oneBasedGlobalLine"
+            val parts = listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
+            val labels = listOf("1. Основной", "2. Прокси", "3. Группы и правила")
+            var remaining = targetLineIdx
+            for (sec in 0..2) {
+                val linesInSec = if (parts[sec].isEmpty()) 0 else parts[sec].count { it == '\n' } + 1
+                if (remaining < linesInSec || sec == 2) {
+                    val localLine = (remaining + 1).coerceAtLeast(1)
+                    return "${labels[sec]} · стр. $localLine"
+                }
+                remaining -= linesInSec
+            }
+            return "стр. $oneBasedGlobalLine"
+        }
+        fun jumpToYamlLine(oneBasedLine: Int, isError: Boolean = false) {
             val targetLineIdx = (oneBasedLine - 1).coerceAtLeast(0)
-            fun offsetForLine(text: String, lineIdx: Int): Int {
+            fun lineBounds(text: String, lineIdx: Int): Pair<Int, Int> {
                 var cur = 0
                 var idx = 0
                 while (idx < lineIdx && cur < text.length) {
                     val nl = text.indexOf('\n', cur)
-                    if (nl < 0) return text.length
+                    if (nl < 0) return text.length to text.length
                     cur = nl + 1
                     idx++
                 }
-                return cur.coerceIn(0, text.length)
+                val start = cur.coerceIn(0, text.length)
+                val nl = text.indexOf('\n', start)
+                val end = if (nl < 0) text.length else nl
+                return start to end
             }
             if (!splitBlocks && !isViewingDefault) {
-                val off = offsetForLine(unifiedField.text, targetLineIdx)
+                val (start, end) = lineBounds(unifiedField.text, targetLineIdx)
+                jumpedIssueHighlight = if (end > start) Triple(0, TextRange(start, end), isError) else null
                 activeScrollJob?.cancel()
-                activeScrollJob = scope.launch { scrollToOffsetInSection(0, off) }
+                activeScrollJob = scope.launch { scrollToOffsetInSection(0, start) }
             } else {
                 val parts = listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
                 var remaining = targetLineIdx
@@ -17957,16 +18109,29 @@ private fun ConfigTab(
                     }
                     remaining -= linesInSec
                 }
-                val off = offsetForLine(parts[targetSec], localLine)
+                if (isViewingDefault) {
+                    when (targetSec) {
+                        0 -> previewExpanded0 = true
+                        1 -> previewExpanded1 = true
+                        else -> previewExpanded2 = true
+                    }
+                } else {
+                    onEnsureSectionExpanded(targetSec)
+                }
+                val (start, end) = lineBounds(parts[targetSec], localLine)
+                jumpedIssueHighlight = if (end > start) Triple(targetSec, TextRange(start, end), isError) else null
                 activeScrollJob?.cancel()
-                activeScrollJob = scope.launch { scrollToOffsetInSection(targetSec, off) }
+                activeScrollJob = scope.launch {
+                    delay(60L)
+                    scrollToOffsetInSection(targetSec, start)
+                }
             }
         }
         LaunchedEffect(pendingJumpLine) {
             val line = pendingJumpLine ?: return@LaunchedEffect
             onConsumePendingJumpLine()
             delay(80L)
-            jumpToYamlLine(line)
+            jumpToYamlLine(line, isError = true)
         }
         fun triggerSaveWithValidation() {
             val fresh = YamlValidatorAndSimulator.validateYaml(currentComposedYaml)
@@ -18427,7 +18592,22 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "Сброс к шаблону...",
+                                    "🧹 Быстрая очистка...",
+                                    fontSize = 13.sp,
+                                    color = if (!isViewingDefault) palette.warning else palette.textMuted
+                                )
+                            },
+                            enabled = !isViewingDefault,
+                            onClick = {
+                                overflowMenuOpen = false
+                                quickClearStep = 0
+                                showQuickClearDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "↺ Сброс / подтянуть из шаблона...",
                                     fontSize = 13.sp,
                                     color = if (!isViewingDefault) palette.danger else palette.textMuted
                                 )
@@ -18435,6 +18615,12 @@ private fun ConfigTab(
                             enabled = !isViewingDefault,
                             onClick = {
                                 overflowMenuOpen = false
+                                resetStep = 0
+                                rdBase = true
+                                rdFakeIp = true
+                                rdProxies = true
+                                rdProxyGroups = true
+                                rdRules = true
                                 showResetConfirm = true
                             }
                         )
@@ -18781,7 +18967,22 @@ private fun ConfigTab(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "Сброс к шаблону...",
+                                    "🧹 Быстрая очистка...",
+                                    fontSize = 13.sp,
+                                    color = if (!isViewingDefault) palette.warning else palette.textMuted
+                                )
+                            },
+                            enabled = !isViewingDefault,
+                            onClick = {
+                                overflowMenuOpen = false
+                                quickClearStep = 0
+                                showQuickClearDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "↺ Сброс / подтянуть из шаблона...",
                                     fontSize = 13.sp,
                                     color = if (!isViewingDefault) palette.danger else palette.textMuted
                                 )
@@ -18789,6 +18990,12 @@ private fun ConfigTab(
                             enabled = !isViewingDefault,
                             onClick = {
                                 overflowMenuOpen = false
+                                resetStep = 0
+                                rdBase = true
+                                rdFakeIp = true
+                                rdProxies = true
+                                rdProxyGroups = true
+                                rdRules = true
                                 showResetConfirm = true
                             }
                         )
@@ -18840,19 +19047,20 @@ private fun ConfigTab(
                     yamlValidationIssues.forEach { issue ->
                         val isErr = issue.severity == YamlIssueSeverity.ERROR
                         val icColor = if (isErr) palette.danger else palette.warning
+                        val locLabel = formatYamlIssueLocation(issue.line)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(5.dp))
                                 .background(palette.editorBg)
-                                .clickable { jumpToYamlLine(issue.line) }
+                                .clickable { jumpToYamlLine(issue.line, isErr) }
                                 .padding(horizontal = 7.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(if (isErr) "❌" else "⚠", fontSize = 10.sp)
                             Text(
-                                "стр. ${issue.line}",
+                                locLabel,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace,
@@ -20412,55 +20620,271 @@ private fun ConfigTab(
         }
     }
 
-    // Подтверждение сброса к шаблону
-    if (showResetConfirm) {
+    // Быстрая очистка выбранных секций конфига (2 шага с подтверждением)
+    if (showQuickClearDialog) {
+        val counts = remember(currentComposedYaml, showQuickClearDialog) {
+            ProxyLinkParser.countConfigSections(currentComposedYaml)
+        }
+        val anySelected = qcRules || qcProxies || qcProxyGroups || qcFakeIp
+        val selectedNames = buildList {
+            if (qcRules) add("Правила (rules → MATCH,DIRECT)")
+            if (qcProxies) add("Прокси (proxies)")
+            if (qcProxyGroups) add("Прокси-группы (proxy-groups)")
+            if (qcFakeIp) add("Исключения Fake-IP (fake-ip-filter)")
+        }
         AlertDialog(
-            onDismissRequest = { showResetConfirm = false },
-            title = { Text("Сброс конфига к шаблону") },
+            onDismissRequest = { showQuickClearDialog = false },
+            title = { Text(if (quickClearStep == 0) "🧹 Быстрая очистка" else "Подтвердите очистку", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "История версий НЕ очищается — текущая версия сначала сохраняется в бэкап «До сброса».",
-                        fontSize = 12.sp,
-                        color = palette.textSecondary
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            onResetSectionToDefault(0)
-                            showResetConfirm = false
-                            showStatusBanner("Раздел «1. Основной» сброшен")
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Сбросить «1. Основной»", fontSize = 12.sp, color = palette.textPrimary) }
-                    OutlinedButton(
-                        onClick = {
-                            onResetSectionToDefault(1)
-                            showResetConfirm = false
-                            showStatusBanner("Раздел «2. Прокси» сброшен")
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Сбросить «2. Прокси»", fontSize = 12.sp, color = palette.textPrimary) }
-                    OutlinedButton(
-                        onClick = {
-                            onResetSectionToDefault(2)
-                            showResetConfirm = false
-                            showStatusBanner("Раздел «3. Правила» сброшен")
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Сбросить «3. Правила»", fontSize = 12.sp, color = palette.textPrimary) }
-                    Button(
-                        onClick = {
-                            onResetAllToDefault()
-                            showResetConfirm = false
-                            showStatusBanner("Все 3 раздела сброшены к шаблону")
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Сбросить все 3 раздела", fontSize = 12.sp, color = Color.White) }
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    if (quickClearStep == 0) {
+                        Text(
+                            "Выберите разделы, которые нужно очистить в config.yaml:",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                "Выбрать всё",
+                                fontSize = 11.5.sp,
+                                color = palette.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable {
+                                    qcRules = true; qcProxies = true; qcProxyGroups = true; qcFakeIp = true
+                                }
+                            )
+                            Text("·", fontSize = 11.5.sp, color = palette.textMuted)
+                            Text(
+                                "Снять всё",
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary,
+                                modifier = Modifier.clickable {
+                                    qcRules = false; qcProxies = false; qcProxyGroups = false; qcFakeIp = false
+                                }
+                            )
+                        }
+                        val androidClearRow: @Composable (Boolean, (Boolean) -> Unit, String, String) -> Unit = { checked, onToggle, title, sub ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surfaceAlt)
+                                    .clickable { onToggle(!checked) }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(checked = checked, onCheckedChange = onToggle, modifier = Modifier.size(20.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(title, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                                    Text(sub, fontSize = 10.5.sp, color = palette.textMuted)
+                                }
+                            }
+                        }
+                        androidClearRow(qcRules, { qcRules = it }, "Правила (rules) · ${counts.rules}", "Оставит безопасное MATCH,DIRECT")
+                        androidClearRow(qcProxies, { qcProxies = it }, "Прокси (proxies) · ${counts.proxies}", "Удалит все добавленные серверы")
+                        androidClearRow(qcProxyGroups, { qcProxyGroups = it }, "Прокси-группы · ${counts.proxyGroups}", "Удалит пользовательские группы")
+                        androidClearRow(qcFakeIp, { qcFakeIp = it }, "Исключения Fake-IP · ${counts.fakeIpFilter}", "Очистит fake-ip-filter в dns")
+                    } else {
+                        Text("Будут очищены:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surfaceAlt, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            selectedNames.forEach { item ->
+                                Text("• $item", fontSize = 11.5.sp, color = palette.textPrimary)
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = palette.warningSoftBg,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, palette.warning.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        ) {
+                            Text(
+                                "⚠ Внимание: если текущая версия не сохранена в именованных версиях («Версии»), откатить очистку позже может быть невозможно.",
+                                fontSize = 11.5.sp,
+                                color = palette.textPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showResetConfirm = false }) { Text("Отмена") }
+                if (quickClearStep == 0) {
+                    Button(enabled = anySelected, onClick = { quickClearStep = 1 }) {
+                        Text("Далее →", fontSize = 12.sp)
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            val cleared = ProxyLinkParser.clearConfigSections(
+                                fullYaml = currentComposedYaml,
+                                clearRules = qcRules,
+                                clearProxies = qcProxies,
+                                clearProxyGroups = qcProxyGroups,
+                                clearFakeIpFilter = qcFakeIp
+                            )
+                            onApplyQuickConfigYaml(cleared, "Быстрая очистка")
+                            showQuickClearDialog = false
+                            quickClearStep = 0
+                            showStatusBanner("Очищено: ${selectedNames.size} разд.")
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White)
+                    ) { Text("Очистить", fontSize = 12.sp) }
+                }
+            },
+            dismissButton = {
+                if (quickClearStep == 0) {
+                    TextButton(onClick = { showQuickClearDialog = false }) { Text("Отмена") }
+                } else {
+                    OutlinedButton(onClick = { quickClearStep = 0 }) { Text("← Назад", fontSize = 12.sp) }
+                }
+            }
+        )
+    }
+
+    // Выборочный сброс / подтягивание секций из стандартного шаблона (2 шага с подтверждением)
+    if (showResetConfirm) {
+        val anySelected = rdBase || rdFakeIp || rdProxies || rdProxyGroups || rdRules
+        val selectedNames = buildList {
+            if (rdBase) add("Базовые настройки (DNS, порты, TUN)")
+            if (rdFakeIp) add("Исключения Fake-IP (fake-ip-filter)")
+            if (rdProxies) add("Прокси (proxies)")
+            if (rdProxyGroups) add("Прокси-группы (proxy-groups)")
+            if (rdRules) add("Правила маршрутизации (rules)")
+        }
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text(if (resetStep == 0) "↺ Подтянуть из шаблона" else "Подтвердите замену", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    if (resetStep == 0) {
+                        Text(
+                            "Выберите разделы, которые нужно подтянуть из стандартного шаблона (или оставьте все для полного сброса):",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                "Выбрать всё",
+                                fontSize = 11.5.sp,
+                                color = palette.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable {
+                                    rdBase = true; rdFakeIp = true; rdProxies = true; rdProxyGroups = true; rdRules = true
+                                }
+                            )
+                            Text("·", fontSize = 11.5.sp, color = palette.textMuted)
+                            Text(
+                                "Снять всё",
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary,
+                                modifier = Modifier.clickable {
+                                    rdBase = false; rdFakeIp = false; rdProxies = false; rdProxyGroups = false; rdRules = false
+                                }
+                            )
+                        }
+                        val androidRestoreRow: @Composable (Boolean, (Boolean) -> Unit, String, String) -> Unit = { checked, onToggle, title, sub ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surfaceAlt)
+                                    .clickable { onToggle(!checked) }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(checked = checked, onCheckedChange = onToggle, modifier = Modifier.size(20.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(title, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                                    Text(sub, fontSize = 10.5.sp, color = palette.textMuted)
+                                }
+                            }
+                        }
+                        androidRestoreRow(rdBase, { rdBase = it }, "Базовые настройки (DNS, порты, TUN)", "Сохранит ваш fake-ip-filter, если снять галочку ниже")
+                        androidRestoreRow(rdFakeIp, { rdFakeIp = it }, "Исключения Fake-IP (fake-ip-filter)", "Подтянет свежий список из шаблона")
+                        androidRestoreRow(rdProxies, { rdProxies = it }, "Прокси (proxies)", "Примеры серверов из шаблона")
+                        androidRestoreRow(rdProxyGroups, { rdProxyGroups = it }, "Прокси-группы (proxy-groups)", "Стандартные группы из шаблона")
+                        androidRestoreRow(rdRules, { rdRules = it }, "Правила (rules)", "Стандартные правила маршрутизации")
+                    } else {
+                        Text("Будут заменены из шаблона:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surfaceAlt, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            selectedNames.forEach { item ->
+                                Text("• $item", fontSize = 11.5.sp, color = palette.textPrimary)
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = palette.warningSoftBg,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, palette.warning.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        ) {
+                            Text(
+                                "⚠ Внимание: если текущая версия не сохранена в именованных версиях («Версии»), откатить замену позже может быть невозможно.",
+                                fontSize = 11.5.sp,
+                                color = palette.textPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (resetStep == 0) {
+                    Button(enabled = anySelected, onClick = { resetStep = 1 }) {
+                        Text("Далее →", fontSize = 12.sp)
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            if (rdBase && rdFakeIp && rdProxies && rdProxyGroups && rdRules) {
+                                onResetAllToDefault()
+                                showStatusBanner("Все разделы сброшены к шаблону")
+                            } else {
+                                val defFull = ConfigParts(
+                                    base = CoreState.defaultBaseConfigYaml,
+                                    proxies = CoreState.defaultProxiesConfigYaml,
+                                    rules = CoreState.defaultRulesConfigYaml
+                                ).combineToConfigYaml()
+                                val updated = ProxyLinkParser.restoreSectionsFromDefault(
+                                    currentYaml = currentComposedYaml,
+                                    defaultYaml = defFull,
+                                    restoreBase = rdBase,
+                                    restoreFakeIpFilter = rdFakeIp,
+                                    restoreProxies = rdProxies,
+                                    restoreProxyGroups = rdProxyGroups,
+                                    restoreRules = rdRules
+                                )
+                                onApplyQuickConfigYaml(updated, "Подтянуто из шаблона")
+                                showStatusBanner("Подтянуто из шаблона: ${selectedNames.size} разд.")
+                            }
+                            showResetConfirm = false
+                            resetStep = 0
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White)
+                    ) { Text("Применить", fontSize = 12.sp) }
+                }
+            },
+            dismissButton = {
+                if (resetStep == 0) {
+                    TextButton(onClick = { showResetConfirm = false }) { Text("Отмена") }
+                } else {
+                    OutlinedButton(onClick = { resetStep = 0 }) { Text("← Назад", fontSize = 12.sp) }
+                }
             }
         )
     }

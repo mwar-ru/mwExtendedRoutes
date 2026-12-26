@@ -2486,6 +2486,12 @@ object ProxyLinkParser {
             usedNamesLower.add(candidate.lowercase())
             return candidate
         }
+        val validNamesLower = HashSet<String>().apply {
+            builtins.forEach { add(it.lowercase()) }
+            add("compatible")
+            proxyByName.keys.forEach { add(it.lowercase()) }
+            groupByName.keys.forEach { add(it.lowercase()) }
+        }
         val warnings = mutableListOf<String>()
         var chainCounter = 0
         var strippedModeOnly = false
@@ -2495,10 +2501,27 @@ object ProxyLinkParser {
             val parsed = parseRuleLineAny(line, i) ?: continue
             if (!parsed.enabled) continue
             val explicitMode = hasExplicitModeToken(parsed.target)
-            val (ruleMode, hops) = parseTargetWithMode(parsed.target)
-            if (hops.isEmpty()) continue
+            val (ruleMode, rawHops) = parseTargetWithMode(parsed.target)
+            if (rawHops.isEmpty()) continue
+            val missingHops = rawHops.filter { it.lowercase() !in validNamesLower }
+            val hops = rawHops.filter { it.lowercase() in validNamesLower }
+            if (missingHops.isNotEmpty()) {
+                warnings.add("Стр. ${i + 1}: неизвестный узел «${missingHops.joinToString(", ")}» заменён на DIRECT/пропущен")
+            }
+            if (hops.isEmpty()) {
+                lines[i] = formatRuleLine(
+                    enabled = true,
+                    ruleType = parsed.ruleType,
+                    value = parsed.value,
+                    target = "DIRECT",
+                    modifiers = parsed.modifiers,
+                    inlineComment = parsed.inlineComment
+                )
+                strippedModeOnly = true
+                continue
+            }
             if (hops.size < 2) {
-                if (explicitMode) {
+                if (explicitMode || missingHops.isNotEmpty()) {
                     lines[i] = formatRuleLine(
                         enabled = true,
                         ruleType = parsed.ruleType,
@@ -2520,17 +2543,6 @@ object ProxyLinkParser {
             val chainKey = (if (effectivePriority) "prio:" else "chain:") + hops.joinToString("->") { it.lowercase() }
             val finalTarget = chainTargetByKey[chainKey] ?: run {
                 if (effectivePriority) {
-                    val missingHop = hops.firstOrNull { hop ->
-                        hop.uppercase() !in builtins && hop !in proxyByName && hop !in groupByName
-                    }
-                    if (missingHop != null) {
-                        return ProxyChainExpandResult(
-                            yaml = normalized,
-                            expandedChainsCount = chainCounter,
-                            warnings = warnings,
-                            errorMessage = "Приоритет прокси (стр. ${i + 1}): узел «$missingHop» не найден среди активных прокси/групп"
-                        )
-                    }
                     chainCounter++
                     val baseGroupName = "Приоритет · " + hops.joinToString(" | ")
                     val synthGroupName = allocUniqueName(baseGroupName)
@@ -2552,20 +2564,9 @@ object ProxyLinkParser {
                     synthGroupName
                 } else {
                     val firstHop = hops.first()
-                    val firstValid = firstHop.uppercase() in builtins ||
-                        firstHop in proxyByName ||
-                        firstHop in groupByName
-                    if (!firstValid) {
-                        return ProxyChainExpandResult(
-                            yaml = normalized,
-                            expandedChainsCount = chainCounter,
-                            warnings = warnings,
-                            errorMessage = "Цепочка прокси (стр. ${i + 1}): первый узел «$firstHop» не найден среди активных прокси/групп"
-                        )
-                    }
-
                     chainCounter++
                     var prevDialer = firstHop
+                    var chainValid = true
                     for (hopIdx in 1 until hops.size) {
                         val hopName = hops[hopIdx]
                         if (prevDialer.equals("DIRECT", ignoreCase = true)) {
@@ -2580,12 +2581,11 @@ object ProxyLinkParser {
                             continue
                         }
                         val concrete = resolveConcreteProxy(hopName)
-                            ?: return ProxyChainExpandResult(
-                                yaml = normalized,
-                                expandedChainsCount = chainCounter,
-                                warnings = warnings,
-                                errorMessage = "Цепочка прокси (стр. ${i + 1}): узел #${hopIdx + 1} «$hopName» не найден среди активных прокси/групп"
-                            )
+                        if (concrete == null) {
+                            warnings.add("Цепочка (стр. ${i + 1}): узел «$hopName» не раскрывается в конкретный прокси — использован ближайший рабочий узел")
+                            chainValid = false
+                            break
+                        }
                         if (concrete.server == "127.0.0.1" || concrete.server.equals("localhost", ignoreCase = true)) {
                             warnings.add("Узел #${hopIdx + 1} «$hopName» локальный (127.0.0.1) — локальные ByeDPI/WDTT работают только первым звеном цепочки")
                         }
@@ -2600,8 +2600,13 @@ object ProxyLinkParser {
                         chainTargetByKey[prefixKey] = syntheticName
                         prevDialer = syntheticName
                     }
-                    chainTargetByKey[chainKey] = prevDialer
-                    prevDialer
+                    val resolved = when {
+                        chainValid -> prevDialer
+                        prevDialer.lowercase() in usedNamesLower || prevDialer.uppercase() in builtins -> prevDialer
+                        else -> "DIRECT"
+                    }
+                    chainTargetByKey[chainKey] = resolved
+                    resolved
                 }
             }
 
@@ -2616,7 +2621,7 @@ object ProxyLinkParser {
         }
 
         if (generatedBlocks.isEmpty() && generatedGroupBlocks.isEmpty() && !strippedModeOnly) {
-            return ProxyChainExpandResult(yaml = normalized, expandedChainsCount = 0)
+            return ProxyChainExpandResult(yaml = normalized, expandedChainsCount = 0, warnings = warnings.distinct())
         }
 
         var updatedYaml = lines.joinToString("\n")
@@ -2634,6 +2639,418 @@ object ProxyLinkParser {
             warnings = warnings.distinct(),
             errorMessage = null
         )
+    }
+
+    /**
+     * Заменяет все ссылки на удалённые/неизвестные прокси и прокси-группы (в proxy-groups и rules)
+     * на DIRECT, чтобы mihomo гарантированно запускался в любом режиме маршрутизации.
+     */
+    fun sanitizeUnknownTargetsToDirect(fullYaml: String): Pair<String, List<String>> {
+        val norm = fullYaml.replace("\r\n", "\n")
+        val lines = norm.split('\n')
+        val builtinsLower = setOf("direct", "reject", "reject-drop", "pass", "compatible")
+        val knownNamesLower = HashSet<String>(builtinsLower)
+        extractProxiesFromYaml(norm).filter { it.enabled }.forEach { knownNamesLower.add(it.name.lowercase()) }
+        extractProxyGroupsDetailed(norm).filter { it.enabled }.forEach { knownNamesLower.add(it.name.lowercase()) }
+
+        val replaced = LinkedHashSet<String>()
+        val outLines = ArrayList<String>(lines.size)
+        var sec = ""
+        var i = 0
+        while (i < lines.size) {
+            val raw = lines[i]
+            val t = raw.trim()
+            if (raw.isNotEmpty() && raw[0] != ' ' && raw[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                sec = t.substringBefore(":").trim().lowercase()
+                outLines.add(raw)
+                i++
+                continue
+            }
+
+            if (sec == "proxy-groups" && !t.startsWith("#")) {
+                val inlineMatch = Regex("""(proxies\s*:\s*\[)([^\]]*)(\])""").find(raw)
+                if (inlineMatch != null) {
+                    val items = inlineMatch.groupValues[2].split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    val kept = mutableListOf<String>()
+                    var changed = false
+                    for (item in items) {
+                        val clean = item.removeSurrounding("\"").removeSurrounding("'").trim()
+                        if (clean.lowercase() in knownNamesLower) {
+                            kept.add(item)
+                        } else if (clean.isNotEmpty()) {
+                            replaced.add(clean)
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        val finalItems = if (kept.isEmpty()) listOf("DIRECT") else kept
+                        val patched = raw.replaceRange(
+                            inlineMatch.range,
+                            inlineMatch.groupValues[1] + finalItems.joinToString(", ") + inlineMatch.groupValues[3]
+                        )
+                        outLines.add(patched)
+                        i++
+                        continue
+                    }
+                }
+                if (t == "proxies:" || (t.startsWith("proxies:") && t.substringAfter("proxies:").trim().startsWith("#"))) {
+                    val keyIndent = raw.takeWhile { it == ' ' || it == '\t' }.length
+                    outLines.add(raw)
+                    var j = i + 1
+                    val keptItems = mutableListOf<String>()
+                    var itemIndent = " ".repeat(keyIndent + 2)
+                    var hadAnyItem = false
+                    while (j < lines.size) {
+                        val nl = lines[j]
+                        val nt = nl.trim()
+                        if (nt.isEmpty() || nt.startsWith("#")) {
+                            keptItems.add(nl)
+                            j++
+                            continue
+                        }
+                        val nIndent = nl.takeWhile { it == ' ' || it == '\t' }.length
+                        if (nIndent <= keyIndent) break
+                        if (nt.startsWith("-")) {
+                            hadAnyItem = true
+                            itemIndent = nl.takeWhile { it == ' ' || it == '\t' }
+                            val rawVal = nt.removePrefix("-").trim().substringBefore(" #").trim()
+                            val clean = rawVal.removeSurrounding("\"").removeSurrounding("'").trim()
+                            if (clean.isEmpty() || clean.lowercase() in knownNamesLower) {
+                                keptItems.add(nl)
+                            } else {
+                                replaced.add(clean)
+                            }
+                            j++
+                        } else {
+                            break
+                        }
+                    }
+                    val hasActiveKept = keptItems.any { it.trim().startsWith("-") }
+                    outLines.addAll(keptItems)
+                    if (hadAnyItem && !hasActiveKept) {
+                        outLines.add("$itemIndent- DIRECT")
+                    }
+                    i = j
+                    continue
+                }
+            }
+
+            if (sec == "rules" && t.startsWith("-")) {
+                val parsed = parseRuleLineAny(raw, i)
+                if (parsed != null && parsed.enabled && parsed.ruleType.uppercase() != "SUB-RULE") {
+                    val (rMode, hops) = parseTargetWithMode(parsed.target)
+                    if (hops.isNotEmpty()) {
+                        val missing = hops.filter { it.lowercase() !in knownNamesLower }
+                        if (missing.isNotEmpty()) {
+                            missing.forEach { replaced.add(it) }
+                            val validHops = hops.filter { it.lowercase() in knownNamesLower }
+                            val newTarget = when {
+                                validHops.isEmpty() -> "DIRECT"
+                                validHops.size == 1 -> validHops.first()
+                                else -> {
+                                    val prefix = when (rMode) {
+                                        RuleMultiHopMode.PRIO -> "PRIO,"
+                                        RuleMultiHopMode.CHAIN -> "CHAIN,"
+                                        RuleMultiHopMode.DEFAULT -> ""
+                                    }
+                                    prefix + validHops.joinToString(",")
+                                }
+                            }
+                            outLines.add(
+                                formatRuleLine(
+                                    enabled = true,
+                                    ruleType = parsed.ruleType,
+                                    value = parsed.value,
+                                    target = newTarget,
+                                    modifiers = parsed.modifiers,
+                                    inlineComment = parsed.inlineComment
+                                )
+                            )
+                            i++
+                            continue
+                        }
+                    }
+                }
+            }
+
+            outLines.add(raw)
+            i++
+        }
+        return outLines.joinToString("\n") to replaced.toList()
+    }
+
+    data class AndroidConfigSectionCounts(
+        val rules: Int,
+        val proxies: Int,
+        val proxyGroups: Int,
+        val fakeIpFilter: Int
+    )
+
+    fun countConfigSections(fullYaml: String): AndroidConfigSectionCounts {
+        val lines = fullYaml.replace("\r\n", "\n").split('\n')
+        var rules = 0
+        var proxies = 0
+        var proxyGroups = 0
+        var fakeIpFilter = 0
+        var sec = ""
+        var inFakeIp = false
+        var fakeIpIndent = 0
+        for (raw in lines) {
+            val t = raw.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            if (raw[0] != ' ' && raw[0] != '\t' && t.contains(":")) {
+                sec = t.substringBefore(":").trim().lowercase()
+                inFakeIp = false
+                continue
+            }
+            val indent = raw.takeWhile { it == ' ' || it == '\t' }.length
+            if (sec == "dns") {
+                if (t.startsWith("fake-ip-filter:")) {
+                    inFakeIp = true
+                    fakeIpIndent = indent
+                    val rest = t.substringAfter("fake-ip-filter:").trim()
+                    if (rest.startsWith("[") && rest.endsWith("]")) {
+                        val inner = rest.substring(1, rest.length - 1).trim()
+                        if (inner.isNotEmpty()) fakeIpFilter += inner.split(",").count { it.trim().isNotEmpty() }
+                        inFakeIp = false
+                    }
+                    continue
+                }
+                if (inFakeIp) {
+                    if (indent <= fakeIpIndent) {
+                        inFakeIp = false
+                    } else if (t.startsWith("-")) {
+                        fakeIpFilter++
+                    }
+                }
+            } else if (sec == "proxies" && t.startsWith("-") && indent <= 4) {
+                proxies++
+            } else if (sec == "proxy-groups" && t.startsWith("-") && indent <= 2) {
+                proxyGroups++
+            } else if (sec == "rules" && t.startsWith("-")) {
+                rules++
+            }
+        }
+        return AndroidConfigSectionCounts(rules = rules, proxies = proxies, proxyGroups = proxyGroups, fakeIpFilter = fakeIpFilter)
+    }
+
+    fun clearConfigSections(
+        fullYaml: String,
+        clearRules: Boolean,
+        clearProxies: Boolean,
+        clearProxyGroups: Boolean,
+        clearFakeIpFilter: Boolean
+    ): String {
+        var result = fullYaml.replace("\r\n", "\n")
+        if (clearFakeIpFilter) {
+            result = replaceFakeIpFilterSection(result, listOf("  fake-ip-filter: []"))
+        }
+        if (clearProxies) {
+            result = replaceTopLevelSectionRaw(result, "proxies", listOf("proxies: []"))
+        }
+        if (clearProxyGroups) {
+            result = replaceTopLevelSectionRaw(result, "proxy-groups", listOf("proxy-groups: []"))
+        }
+        if (clearRules) {
+            result = replaceTopLevelSectionRaw(result, "rules", listOf("rules:", "  - MATCH,DIRECT"))
+        }
+        return result.trimEnd() + "\n"
+    }
+
+    fun restoreSectionsFromDefault(
+        currentYaml: String,
+        defaultYaml: String,
+        restoreBase: Boolean,
+        restoreFakeIpFilter: Boolean,
+        restoreProxies: Boolean,
+        restoreProxyGroups: Boolean,
+        restoreRules: Boolean
+    ): String {
+        if (restoreBase && restoreFakeIpFilter && restoreProxies && restoreProxyGroups && restoreRules) {
+            return defaultYaml.replace("\r\n", "\n").trimEnd() + "\n"
+        }
+        val curNorm = currentYaml.replace("\r\n", "\n")
+        val defNorm = defaultYaml.replace("\r\n", "\n")
+        val curFakeIp = extractFakeIpFilterSection(curNorm)
+        val defFakeIp = extractFakeIpFilterSection(defNorm)
+
+        var result = if (restoreBase) {
+            val curProxies = extractTopLevelSectionRaw(curNorm, "proxies")
+            val curGroups = extractTopLevelSectionRaw(curNorm, "proxy-groups")
+            val curRules = extractTopLevelSectionRaw(curNorm, "rules")
+            var merged = defNorm
+            if (!restoreFakeIpFilter && curFakeIp.isNotEmpty()) {
+                merged = replaceFakeIpFilterSection(merged, curFakeIp)
+            }
+            if (!restoreProxies && curProxies.isNotEmpty()) {
+                merged = replaceTopLevelSectionRaw(merged, "proxies", curProxies)
+            }
+            if (!restoreProxyGroups && curGroups.isNotEmpty()) {
+                merged = replaceTopLevelSectionRaw(merged, "proxy-groups", curGroups)
+            }
+            if (!restoreRules && curRules.isNotEmpty()) {
+                merged = replaceTopLevelSectionRaw(merged, "rules", curRules)
+            }
+            merged
+        } else {
+            curNorm
+        }
+
+        if (!restoreBase && restoreFakeIpFilter && defFakeIp.isNotEmpty()) {
+            result = replaceFakeIpFilterSection(result, defFakeIp)
+        }
+        if (!restoreBase && restoreProxies) {
+            val defProxies = extractTopLevelSectionRaw(defNorm, "proxies").ifEmpty { listOf("proxies: []") }
+            result = replaceTopLevelSectionRaw(result, "proxies", defProxies)
+        }
+        if (!restoreBase && restoreProxyGroups) {
+            val defGroups = extractTopLevelSectionRaw(defNorm, "proxy-groups").ifEmpty { listOf("proxy-groups: []") }
+            result = replaceTopLevelSectionRaw(result, "proxy-groups", defGroups)
+        }
+        if (!restoreBase && restoreRules) {
+            val defRules = extractTopLevelSectionRaw(defNorm, "rules").ifEmpty { listOf("rules:", "  - MATCH,DIRECT") }
+            result = replaceTopLevelSectionRaw(result, "rules", defRules)
+        }
+        return result.trimEnd() + "\n"
+    }
+
+    private fun extractTopLevelSectionRaw(yaml: String, sectionKey: String): List<String> {
+        val lines = yaml.replace("\r\n", "\n").split('\n')
+        val start = lines.indexOfFirst { l ->
+            val t = l.trim()
+            l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") &&
+                t.substringBefore(":").trim().equals(sectionKey, ignoreCase = true) && t.contains(":")
+        }
+        if (start < 0) return emptyList()
+        var end = start + 1
+        while (end < lines.size) {
+            val l = lines[end]
+            val t = l.trim()
+            if (l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")) break
+            end++
+        }
+        while (end > start + 1 && lines[end - 1].isBlank()) end--
+        return lines.subList(start, end)
+    }
+
+    private fun replaceTopLevelSectionRaw(yaml: String, sectionKey: String, newBlock: List<String>): String {
+        val lines = yaml.replace("\r\n", "\n").split('\n').toMutableList()
+        val start = lines.indexOfFirst { l ->
+            val t = l.trim()
+            l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") &&
+                t.substringBefore(":").trim().equals(sectionKey, ignoreCase = true) && t.contains(":")
+        }
+        if (start >= 0) {
+            var end = start + 1
+            while (end < lines.size) {
+                val l = lines[end]
+                val t = l.trim()
+                if (l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")) break
+                end++
+            }
+            while (end > start + 1 && lines[end - 1].isBlank()) end--
+            lines.subList(start, end).clear()
+            lines.addAll(start, newBlock)
+            return lines.joinToString("\n")
+        }
+        val insertBeforeKeys = when (sectionKey.lowercase()) {
+            "proxies" -> setOf("proxy-groups", "rules")
+            "proxy-groups" -> setOf("rules")
+            else -> emptySet()
+        }
+        val insertIdx = if (insertBeforeKeys.isEmpty()) -1 else lines.indexOfFirst { l ->
+            val t = l.trim()
+            l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":") &&
+                t.substringBefore(":").trim().lowercase() in insertBeforeKeys
+        }
+        if (insertIdx >= 0) {
+            lines.addAll(insertIdx, newBlock + listOf(""))
+        } else {
+            if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
+            lines.addAll(newBlock)
+        }
+        return lines.joinToString("\n")
+    }
+
+    private fun extractFakeIpFilterSection(yaml: String): List<String> {
+        val lines = yaml.replace("\r\n", "\n").split('\n')
+        val dnsStart = lines.indexOfFirst { l ->
+            val t = l.trim()
+            l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.startsWith("dns:")
+        }
+        if (dnsStart < 0) return emptyList()
+        var dnsEnd = dnsStart + 1
+        while (dnsEnd < lines.size) {
+            val l = lines[dnsEnd]
+            val t = l.trim()
+            if (l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")) break
+            dnsEnd++
+        }
+        for (idx in (dnsStart + 1) until dnsEnd) {
+            val l = lines[idx]
+            val t = l.trim()
+            if (!t.startsWith("#") && t.startsWith("fake-ip-filter:")) {
+                val baseIndent = l.takeWhile { it == ' ' || it == '\t' }.length
+                var end = idx + 1
+                while (end < dnsEnd) {
+                    val nl = lines[end]
+                    val nt = nl.trim()
+                    if (nt.isEmpty() || nt.startsWith("#")) {
+                        end++
+                        continue
+                    }
+                    val nIndent = nl.takeWhile { it == ' ' || it == '\t' }.length
+                    if (nIndent <= baseIndent) break
+                    end++
+                }
+                while (end > idx + 1 && lines[end - 1].isBlank()) end--
+                return lines.subList(idx, end)
+            }
+        }
+        return emptyList()
+    }
+
+    private fun replaceFakeIpFilterSection(yaml: String, newBlock: List<String>): String {
+        val lines = yaml.replace("\r\n", "\n").split('\n').toMutableList()
+        val dnsStart = lines.indexOfFirst { l ->
+            val t = l.trim()
+            l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.startsWith("dns:")
+        }
+        if (dnsStart < 0) return yaml
+        var dnsEnd = dnsStart + 1
+        while (dnsEnd < lines.size) {
+            val l = lines[dnsEnd]
+            val t = l.trim()
+            if (l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")) break
+            dnsEnd++
+        }
+        for (idx in (dnsStart + 1) until dnsEnd) {
+            val l = lines[idx]
+            val t = l.trim()
+            if (!t.startsWith("#") && t.startsWith("fake-ip-filter:")) {
+                val baseIndent = l.takeWhile { it == ' ' || it == '\t' }.length
+                var end = idx + 1
+                while (end < dnsEnd) {
+                    val nl = lines[end]
+                    val nt = nl.trim()
+                    if (nt.isEmpty() || nt.startsWith("#")) {
+                        end++
+                        continue
+                    }
+                    val nIndent = nl.takeWhile { it == ' ' || it == '\t' }.length
+                    if (nIndent <= baseIndent) break
+                    end++
+                }
+                while (end > idx + 1 && lines[end - 1].isBlank()) end--
+                lines.subList(idx, end).clear()
+                lines.addAll(idx, newBlock)
+                return lines.joinToString("\n")
+            }
+        }
+        var insertAt = dnsEnd
+        while (insertAt > dnsStart + 1 && lines[insertAt - 1].isBlank()) insertAt--
+        lines.addAll(insertAt, newBlock)
+        return lines.joinToString("\n")
     }
 
     private fun appendProxyGroupBlocksToYaml(fullYaml: String, groupBlocks: List<String>): String {

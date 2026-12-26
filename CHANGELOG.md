@@ -2,6 +2,14 @@
 
 Все значимые изменения в проекте **mwExtendedRoutes** фиксируются в этом файле.
 
+## [v1.3.0] — TARVIS v24, фоллбэк неизвестных прокси на DIRECT, быстрая очистка/подтягивание шаблона и компактная Главная
+### Добавлено и исправлено (дельта относительно v1.2.2)
+- **Обновление TARVIS (`Ivan4537/WDTT-Plus`) до `v24` (`build-desktop-linux.sh`, `build-desktop-windows.ps1`, `DesktopEngines.kt`, `MainActivity.kt`)**: актуализирована встроенная версия клиента на Windows, Linux и Android.
+- **Безопасный фоллбэк удалённых/неизвестных прокси и групп на `DIRECT` (`DesktopEngines.kt`, `ProxyLinkParser.kt`, `MwVpnService.kt`, `YamlValidatorAndSimulator.kt`)**: санитация `proxy-groups`, `rules` и многоузловых правил `CHAIN`/`PRIO` в runtime во всех режимах (`RULE`, `APPS_ONLY`, `GLOBAL`, `DIRECT`) — отсутствие прокси или группы больше не приводит к критической ошибке запуска `mihomo`.
+- **Быстрая очистка и выборочное подтягивание из шаблона (`DesktopEngines.kt`, `DesktopApp.kt`, `ProxyLinkParser.kt`, `MainActivity.kt`)**: 2-шаговые диалоги с выбором секций (`rules`, `proxies`, `proxy-groups`, `fake-ip-filter`, `base`) и предупреждением о необратимости без сохранённой именованной версии.
+- **Компактный вид Главной для всех режимов (`DesktopApp.kt`, `MainActivity.kt`)**: панели режимов «Приложения» и «Весь трафик» свёрнуты по умолчанию в информативные заголовки со сводкой и локальным запоминанием развёрнутости.
+- **Раздел, локальный номер строки и подсветка строки по предупреждениям YAML (`DesktopApp.kt`, `MainActivity.kt`, `YamlSyntaxVisualTransformation`)**: при клике по замечанию валидатора отображается раздел + локальная строка, автоматически раскрывается нужная секция и подсвечивается сама строка.
+
 ## [v1.2.2] — Mihomo v1.19.36, локальное сохранение состояния интерфейса и ускорение открытия UI
 ### Добавлено и исправлено (дельта относительно v1.2.1)
 - **Обновление `MetaCubeX/mihomo` до `v1.19.36` (`core-go/go.mod`, `build-core.sh`, `build-desktop-linux.sh`, `build-desktop-windows.ps1`, `DesktopEngines.kt`, `MainActivity.kt`)**: актуализирована встроенная версия ядра на Android, Windows и Linux с `GOTOOLCHAIN=auto`.

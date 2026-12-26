@@ -836,7 +836,7 @@ class MwVpnService : VpnService() {
                 }
                 replaceOrPrependTopLevelMode(localOverriddenYaml, "rule") to "Rules"
             }
-            RoutingMode.DIRECT -> return replaceOrPrependTopLevelMode(preparedYaml, "direct") to "Direct"
+            RoutingMode.DIRECT -> replaceOrPrependTopLevelMode(preparedYaml, "direct") to "Direct"
             RoutingMode.APPS_ONLY -> {
                 val baseRuleYaml = replaceOrPrependTopLevelMode(preparedYaml, "rule")
                 val ui = CoreState.state.value
@@ -958,21 +958,30 @@ class MwVpnService : VpnService() {
         }
 
         val uiForQuic = CoreState.state.value
-        val quicInjectedYaml = ProxyLinkParser.injectManagedQuicRules(
-            yaml = candidateYaml,
-            modeKey = uiForQuic.quicBlockMode.key,
-            domains = uiForQuic.quicBlockDomains,
-            excludes = uiForQuic.quicExcludeDomains
-        )
+        val quicInjectedYaml = if (effectiveMode == RoutingMode.DIRECT) {
+            candidateYaml
+        } else {
+            ProxyLinkParser.injectManagedQuicRules(
+                yaml = candidateYaml,
+                modeKey = uiForQuic.quicBlockMode.key,
+                domains = uiForQuic.quicBlockDomains,
+                excludes = uiForQuic.quicExcludeDomains
+            )
+        }
 
+        val (preSanitizedYaml, preReplacedTargets) = ProxyLinkParser.sanitizeUnknownTargetsToDirect(quicInjectedYaml)
         val priorityMode = uiForQuic.multiProxyMode == ru.mwar.extendedroutes.data.MultiProxyMode.PRIORITY
-        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(quicInjectedYaml, priorityMode = priorityMode)
+        val expanded = if (effectiveMode == RoutingMode.DIRECT) {
+            ru.mwar.extendedroutes.data.ProxyChainExpandResult(yaml = preSanitizedYaml, expandedChainsCount = 0)
+        } else {
+            ProxyLinkParser.expandProxyChainsInRuntimeYaml(preSanitizedYaml, priorityMode = priorityMode)
+        }
         expanded.warnings.forEach { warn ->
             CoreState.appendLog("WARN", "Chain", warn)
         }
         val err = expanded.errorMessage
         if (!err.isNullOrBlank()) {
-            val diag = ru.mwar.extendedroutes.ui.YamlValidatorAndSimulator.explainMihomoConfigError(err, rawYaml, quicInjectedYaml)
+            val diag = ru.mwar.extendedroutes.ui.YamlValidatorAndSimulator.explainMihomoConfigError(err, rawYaml, preSanitizedYaml)
             CoreState.appendLog("ERROR", "Chain", "${diag.userMessage} [raw: $err]")
             CoreState.reportErrorBanner(if (priorityMode) "Приоритет прокси" else "Цепочка прокси", diag.userMessage, configLine = diag.primaryLine)
             throw IllegalStateException(diag.userMessage)
@@ -981,7 +990,16 @@ class MwVpnService : VpnService() {
             val modeInfo = if (priorityMode) "приоритетных групп (fallback)" else "цепочек прокси (dialer-proxy)"
             CoreState.appendLog("INFO", "Chain", "Развёрнуто $modeInfo: ${expanded.expandedChainsCount}")
         }
-        return expanded.yaml to label
+        val (finalYaml, postReplacedTargets) = ProxyLinkParser.sanitizeUnknownTargetsToDirect(expanded.yaml)
+        val allReplaced = (preReplacedTargets + postReplacedTargets).distinct()
+        if (allReplaced.isNotEmpty()) {
+            CoreState.appendLog(
+                "WARN",
+                "Config",
+                "Несуществующие прокси/группы (${allReplaced.joinToString(", ")}) автоматически перенаправлены на DIRECT"
+            )
+        }
+        return finalYaml to label
     }
 
     private fun teardownForeground() {

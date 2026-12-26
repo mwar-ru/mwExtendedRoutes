@@ -1425,7 +1425,9 @@ class DesktopYamlVisualTransformation(
     private val knownTargets: Set<String> = emptySet(),
     private val ghostOffset: Int? = null,
     private val ghostText: String = "",
-    private val proxyColors: Map<String, Color> = emptyMap()
+    private val proxyColors: Map<String, Color> = emptyMap(),
+    private val issueHighlightRange: IntRange? = null,
+    private val issueHighlightIsError: Boolean = false
 ) : VisualTransformation {
     private val proxyColorsLower: Map<String, Color> =
         proxyColors.entries.associate { it.key.trim().lowercase(Locale.US) to it.value }
@@ -1629,6 +1631,17 @@ class DesktopYamlVisualTransformation(
                     }
                 }
                 offset += lineLen + 1
+            }
+            if (issueHighlightRange != null && issueHighlightRange.first >= 0 && issueHighlightRange.first <= issueHighlightRange.last && issueHighlightRange.first < raw.length) {
+                addOrigStyle(
+                    SpanStyle(
+                        background = if (issueHighlightIsError) Color(0x88EF4444) else Color(0x7AF59E0B),
+                        color = if (palette.isDark) Color(0xFFFFFBEB) else Color(0xFF1E293B),
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    issueHighlightRange.first,
+                    (issueHighlightRange.last + 1).coerceAtMost(raw.length)
+                )
             }
             if (searchQuery.isNotBlank()) {
                 var pos = raw.indexOf(searchQuery, ignoreCase = true)

@@ -688,7 +688,9 @@ class YamlSyntaxVisualTransformation(
     private val activeMatchRange: TextRange?,
     private val isDark: Boolean = true,
     private val changeHighlightRange: TextRange? = null,
-    private val proxyColors: Map<String, Color> = emptyMap()
+    private val proxyColors: Map<String, Color> = emptyMap(),
+    private val issueHighlightRange: TextRange? = null,
+    private val issueHighlightIsError: Boolean = false
 ) : VisualTransformation {
 
     private val proxyColorsLower: Map<String, Color> =
@@ -742,6 +744,16 @@ class YamlSyntaxVisualTransformation(
         color = if (isDark) Color(0xFFECFDF5) else Color(0xFF064E3B),
         fontWeight = FontWeight.SemiBold
     )
+    private val issueWarnHighlightStyle = SpanStyle(
+        background = if (isDark) Color(0x7AF59E0B) else Color(0x66F59E0B),
+        color = if (isDark) Color(0xFFFFFBEB) else Color(0xFF1E293B),
+        fontWeight = FontWeight.SemiBold
+    )
+    private val issueErrorHighlightStyle = SpanStyle(
+        background = if (isDark) Color(0x88EF4444) else Color(0x66EF4444),
+        color = if (isDark) Color(0xFFFEF2F2) else Color(0xFF1E293B),
+        fontWeight = FontWeight.SemiBold
+    )
 
     private val ruleTypes = setOf(
         "PROCESS-NAME", "PROCESS-PATH", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
@@ -782,6 +794,15 @@ class YamlSyntaxVisualTransformation(
                 val e = changeRange.end.coerceIn(s, raw.length)
                 if (e > s) {
                     addStyle(changeHighlightStyle, s, e)
+                }
+            }
+
+            val issueRange = issueHighlightRange
+            if (issueRange != null && raw.isNotEmpty()) {
+                val s = issueRange.start.coerceIn(0, raw.length)
+                val e = issueRange.end.coerceIn(s, raw.length)
+                if (e > s) {
+                    addStyle(if (issueHighlightIsError) issueErrorHighlightStyle else issueWarnHighlightStyle, s, e)
                 }
             }
 
@@ -1205,7 +1226,7 @@ object YamlValidatorAndSimulator {
         val knownLower = (definedProxies + definedGroups + builtins).map { it.lowercase(java.util.Locale.US) }.toSet()
         for ((lineNo, _, target) in ruleRefs) {
             if (target.lowercase(java.util.Locale.US) !in knownLower) {
-                issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.WARNING, "Цель «$target» не найдена в proxies / proxy-groups"))
+                issues.add(YamlValidationIssue(lineNo, YamlIssueSeverity.WARNING, "Цель «$target» не найдена в proxies / proxy-groups — при запуске будет использован DIRECT"))
             }
         }
         return issues.sortedWith(compareBy<YamlValidationIssue> { it.severity.ordinal }.thenBy { it.line })

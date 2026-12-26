@@ -19,7 +19,7 @@ go build -tags "with_gvisor" -trimpath -ldflags "-s -w -buildid= -X github.com/m
 Pop-Location
 
 $ByedpiVer = "0.17.3"
-$PwdttVer = "23"
+$PwdttVer = "24"
 $TmpDir = Join-Path $env:TEMP ("mw_build_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {

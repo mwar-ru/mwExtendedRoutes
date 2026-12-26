@@ -45,7 +45,7 @@ if [[ -z "$PWDTT_VER" ]]; then
   PWDTT_VER=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/Ivan4537/WDTT-Plus.git 2>/dev/null | head -n 1 | sed 's|.*/||' || true)
 fi
 if [[ -z "$PWDTT_VER" ]]; then
-  PWDTT_VER="23"
+  PWDTT_VER="24"
 fi
 (
   cd "$BUILD_DIR/wdtt-plus/go_client"

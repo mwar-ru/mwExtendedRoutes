@@ -5645,16 +5645,30 @@ private fun DesktopDashboardRoutingCard(
         out.entries.map { it.key to it.value }
     }
 
+    val globalChainSep = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) " > " else " → "
+    val activeGlobalTarget = s.globalSelectedGroup.takeIf { chosen ->
+        chosen.isNotBlank() && serverOptions.any { it.first.equals(chosen, ignoreCase = true) }
+    } ?: serverOptions.firstOrNull()?.first ?: "DIRECT"
+    val effectiveGlobalHops = remember(s.globalProxyChain, activeGlobalTarget) {
+        if (s.globalProxyChain.size >= 2) s.globalProxyChain
+        else listOfNotNull(s.globalProxyChain.firstOrNull() ?: activeGlobalTarget.takeIf { it.isNotBlank() })
+    }
     val activeServerName = when (s.routingMode) {
-        DesktopRoutingMode.GLOBAL -> s.globalProxyChain.takeIf { it.isNotEmpty() }?.joinToString(" → ")
-            ?: s.globalSelectedGroup.ifBlank { serverOptions.firstOrNull()?.first ?: "DIRECT" }
+        DesktopRoutingMode.GLOBAL -> s.globalProxyChain.takeIf { it.size >= 2 }?.joinToString(globalChainSep)
+            ?: s.globalProxyChain.firstOrNull()
+            ?: activeGlobalTarget
         DesktopRoutingMode.APPS_ONLY -> s.appsOnlyProxyTarget.ifBlank { serverOptions.firstOrNull()?.first ?: "DIRECT" }
         DesktopRoutingMode.DIRECT -> "DIRECT"
         DesktopRoutingMode.RULE -> "По правилам"
     }
     val activeServerPing = controller.proxyDelays[activeServerName]
+        ?: s.globalProxyChain.firstOrNull()?.let { controller.proxyDelays[it] }
         ?: (if (activeServerName.contains("ByeDPI", ignoreCase = true)) controller.proxyDelays["ByeDPI"] else null)
-    val activeServerColor = DesktopProxyColorPalette.colorFor(activeServerName, proxyColors, palette.isDark)
+    val activeServerColor = DesktopProxyColorPalette.colorFor(
+        s.globalProxyChain.firstOrNull() ?: activeServerName,
+        proxyColors,
+        palette.isDark
+    )
 
     val activeProxiesAndGroupsCount = remember(parsedProxies, parsedGroups) {
         parsedProxies.count { !it.commented } + parsedGroups.count { !it.commented }
@@ -5664,6 +5678,18 @@ private fun DesktopDashboardRoutingCard(
         controller.liveProxyGroups.filter {
             it.type.equals("Selector", ignoreCase = true) && it.all.size > 1
         }.take(6)
+    }
+
+    fun applyGlobalHops(hops: List<String>) {
+        val clean = hops.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val cur = controller.settings
+        val next = when {
+            clean.size >= 2 -> cur.copy(globalSelectedGroup = clean.first(), globalProxyChain = clean)
+            clean.size == 1 -> cur.copy(globalSelectedGroup = clean.first(), globalProxyChain = emptyList())
+            else -> cur.copy(globalProxyChain = emptyList())
+        }
+        controller.updateSettings(next)
+        if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
     }
 
     fun selectQuickServer(targetName: String) {
@@ -6361,130 +6387,265 @@ private fun DesktopDashboardRoutingCard(
             }
         }
 
-        // Выбор сервера (в режиме Весь трафик или в Чёрном списке Приложений)
-        if (s.routingMode == DesktopRoutingMode.GLOBAL || (s.routingMode == DesktopRoutingMode.APPS_ONLY && s.appsOnlyBlacklist)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                verticalAlignment = Alignment.CenterVertically
+        // Единый блок выбора прокси / цепочки для режима «Весь трафик» (GLOBAL)
+        if (s.routingMode == DesktopRoutingMode.GLOBAL) {
+            val isMultiHopGlobal = s.globalProxyChain.size >= 2
+            val activeKindLabel = remember(activeGlobalTarget, serverOptions) {
+                serverOptions.firstOrNull { it.first.equals(activeGlobalTarget, ignoreCase = true) }?.second.orEmpty()
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.editorBg)
+                    .border(
+                        width = if (isMultiHopGlobal) 1.5.dp else 1.dp,
+                        color = if (isMultiHopGlobal) palette.primary else palette.border,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .clickable(enabled = serverOptions.isNotEmpty()) { showGlobalChainDialog = true }
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(42.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.editorBg)
-                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                            .clickable { showServerMenu = true }
-                            .padding(horizontal = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(activeServerColor))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = activeServerName,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = when {
-                                    activeServerPing != null && activeServerPing > 0 -> "Пинг: ${activeServerPing} ms"
-                                    activeServerPing != null && activeServerPing < 0 -> "Нет ответа"
-                                    else -> "Выбрать сервер или группу"
-                                },
-                                fontSize = 9.5.sp,
-                                color = palette.textMuted,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                        Text("▾", fontSize = 13.sp, color = palette.textSecondary)
-                    }
-                    DropdownMenu(
-                        expanded = showServerMenu,
-                        onDismissRequest = { showServerMenu = false },
-                        modifier = Modifier.widthIn(min = 260.dp, max = 380.dp)
-                    ) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = if (pingingAll) "Проверка пинга…" else "Проверить пинг всех",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.primary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            },
-                            enabled = !pingingAll,
-                            onClick = { pingAllServers() }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(activeServerColor))
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = activeServerName,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isMultiHopGlobal) palette.primary else palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        HorizontalDivider(color = palette.divider)
-                        serverOptions.forEach { (srvName, srvKind) ->
-                            val isCur = srvName.equals(activeServerName, ignoreCase = true)
-                            val srvColor = DesktopProxyColorPalette.colorFor(srvName, proxyColors, palette.isDark)
-                            val dMs = controller.proxyDelays[srvName]
-                            DropdownMenuItem(
-                                text = {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(srvColor))
-                                            Column {
-                                                Text(
-                                                    text = srvName,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium,
-                                                    color = if (isCur) palette.primary else palette.textPrimary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(srvKind, fontSize = 9.5.sp, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            }
-                                        }
-                                        if (dMs != null) {
-                                            Text(
-                                                text = if (dMs > 0) "${dMs} ms" else "✕",
-                                                fontSize = 10.5.sp,
-                                                fontFamily = DesktopMonoFont,
-                                                color = if (dMs > 0) palette.success else palette.danger,
-                                                maxLines = 1,
-                                                softWrap = false
-                                            )
-                                        }
-                                    }
-                                },
-                                onClick = {
-                                    showServerMenu = false
-                                    selectQuickServer(srvName)
+                        val subInfo = buildString {
+                            if (isMultiHopGlobal) {
+                                append(if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) "Приоритет" else "Цепочка")
+                                append(" · ")
+                                append(s.globalProxyChain.size)
+                                append(" зв.")
+                            } else {
+                                append("Прокси / цепочка")
+                                if (activeKindLabel.isNotBlank()) {
+                                    append(" · ")
+                                    append(activeKindLabel)
                                 }
-                            )
+                                if (activeServerPing != null && activeServerPing > 0) {
+                                    append(" · ")
+                                    append(activeServerPing)
+                                    append(" ms")
+                                } else if (activeServerPing != null && activeServerPing < 0) {
+                                    append(" · нет ответа")
+                                }
+                            }
+                        }
+                        Text(
+                            text = subInfo,
+                            fontSize = 9.5.sp,
+                            color = palette.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isMultiHopGlobal) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.surface)
+                                    .border(1.dp, palette.danger.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                    .clickable { applyGlobalHops(listOf(s.globalProxyChain.first())) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text("Сброс", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.danger, softWrap = false, maxLines = 1)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.primarySoftBg)
+                                .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
+                                .clickable(enabled = serverOptions.isNotEmpty()) { showGlobalChainDialog = true }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text("Изменить", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, softWrap = false, maxLines = 1)
                         }
                     }
                 }
-                Box(
+                if (isMultiHopGlobal) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        s.globalProxyChain.forEachIndexed { hopIdx, hopName ->
+                            val hopColor = DesktopProxyColorPalette.colorFor(hopName, proxyColors, palette.isDark)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(hopColor.copy(alpha = 0.12f))
+                                        .border(1.dp, hopColor.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text("${hopIdx + 1}.", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = DesktopMonoFont, color = hopColor)
+                                    Text(hopName, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = DesktopMonoFont, color = hopColor)
+                                    Text(
+                                        text = "✕",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.danger,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                val next = s.globalProxyChain.toMutableList()
+                                                next.removeAt(hopIdx)
+                                                applyGlobalHops(next)
+                                            }
+                                            .padding(horizontal = 2.dp)
+                                    )
+                                }
+                                if (hopIdx < s.globalProxyChain.lastIndex) {
+                                    Text(
+                                        text = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) ">" else "→",
+                                        fontSize = 11.sp,
+                                        color = palette.textMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    val hasLocalLaterHop = s.multiProxyMode != DesktopMultiProxyMode.PRIORITY &&
+                        s.globalProxyChain.drop(1).any { h ->
+                            val low = h.lowercase(Locale.US)
+                            low.contains("byedpi") || low.contains("wdtt")
+                        }
+                    if (hasLocalLaterHop) {
+                        Text(
+                            text = "Локальные прокси (ByeDPI / WDTT) работают только 1-м звеном цепочки.",
+                            fontSize = 10.sp,
+                            color = palette.warning
+                        )
+                    }
+                }
+            }
+        } else if (s.routingMode == DesktopRoutingMode.APPS_ONLY && s.appsOnlyBlacklist) {
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Row(
                     modifier = Modifier
+                        .fillMaxWidth()
                         .height(42.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(palette.primarySoftBg)
-                        .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                        .clickable(onClick = onOpenAddProxy)
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center
+                        .background(palette.editorBg)
+                        .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                        .clickable { showServerMenu = true }
+                        .padding(horizontal = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("+ Доб.", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, softWrap = false, maxLines = 1)
+                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(activeServerColor))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = activeServerName,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = when {
+                                activeServerPing != null && activeServerPing > 0 -> "Пинг: ${activeServerPing} ms"
+                                activeServerPing != null && activeServerPing < 0 -> "Нет ответа"
+                                else -> "Выбрать сервер или группу"
+                            },
+                            fontSize = 9.5.sp,
+                            color = palette.textMuted,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Text("▾", fontSize = 13.sp, color = palette.textSecondary)
+                }
+                DropdownMenu(
+                    expanded = showServerMenu,
+                    onDismissRequest = { showServerMenu = false },
+                    modifier = Modifier.widthIn(min = 260.dp, max = 380.dp)
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (pingingAll) "Проверка пинга…" else "Проверить пинг всех",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        },
+                        enabled = !pingingAll,
+                        onClick = { pingAllServers() }
+                    )
+                    HorizontalDivider(color = palette.divider)
+                    serverOptions.forEach { (srvName, srvKind) ->
+                        val isCur = srvName.equals(activeServerName, ignoreCase = true)
+                        val srvColor = DesktopProxyColorPalette.colorFor(srvName, proxyColors, palette.isDark)
+                        val dMs = controller.proxyDelays[srvName]
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(srvColor))
+                                        Column {
+                                            Text(
+                                                text = srvName,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (isCur) palette.primary else palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(srvKind, fontSize = 9.5.sp, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    if (dMs != null) {
+                                        Text(
+                                            text = if (dMs > 0) "${dMs} ms" else "✕",
+                                            fontSize = 10.5.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            color = if (dMs > 0) palette.success else palette.danger,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            },
+                            onClick = {
+                                showServerMenu = false
+                                selectQuickServer(srvName)
+                            }
+                        )
+                    }
                 }
             }
         } else if (s.routingMode == DesktopRoutingMode.RULE && controller.running && liveSelectGroups.isNotEmpty()) {
@@ -6824,13 +6985,11 @@ private fun DesktopDashboardRoutingCard(
 
         if (s.routingMode == DesktopRoutingMode.GLOBAL) {
             var globalExtraExpanded by rememberPersistedBool("home_global_extra_expanded", false)
-            val globalSummary = buildList {
-                if (s.globalProxyChain.size >= 2) {
-                    val sep = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) " > " else " → "
-                    add(s.globalProxyChain.joinToString(sep))
-                }
-                if (s.globalTunnelAppsOnly) add("только выбр. приложения")
-            }.joinToString(" · ").ifBlank { "цепочка и фильтр приложений" }
+            val globalSummary = if (s.globalTunnelAppsOnly) {
+                "только выбранные приложения"
+            } else {
+                "фильтр приложений: выкл (весь трафик)"
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -6856,7 +7015,7 @@ private fun DesktopDashboardRoutingCard(
                         Text(
                             text = globalSummary,
                             fontSize = 10.sp,
-                            color = if (s.globalProxyChain.size >= 2 || s.globalTunnelAppsOnly) palette.primary else palette.textMuted,
+                            color = if (s.globalTunnelAppsOnly) palette.primary else palette.textMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -6869,31 +7028,6 @@ private fun DesktopDashboardRoutingCard(
                 }
                 if (globalExtraExpanded) {
                     HorizontalDivider(color = palette.divider)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(onClick = { showGlobalChainDialog = true }) {
-                            val sep = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) " > " else " → "
-                            val lbl = if (s.multiProxyMode == DesktopMultiProxyMode.PRIORITY) "Приоритет" else "Цепочка"
-                            Text(
-                                text = if (s.globalProxyChain.isEmpty()) "$lbl прокси" else "${s.globalProxyChain.joinToString(sep)}",
-                                fontSize = 11.sp,
-                                color = palette.primary
-                            )
-                        }
-                        if (s.globalProxyChain.isNotEmpty()) {
-                            TextButton(
-                                onClick = {
-                                    controller.updateSettings(s.copy(globalProxyChain = emptyList()))
-                                    if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
-                                }
-                            ) {
-                                Text("Сбросить", fontSize = 10.5.sp, color = palette.textSecondary)
-                            }
-                        }
-                    }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Checkbox(
                             checked = s.globalTunnelAppsOnly,
@@ -7051,16 +7185,19 @@ private fun DesktopDashboardRoutingCard(
     }
 
     if (showGlobalChainDialog) {
+        val globalDialogCandidates = remember(serverOptions) {
+            serverOptions.map { it.first }.distinct()
+        }
         DesktopProxyChainDialog(
-            title = "Цепочка прокси (Весь трафик)",
-            candidates = targetCandidates,
-            initialHops = s.globalProxyChain,
+            title = "Прокси / цепочка (Весь трафик)",
+            candidates = globalDialogCandidates,
+            initialHops = effectiveGlobalHops,
+            globalPriorityMode = s.multiProxyMode == DesktopMultiProxyMode.PRIORITY,
             palette = palette,
             onDismiss = { showGlobalChainDialog = false },
             onConfirm = { hops ->
                 showGlobalChainDialog = false
-                controller.updateSettings(s.copy(globalProxyChain = hops))
-                if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                applyGlobalHops(hops)
             }
         )
     }
@@ -7946,7 +8083,7 @@ private fun DesktopDashboardProxiesCard(
                     border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.65f))
                 ) {
                     Text(
-                        text = if (controller.homeProxiesCardExpanded && controller.homeAddProxyExpanded) "Скрыть ▴" else "+ Доб.",
+                        text = if (controller.homeProxiesCardExpanded && controller.homeAddProxyExpanded) "Скрыть ▴" else "+ Добавить",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.primary,

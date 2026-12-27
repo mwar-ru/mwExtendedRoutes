@@ -2645,7 +2645,10 @@ object ProxyLinkParser {
      * Заменяет все ссылки на удалённые/неизвестные прокси и прокси-группы (в proxy-groups и rules)
      * на DIRECT, чтобы mihomo гарантированно запускался в любом режиме маршрутизации.
      */
-    fun sanitizeUnknownTargetsToDirect(fullYaml: String): Pair<String, List<String>> {
+    fun sanitizeUnknownTargetsToDirect(
+        fullYaml: String,
+        stripUnexpandedModePrefixes: Boolean = false
+    ): Pair<String, List<String>> {
         val norm = fullYaml.replace("\r\n", "\n")
         val lines = norm.split('\n')
         val builtinsLower = setOf("direct", "reject", "reject-drop", "pass", "compatible")
@@ -2738,14 +2741,17 @@ object ProxyLinkParser {
             if (sec == "rules" && t.startsWith("-")) {
                 val parsed = parseRuleLineAny(raw, i)
                 if (parsed != null && parsed.enabled && parsed.ruleType.uppercase() != "SUB-RULE") {
+                    val hasModePrefix = hasExplicitModeToken(parsed.target)
                     val (rMode, hops) = parseTargetWithMode(parsed.target)
                     if (hops.isNotEmpty()) {
                         val missing = hops.filter { it.lowercase() !in knownNamesLower }
-                        if (missing.isNotEmpty()) {
+                        val needsStrip = stripUnexpandedModePrefixes && (hasModePrefix || hops.size > 1)
+                        if (missing.isNotEmpty() || needsStrip) {
                             missing.forEach { replaced.add(it) }
                             val validHops = hops.filter { it.lowercase() in knownNamesLower }
                             val newTarget = when {
                                 validHops.isEmpty() -> "DIRECT"
+                                stripUnexpandedModePrefixes -> validHops.first()
                                 validHops.size == 1 -> validHops.first()
                                 else -> {
                                     val prefix = when (rMode) {
@@ -2769,6 +2775,19 @@ object ProxyLinkParser {
                             i++
                             continue
                         }
+                    } else if (hasModePrefix) {
+                        outLines.add(
+                            formatRuleLine(
+                                enabled = true,
+                                ruleType = parsed.ruleType,
+                                value = parsed.value,
+                                target = "DIRECT",
+                                modifiers = parsed.modifiers,
+                                inlineComment = parsed.inlineComment
+                            )
+                        )
+                        i++
+                        continue
                     }
                 }
             }

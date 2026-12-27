@@ -8027,12 +8027,19 @@ object DesktopYamlHelper {
             )
         }
 
+        // 4a. Режим Direct — заменяем rules на MATCH,DIRECT, чтобы пользовательские правила не ломали парсер mihomo
+        if (effectiveRoutingMode == DesktopRoutingMode.DIRECT) {
+            yaml = replaceRules(yaml, listOf("MATCH,DIRECT"))
+        }
+
         // 4. Режим Global (выбор группы ИЛИ цепочки + фильтр «Туннелировать только выбранные приложения»)
         if (effectiveRoutingMode == DesktopRoutingMode.GLOBAL) {
             val target = if (activeProfile?.globalProxyOverride?.isNotBlank() == true) {
                 effectiveGlobalGroup
-            } else if (settings.globalProxyChain.isNotEmpty()) {
+            } else if (settings.globalProxyChain.size >= 2) {
                 settings.globalProxyChain.joinToString(",")
+            } else if (settings.globalProxyChain.size == 1) {
+                settings.globalProxyChain.first()
             } else {
                 effectiveGlobalGroup.ifBlank { "PROXY" }
             }
@@ -8101,7 +8108,7 @@ object DesktopYamlHelper {
 
         val preSanitized = sanitizeUnknownTargetsToDirect(yaml).first
         val expanded = expandMultiHopRules(preSanitized, priorityMode = settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY)
-        return sanitizeUnknownTargetsToDirect(expanded).first
+        return sanitizeUnknownTargetsToDirect(expanded, stripUnexpandedModePrefixes = true).first
     }
 
     private fun ensureSnifferQuicEnabled(yaml: String): String {
@@ -8667,11 +8674,12 @@ object DesktopYamlHelper {
                 continue
             }
             if (!inRules || !t.startsWith("-")) continue
-            val rawAfterDash = t.removePrefix("-").trim().let { s ->
-                if ((s.startsWith("\"") && s.endsWith("\"") && s.length >= 2) ||
-                    (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
-                ) s.substring(1, s.length - 1).trim() else s
-            }
+            val afterDashAll = t.removePrefix("-").trim()
+            val hashIdx = findInlineCommentIndexDesktop(afterDashAll)
+            val codeOnly = (if (hashIdx >= 0) afterDashAll.substring(0, hashIdx) else afterDashAll).trim()
+            val rawAfterDash = if ((codeOnly.startsWith("\"") && codeOnly.endsWith("\"") && codeOnly.length >= 2) ||
+                (codeOnly.startsWith("'") && codeOnly.endsWith("'") && codeOnly.length >= 2)
+            ) codeOnly.substring(1, codeOnly.length - 1).trim() else codeOnly
             val parts = splitTopLevelCommas(rawAfterDash).map { it.trim() }
             val ruleType = parts.firstOrNull().orEmpty().uppercase(Locale.US)
             if (ruleType == "AND" || ruleType == "OR" || ruleType == "NOT" || ruleType == "SUB-RULE") continue
@@ -8796,7 +8804,10 @@ object DesktopYamlHelper {
      * на DIRECT, чтобы удаление прокси/групп никогда не вызывало критическую ошибку запуска mihomo
      * ни в одном режиме маршрутизации (Rules / Приложения / Global / Direct).
      */
-    fun sanitizeUnknownTargetsToDirect(yaml: String): Pair<String, List<String>> {
+    fun sanitizeUnknownTargetsToDirect(
+        yaml: String,
+        stripUnexpandedModePrefixes: Boolean = false
+    ): Pair<String, List<String>> {
         val norm = yaml.replace("\r\n", "\n")
         val lines = norm.split("\n").toMutableList()
         val builtinsLower = setOf("direct", "reject", "reject-drop", "pass", "compatible")
@@ -8912,14 +8923,17 @@ object DesktopYamlHelper {
                         val tail = parts.drop(targetStart)
                         val modifiers = tail.filter { it.equals("no-resolve", true) || it.equals("src", true) }
                         val rawTargetJoined = tail.filterNot { it.equals("no-resolve", true) || it.equals("src", true) }.joinToString(",")
+                        val hasModePrefix = hasExplicitModeToken(rawTargetJoined)
                         val (rMode, hops) = parseTargetWithMode(rawTargetJoined)
                         if (hops.isNotEmpty()) {
                             val missing = hops.filter { it.lowercase(Locale.US) !in knownNamesLower }
-                            if (missing.isNotEmpty()) {
+                            val needsStrip = stripUnexpandedModePrefixes && (hasModePrefix || hops.size > 1)
+                            if (missing.isNotEmpty() || needsStrip) {
                                 missing.forEach { replaced.add(it) }
                                 val validHops = hops.filter { it.lowercase(Locale.US) in knownNamesLower }
                                 val newTargetTokens = when {
                                     validHops.isEmpty() -> listOf("DIRECT")
+                                    stripUnexpandedModePrefixes -> listOf(validHops.first())
                                     validHops.size == 1 -> listOf(validHops.first())
                                     else -> {
                                         val modePrefix = when (rMode) {
@@ -8941,6 +8955,17 @@ object DesktopYamlHelper {
                                 i++
                                 continue
                             }
+                        } else if (hasModePrefix) {
+                            val rebuilt = (parts.take(targetStart) + listOf("DIRECT") + modifiers).joinToString(",")
+                            val safeRebuilt = if (rebuilt.contains(": ") || rebuilt.contains(" #") || rebuilt.endsWith(":")) {
+                                yamlQuoteSafe(rebuilt)
+                            } else {
+                                rebuilt
+                            }
+                            val indent = raw.takeWhile { it == ' ' || it == '\t' }.ifEmpty { "  " }
+                            outLines.add("$indent- $safeRebuilt$commentSuffix")
+                            i++
+                            continue
                         }
                     }
                 }

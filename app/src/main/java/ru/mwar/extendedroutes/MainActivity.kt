@@ -5376,8 +5376,22 @@ private fun MwAppRoot(
                         }
                     },
                     onSetGlobalProxyChain = { hops ->
+                        val cleanHops = hops.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
                         val prevChain = CoreState.state.value.globalProxyChain
-                        CoreState.setGlobalProxyChain(context, hops)
+                        val prevGroup = CoreState.state.value.globalProxyGroup
+                        when {
+                            cleanHops.size >= 2 -> {
+                                CoreState.setGlobalProxyGroup(context, cleanHops.first())
+                                CoreState.setGlobalProxyChain(context, cleanHops)
+                            }
+                            cleanHops.size == 1 -> {
+                                CoreState.setGlobalProxyChain(context, emptyList())
+                                CoreState.setGlobalProxyGroup(context, cleanHops.first())
+                            }
+                            else -> {
+                                CoreState.setGlobalProxyChain(context, emptyList())
+                            }
+                        }
                         if (CoreState.state.value.running && CoreState.state.value.routingMode == RoutingMode.GLOBAL) {
                             val baseline = CoreState.getSessionBaseline()
                             CoreState.recordPendingChange(
@@ -5386,9 +5400,9 @@ private fun MwAppRoot(
                                 beforeParts = baseline?.parts ?: savedParts,
                                 profileId = syncConfig.activeProfileId,
                                 profileName = topProfileName.ifBlank { "Основной" },
-                                summary = "Global цепь",
+                                summary = if (cleanHops.size >= 2) "Global цепь" else "Global → ${cleanHops.firstOrNull() ?: prevGroup}",
                                 beforeMultiProxyMode = baseline?.multiProxyMode ?: CoreState.state.value.multiProxyMode,
-                                beforeGlobalGroup = baseline?.globalProxyGroup ?: CoreState.state.value.globalProxyGroup,
+                                beforeGlobalGroup = baseline?.globalProxyGroup ?: prevGroup,
                                 beforeGlobalChain = baseline?.globalProxyChain ?: prevChain,
                                 currentParts = savedParts
                             )
@@ -5396,7 +5410,11 @@ private fun MwAppRoot(
                                 Intent(context, MwVpnService::class.java)
                                     .setAction(MwVpnService.ACTION_RELOAD)
                             )
-                            CoreState.refreshHotReloadState(savedParts, "Global цепь", context)
+                            CoreState.refreshHotReloadState(
+                                savedParts,
+                                if (cleanHops.size >= 2) "Global цепь" else "Global → ${cleanHops.firstOrNull() ?: prevGroup}",
+                                context
+                            )
                         } else {
                             CoreState.checkAndClearManualRollback(context, savedParts)
                         }
@@ -7499,8 +7517,8 @@ private fun DashboardTab(
 
         // Единая Hero-карточка подключения + режим маршрутизации + выбор сервера / групп + сворачиваемые «Расширенные»
         val activeGlobalGroup = state.globalProxyGroup.takeIf { chosen ->
-            chosen.isNotBlank() && proxyGroupEntries.any { it.enabled && it.name == chosen }
-        } ?: proxyGroupEntries.firstOrNull { it.enabled }?.name.orEmpty()
+            chosen.isNotBlank() && serverOptions.any { it.first.equals(chosen, ignoreCase = true) }
+        } ?: serverOptions.firstOrNull()?.first.orEmpty()
 
         DashboardVpnRoutingCard(
             state = state,
@@ -9437,15 +9455,22 @@ private fun DashboardVpnRoutingCard(
     var showServerMenu by remember { mutableStateOf(false) }
     var showAdvancedParams by rememberUiPersistedBool(UiPersistPrefs.KEY_HOME_ADVANCED_EXPANDED, false)
 
+    val globalChainSep = if (state.multiProxyMode == MultiProxyMode.PRIORITY) " > " else " → "
     val activeServerName = when (state.routingMode) {
-        RoutingMode.GLOBAL -> state.globalProxyChain.takeIf { it.isNotEmpty() }?.joinToString(" → ")
+        RoutingMode.GLOBAL -> state.globalProxyChain.takeIf { it.size >= 2 }?.joinToString(globalChainSep)
+            ?: state.globalProxyChain.firstOrNull()
             ?: activeGlobalGroup.ifBlank { serverOptions.firstOrNull()?.first ?: "DIRECT" }
         RoutingMode.APPS_ONLY -> state.appsOnlyProxyTarget.ifBlank { serverOptions.firstOrNull()?.first ?: "DIRECT" }
         RoutingMode.DIRECT -> "DIRECT"
         RoutingMode.RULE -> "По правилам"
     }
     val activeServerPing = proxyDelays[activeServerName]
-    val activeServerColor = ProxyColorPalette.colorFor(activeServerName, proxyColors, palette.isDark)
+        ?: state.globalProxyChain.firstOrNull()?.let { proxyDelays[it] }
+    val activeServerColor = ProxyColorPalette.colorFor(
+        state.globalProxyChain.firstOrNull() ?: activeServerName,
+        proxyColors,
+        palette.isDark
+    )
     val activeProxiesAndGroupsCount = remember(yamlProxies, detailedProxyGroups) {
         yamlProxies.count { it.enabled } + detailedProxyGroups.count { it.enabled }
     }
@@ -9802,131 +9827,320 @@ private fun DashboardVpnRoutingCard(
                 color = palette.textMuted
             )
 
-            // Выбор сервера (в режиме Весь трафик или в Чёрном списке Приложений)
-            if (state.routingMode == RoutingMode.GLOBAL || (state.routingMode == RoutingMode.APPS_ONLY && state.appsOnlyBlacklist)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            // Единый блок выбора прокси / цепочки для режима «Весь трафик» (GLOBAL)
+            if (state.routingMode == RoutingMode.GLOBAL) {
+                val activeGlobalChain = state.globalProxyChain
+                val globalPickerCandidates = remember(serverOptions) {
+                    serverOptions.map { it.first }.distinct()
+                }
+                val activeSingleGlobalTarget = activeGlobalGroup.ifBlank { serverOptions.firstOrNull()?.first ?: "DIRECT" }
+                val effectiveGlobalHops = remember(activeGlobalChain, activeSingleGlobalTarget) {
+                    if (activeGlobalChain.size >= 2) activeGlobalChain
+                    else listOfNotNull(activeGlobalChain.firstOrNull() ?: activeSingleGlobalTarget.takeIf { it.isNotBlank() })
+                }
+                val isMultiHopGlobal = activeGlobalChain.size >= 2
+                val activeKindLabel = remember(activeSingleGlobalTarget, serverOptions) {
+                    serverOptions.firstOrNull { it.first.equals(activeSingleGlobalTarget, ignoreCase = true) }?.second.orEmpty()
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(palette.editorBg)
+                        .border(
+                            width = if (isMultiHopGlobal) 1.5.dp else 1.dp,
+                            color = if (isMultiHopGlobal) palette.primary else palette.border,
+                            shape = RoundedCornerShape(9.dp)
+                        )
+                        .clickable(enabled = globalPickerCandidates.isNotEmpty()) {
+                            onShowGlobalChainPickerChange(true)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Box(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(activeServerColor))
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = activeServerName,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isMultiHopGlobal) palette.primary else palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val subInfo = buildString {
+                                if (isMultiHopGlobal) {
+                                    append(if (state.multiProxyMode == MultiProxyMode.PRIORITY) "Приоритет" else "Цепочка")
+                                    append(" · ")
+                                    append(activeGlobalChain.size)
+                                    append(" зв.")
+                                } else {
+                                    append("Прокси / цепочка")
+                                    if (activeKindLabel.isNotBlank()) {
+                                        append(" · ")
+                                        append(activeKindLabel)
+                                    }
+                                    if (activeServerPing != null && activeServerPing > 0) {
+                                        append(" · ")
+                                        append(activeServerPing)
+                                        append(" ms")
+                                    } else if (activeServerPing != null && activeServerPing < 0) {
+                                        append(" · нет ответа")
+                                    }
+                                }
+                            }
+                            Text(
+                                text = subInfo,
+                                fontSize = 9.5.sp,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(42.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(palette.editorBg)
-                                .border(1.dp, palette.border, RoundedCornerShape(9.dp))
-                                .clickable { showServerMenu = true }
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(activeServerColor))
-                            Column(modifier = Modifier.weight(1f)) {
+                            if (isMultiHopGlobal) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.surface)
+                                        .border(1.dp, palette.danger.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            onSetGlobalProxyChain(listOf(activeGlobalChain.first()))
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "Сброс",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.danger,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.primarySoftBg)
+                                    .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
+                                    .clickable(enabled = globalPickerCandidates.isNotEmpty()) {
+                                        onShowGlobalChainPickerChange(true)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
                                 Text(
-                                    text = activeServerName,
-                                    fontSize = 12.sp,
+                                    text = "Изменить",
+                                    fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = palette.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = when {
-                                        activeServerPing != null && activeServerPing > 0 -> "Пинг: ${activeServerPing} ms"
-                                        activeServerPing != null && activeServerPing < 0 -> "Нет ответа"
-                                        else -> "Выбрать сервер"
-                                    },
-                                    fontSize = 9.5.sp,
-                                    color = palette.textMuted,
+                                    color = palette.primary,
                                     maxLines = 1,
                                     softWrap = false
                                 )
                             }
-                            Text("▾", fontSize = 12.sp, color = palette.textSecondary)
-                        }
-                        DropdownMenu(
-                            expanded = showServerMenu,
-                            onDismissRequest = { showServerMenu = false },
-                            modifier = Modifier.background(palette.surface)
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = if (pingingAll) "Проверка пинга…" else "Проверить пинг всех",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.primary,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                },
-                                enabled = !pingingAll,
-                                onClick = { onPingAll() }
-                            )
-                            HorizontalDivider(color = palette.divider)
-                            serverOptions.forEach { (srvName, srvKind) ->
-                                val isCur = srvName.equals(activeServerName, ignoreCase = true)
-                                val srvColor = ProxyColorPalette.colorFor(srvName, proxyColors, palette.isDark)
-                                val dMs = proxyDelays[srvName]
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.weight(1f)
-                                            ) {
-                                                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(srvColor))
-                                                Column {
-                                                    Text(
-                                                        text = srvName,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium,
-                                                        color = if (isCur) palette.primary else palette.textPrimary,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Text(srvKind, fontSize = 9.5.sp, color = palette.textMuted)
-                                                }
-                                            }
-                                            if (dMs != null) {
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text(
-                                                    text = if (dMs > 0) "${dMs} ms" else "✕",
-                                                    fontSize = 10.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    color = if (dMs > 0) palette.success else palette.danger,
-                                                    maxLines = 1,
-                                                    softWrap = false
-                                                )
-                                            }
-                                        }
-                                    },
-                                    onClick = {
-                                        showServerMenu = false
-                                        onSelectServerTarget(srvName)
-                                    }
-                                )
-                            }
                         }
                     }
-                    Box(
+
+                    if (isMultiHopGlobal) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            activeGlobalChain.forEachIndexed { hopIdx, hopName ->
+                                val hopColor = ProxyColorPalette.colorFor(hopName, proxyColors, palette.isDark)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(hopColor.copy(alpha = 0.10f), RoundedCornerShape(6.dp))
+                                        .border(1.dp, hopColor.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "${hopIdx + 1}.",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = hopColor
+                                    )
+                                    Text(
+                                        text = hopName,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = hopColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (hopIdx < activeGlobalChain.lastIndex) {
+                                        Text(
+                                            text = if (state.multiProxyMode == MultiProxyMode.PRIORITY) ">" else "↓",
+                                            fontSize = 11.sp,
+                                            color = palette.textMuted
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(palette.editorBg)
+                                            .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                val next = activeGlobalChain.toMutableList()
+                                                next.removeAt(hopIdx)
+                                                onSetGlobalProxyChain(next)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("✕", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.danger)
+                                    }
+                                }
+                            }
+                        }
+                        val hasLocalLaterHop = state.multiProxyMode != MultiProxyMode.PRIORITY &&
+                            activeGlobalChain.drop(1).any { h ->
+                                val low = h.lowercase()
+                                low.contains("byedpi") || low.contains("wdtt")
+                            }
+                        if (hasLocalLaterHop) {
+                            Text(
+                                text = "Локальные прокси (ByeDPI / WDTT) работают только 1-м звеном цепочки.",
+                                fontSize = 10.sp,
+                                color = palette.warning
+                            )
+                        }
+                    }
+
+                    if (showGlobalChainPicker) {
+                        ProxyChainPickerDialog(
+                            title = "Прокси / цепочка (Весь трафик)",
+                            subtitle = "1 узел — один сервер/группа · ≥ 2 — цепочка или приоритет",
+                            candidates = globalPickerCandidates,
+                            initialTarget = effectiveGlobalHops.joinToString(","),
+                            allowEmptyConfirm = false,
+                            allowModeSelection = false,
+                            palette = palette,
+                            onDismiss = { onShowGlobalChainPickerChange(false) },
+                            onConfirm = { target ->
+                                onShowGlobalChainPickerChange(false)
+                                onSetGlobalProxyChain(parseProxyChainHops(target))
+                            }
+                        )
+                    }
+                }
+            } else if (state.routingMode == RoutingMode.APPS_ONLY && state.appsOnlyBlacklist) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Row(
                         modifier = Modifier
+                            .fillMaxWidth()
                             .height(42.dp)
                             .clip(RoundedCornerShape(9.dp))
-                            .background(palette.primarySoftBg)
-                            .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(9.dp))
-                            .clickable(onClick = onOpenAddProxy)
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                            .clickable { showServerMenu = true }
                             .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
-                        Text("+ Доб.", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1, softWrap = false)
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(activeServerColor))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = activeServerName,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = when {
+                                    activeServerPing != null && activeServerPing > 0 -> "Пинг: ${activeServerPing} ms"
+                                    activeServerPing != null && activeServerPing < 0 -> "Нет ответа"
+                                    else -> "Выбрать сервер"
+                                },
+                                fontSize = 9.5.sp,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        Text("▾", fontSize = 12.sp, color = palette.textSecondary)
+                    }
+                    DropdownMenu(
+                        expanded = showServerMenu,
+                        onDismissRequest = { showServerMenu = false },
+                        modifier = Modifier.background(palette.surface)
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (pingingAll) "Проверка пинга…" else "Проверить пинг всех",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.primary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            enabled = !pingingAll,
+                            onClick = { onPingAll() }
+                        )
+                        HorizontalDivider(color = palette.divider)
+                        serverOptions.forEach { (srvName, srvKind) ->
+                            val isCur = srvName.equals(activeServerName, ignoreCase = true)
+                            val srvColor = ProxyColorPalette.colorFor(srvName, proxyColors, palette.isDark)
+                            val dMs = proxyDelays[srvName]
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(srvColor))
+                                            Column {
+                                                Text(
+                                                    text = srvName,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (isCur) palette.primary else palette.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(srvKind, fontSize = 9.5.sp, color = palette.textMuted)
+                                            }
+                                        }
+                                        if (dMs != null) {
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = if (dMs > 0) "${dMs} ms" else "✕",
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = if (dMs > 0) palette.success else palette.danger,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    showServerMenu = false
+                                    onSelectServerTarget(srvName)
+                                }
+                            )
+                        }
                     }
                 }
             } else {
@@ -10273,12 +10487,11 @@ private fun DashboardVpnRoutingCard(
 
             if (state.routingMode == RoutingMode.GLOBAL) {
                 var globalExtraExpanded by rememberUiPersistedBool(UiPersistPrefs.KEY_HOME_GLOBAL_EXTRA_EXPANDED, false)
-                val activeGlobalChain = state.globalProxyChain
-                val globalSummary = buildList {
-                    if (activeGlobalChain.size >= 2) add("цепь: ${activeGlobalChain.joinToString(" → ")}")
-                    else if (activeGlobalGroup.isNotEmpty()) add("группа: $activeGlobalGroup")
-                    if (state.globalSelectedAppsOnly) add("прил.: $activeNonDirectAppCount")
-                }.joinToString(" · ").ifBlank { "группы, цепочка и фильтр приложений" }
+                val globalSummary = if (state.globalSelectedAppsOnly) {
+                    "только выбранные приложения ($activeNonDirectAppCount)"
+                } else {
+                    "фильтр приложений: выкл (весь трафик)"
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -10304,7 +10517,7 @@ private fun DashboardVpnRoutingCard(
                             Text(
                                 text = globalSummary,
                                 fontSize = 10.sp,
-                                color = if (activeGlobalChain.size >= 2 || state.globalSelectedAppsOnly) palette.primary else palette.textMuted,
+                                color = if (state.globalSelectedAppsOnly) palette.primary else palette.textMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -10318,297 +10531,6 @@ private fun DashboardVpnRoutingCard(
                     }
                     if (globalExtraExpanded) {
                         HorizontalDivider(color = palette.divider)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(8.dp))
-                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onGlobalListExpandedChange(!globalListExpanded) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (activeGlobalGroup.isNotEmpty()) {
-                                "Global через: $activeGlobalGroup"
-                            } else {
-                                "Global: выберите proxy-group"
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (globalListExpanded) "▴" else "▾",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textSecondary,
-                            modifier = Modifier.padding(start = 6.dp)
-                        )
-                    }
-
-                    if (globalListExpanded) {
-                        HorizontalDivider(color = palette.divider)
-                        if (proxyGroupEntries.isEmpty()) {
-                            Text(
-                                text = "В конфиге не найдены proxy-groups",
-                                fontSize = 11.sp,
-                                color = palette.textMuted,
-                                modifier = Modifier.padding(10.dp)
-                            )
-                        } else {
-                            val globalProxyColors = LocalProxyColors.current
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                proxyGroupEntries.forEach { entry ->
-                                    val isChosen = entry.enabled && entry.name == activeGlobalGroup
-                                    val grpColor = ProxyColorPalette.colorFor(entry.name, globalProxyColors, palette.isDark)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isChosen) grpColor.copy(alpha = 0.16f) else palette.surface)
-                                            .border(
-                                                width = if (isChosen) 1.5.dp else 1.dp,
-                                                color = if (isChosen) grpColor else if (entry.enabled) grpColor.copy(alpha = 0.45f) else palette.border.copy(alpha = 0.6f),
-                                                shape = RoundedCornerShape(6.dp)
-                                            )
-                                            .clickable { onSelectGlobalProxyGroup(entry) }
-                                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
-                                    ) {
-                                        Checkbox(
-                                            checked = entry.enabled,
-                                            onCheckedChange = { checked ->
-                                                onRequestToggleProxyGroup(entry.name, checked)
-                                            },
-                                            colors = CheckboxDefaults.colors(
-                                                checkedColor = grpColor,
-                                                uncheckedColor = palette.textMuted,
-                                                checkmarkColor = Color.White
-                                            ),
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                        Text(
-                                            text = entry.name,
-                                            fontSize = 12.sp,
-                                            fontWeight = if (isChosen) FontWeight.SemiBold else FontWeight.Medium,
-                                            color = if (entry.enabled) grpColor else palette.textMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (!entry.enabled) {
-                                            Text(
-                                                text = "# выкл",
-                                                fontSize = 10.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = palette.textMuted
-                                            )
-                                        } else if (isChosen) {
-                                            Text(
-                                                text = "Выбрана",
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = Color.White,
-                                                modifier = Modifier
-                                                    .background(grpColor, RoundedCornerShape(4.dp))
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                val chainHopCandidates = remember(detailedProxyGroups, yamlProxies) {
-                    buildList {
-                        detailedProxyGroups.filter { it.enabled }.forEach { add(it.name) }
-                        yamlProxies.filter { it.enabled }.forEach { add(it.name) }
-                    }.distinct()
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.editorBg, RoundedCornerShape(8.dp))
-                        .border(
-                            width = if (activeGlobalChain.size >= 2) 1.5.dp else 1.dp,
-                            color = if (activeGlobalChain.size >= 2) palette.primary else palette.border.copy(alpha = 0.7f),
-                            shape = RoundedCornerShape(8.dp)
-                        )
-                        .padding(horizontal = 9.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Цепочка прокси (Global)",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (activeGlobalChain.size >= 2) palette.primary else palette.textPrimary
-                            )
-                            Text(
-                                text = if (activeGlobalChain.size >= 2) {
-                                    "Активна: ${activeGlobalChain.joinToString(" → ")}"
-                                } else {
-                                    "Опционально: ≥ 2 звеньев каскадом через dialer-proxy"
-                                },
-                                fontSize = 10.sp,
-                                fontFamily = if (activeGlobalChain.size >= 2) FontFamily.Monospace else FontFamily.Default,
-                                color = if (activeGlobalChain.size >= 2) palette.success else palette.textMuted,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (activeGlobalChain.isNotEmpty()) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.surface)
-                                        .border(1.dp, palette.danger.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
-                                        .clickable { onSetGlobalProxyChain(emptyList()) }
-                                        .padding(horizontal = 7.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "Сброс",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.danger
-                                    )
-                                }
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(palette.primarySoftBg)
-                                    .border(1.dp, palette.primary, RoundedCornerShape(6.dp))
-                                    .clickable(enabled = chainHopCandidates.isNotEmpty()) {
-                                        onShowGlobalChainPickerChange(true)
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = if (activeGlobalChain.isEmpty()) "Настроить" else "Изменить",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.primary
-                                )
-                            }
-                            if (showGlobalChainPicker) {
-                                ProxyChainPickerDialog(
-                                    title = "Цепочка прокси (Global)",
-                                    subtitle = "Выберите ≥ 2 звеньев по порядку",
-                                    candidates = chainHopCandidates,
-                                    initialTarget = activeGlobalChain.joinToString(","),
-                                    allowEmptyConfirm = true,
-                                    allowModeSelection = false,
-                                    palette = palette,
-                                    onDismiss = { onShowGlobalChainPickerChange(false) },
-                                    onConfirm = { target ->
-                                        onShowGlobalChainPickerChange(false)
-                                        onSetGlobalProxyChain(parseProxyChainHops(target))
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    if (activeGlobalChain.isNotEmpty()) {
-                        val chainProxyColors = LocalProxyColors.current
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            activeGlobalChain.forEachIndexed { hopIdx, hopName ->
-                                val hopColor = ProxyColorPalette.colorFor(hopName, chainProxyColors, palette.isDark)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(hopColor.copy(alpha = 0.10f), RoundedCornerShape(6.dp))
-                                        .border(1.dp, hopColor.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "${hopIdx + 1}.",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = hopColor
-                                    )
-                                    Text(
-                                        text = hopName,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = hopColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (hopIdx < activeGlobalChain.lastIndex) {
-                                        Text("↓", fontSize = 11.sp, color = palette.textMuted)
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(palette.editorBg)
-                                            .border(1.dp, palette.border, RoundedCornerShape(4.dp))
-                                            .clickable {
-                                                val next = activeGlobalChain.toMutableList()
-                                                next.removeAt(hopIdx)
-                                                onSetGlobalProxyChain(next)
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text("✕", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = palette.danger)
-                                    }
-                                }
-                            }
-                        }
-                        if (activeGlobalChain.size == 1) {
-                            Text(
-                                text = "Добавьте 2-е звено, чтобы включить цепочку (при 1 звене работает обычная Global-группа выше).",
-                                fontSize = 10.sp,
-                                color = palette.textMuted
-                            )
-                        } else {
-                            val hasLocalLaterHop = activeGlobalChain.drop(1).any { h ->
-                                val low = h.lowercase()
-                                low.contains("byedpi") || low.contains("wdtt")
-                            }
-                            if (hasLocalLaterHop) {
-                                Text(
-                                    text = "Локальные прокси (ByeDPI / WDTT) работают только 1-м звеном цепочки.",
-                                    fontSize = 10.sp,
-                                    color = palette.warning
-                                )
-                            }
-                        }
-                    }
-                }
-
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -12544,13 +12466,24 @@ private fun DashboardInlineProxiesCard(
                         .background(palette.primarySoftBg)
                         .border(1.dp, palette.primary.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
                         .clickable {
-                            if (!expanded) onToggleCardExpanded()
-                            if (!proxiesBlockExpanded) onToggleAddFormExpanded()
+                            if (!expanded) {
+                                onToggleCardExpanded()
+                                if (!proxiesBlockExpanded) onToggleAddFormExpanded()
+                            } else {
+                                onToggleAddFormExpanded()
+                            }
                         }
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("+ Доб.", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary, maxLines = 1, softWrap = false)
+                    Text(
+                        text = if (expanded && proxiesBlockExpanded) "Скрыть ▴" else "+ Добавить",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.primary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
                 Text(
                     text = if (expanded) "Свернуть ▴" else "Развернуть ▾",
@@ -12594,23 +12527,6 @@ private fun DashboardInlineProxiesCard(
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (proxiesBlockExpanded) palette.primarySoftBg else palette.editorBg)
-                            .border(1.dp, if (proxiesBlockExpanded) palette.primary else palette.border, RoundedCornerShape(6.dp))
-                            .clickable(onClick = onToggleAddFormExpanded)
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = if (proxiesBlockExpanded) "Скрыть ▴" else "+ Добавить",
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.primary,
                             maxLines = 1,
                             softWrap = false
                         )

@@ -836,7 +836,10 @@ class MwVpnService : VpnService() {
                 }
                 replaceOrPrependTopLevelMode(localOverriddenYaml, "rule") to "Rules"
             }
-            RoutingMode.DIRECT -> replaceOrPrependTopLevelMode(preparedYaml, "direct") to "Direct"
+            RoutingMode.DIRECT -> {
+                val baseDirect = replaceOrPrependTopLevelMode(preparedYaml, "direct")
+                replaceTopLevelRulesSection(baseDirect, listOf("MATCH,DIRECT")) to "Direct"
+            }
             RoutingMode.APPS_ONLY -> {
                 val baseRuleYaml = replaceOrPrependTopLevelMode(preparedYaml, "rule")
                 val ui = CoreState.state.value
@@ -886,12 +889,16 @@ class MwVpnService : VpnService() {
                     .map { it.name }
                     .toSet()
                 val validChain = globalProxyChain.filter { hop ->
-                    hop in activeGroups || hop in activeProxyNames
+                    hop.equals("DIRECT", ignoreCase = true) || hop in activeGroups || hop in activeProxyNames
                 }
                 val byeDpiEnabledNow = ByeDpiPrefs.load(this).enabled
                 val tgWsEnabledNow = TgWsPrefs.load(this).enabled
-                val rawChosen = effectiveGlobalGroup.takeIf { it.isNotBlank() && (it in activeGroups || it in activeProxyNames) }
+                val rawChosen = effectiveGlobalGroup.takeIf {
+                    it.isNotBlank() && (it.equals("DIRECT", ignoreCase = true) || it in activeGroups || it in activeProxyNames)
+                }
+                    ?: validChain.firstOrNull()
                     ?: activeGroups.firstOrNull()
+                    ?: activeProxyNames.firstOrNull()
                     ?: "DIRECT"
                 val chosen = if (
                     !byeDpiEnabledNow &&
@@ -971,11 +978,7 @@ class MwVpnService : VpnService() {
 
         val (preSanitizedYaml, preReplacedTargets) = ProxyLinkParser.sanitizeUnknownTargetsToDirect(quicInjectedYaml)
         val priorityMode = uiForQuic.multiProxyMode == ru.mwar.extendedroutes.data.MultiProxyMode.PRIORITY
-        val expanded = if (effectiveMode == RoutingMode.DIRECT) {
-            ru.mwar.extendedroutes.data.ProxyChainExpandResult(yaml = preSanitizedYaml, expandedChainsCount = 0)
-        } else {
-            ProxyLinkParser.expandProxyChainsInRuntimeYaml(preSanitizedYaml, priorityMode = priorityMode)
-        }
+        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(preSanitizedYaml, priorityMode = priorityMode)
         expanded.warnings.forEach { warn ->
             CoreState.appendLog("WARN", "Chain", warn)
         }
@@ -990,7 +993,10 @@ class MwVpnService : VpnService() {
             val modeInfo = if (priorityMode) "приоритетных групп (fallback)" else "цепочек прокси (dialer-proxy)"
             CoreState.appendLog("INFO", "Chain", "Развёрнуто $modeInfo: ${expanded.expandedChainsCount}")
         }
-        val (finalYaml, postReplacedTargets) = ProxyLinkParser.sanitizeUnknownTargetsToDirect(expanded.yaml)
+        val (finalYaml, postReplacedTargets) = ProxyLinkParser.sanitizeUnknownTargetsToDirect(
+            fullYaml = expanded.yaml,
+            stripUnexpandedModePrefixes = true
+        )
         val allReplaced = (preReplacedTargets + postReplacedTargets).distinct()
         if (allReplaced.isNotEmpty()) {
             CoreState.appendLog(

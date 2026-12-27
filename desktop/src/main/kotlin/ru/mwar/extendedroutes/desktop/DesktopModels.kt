@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.3.1"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.3.2"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -2073,7 +2073,6 @@ object DesktopSettingsStore {
                 put("deviceNames", JSONArray(p.deviceNames))
                 put("networkTrigger", p.networkTrigger)
                 put("wifiSsids", JSONArray(p.wifiSsids))
-                put("routingMode", settings.routingMode.key)
                 put("byeDpiEnabled", settings.byeDpiEnabled)
                 put("byeDpiArgs", settings.byeDpiArgs)
                 put("byeDpiSni", settings.byeDpiSni)
@@ -2410,7 +2409,7 @@ object DesktopSettingsStore {
         }
 
         val next = current.copy(
-            routingMode = DesktopRoutingMode.fromKey(chosenProfile?.optString("routingMode", current.routingMode.key)),
+            routingMode = current.routingMode,
             byeDpiEnabled = chosenProfile?.optBoolean("byeDpiEnabled", current.byeDpiEnabled) ?: current.byeDpiEnabled,
             byeDpiArgs = chosenProfile?.optString("byeDpiArgs", current.byeDpiArgs)?.ifBlank { current.byeDpiArgs } ?: current.byeDpiArgs,
             byeDpiSni = chosenProfile?.optString("byeDpiSni", current.byeDpiSni)?.ifBlank { current.byeDpiSni } ?: current.byeDpiSni,

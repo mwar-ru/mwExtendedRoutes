@@ -298,8 +298,6 @@ internal fun ActiveProfileTopBar(
                             }
                             Text(
                                 text = buildString {
-                                    append(p.routingMode.label)
-                                    append(" · ")
                                     append(p.networkTrigger.label)
                                     if (p.deviceNames.isNotEmpty()) {
                                         append(" · ")

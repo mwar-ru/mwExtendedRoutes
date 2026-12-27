@@ -427,7 +427,6 @@ object ProfileStore {
             normYaml(parts.base),
             normYaml(parts.proxies),
             normYaml(parts.rules),
-            ui.routingMode.key,
             ui.multiProxyMode.key,
             ui.globalProxyGroup,
             ui.globalProxyChain.joinToString(",")
@@ -653,7 +652,6 @@ object ProfileStore {
             baseYaml = currentParts.base,
             proxiesYaml = currentParts.proxies,
             rulesYaml = currentParts.rules,
-            routingMode = uiState.routingMode,
             multiProxyMode = uiState.multiProxyMode,
             globalProxyGroup = uiState.globalProxyGroup,
             globalProxyChain = uiState.globalProxyChain,
@@ -709,7 +707,6 @@ object ProfileStore {
                     baseYaml = parts.base,
                     proxiesYaml = parts.proxies,
                     rulesYaml = parts.rules,
-                    routingMode = uiState.routingMode,
                     multiProxyMode = uiState.multiProxyMode,
                     globalProxyGroup = uiState.globalProxyGroup,
                     globalProxyChain = uiState.globalProxyChain,
@@ -773,7 +770,6 @@ object ProfileStore {
             baseYaml = sourceParts.base,
             proxiesYaml = sourceParts.proxies,
             rulesYaml = sourceParts.rules,
-            routingMode = uiState.routingMode,
             globalProxyGroup = uiState.globalProxyGroup,
             globalProxyChain = uiState.globalProxyChain,
             globalSelectedAppsOnly = uiState.globalSelectedAppsOnly,
@@ -1921,7 +1917,6 @@ object ProfileStore {
                     put("baseYaml", p.baseYaml)
                     put("proxiesYaml", p.proxiesYaml)
                     put("rulesYaml", p.rulesYaml)
-                    put("routingMode", p.routingMode.key)
                     put("multiProxyMode", p.multiProxyMode.key)
                     put("globalProxyGroup", p.globalProxyGroup)
                     put("globalProxyChain", JSONArray(p.globalProxyChain))
@@ -1983,7 +1978,6 @@ object ProfileStore {
                     baseYaml = o.optString("baseYaml").ifBlank { fallbackParts.first ?: CoreState.defaultBaseConfigYaml },
                     proxiesYaml = o.optString("proxiesYaml").ifBlank { fallbackParts.second ?: CoreState.defaultProxiesConfigYaml },
                     rulesYaml = o.optString("rulesYaml").ifBlank { fallbackParts.third ?: CoreState.defaultRulesConfigYaml },
-                    routingMode = RoutingMode.fromKey(o.optString("routingMode")),
                     multiProxyMode = MultiProxyMode.fromKey(o.optString("multiProxyMode")),
                     globalProxyGroup = o.optString("globalProxyGroup"),
                     globalProxyChain = chain,

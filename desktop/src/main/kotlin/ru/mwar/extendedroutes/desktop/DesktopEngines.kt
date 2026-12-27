@@ -10519,7 +10519,7 @@ object DesktopAnonymizedSimulator {
 
         val simSettings = baseSettings.copy(
             activeProfileId = parsedProfiles.firstOrNull()?.id ?: baseSettings.activeProfileId,
-            routingMode = DesktopRoutingMode.fromKey(chosenProfileObj?.optString("routingMode", baseSettings.routingMode.key)),
+            routingMode = baseSettings.routingMode,
             byeDpiEnabled = chosenProfileObj?.optBoolean("byeDpiEnabled", baseSettings.byeDpiEnabled) ?: baseSettings.byeDpiEnabled,
             byeDpiArgs = chosenProfileObj?.optString("byeDpiArgs", baseSettings.byeDpiArgs)?.ifBlank { baseSettings.byeDpiArgs } ?: baseSettings.byeDpiArgs,
             byeDpiSni = chosenProfileObj?.optString("byeDpiSni", baseSettings.byeDpiSni)?.ifBlank { baseSettings.byeDpiSni } ?: baseSettings.byeDpiSni,

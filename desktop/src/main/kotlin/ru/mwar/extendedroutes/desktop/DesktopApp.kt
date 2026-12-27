@@ -1823,10 +1823,22 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
             .joinToString("") { "%02x".format(it) }
     }.getOrElse { "${raw.length}:${raw.hashCode()}" }
 
-    private fun computeRuntimeFingerprint(s: DesktopSettings = settings, yaml: String = configYaml): String {
+    private fun computeRuntimeFingerprint(s: DesktopSettings = settings, yaml: String = configYaml): String =
+        computeFingerprintInternal(s, yaml, includeRoutingMode = true)
+
+    private fun computeSyncFingerprint(s: DesktopSettings = settings, yaml: String = configYaml): String =
+        computeFingerprintInternal(s, yaml, includeRoutingMode = false)
+
+    private fun computeFingerprintInternal(
+        s: DesktopSettings,
+        yaml: String,
+        includeRoutingMode: Boolean
+    ): String {
         val raw = buildString {
             append(DesktopYamlHelper.normalizeYaml(yaml))
-            append("|rm=").append(s.routingMode.name)
+            if (includeRoutingMode) {
+                append("|rm=").append(s.routingMode.name)
+            }
             append("|mpm=").append(s.multiProxyMode.name)
             append("|tm=").append(s.trafficMode.name)
             append("|ts=").append(s.tunStack.key)
@@ -3159,7 +3171,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
             syncHistory = DesktopStoreManager.loadSyncHistory()
             f.writeText(payload, Charsets.UTF_8)
             lastSyncedFileHash = sha256Text(payload)
-            lastSyncedLocalFingerprint = computeRuntimeFingerprint(s, configYaml)
+            lastSyncedLocalFingerprint = computeSyncFingerprint(s, configYaml)
             syncLastError = ""
             pendingSyncConflict = null
             f
@@ -3181,7 +3193,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
             syncHistory = DesktopStoreManager.loadSyncHistory()
             f.writeText(payload, Charsets.UTF_8)
             lastSyncedFileHash = sha256Text(payload)
-            lastSyncedLocalFingerprint = computeRuntimeFingerprint(s, yaml)
+            lastSyncedLocalFingerprint = computeSyncFingerprint(s, yaml)
             syncLastError = ""
         }.onFailure { err ->
             syncLastError = err.message?.takeIf { it.isNotBlank() } ?: "Ошибка записи файла"
@@ -3247,18 +3259,18 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
         if (refreshedProfiles != profiles) {
             profiles = refreshedProfiles
         }
-        if (resolvedExtYaml == configYaml && extSettings.routingMode == settings.routingMode &&
+        if (resolvedExtYaml == configYaml &&
             extSettings.byeDpiArgs == settings.byeDpiArgs && extSettings.byeDpiSni == settings.byeDpiSni
         ) {
             lastSyncedFileHash = fileHash
-            lastSyncedLocalFingerprint = computeRuntimeFingerprint()
+            lastSyncedLocalFingerprint = computeSyncFingerprint()
             if (running && settings.profilesEnabled && prevActiveProf != nextActiveProf) {
                 controllerScope.launch(Dispatchers.IO) { reloadIfRunning() }
             }
             return
         }
 
-        val currentFp = computeRuntimeFingerprint()
+        val currentFp = computeSyncFingerprint()
         val hasLocalUnsyncedChanges = lastSyncedLocalFingerprint != null && currentFp != lastSyncedLocalFingerprint
         if (!hasLocalUnsyncedChanges || settings.syncAutoOverwriteConflicts) {
             applyExternalSyncPayload(raw, fileHash, extSettings, resolvedExtYaml)
@@ -3293,6 +3305,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
         extYaml: String
     ) {
         val mergedSettings = extSettings.copy(
+            routingMode = settings.routingMode,
             autoSyncFilePath = settings.autoSyncFilePath,
             autoSyncEnabled = settings.autoSyncEnabled,
             syncAutoOverwriteConflicts = settings.syncAutoOverwriteConflicts
@@ -3314,7 +3327,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
         }
         yamlHistoryRevision++
         lastSyncedFileHash = fileHash
-        lastSyncedLocalFingerprint = computeRuntimeFingerprint(mergedSettings, extYaml)
+        lastSyncedLocalFingerprint = computeSyncFingerprint(mergedSettings, extYaml)
         syncLastError = ""
         pendingSyncConflict = null
         pendingChangesFromExternalSync = true

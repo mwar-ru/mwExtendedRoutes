@@ -9,11 +9,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import ru.mwar.extendedroutes.BuildConfig
+import ru.mwar.extendedroutes.data.ConfigHistoryManager
 import ru.mwar.extendedroutes.data.CoreState
 import ru.mwar.extendedroutes.jni.CoreBridge
+import ru.mwar.extendedroutes.service.SmartRulesOptimizer
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.util.Locale
 
@@ -412,8 +416,8 @@ object UpdateManager {
                 return ReleaseUpdateInfo(
                     latestTag = resolvedTag,
                     isNewer = isRemoteVersionNewer(resolvedTag, BuildConfig.VERSION_NAME),
-                    directApkUrl = predictableLatestDownloadUrl,
-                    fallbackApkUrl = versionedUrl,
+                    directApkUrl = versionedUrl,
+                    fallbackApkUrl = predictableLatestDownloadUrl,
                     releasePageUrl = releasePageUrl,
                     assetName = versionedName,
                     assetSizeBytes = 0L,
@@ -480,25 +484,40 @@ object UpdateManager {
                     val notes = json.optString("body", "")
                     val htmlUrl = json.optString("html_url", baseInfo.releasePageUrl)
                     val assets = json.optJSONArray("assets")
-                    var bestUrl = baseInfo.directApkUrl
-                    var fallbackUrl = baseInfo.fallbackApkUrl
-                    var assetName = baseInfo.assetName
-                    var assetSize = 0L
+                    var versionedUrl = ""
+                    var versionedName = ""
+                    var versionedSize = 0L
+                    var predictableUrl = ""
+                    var predictableSize = 0L
                     if (assets != null) {
                         for (i in 0 until assets.length()) {
                             val item = assets.getJSONObject(i)
                             val name = item.optString("name", "")
                             val dl = item.optString("browser_download_url", "")
-                            if (name.equals(PREDICTABLE_APK_NAME, ignoreCase = true) && dl.isNotBlank()) {
-                                bestUrl = dl
-                                assetSize = item.optLong("size", assetSize)
-                            } else if (name.endsWith(".apk", ignoreCase = true) && dl.isNotBlank()) {
-                                fallbackUrl = dl
-                                assetName = name
-                                if (assetSize == 0L) assetSize = item.optLong("size", 0L)
+                            if (!name.endsWith(".apk", ignoreCase = true) || dl.isBlank()) continue
+                            val size = item.optLong("size", 0L)
+                            if (name.equals(PREDICTABLE_APK_NAME, ignoreCase = true)) {
+                                predictableUrl = dl
+                                predictableSize = size
+                            } else {
+                                versionedUrl = dl
+                                versionedName = name
+                                versionedSize = size
                             }
                         }
                     }
+                    val bestUrl = when {
+                        versionedUrl.isNotBlank() -> versionedUrl
+                        predictableUrl.isNotBlank() -> predictableUrl
+                        else -> baseInfo.directApkUrl
+                    }
+                    val fallbackUrl = when {
+                        versionedUrl.isNotBlank() && predictableUrl.isNotBlank() -> predictableUrl
+                        versionedUrl.isNotBlank() -> baseInfo.fallbackApkUrl
+                        else -> baseInfo.fallbackApkUrl
+                    }
+                    val assetName = if (versionedName.isNotBlank()) versionedName else baseInfo.assetName
+                    val assetSize = if (versionedSize > 0L) versionedSize else predictableSize
                     return@runCatching Pair(
                         baseInfo.copy(
                             directApkUrl = bestUrl,
@@ -556,12 +575,18 @@ object UpdateManager {
                 .map { it.trim() }
                 .filter { it.isNotBlank() && (it.endsWith(".apk", ignoreCase = true) || it.contains("/releases/")) }
                 .distinct()
+                // Реальные версионированные APK всегда пробуем раньше резервного mwExtendedRoutes-latest.apk
+                .sortedBy { if (it.endsWith("/$PREDICTABLE_APK_NAME", ignoreCase = true)) 1 else 0 }
             require(candidates.isNotEmpty()) {
                 "Прямая ссылка на .apk не найдена в релизе — откройте страницу релиза в браузере."
             }
 
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val targetName = info.assetName.ifBlank { PREDICTABLE_APK_NAME }
+            val preferredFileName = candidates.firstOrNull()
+                ?.substringAfterLast('/')
+                ?.substringBefore('?')
+                ?.takeIf { it.endsWith(".apk", ignoreCase = true) && !it.equals(PREDICTABLE_APK_NAME, ignoreCase = true) }
+            val targetName = preferredFileName ?: info.assetName.ifBlank { PREDICTABLE_APK_NAME }
             val outFile = File(updatesDir, targetName)
             val partFile = File(updatesDir, "$targetName.part")
             val metaFile = File(updatesDir, "$targetName.meta")
@@ -580,10 +605,11 @@ object UpdateManager {
                 return@runCatching outFile
             }
 
+            val downloadRoutes = buildDownloadRoutes(context)
             var lastError: Throwable? = null
             for (candidateUrl in candidates) {
                 val attempt = runCatching {
-                    downloadSingleUrl(candidateUrl, outFile, partFile, metaFile, info.assetSizeBytes, onProgress, onDetail)
+                    downloadSingleUrl(candidateUrl, downloadRoutes, outFile, partFile, metaFile, info.assetSizeBytes, onProgress, onDetail)
                 }
                 if (attempt.isSuccess) {
                     return@runCatching attempt.getOrThrow()
@@ -597,6 +623,28 @@ object UpdateManager {
             }
             throw lastError ?: IllegalStateException("Ошибка загрузки APK")
         }
+    }
+
+    private class NonRetriableDownloadException(message: String) : IllegalStateException(message)
+
+    /**
+     * Маршруты скачивания APK:
+     * Поскольку MwVpnService исключает собственное приложение из TUN (addDisallowedApplication),
+     * при активном VPN сначала используем локальный HTTP mixed-port ядра mihomo (чтобы загрузка
+     * шла тем же маршрутом и правилами, что и трафик устройства/ПК), а затем — прямое соединение.
+     */
+    private fun buildDownloadRoutes(context: Context): List<Pair<String, Proxy>> {
+        if (!CoreState.state.value.running) {
+            return listOf("прямое" to Proxy.NO_PROXY)
+        }
+        val mixedPort = runCatching {
+            val baseYaml = ConfigHistoryManager.loadOrMigrate(context.filesDir).parts.base
+            SmartRulesOptimizer.extractMixedPort(baseYaml)
+        }.getOrDefault(7897)
+        return listOf(
+            "VPN :$mixedPort" to Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort)),
+            "прямое" to Proxy.NO_PROXY
+        )
     }
 
     private fun fmtUpdateSize(bytes: Long): String = when {
@@ -620,6 +668,7 @@ object UpdateManager {
 
     private suspend fun downloadSingleUrl(
         startUrl: String,
+        routes: List<Pair<String, Proxy>>,
         outFile: File,
         partFile: File,
         metaFile: File,
@@ -636,19 +685,29 @@ object UpdateManager {
             expectedTotal = fallbackSizeBytes
         }
 
+        val activeRoutes = routes.ifEmpty { listOf("прямое" to Proxy.NO_PROXY) }
+        var routeIdx = 0
         val maxAttempts = 8
         var attempt = 0
         var completed = false
         var lastErr: Throwable? = null
+        var lastRouteLabel = activeRoutes.first().first
 
         while (attempt < maxAttempts && !completed) {
             attempt++
+            val (routeLabel, routeProxy) = activeRoutes[routeIdx % activeRoutes.size]
+            lastRouteLabel = routeLabel
             val existingBytes = if (partFile.exists()) partFile.length() else 0L
+            var madeProgressThisAttempt = false
             if (existingBytes > 0L) {
                 val pct = if (expectedTotal > 0L) ((existingBytes * 100L) / expectedTotal).toInt().coerceIn(0, 99) else 0
                 withContext(Dispatchers.Main) {
                     onProgress(pct)
-                    onDetail("Докачка с ${fmtUpdateSize(existingBytes)} (попытка $attempt/$maxAttempts)...")
+                    onDetail("Докачка ($routeLabel) с ${fmtUpdateSize(existingBytes)} (попытка $attempt/$maxAttempts)...")
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    onDetail("Подключение ($routeLabel)...")
                 }
             }
 
@@ -656,7 +715,7 @@ object UpdateManager {
             try {
                 var currentUrl = startUrl
                 for (hop in 0 until 8) {
-                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    val c = (URL(currentUrl).openConnection(routeProxy) as HttpURLConnection).apply {
                         instanceFollowRedirects = false
                         connectTimeout = 20_000
                         readTimeout = 35_000
@@ -692,6 +751,9 @@ object UpdateManager {
                     runCatching { metaFile.delete() }
                     continue
                 }
+                if (code in listOf(400, 401, 404, 410)) {
+                    throw NonRetriableDownloadException("Ошибка загрузки APK: HTTP $code")
+                }
                 if (code !in listOf(200, 206)) {
                     error("Ошибка загрузки APK: HTTP $code")
                 }
@@ -723,6 +785,7 @@ object UpdateManager {
                             if (read <= 0) break
                             output.write(buffer, 0, read)
                             downloaded += read
+                            madeProgressThisAttempt = true
                             val now = System.currentTimeMillis()
                             val dtWin = now - lastWindowMs
                             if (dtWin >= 250L) {
@@ -736,7 +799,7 @@ object UpdateManager {
                                 val pct = if (expectedTotal > 0L) ((downloaded * 100L) / expectedTotal).toInt().coerceIn(0, 99) else 0
                                 val sizePart = if (expectedTotal > 0L) "${fmtUpdateSize(downloaded)} / ${fmtUpdateSize(expectedTotal)}" else fmtUpdateSize(downloaded)
                                 val speedPart = if (smoothedSpeed > 0L) " · ${fmtUpdateSpeed(smoothedSpeed)}" else ""
-                                val detail = "$pct% · $sizePart$speedPart"
+                                val detail = "$pct% · $sizePart$speedPart · $routeLabel"
                                 withContext(Dispatchers.Main) {
                                     onProgress(pct)
                                     onDetail(detail)
@@ -750,15 +813,32 @@ object UpdateManager {
                     throw java.io.EOFException("Обрыв загрузки APK на ${fmtUpdateSize(downloaded)} из ${fmtUpdateSize(expectedTotal)}")
                 }
                 completed = true
+            } catch (err: NonRetriableDownloadException) {
+                throw err
             } catch (err: Throwable) {
                 lastErr = err
                 val savedNow = if (partFile.exists()) partFile.length() else 0L
                 val curPct = if (expectedTotal > 0L && savedNow > 0L) ((savedNow * 100L) / expectedTotal).toInt().coerceIn(0, 99) else 0
+                val switchedRoute = !madeProgressThisAttempt && activeRoutes.size > 1
+                if (switchedRoute) {
+                    routeIdx++
+                }
                 if (attempt < maxAttempts) {
-                    val backoffMs = (1500L * attempt).coerceAtMost(7_000L)
+                    val nextLabel = activeRoutes[routeIdx % activeRoutes.size].first
+                    val backoffMs = if (switchedRoute) 800L else (1500L * attempt).coerceAtMost(7_000L)
+                    CoreState.appendLog(
+                        "WARN",
+                        "Updater",
+                        "Сбой скачивания через $routeLabel (${err.message}), следующая попытка через $nextLabel ($attempt/$maxAttempts)"
+                    )
                     withContext(Dispatchers.Main) {
                         onProgress(curPct)
-                        onDetail("Обрыв на $curPct% — автодокачка ($attempt/$maxAttempts)...")
+                        val msg = if (switchedRoute) {
+                            "Обрыв ($routeLabel) — пробуем $nextLabel ($attempt/$maxAttempts)..."
+                        } else {
+                            "Обрыв на $curPct% — автодокачка ($attempt/$maxAttempts)..."
+                        }
+                        onDetail(msg)
                     }
                     kotlinx.coroutines.delay(backoffMs)
                 }
@@ -785,7 +865,7 @@ object UpdateManager {
             onProgress(100)
             onDetail(finalDetail)
         }
-        CoreState.appendLog("INFO", "Updater", "APK загружен: ${outFile.name} (${outFile.length() / 1024} КБ)")
+        CoreState.appendLog("INFO", "Updater", "APK загружен через $lastRouteLabel: ${outFile.name} (${outFile.length() / 1024} КБ)")
         return outFile
     }
 

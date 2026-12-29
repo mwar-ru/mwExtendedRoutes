@@ -932,6 +932,7 @@ internal fun sortSniDomainsByTestsOrAlphabet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DashboardByeDpiConnectionCard(
     state: CoreUiState,

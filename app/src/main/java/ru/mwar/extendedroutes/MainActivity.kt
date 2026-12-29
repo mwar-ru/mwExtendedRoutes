@@ -2401,6 +2401,8 @@ internal object UiPersistPrefs {
     const val KEY_SETTINGS_ACCENT_ADVANCED_EXPANDED = "settings_accent_advanced_expanded"
     const val KEY_BYEDPI_SMART_TARGETS_EXPANDED = "byedpi_smart_targets_expanded"
     const val KEY_BYEDPI_STRATEGY_FILTER_TAB = "byedpi_strategy_filter_tab"
+    const val KEY_BYEDPI_SUB_TAB = "byedpi_sub_tab"
+    const val KEY_BYEDPI_TEST_MODE = "byedpi_test_mode"
     const val KEY_ANDROID_MINIMAL_MODE = "android_minimal_mode"
     const val KEY_MINIMAL_V0911_MIGRATED = "minimal_mode_v0911_migrated"
     const val KEY_DISMISSED_UDP_QUIC_SUFFIXES = "dismissed_udp_quic_suffixes"

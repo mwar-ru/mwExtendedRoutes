@@ -1150,7 +1150,7 @@ enum class DesktopDpiEngineType(val badge: String) {
 }
 
 enum class DesktopUnifiedTestScope(val label: String) {
-    ALL("Все (ByeDPI + Zapret)"),
+    ALL("Все движки"),
     ENABLED("Включённые"),
     BYEDPI_ONLY("Только ByeDPI"),
     ZAPRET_ONLY("Только Zapret"),

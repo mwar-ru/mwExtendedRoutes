@@ -8107,7 +8107,11 @@ object DesktopYamlHelper {
         )
 
         val preSanitized = sanitizeUnknownTargetsToDirect(yaml).first
-        val expanded = expandMultiHopRules(preSanitized, priorityMode = settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY)
+        val expanded = expandMultiHopRules(
+            yaml = preSanitized,
+            priorityMode = settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY,
+            byeDpiDisabled = !settings.byeDpiEnabled
+        )
         return sanitizeUnknownTargetsToDirect(expanded, stripUnexpandedModePrefixes = true).first
     }
 
@@ -8624,7 +8628,43 @@ object DesktopYamlHelper {
         return lines.joinToString("\n")
     }
 
-    private fun expandMultiHopRules(yaml: String, priorityMode: Boolean): String {
+    private fun resolveDesktopPrioProbeSpec(
+        ruleType: String,
+        rawValue: String,
+        firstHopIsLocal: Boolean
+    ): Triple<String, String, String>? {
+        val rt = ruleType.trim().uppercase(Locale.US)
+        if (rt != "DOMAIN" && rt != "DOMAIN-SUFFIX") return null
+        val d = rawValue.trim()
+            .lowercase(Locale.US)
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore("?")
+            .substringBefore("#")
+            .substringBefore(":")
+            .removePrefix("*.")
+            .trimStart('.')
+            .trimEnd('.')
+        if (d.length < 4 || !d.contains('.')) return null
+        if (d.endsWith(".local") || d.endsWith(".lan") || d.endsWith(".arpa") || d == "localhost") return null
+        if (Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$").matches(d)) return null
+        if (!Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$").matches(d)) return null
+        val status = if (firstHopIsLocal) "200-399/401/404/405" else "200-450"
+        return when (d) {
+            "googlevideo.com" -> Triple(d, "https://redirector.googlevideo.com/generate_204", "204")
+            "ytimg.com", "i.ytimg.com" -> Triple(d, "https://i.ytimg.com/generate_204", "204")
+            "ggpht.com" -> Triple(d, "https://yt3.ggpht.com/favicon.ico", status)
+            "gstatic.com" -> Triple(d, "https://www.gstatic.com/generate_204", "204")
+            else -> Triple(d, "https://$d/", status)
+        }
+    }
+
+    private fun expandMultiHopRules(
+        yaml: String,
+        priorityMode: Boolean,
+        byeDpiDisabled: Boolean = false
+    ): String {
         val lines = yaml.replace("\r\n", "\n").split("\n").toMutableList()
         val proxyBlocks = extractConcreteProxyBlocks(yaml)
         val groupMembers = extractGroupMembersMap(yaml)
@@ -8665,6 +8705,7 @@ object DesktopYamlHelper {
             groupMembers.keys.forEach { add(it.lowercase(Locale.US)) }
         }
         var inRules = false
+        var prioGroupCounter = 0
 
         for (i in lines.indices) {
             val line = lines[i]
@@ -8685,13 +8726,14 @@ object DesktopYamlHelper {
             if (ruleType == "AND" || ruleType == "OR" || ruleType == "NOT" || ruleType == "SUB-RULE") continue
             val isMatch = ruleType == "MATCH"
             val targetStart = if (isMatch) 1 else 2
+            val ruleValue = if (!isMatch && parts.size >= 2) parts[1] else ""
             val tail = parts.drop(targetStart)
             val modifiers = tail.filter { it.equals("no-resolve", true) || it.equals("src", true) }
             val rawTargetJoined = tail.filterNot { it.equals("no-resolve", true) || it.equals("src", true) }.joinToString(",")
             val explicitMode = hasExplicitModeToken(rawTargetJoined)
             val (ruleMode, rawHops) = parseTargetWithMode(rawTargetJoined)
             if (rawHops.isEmpty()) continue
-            val hops = rawHops.filter { it.lowercase(Locale.US) in validNamesLower }
+            var hops = rawHops.filter { it.lowercase(Locale.US) in validNamesLower }
             if (hops.isEmpty()) {
                 val rebuiltDirect = (parts.take(targetStart) + listOf("DIRECT") + modifiers).joinToString(",")
                 val safeDirect = if (rebuiltDirect.contains(": ") || rebuiltDirect.contains(" #") || rebuiltDirect.endsWith(":")) {
@@ -8702,8 +8744,22 @@ object DesktopYamlHelper {
                 lines[i] = "  - $safeDirect"
                 continue
             }
+
+            val effectivePriority = when (ruleMode) {
+                DesktopRuleMultiHopMode.CHAIN -> false
+                DesktopRuleMultiHopMode.PRIO -> true
+                DesktopRuleMultiHopMode.DEFAULT -> priorityMode
+            }
+            var skippedDisabledByeDpi = false
+            if (effectivePriority && byeDpiDisabled && hops.size >= 2) {
+                val withoutByeDpi = hops.filterNot { it.equals("ByeDPI", ignoreCase = true) }
+                if (withoutByeDpi.isNotEmpty() && withoutByeDpi.size < hops.size) {
+                    hops = withoutByeDpi
+                    skippedDisabledByeDpi = true
+                }
+            }
             if (hops.size < 2) {
-                if (explicitMode || hops.size != rawHops.size) {
+                if (explicitMode || hops.size != rawHops.size || skippedDisabledByeDpi) {
                     val rebuiltSingle = (parts.take(targetStart) + listOf(hops.first()) + modifiers).joinToString(",")
                     val safeSingle = if (rebuiltSingle.contains(": ") || rebuiltSingle.contains(" #") || rebuiltSingle.endsWith(":")) {
                         yamlQuoteSafe(rebuiltSingle)
@@ -8715,26 +8771,39 @@ object DesktopYamlHelper {
                 continue
             }
 
-            val effectivePriority = when (ruleMode) {
-                DesktopRuleMultiHopMode.CHAIN -> false
-                DesktopRuleMultiHopMode.PRIO -> true
-                DesktopRuleMultiHopMode.DEFAULT -> priorityMode
+            val firstHopLower = hops.first().lowercase(Locale.US)
+            val firstHopIsLocal = firstHopLower == "direct" || firstHopLower == "byedpi" || firstHopLower == "zapret"
+            val domainProbe = if (effectivePriority) {
+                resolveDesktopPrioProbeSpec(ruleType, ruleValue, firstHopIsLocal)
+            } else {
+                null
             }
-            val key = (if (effectivePriority) "prio:" else "chain:") + hops.joinToString("->") { it.lowercase(Locale.US) }
+            val key = if (effectivePriority) {
+                val domainPart = domainProbe?.first.orEmpty()
+                "prio:$domainPart:" + hops.joinToString("->") { it.lowercase(Locale.US) }
+            } else {
+                "chain:" + hops.joinToString("->") { it.lowercase(Locale.US) }
+            }
             val finalTarget = targetByKey[key] ?: run {
                 if (effectivePriority) {
-                    val baseGroup = "Приоритет · " + hops.joinToString(" | ")
+                    prioGroupCounter++
+                    val domainSuffix = if (domainProbe != null) " (${domainProbe.first})" else ""
+                    val baseGroup = "Приоритет · " + hops.joinToString(" | ") + domainSuffix
                     val synthGroup = allocUniqueName(baseGroup)
                     val membersYaml = hops.joinToString("\n") { "      - ${yamlQuoteSafe(it)}" }
+                    val checkUrl = domainProbe?.second ?: "https://www.gstatic.com/generate_204"
+                    val expectedStatus = domainProbe?.third ?: "204"
+                    val intervalSec = if (domainProbe != null) 20 else 15
+                    val lazyFlag = prioGroupCounter > 30
                     val block = buildString {
                         append("  - name: ${yamlQuoteSafe(synthGroup)}\n")
                         append("    type: fallback\n")
-                        append("    url: https://www.gstatic.com/generate_204\n")
-                        append("    expected-status: 204\n")
-                        append("    interval: 25\n")
-                        append("    timeout: 2500\n")
-                        append("    max-failed-times: 2\n")
-                        append("    lazy: true\n")
+                        append("    url: $checkUrl\n")
+                        append("    expected-status: $expectedStatus\n")
+                        append("    interval: $intervalSec\n")
+                        append("    timeout: 2000\n")
+                        append("    max-failed-times: 1\n")
+                        append("    lazy: $lazyFlag\n")
                         append("    proxies:\n")
                         append(membersYaml)
                     }
@@ -9405,12 +9474,13 @@ object DesktopYamlHelper {
                     fun checkMultiHopSemantics(ruleMode: DesktopRuleMultiHopMode, hops: List<String>) {
                         if (hops.size < 2) return
                         if (ruleMode == DesktopRuleMultiHopMode.PRIO) {
-                            if (hops.first().equals("DIRECT", ignoreCase = true)) {
+                            val isDomainRule = rType == "DOMAIN" || rType == "DOMAIN-SUFFIX"
+                            if (hops.first().equals("DIRECT", ignoreCase = true) && !isDomainRule) {
                                 issues.add(
                                     DesktopYamlValidationIssue(
                                         lineNo,
                                         DesktopYamlIssueSeverity.WARNING,
-                                        "«DIRECT» первым в «Приоритете» (fallback): mihomo проверяет доступность gstatic.com, поэтому почти всегда выберет DIRECT даже если сам сайт заблокирован"
+                                        "«DIRECT» первым в «Приоритете» (fallback) для не-доменного правила: mihomo проверяет gstatic.com и почти всегда выберет DIRECT"
                                     )
                                 )
                             }
@@ -9913,7 +9983,12 @@ object DesktopYamlHelper {
             return out
         }
 
-        fun resolveMultiHopTarget(ruleMode: DesktopRuleMultiHopMode, hops: List<String>): Pair<String, List<String>> {
+        fun resolveMultiHopTarget(
+            ruleMode: DesktopRuleMultiHopMode,
+            hops: List<String>,
+            ruleType: String = "",
+            ruleValue: String = ""
+        ): Pair<String, List<String>> {
             val cleanHops = hops.filter { it.isNotBlank() }
             if (cleanHops.isEmpty()) return "DIRECT" to listOf("DIRECT")
             if (cleanHops.size == 1) {
@@ -9926,9 +10001,16 @@ object DesktopYamlHelper {
                 DesktopRuleMultiHopMode.DEFAULT -> priorityMode
             }
             return if (effectivePriority) {
-                val prioName = "Приоритет · " + cleanHops.joinToString(" | ")
-                val liveSelected = liveMap[prioName]?.takeIf { it.isNotBlank() }
-                    ?: liveMapLower[prioName.lowercase(Locale.US)]?.takeIf { it.isNotBlank() }
+                val probeDomain = resolveDesktopPrioProbeSpec(ruleType, ruleValue, true)?.first
+                val basePrioName = "Приоритет · " + cleanHops.joinToString(" | ")
+                val domainPrioName = if (probeDomain != null) "$basePrioName ($probeDomain)" else null
+                val prioName = domainPrioName ?: basePrioName
+                val liveSelected = (if (domainPrioName != null) {
+                    liveMap[domainPrioName]?.takeIf { it.isNotBlank() }
+                        ?: liveMapLower[domainPrioName.lowercase(Locale.US)]?.takeIf { it.isNotBlank() }
+                } else null)
+                    ?: liveMap[basePrioName]?.takeIf { it.isNotBlank() }
+                    ?: liveMapLower[basePrioName.lowercase(Locale.US)]?.takeIf { it.isNotBlank() }
                     ?: cleanHops.first()
                 val branch = expandChain(liveSelected)
                 prioName to (listOf(prioName) + branch)
@@ -9966,7 +10048,7 @@ object DesktopYamlHelper {
             val rType = parts.firstOrNull().orEmpty().uppercase(Locale.US)
             if (rType == "MATCH") {
                 val (rMode, tail) = parseTargetWithMode(parts.drop(1).joinToString(","))
-                val (target, chain) = resolveMultiHopTarget(rMode, tail)
+                val (target, chain) = resolveMultiHopTarget(rMode, tail, rType, "")
                 return DesktopSimulatedRoute(hostOnly, "MATCH", target, chain)
             }
             if (parts.size < 3) continue
@@ -9989,7 +10071,7 @@ object DesktopYamlHelper {
                 else -> false
             }
             if (matched) {
-                val (target, chain) = resolveMultiHopTarget(rMode, tail)
+                val (target, chain) = resolveMultiHopTarget(rMode, tail, rType, rVal)
                 return DesktopSimulatedRoute(hostOnly, "$rType,$rVal", target, chain)
             }
         }

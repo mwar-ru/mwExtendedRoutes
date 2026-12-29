@@ -856,13 +856,12 @@ class MwVpnService : VpnService() {
                         .filter { it.enabled }
                         .map { it.name }
                         .toSet()
-                    val validHops = ui.appsOnlyProxyTarget.split(",")
-                        .map { it.trim() }
-                        .filter { hop ->
-                            hop.isNotEmpty() && (hop in activeGroups || hop in activeProxyNames || hop.equals("DIRECT", ignoreCase = true))
-                        }
+                    val (parsedAppsMode, parsedAppsHops) = ProxyLinkParser.parseTargetWithMode(ui.appsOnlyProxyTarget)
+                    val validHops = parsedAppsHops.filter { hop ->
+                        hop.isNotEmpty() && (hop in activeGroups || hop in activeProxyNames || hop.equals("DIRECT", ignoreCase = true))
+                    }
                     val targetExpr = when {
-                        validHops.isNotEmpty() -> validHops.joinToString(",")
+                        validHops.isNotEmpty() -> ProxyLinkParser.formatTargetWithMode(validHops, parsedAppsMode)
                         effectiveGlobalGroup.isNotBlank() && effectiveGlobalGroup in activeGroups -> effectiveGlobalGroup
                         activeGroups.isNotEmpty() -> activeGroups.first()
                         activeProxyNames.isNotEmpty() -> activeProxyNames.first()
@@ -978,7 +977,12 @@ class MwVpnService : VpnService() {
 
         val (preSanitizedYaml, preReplacedTargets) = ProxyLinkParser.sanitizeUnknownTargetsToDirect(quicInjectedYaml)
         val priorityMode = uiForQuic.multiProxyMode == ru.mwar.extendedroutes.data.MultiProxyMode.PRIORITY
-        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(preSanitizedYaml, priorityMode = priorityMode)
+        val byeDpiDisabledNow = !ByeDpiPrefs.load(this).enabled
+        val expanded = ProxyLinkParser.expandProxyChainsInRuntimeYaml(
+            fullYaml = preSanitizedYaml,
+            priorityMode = priorityMode,
+            byeDpiDisabled = byeDpiDisabledNow
+        )
         expanded.warnings.forEach { warn ->
             CoreState.appendLog("WARN", "Chain", warn)
         }

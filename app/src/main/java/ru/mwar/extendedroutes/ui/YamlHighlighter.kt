@@ -1156,12 +1156,13 @@ object YamlValidatorAndSimulator {
                         if (hops.size < 2) return
                         val isPrio = modeTok in setOf("PRIO", "PRIORITY", "FALLBACK")
                         if (isPrio) {
-                            if (hops.first().equals("DIRECT", ignoreCase = true)) {
+                            val isDomainRule = rType == "DOMAIN" || rType == "DOMAIN-SUFFIX"
+                            if (hops.first().equals("DIRECT", ignoreCase = true) && !isDomainRule) {
                                 issues.add(
                                     YamlValidationIssue(
                                         lineNo,
                                         YamlIssueSeverity.WARNING,
-                                        "«DIRECT» первым в «Приоритете» (fallback): mihomo проверяет gstatic.com и почти всегда выберет DIRECT даже если сам сайт заблокирован"
+                                        "«DIRECT» первым в «Приоритете» (fallback) для не-доменного правила: mihomo проверяет gstatic.com и почти всегда выберет DIRECT"
                                     )
                                 )
                             }
@@ -1644,7 +1645,32 @@ object YamlValidatorAndSimulator {
             return out
         }
 
-        fun resolveMultiHop(tailRaw: List<String>): Pair<String, List<String>> {
+        fun normalizePrioProbeDomain(ruleType: String, rawValue: String): String? {
+            val rt = ruleType.trim().uppercase(java.util.Locale.US)
+            if (rt != "DOMAIN" && rt != "DOMAIN-SUFFIX") return null
+            val d = rawValue.trim()
+                .lowercase(java.util.Locale.US)
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore("/")
+                .substringBefore("?")
+                .substringBefore("#")
+                .substringBefore(":")
+                .removePrefix("*.")
+                .trimStart('.')
+                .trimEnd('.')
+            if (d.length < 4 || !d.contains('.')) return null
+            if (d.endsWith(".local") || d.endsWith(".lan") || d.endsWith(".arpa") || d == "localhost") return null
+            if (Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$").matches(d)) return null
+            if (!Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$").matches(d)) return null
+            return d
+        }
+
+        fun resolveMultiHop(
+            tailRaw: List<String>,
+            ruleType: String = "",
+            ruleValue: String = ""
+        ): Pair<String, List<String>> {
             val firstTok = tailRaw.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
             val explicitPrio = firstTok in setOf("PRIO", "PRIORITY", "FALLBACK")
             val explicitChain = firstTok == "CHAIN"
@@ -1662,9 +1688,16 @@ object YamlValidatorAndSimulator {
                 else -> priorityMode
             }
             return if (effectivePriority) {
-                val prioName = "Приоритет · " + hops.joinToString(" | ")
-                val liveSelected = liveGroupNow[prioName]?.takeIf { it.isNotBlank() }
-                    ?: liveNowLower[prioName.lowercase(java.util.Locale.US)]?.takeIf { it.isNotBlank() }
+                val probeDomain = normalizePrioProbeDomain(ruleType, ruleValue)
+                val basePrioName = "Приоритет · " + hops.joinToString(" | ")
+                val domainPrioName = if (probeDomain != null) "$basePrioName ($probeDomain)" else null
+                val prioName = domainPrioName ?: basePrioName
+                val liveSelected = (if (domainPrioName != null) {
+                    liveGroupNow[domainPrioName]?.takeIf { it.isNotBlank() }
+                        ?: liveNowLower[domainPrioName.lowercase(java.util.Locale.US)]?.takeIf { it.isNotBlank() }
+                } else null)
+                    ?: liveGroupNow[basePrioName]?.takeIf { it.isNotBlank() }
+                    ?: liveNowLower[basePrioName.lowercase(java.util.Locale.US)]?.takeIf { it.isNotBlank() }
                     ?: hops.first()
                 val branch = expandChain(liveSelected)
                 prioName to (listOf(prioName) + branch)
@@ -1701,7 +1734,7 @@ object YamlValidatorAndSimulator {
             val rType = parts.firstOrNull().orEmpty().uppercase(java.util.Locale.US)
             if (rType == "MATCH") {
                 val tailRaw = parts.drop(1).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
-                val (target, chain) = resolveMultiHop(tailRaw)
+                val (target, chain) = resolveMultiHop(tailRaw, rType, "")
                 return SimulatedRouteResult(hostOnly, "MATCH", target, chain)
             }
             if (parts.size < 3) continue
@@ -1724,7 +1757,7 @@ object YamlValidatorAndSimulator {
                 else -> false
             }
             if (matched) {
-                val (target, chain) = resolveMultiHop(tailRaw)
+                val (target, chain) = resolveMultiHop(tailRaw, rType, rVal)
                 return SimulatedRouteResult(hostOnly, "$rType,$rVal", target, chain)
             }
         }

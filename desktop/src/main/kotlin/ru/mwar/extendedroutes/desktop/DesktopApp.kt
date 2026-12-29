@@ -2234,10 +2234,14 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
                     .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
                     .replace(Regex("\\s+#\\d+$"), "")
                     .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
-                head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> head
-                    .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
-                    .replace(Regex("\\s+#\\d+$"), "")
-                    .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+                head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> {
+                    val prioHops = head
+                        .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
+                        .replace(Regex("\\s+#\\d+$"), "")
+                        .replace(Regex("\\s*\\([^()]+\\)\\s*$"), "")
+                        .split("|").map { it.trim() }.filter { it.isNotEmpty() }
+                    if (prioHops.size >= 2) "PRIO," + prioHops.joinToString(",") else prioHops.joinToString(",")
+                }
                 else -> head
             }.ifBlank { "DIRECT" }
         }
@@ -20549,10 +20553,14 @@ private fun DesktopLogAndTopologyTab(
                             .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
                             .replace(Regex("\\s+#\\d+$"), "")
                             .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
-                        head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> head
-                            .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
-                            .replace(Regex("\\s+#\\d+$"), "")
-                            .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+                        head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> {
+                            val prioHops = head
+                                .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
+                                .replace(Regex("\\s+#\\d+$"), "")
+                                .replace(Regex("\\s*\\([^()]+\\)\\s*$"), "")
+                                .split("|").map { it.trim() }.filter { it.isNotEmpty() }
+                            if (prioHops.size >= 2) "PRIO," + prioHops.joinToString(",") else prioHops.joinToString(",")
+                        }
                         else -> head
                     }.ifBlank { "DIRECT" }
 
@@ -20975,6 +20983,7 @@ private fun DesktopLogAndTopologyTab(
                                 isPriorityToken(rawToken) -> rawToken
                                     .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
                                     .replace(Regex("\\s+#\\d+$"), "")
+                                    .replace(Regex("\\s*\\([^()]+\\)\\s*$"), "")
                                     .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: rawToken
                                 else -> rawToken
                             }

@@ -167,6 +167,7 @@ private fun parsePriorityChainDisplay(
     val fallbackCandidate = parts[prioIdx]
         .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
         .replace(Regex("""\s+#\d+$"""), "")
+        .replace(Regex("""\s*\([^()]+\)\s*$"""), "")
         .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: parts[prioIdx]
     return PriorityChainDisplay(
         priorityHeader = prioHeader,
@@ -190,6 +191,7 @@ private fun nodeAccentColor(
         isPriorityNodeName(clean) -> clean
             .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
             .replace(Regex("\\s+#\\d+$"), "")
+            .replace(Regex("\\s*\\([^()]+\\)\\s*$"), "")
             .split("|").map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: clean
         else -> clean
     }
@@ -1963,10 +1965,14 @@ private fun LiveTopologyCanvasCard(
                 .removePrefix("Цепочка ·").removePrefix("Цепочка:").trim()
                 .replace(Regex("\\s+#\\d+$"), "")
                 .split("»").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
-            head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> head
-                .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
-                .replace(Regex("\\s+#\\d+$"), "")
-                .split("|").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+            head.startsWith("Приоритет ·") || head.startsWith("Приоритет:") -> {
+                val prioHops = head
+                    .removePrefix("Приоритет ·").removePrefix("Приоритет:").trim()
+                    .replace(Regex("\\s+#\\d+$"), "")
+                    .replace(Regex("\\s*\\([^()]+\\)\\s*$"), "")
+                    .split("|").map { it.trim() }.filter { it.isNotEmpty() }
+                if (prioHops.size >= 2) "PRIO," + prioHops.joinToString(",") else prioHops.joinToString(",")
+            }
             else -> head
         }.ifBlank { "DIRECT" }
 

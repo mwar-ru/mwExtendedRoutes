@@ -2436,15 +2436,49 @@ object ProxyLinkParser {
         return out.joinToString("\n")
     }
 
+    private fun resolvePrioProbeSpec(
+        ruleType: String,
+        rawValue: String,
+        firstHopIsLocal: Boolean
+    ): Triple<String, String, String>? {
+        val rt = ruleType.trim().uppercase(Locale.US)
+        if (rt != "DOMAIN" && rt != "DOMAIN-SUFFIX") return null
+        val d = rawValue.trim()
+            .lowercase(Locale.US)
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore("?")
+            .substringBefore("#")
+            .substringBefore(":")
+            .removePrefix("*.")
+            .trimStart('.')
+            .trimEnd('.')
+        if (d.length < 4 || !d.contains('.')) return null
+        if (d.endsWith(".local") || d.endsWith(".lan") || d.endsWith(".arpa") || d == "localhost") return null
+        if (Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$").matches(d)) return null
+        if (!Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$").matches(d)) return null
+        val status = if (firstHopIsLocal) "200-399/401/404/405" else "200-450"
+        return when (d) {
+            "googlevideo.com" -> Triple(d, "https://redirector.googlevideo.com/generate_204", "204")
+            "ytimg.com", "i.ytimg.com" -> Triple(d, "https://i.ytimg.com/generate_204", "204")
+            "ggpht.com" -> Triple(d, "https://yt3.ggpht.com/favicon.ico", status)
+            "gstatic.com" -> Triple(d, "https://www.gstatic.com/generate_204", "204")
+            else -> Triple(d, "https://$d/", status)
+        }
+    }
+
     /**
      * Разворачивает многоузловые правила (- TYPE,VAL,Proxy-1,Proxy-2,Proxy-3)
      * только в памяти (runtimeYaml), не изменяя исходный config.yaml пользователя:
-     * - priorityMode = false: нативные mihomo-цепочки через dialer-proxy (__mw_chain_N_hM);
-     * - priorityMode = true: группы отказоустойчивого приоритета type: fallback (__mw_prio_N).
+     * - priorityMode = false: нативные mihomo-цепочки через dialer-proxy;
+     * - priorityMode = true: группы отказоустойчивого приоритета type: fallback
+     *   (для DOMAIN / DOMAIN-SUFFIX проверяется сам целевой домен, а не только gstatic.com).
      */
     fun expandProxyChainsInRuntimeYaml(
         fullYaml: String,
-        priorityMode: Boolean = false
+        priorityMode: Boolean = false,
+        byeDpiDisabled: Boolean = false
     ): ProxyChainExpandResult {
         val normalized = fullYaml.replace("\r\n", "\n")
         val lines = normalized.split('\n').toMutableList()
@@ -2494,6 +2528,7 @@ object ProxyLinkParser {
         }
         val warnings = mutableListOf<String>()
         var chainCounter = 0
+        var prioGroupCounter = 0
         var strippedModeOnly = false
 
         for (i in rulesRange) {
@@ -2504,7 +2539,7 @@ object ProxyLinkParser {
             val (ruleMode, rawHops) = parseTargetWithMode(parsed.target)
             if (rawHops.isEmpty()) continue
             val missingHops = rawHops.filter { it.lowercase() !in validNamesLower }
-            val hops = rawHops.filter { it.lowercase() in validNamesLower }
+            var hops = rawHops.filter { it.lowercase() in validNamesLower }
             if (missingHops.isNotEmpty()) {
                 warnings.add("Стр. ${i + 1}: неизвестный узел «${missingHops.joinToString(", ")}» заменён на DIRECT/пропущен")
             }
@@ -2520,8 +2555,22 @@ object ProxyLinkParser {
                 strippedModeOnly = true
                 continue
             }
+
+            val effectivePriority = when (ruleMode) {
+                RuleMultiHopMode.CHAIN -> false
+                RuleMultiHopMode.PRIO -> true
+                RuleMultiHopMode.DEFAULT -> priorityMode
+            }
+            var skippedDisabledByeDpi = false
+            if (effectivePriority && byeDpiDisabled && hops.size >= 2) {
+                val withoutByeDpi = hops.filterNot { it.equals("ByeDPI", ignoreCase = true) }
+                if (withoutByeDpi.isNotEmpty() && withoutByeDpi.size < hops.size) {
+                    hops = withoutByeDpi
+                    skippedDisabledByeDpi = true
+                }
+            }
             if (hops.size < 2) {
-                if (explicitMode || missingHops.isNotEmpty()) {
+                if (explicitMode || missingHops.isNotEmpty() || skippedDisabledByeDpi) {
                     lines[i] = formatRuleLine(
                         enabled = true,
                         ruleType = parsed.ruleType,
@@ -2535,27 +2584,40 @@ object ProxyLinkParser {
                 continue
             }
 
-            val effectivePriority = when (ruleMode) {
-                RuleMultiHopMode.CHAIN -> false
-                RuleMultiHopMode.PRIO -> true
-                RuleMultiHopMode.DEFAULT -> priorityMode
+            val firstHopLower = hops.first().lowercase(Locale.US)
+            val firstHopIsLocal = firstHopLower == "direct" || firstHopLower == "byedpi" || firstHopLower == "zapret"
+            val domainProbe = if (effectivePriority) {
+                resolvePrioProbeSpec(parsed.ruleType, parsed.value, firstHopIsLocal)
+            } else {
+                null
             }
-            val chainKey = (if (effectivePriority) "prio:" else "chain:") + hops.joinToString("->") { it.lowercase() }
+            val chainKey = if (effectivePriority) {
+                val domainPart = domainProbe?.first.orEmpty()
+                "prio:$domainPart:" + hops.joinToString("->") { it.lowercase() }
+            } else {
+                "chain:" + hops.joinToString("->") { it.lowercase() }
+            }
             val finalTarget = chainTargetByKey[chainKey] ?: run {
                 if (effectivePriority) {
                     chainCounter++
-                    val baseGroupName = "Приоритет · " + hops.joinToString(" | ")
+                    prioGroupCounter++
+                    val domainSuffix = if (domainProbe != null) " (${domainProbe.first})" else ""
+                    val baseGroupName = "Приоритет · " + hops.joinToString(" | ") + domainSuffix
                     val synthGroupName = allocUniqueName(baseGroupName)
                     val proxiesListYaml = hops.joinToString("\n") { "      - ${yamlQuote(it)}" }
+                    val checkUrl = domainProbe?.second ?: "https://www.gstatic.com/generate_204"
+                    val expectedStatus = domainProbe?.third ?: "204"
+                    val intervalSec = if (domainProbe != null) 20 else 15
+                    val lazyFlag = prioGroupCounter > 30
                     val groupBlock = buildString {
                         append("  - name: ${yamlQuote(synthGroupName)}\n")
                         append("    type: fallback\n")
-                        append("    url: https://www.gstatic.com/generate_204\n")
-                        append("    expected-status: 204\n")
-                        append("    interval: 25\n")
-                        append("    timeout: 2500\n")
-                        append("    max-failed-times: 2\n")
-                        append("    lazy: true\n")
+                        append("    url: $checkUrl\n")
+                        append("    expected-status: $expectedStatus\n")
+                        append("    interval: $intervalSec\n")
+                        append("    timeout: 2000\n")
+                        append("    max-failed-times: 1\n")
+                        append("    lazy: $lazyFlag\n")
                         append("    proxies:\n")
                         append(proxiesListYaml)
                     }

@@ -5742,7 +5742,8 @@ private fun MwAppRoot(
                         onDismissMigration()
                     },
                     pendingJumpLine = pendingConfigJumpLine,
-                    onConsumePendingJumpLine = { pendingConfigJumpLine = null }
+                    onConsumePendingJumpLine = { pendingConfigJumpLine = null },
+                    globalPriorityMode = coreState.multiProxyMode == MultiProxyMode.PRIORITY
                 )
                         }
                     }
@@ -17237,7 +17238,8 @@ private fun ConfigTab(
     onApplyQuickConfigYaml: (String, String) -> Unit = { _, _ -> },
     onDismissMigration: () -> Unit,
     pendingJumpLine: Int? = null,
-    onConsumePendingJumpLine: () -> Unit = {}
+    onConsumePendingJumpLine: () -> Unit = {},
+    globalPriorityMode: Boolean = false
 ) {
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -17891,9 +17893,7 @@ private fun ConfigTab(
         if (!splitBlocks && !isViewingDefault) {
             unifiedField.text
         } else {
-            listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
-                .filter { it.isNotEmpty() }
-                .joinToString("\n")
+            ConfigParts(effBaseField.text, effProxiesField.text, effRulesField.text).combineToConfigYaml()
         }
     }
 
@@ -17965,9 +17965,9 @@ private fun ConfigTab(
         var showValidationIssues by remember { mutableStateOf(false) }
         var showSaveErrorConfirm by remember { mutableStateOf(false) }
         var yamlValidationIssues by remember { mutableStateOf<List<YamlValidationIssue>>(emptyList()) }
-        LaunchedEffect(currentComposedYaml) {
+        LaunchedEffect(currentComposedYaml, globalPriorityMode) {
             delay(240)
-            yamlValidationIssues = YamlValidatorAndSimulator.validateYaml(currentComposedYaml)
+            yamlValidationIssues = YamlValidatorAndSimulator.validateYaml(currentComposedYaml, globalPriorityMode)
             if (yamlValidationIssues.isEmpty()) showValidationIssues = false
         }
         val yamlErrorCount = remember(yamlValidationIssues) {
@@ -17979,21 +17979,43 @@ private fun ConfigTab(
         LaunchedEffect(currentComposedYaml) {
             jumpedIssueHighlight = null
         }
+        /**
+         * Точное отображение 1-based номера строки в склеенном YAML (combineToConfigYaml: trim + "\n\n")
+         * обратно в (индекс секции 0..2, 0-based индекс строки в сыром тексте этой секции).
+         */
+        fun mapGlobalLineToSplitLocation(oneBasedGlobalLine: Int, parts: List<String>): Pair<Int, Int> {
+            val targetIdx = (oneBasedGlobalLine - 1).coerceAtLeast(0)
+            var globalCursor = 0
+            var seenNonEmpty = false
+            var lastSec = 0
+            var lastLine = 0
+            for (sec in 0..2) {
+                val raw = parts[sec].replace("\r\n", "\n").replace("\r", "\n")
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) continue
+                val firstNonWs = raw.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+                val leadingBlankLines = raw.substring(0, firstNonWs).count { it == '\n' }
+                val trimmedLineCount = trimmed.count { it == '\n' } + 1
+                if (seenNonEmpty) {
+                    if (targetIdx == globalCursor) return sec to leadingBlankLines
+                    globalCursor += 1 // пустая строка-разделитель от joinToString("\n\n")
+                }
+                seenNonEmpty = true
+                lastSec = sec
+                lastLine = leadingBlankLines + trimmedLineCount - 1
+                if (targetIdx < globalCursor + trimmedLineCount) {
+                    return sec to (leadingBlankLines + (targetIdx - globalCursor))
+                }
+                globalCursor += trimmedLineCount
+            }
+            return lastSec to lastLine
+        }
         fun formatYamlIssueLocation(oneBasedGlobalLine: Int): String {
-            val targetLineIdx = (oneBasedGlobalLine - 1).coerceAtLeast(0)
             if (!splitBlocks && !isViewingDefault) return "стр. $oneBasedGlobalLine"
             val parts = listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
             val labels = listOf("1. Основной", "2. Прокси", "3. Группы и правила")
-            var remaining = targetLineIdx
-            for (sec in 0..2) {
-                val linesInSec = if (parts[sec].isEmpty()) 0 else parts[sec].count { it == '\n' } + 1
-                if (remaining < linesInSec || sec == 2) {
-                    val localLine = (remaining + 1).coerceAtLeast(1)
-                    return "${labels[sec]} · стр. $localLine"
-                }
-                remaining -= linesInSec
-            }
-            return "стр. $oneBasedGlobalLine"
+            val (sec, localZeroBased) = mapGlobalLineToSplitLocation(oneBasedGlobalLine, parts)
+            return "${labels[sec]} · стр. ${localZeroBased + 1}"
         }
         fun jumpToYamlLine(oneBasedLine: Int, isError: Boolean = false) {
             val targetLineIdx = (oneBasedLine - 1).coerceAtLeast(0)
@@ -18018,18 +18040,7 @@ private fun ConfigTab(
                 activeScrollJob = scope.launch { scrollToOffsetInSection(0, start) }
             } else {
                 val parts = listOf(effBaseField.text, effProxiesField.text, effRulesField.text)
-                var remaining = targetLineIdx
-                var targetSec = 2
-                var localLine = 0
-                for (sec in 0..2) {
-                    val linesInSec = if (parts[sec].isEmpty()) 0 else parts[sec].count { it == '\n' } + 1
-                    if (remaining < linesInSec || sec == 2) {
-                        targetSec = sec
-                        localLine = remaining.coerceAtLeast(0)
-                        break
-                    }
-                    remaining -= linesInSec
-                }
+                val (targetSec, localLine) = mapGlobalLineToSplitLocation(oneBasedLine, parts)
                 if (isViewingDefault) {
                     when (targetSec) {
                         0 -> previewExpanded0 = true
@@ -18055,7 +18066,7 @@ private fun ConfigTab(
             jumpToYamlLine(line, isError = true)
         }
         fun triggerSaveWithValidation() {
-            val fresh = YamlValidatorAndSimulator.validateYaml(currentComposedYaml)
+            val fresh = YamlValidatorAndSimulator.validateYaml(currentComposedYaml, globalPriorityMode)
             yamlValidationIssues = fresh
             if (fresh.any { it.severity == YamlIssueSeverity.ERROR }) {
                 showValidationIssues = true
@@ -18940,18 +18951,22 @@ private fun ConfigTab(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 140.dp)
+                        .heightIn(max = 186.dp)
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val summaryParts = buildList {
+                            if (yamlErrorCount > 0) add("ошибок: $yamlErrorCount")
+                            if (yamlWarnCount > 0) add("предупр.: $yamlWarnCount")
+                        }.joinToString(", ")
                         Text(
-                            "Проверка YAML (${yamlValidationIssues.size}) — нажмите для перехода",
+                            "Проверка YAML ($summaryParts) — нажмите для перехода",
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary
@@ -18969,29 +18984,43 @@ private fun ConfigTab(
                         val isErr = issue.severity == YamlIssueSeverity.ERROR
                         val icColor = if (isErr) palette.danger else palette.warning
                         val locLabel = formatYamlIssueLocation(issue.line)
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(5.dp))
                                 .background(palette.editorBg)
                                 .clickable { jumpToYamlLine(issue.line, isErr) }
-                                .padding(horizontal = 7.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(if (isErr) "❌" else "⚠", fontSize = 10.sp)
-                            Text(
-                                locLabel,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                color = icColor
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(if (isErr) "❌" else "⚠", fontSize = 10.sp)
+                                Text(
+                                    locLabel,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = icColor
+                                )
+                            }
+                            if (issue.subject.isNotBlank()) {
+                                Text(
+                                    issue.subject,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.textPrimary
+                                )
+                            }
                             Text(
                                 issue.message,
                                 fontSize = 10.5.sp,
-                                color = palette.textPrimary,
-                                modifier = Modifier.weight(1f)
+                                color = palette.textSecondary,
+                                lineHeight = 14.sp
                             )
                         }
                     }

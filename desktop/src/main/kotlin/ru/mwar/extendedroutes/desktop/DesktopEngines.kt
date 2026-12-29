@@ -9356,40 +9356,48 @@ object DesktopYamlHelper {
     }
 
     /** Проверка синтаксиса YAML и целостности ссылок mihomo (ошибки + предупреждения по номерам строк 1..N). */
-    fun validateYaml(yaml: String): List<DesktopYamlValidationIssue> =
-        runCatching { validateYamlInternal(yaml) }.getOrDefault(emptyList())
+    fun validateYaml(
+        yaml: String,
+        globalPriorityMode: Boolean = false
+    ): List<DesktopYamlValidationIssue> =
+        runCatching { validateYamlInternal(yaml, globalPriorityMode) }.getOrDefault(emptyList())
 
-    private fun validateYamlInternal(yaml: String): List<DesktopYamlValidationIssue> {
+    private fun validateYamlInternal(
+        yaml: String,
+        globalPriorityMode: Boolean = false
+    ): List<DesktopYamlValidationIssue> {
         val issues = mutableListOf<DesktopYamlValidationIssue>()
-        val lines = yaml.replace("\r\n", "\n").split("\n")
+        val lines = yaml.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         val definedProxies = LinkedHashSet<String>()
         val definedGroups = LinkedHashSet<String>()
-        val seenNames = HashMap<String, Int>()
-        val builtins = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "ByeDPI", "Zapret", "TG-WS", "WDTT")
+        val seenNames = HashMap<String, String>() // lowerName -> section ("proxies" / "proxy-groups")
+        val builtins = setOf(
+            "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
+            "ByeDPI", "Zapret", "TG-WS", "TG-WS-Proxy", "TG_WS", "WDTT", "PWDTT"
+        )
+        val localOnlyNames = setOf("byedpi", "wdtt", "pwdtt", "tg-ws", "tg-ws-proxy", "tg_ws", "zapret")
 
         var section = ""
-        var matchLineIdx = -1
-        val ruleRefs = mutableListOf<Triple<Int, String, String>>() // lineNo, ruleText, target
+        var matchSeen = false
+        val ruleRefs = mutableListOf<Triple<Int, String, String>>() // lineNo, ruleLabel, target
 
         fun stripQuotes(v: String): String =
             v.trim().removeSurrounding("\"").removeSurrounding("'").trim()
 
-        fun countUnescaped(s: String, ch: Char): Int {
-            var cnt = 0
-            var escaped = false
-            for (c in s) {
-                if (escaped) {
-                    escaped = false
-                    continue
-                }
-                if (c == '\\') {
-                    escaped = true
-                    continue
-                }
-                if (c == ch) cnt++
+        fun formatRuleLabel(rType: String, rValue: String): String {
+            val shortVal = if (rValue.length > 36) rValue.take(35) + "…" else rValue
+            return when (rType) {
+                "MATCH" -> "MATCH"
+                "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX",
+                "PROCESS-NAME", "PROCESS-PATH", "IP-CIDR", "IP-CIDR6",
+                "SRC-IP-CIDR", "GEOIP", "GEOSITE", "DST-PORT", "SRC-PORT",
+                "RULE-SET", "UID" -> shortVal.ifBlank { rType }
+                else -> if (shortVal.isNotBlank()) "$rType,$shortVal" else rType
             }
-            return cnt
         }
+
+        val proxyNameRegexInline = Regex("""^-\s*(?:\{\s*)?name\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}]+)""")
+        val proxyNameRegexLine = Regex("""^name\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}]+)""")
 
         for (idx in lines.indices) {
             val lineNo = idx + 1
@@ -9399,43 +9407,99 @@ object DesktopYamlHelper {
 
             val leading = raw.takeWhile { it == ' ' || it == '\t' }
             if (leading.contains('\t')) {
-                issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Табуляция в отступе (YAML требует пробелы)"))
+                issues.add(
+                    DesktopYamlValidationIssue(
+                        lineNo,
+                        DesktopYamlIssueSeverity.ERROR,
+                        "Отступ сделан табуляцией (Tab) — YAML требует обычные пробелы",
+                        trimmed.take(40)
+                    )
+                )
             }
 
-            // Проверка незакрытых кавычек (без учёта комментариев после пробел+#)
-            val codePart = run {
-                var inS = false
-                var inD = false
-                var cut = raw.length
-                for (i in raw.indices) {
-                    val c = raw[i]
-                    if (c == '\'' && !inD) inS = !inS
-                    else if (c == '"' && !inS) inD = !inD
-                    else if (c == '#' && !inS && !inD && (i == 0 || raw[i - 1].isWhitespace())) {
+            // Разбираем строку без комментария после пробел+#, одновременно проверяя незакрытые кавычки и скобки вне кавычек
+            var inS = false
+            var inD = false
+            var escaped = false
+            var openBr = 0
+            var openCur = 0
+            var cut = raw.length
+            for (i in raw.indices) {
+                val c = raw[i]
+                if (inD) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == '"') {
+                        inD = false
+                    }
+                    continue
+                }
+                if (inS) {
+                    if (c == '\'') inS = false
+                    continue
+                }
+                when (c) {
+                    '\'' -> inS = true
+                    '"' -> inD = true
+                    '#' -> if (i == 0 || raw[i - 1].isWhitespace()) {
                         cut = i
                         break
                     }
+                    '[' -> openBr++
+                    ']' -> openBr--
+                    '{' -> openCur++
+                    '}' -> openCur--
                 }
-                raw.substring(0, cut).trim()
             }
+            val codePart = raw.substring(0, cut).trim()
             if (codePart.isNotEmpty()) {
-                if (countUnescaped(codePart, '"') % 2 != 0) {
-                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Незакрытая двойная кавычка \""))
+                val snippet = codePart.take(40)
+                if (inD) {
+                    issues.add(
+                        DesktopYamlValidationIssue(
+                            lineNo,
+                            DesktopYamlIssueSeverity.ERROR,
+                            "Незакрытая двойная кавычка \" — добавьте закрывающую кавычку в конце значения",
+                            snippet
+                        )
+                    )
                 }
-                val openBr = codePart.count { it == '[' } - codePart.count { it == ']' }
-                val openCur = codePart.count { it == '{' } - codePart.count { it == '}' }
                 if (openBr != 0) {
-                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Несбалансированные квадратные скобки [ ]"))
+                    issues.add(
+                        DesktopYamlValidationIssue(
+                            lineNo,
+                            DesktopYamlIssueSeverity.ERROR,
+                            "Несбалансированные квадратные скобки [ ] — проверьте открытие и закрытие списка",
+                            snippet
+                        )
+                    )
                 }
                 if (openCur != 0) {
-                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Несбалансированные фигурные скобки { }"))
+                    issues.add(
+                        DesktopYamlValidationIssue(
+                            lineNo,
+                            DesktopYamlIssueSeverity.ERROR,
+                            "Несбалансированные фигурные скобки { } — проверьте открытие и закрытие блока",
+                            snippet
+                        )
+                    )
                 }
             }
 
             val isTop = raw[0] != ' ' && raw[0] != '\t'
             if (isTop) {
+                if (codePart == "---" || codePart == "...") continue
                 if (!codePart.contains(":")) {
-                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Ожидается ключ формата key: value"))
+                    issues.add(
+                        DesktopYamlValidationIssue(
+                            lineNo,
+                            DesktopYamlIssueSeverity.ERROR,
+                            "На верхнем уровне ожидается ключ вида «key: value» (или добавьте отступ пробелами)",
+                            codePart.take(40)
+                        )
+                    )
                 } else {
                     section = codePart.substringBefore(":").trim().lowercase(Locale.US)
                 }
@@ -9443,16 +9507,30 @@ object DesktopYamlHelper {
             }
 
             if (section == "proxies" || section == "proxy-groups") {
-                val m = Regex("""^-\s*(?:\{\s*)?name\s*:\s*([^,}]+)""").find(codePart)
-                    ?: Regex("""^name\s*:\s*([^,}]+)""").find(codePart)
+                val m = proxyNameRegexInline.find(codePart) ?: proxyNameRegexLine.find(codePart)
                 if (m != null) {
                     val name = stripQuotes(m.groupValues[1])
                     if (name.isNotBlank()) {
-                        val prevLine = seenNames[name.lowercase(Locale.US)]
-                        if (prevLine != null) {
-                            issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Дубликат имени «$name» (уже объявлен в строке $prevLine)"))
+                        val key = name.lowercase(Locale.US)
+                        val prevSec = seenNames[key]
+                        if (prevSec != null) {
+                            val msg = if (prevSec == section) {
+                                val kind = if (section == "proxies") "прокси" else "группа"
+                                "Имя «$name» уже используется выше — каждый $kind должен иметь уникальное имя"
+                            } else {
+                                val otherSec = if (prevSec == "proxies") "2. Прокси" else "3. Группы и правила"
+                                "Имя «$name» уже занято в разделе «$otherSec» — mihomo не допускает одинаковые имена прокси и групп"
+                            }
+                            issues.add(
+                                DesktopYamlValidationIssue(
+                                    lineNo,
+                                    DesktopYamlIssueSeverity.ERROR,
+                                    msg,
+                                    if (section == "proxies") "Прокси «$name»" else "Группа «$name»"
+                                )
+                            )
                         } else {
-                            seenNames[name.lowercase(Locale.US)] = lineNo
+                            seenNames[key] = section
                         }
                         if (section == "proxies") definedProxies.add(name) else definedGroups.add(name)
                     }
@@ -9461,36 +9539,124 @@ object DesktopYamlHelper {
                 if (codePart.startsWith("-")) {
                     val body = stripQuotes(codePart.removePrefix("-").trim())
                     if (body.isEmpty()) {
-                        issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Пустая запись правила после «-»"))
+                        issues.add(
+                            DesktopYamlValidationIssue(
+                                lineNo,
+                                DesktopYamlIssueSeverity.ERROR,
+                                "Пустая строка правила после «-» — удалите её или допишите правило",
+                                "-"
+                            )
+                        )
                         continue
-                    }
-                    if (matchLineIdx > 0) {
-                        issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.WARNING, "Правило после MATCH (строка $matchLineIdx) никогда не сработает"))
                     }
                     val parts = splitTopLevelCommas(body).map { it.trim() }
                     val rType = parts.firstOrNull().orEmpty().uppercase(Locale.US)
+                    val ruleLabel = formatRuleLabel(rType, parts.getOrNull(1).orEmpty())
+                    if (matchSeen) {
+                        val afterMatchMsg = if (rType == "MATCH") {
+                            "Дубликат правила MATCH — первое правило MATCH выше уже перехватывает весь остальной трафик"
+                        } else {
+                            "Правило стоит ниже «MATCH» и никогда не сработает — перенесите его выше «MATCH»"
+                        }
+                        issues.add(
+                            DesktopYamlValidationIssue(
+                                lineNo,
+                                DesktopYamlIssueSeverity.WARNING,
+                                afterMatchMsg,
+                                ruleLabel
+                            )
+                        )
+                    }
                     if (rType == "AND" || rType == "OR" || rType == "NOT" || rType == "SUB-RULE") continue
-                    val localOnlyNames = setOf("byedpi", "wdtt", "tg-ws", "zapret")
-                    fun checkMultiHopSemantics(ruleMode: DesktopRuleMultiHopMode, hops: List<String>) {
+
+                    fun checkMultiHopSemantics(
+                        ruleMode: DesktopRuleMultiHopMode,
+                        rawHops: List<String>,
+                        hops: List<String>
+                    ) {
+                        if (rawHops.any { it.isBlank() }) {
+                            issues.add(
+                                DesktopYamlValidationIssue(
+                                    lineNo,
+                                    DesktopYamlIssueSeverity.WARNING,
+                                    "Лишняя запятая в списке узлов — уберите пустой элемент между запятыми",
+                                    ruleLabel
+                                )
+                            )
+                        }
+                        val seenHops = HashSet<String>()
+                        val dupHop = rawHops.firstOrNull { it.isNotBlank() && !seenHops.add(it.lowercase(Locale.US)) }
+                        if (dupHop != null) {
+                            issues.add(
+                                DesktopYamlValidationIssue(
+                                    lineNo,
+                                    DesktopYamlIssueSeverity.WARNING,
+                                    "Узел «$dupHop» указан в правиле больше одного раза — уберите дубликат",
+                                    "$ruleLabel · ${rawHops.filter { it.isNotBlank() }.joinToString(", ")}"
+                                )
+                            )
+                        }
                         if (hops.size < 2) return
-                        if (ruleMode == DesktopRuleMultiHopMode.PRIO) {
-                            val isDomainRule = rType == "DOMAIN" || rType == "DOMAIN-SUFFIX"
-                            if (hops.first().equals("DIRECT", ignoreCase = true) && !isDomainRule) {
+                        val effectivePrio = when (ruleMode) {
+                            DesktopRuleMultiHopMode.PRIO -> true
+                            DesktopRuleMultiHopMode.CHAIN -> false
+                            DesktopRuleMultiHopMode.DEFAULT -> globalPriorityMode
+                        }
+                        val sep = if (effectivePrio) " > " else " → "
+                        val modeTag = when (ruleMode) {
+                            DesktopRuleMultiHopMode.PRIO -> "PRIO"
+                            DesktopRuleMultiHopMode.CHAIN -> "Цепочка"
+                            DesktopRuleMultiHopMode.DEFAULT -> if (effectivePrio) "Приоритет (глоб.)" else "Цепочка (глоб.)"
+                        }
+                        val hopSummary = "$ruleLabel · $modeTag: ${hops.joinToString(sep)}"
+
+                        if (effectivePrio) {
+                            val rejectHop = hops.firstOrNull { it.equals("REJECT", true) || it.equals("REJECT-DROP", true) }
+                            if (rejectHop != null) {
                                 issues.add(
                                     DesktopYamlValidationIssue(
                                         lineNo,
                                         DesktopYamlIssueSeverity.WARNING,
-                                        "«DIRECT» первым в «Приоритете» (fallback) для не-доменного правила: mihomo проверяет gstatic.com и почти всегда выберет DIRECT"
+                                        "«$rejectHop» не работает как шаг в режиме «Приоритет» — уберите его из списка или задайте «$rejectHop» единственной целью",
+                                        hopSummary
+                                    )
+                                )
+                            }
+                            val isDomainRule = rType == "DOMAIN" || rType == "DOMAIN-SUFFIX"
+                            if (hops.first().equals("DIRECT", ignoreCase = true) && !isDomainRule) {
+                                val nextHop = hops.getOrNull(1).orEmpty()
+                                val swapHint = if (nextHop.isNotBlank()) " (например, PRIO,$nextHop,DIRECT)" else ""
+                                issues.add(
+                                    DesktopYamlValidationIssue(
+                                        lineNo,
+                                        DesktopYamlIssueSeverity.WARNING,
+                                        "«DIRECT» стоит первым для правила не по домену: mihomo проверяет доступность по gstatic.com и почти всегда останется на DIRECT, даже если приложение/IP не работает напрямую. Поставьте прокси первым$swapHint или используйте доменное правило",
+                                        hopSummary
                                     )
                                 )
                             }
                         } else {
-                            if (hops.any { it.equals("DIRECT", ignoreCase = true) || it.equals("REJECT", ignoreCase = true) }) {
+                            val hasDirect = hops.any { it.equals("DIRECT", ignoreCase = true) }
+                            val rejectHop = hops.firstOrNull { it.equals("REJECT", true) || it.equals("REJECT-DROP", true) }
+                            if (rejectHop != null) {
                                 issues.add(
                                     DesktopYamlValidationIssue(
                                         lineNo,
                                         DesktopYamlIssueSeverity.WARNING,
-                                        "В многоузловом правиле указан «DIRECT»/«REJECT»: в режиме «Цепочка» (последовательный туннель) он не нужен — уберите его или задайте режим Приоритет (PRIO,...)"
+                                        "«$rejectHop» нельзя использовать внутри цепочки — оставьте «$rejectHop» единственной целью или уберите его из списка узлов",
+                                        hopSummary
+                                    )
+                                )
+                            } else if (hasDirect) {
+                                val otherHops = hops.filterNot { it.equals("DIRECT", true) }
+                                val cleanHint = if (otherHops.isNotEmpty()) otherHops.joinToString(",") else "прокси"
+                                val prioHint = "PRIO,${hops.joinToString(",")}"
+                                issues.add(
+                                    DesktopYamlValidationIssue(
+                                        lineNo,
+                                        DesktopYamlIssueSeverity.WARNING,
+                                        "В режиме «Цепочка» узел «DIRECT» лишний (прокси и так подключается напрямую). Оставьте «$cleanHint» или переключите правило в «Приоритет» ($prioHint)",
+                                        hopSummary
                                     )
                                 )
                             }
@@ -9501,53 +9667,88 @@ object DesktopYamlHelper {
                                         DesktopYamlValidationIssue(
                                             lineNo,
                                             DesktopYamlIssueSeverity.WARNING,
-                                            "Локальный прокси «$h» (127.0.0.1) стоит ${hIdx + 1}-м в цепочке: удалённый узел «${hops[hIdx - 1]}» не достучится до вашего 127.0.0.1. Поставьте «$h» первым или переключите правило в «Приоритет» (PRIO,...)"
+                                            "Локальный прокси «$h» (127.0.0.1) стоит ${hIdx + 1}-м в цепочке: удалённый узел «${hops[hIdx - 1]}» не достучится до вашего 127.0.0.1. Поставьте «$h» первым или переключите правило в «Приоритет» (PRIO,${hops.joinToString(",")})",
+                                            hopSummary
                                         )
                                     )
                                 }
                             }
                         }
                     }
+
                     if (rType == "MATCH") {
-                        if (matchLineIdx < 0) matchLineIdx = lineNo
-                        val tailRaw = parts.drop(1).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                        matchSeen = true
+                        val tailRaw = parts.drop(1).filterNot { it.lowercase(Locale.US) in RULE_TRAILING_MODIFIERS }
+                        val explicitMode = DesktopRuleMultiHopMode.fromTokenOrNull(tailRaw.firstOrNull())
+                        val rawHops = if (explicitMode != null) tailRaw.drop(1) else tailRaw
                         val (rMode, hops) = parseTargetWithMode(tailRaw.joinToString(","))
                         if (hops.isEmpty()) {
-                            issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "В правиле MATCH не указана цель (например MATCH,DIRECT)"))
+                            issues.add(
+                                DesktopYamlValidationIssue(
+                                    lineNo,
+                                    DesktopYamlIssueSeverity.ERROR,
+                                    "Не указана цель после MATCH (например, MATCH,DIRECT)",
+                                    "MATCH"
+                                )
+                            )
                         } else {
-                            checkMultiHopSemantics(rMode, hops)
-                            hops.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop)) }
+                            checkMultiHopSemantics(rMode, rawHops, hops)
+                            hops.forEach { hop -> if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, ruleLabel, hop)) }
                         }
                     } else {
                         if (parts.size < 3 || parts[1].isBlank() || parts[2].isBlank()) {
-                            issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "Неполное правило «$body» — ожидается ТИП,ЗНАЧЕНИЕ,ЦЕЛЬ"))
+                            issues.add(
+                                DesktopYamlValidationIssue(
+                                    lineNo,
+                                    DesktopYamlIssueSeverity.ERROR,
+                                    "Неполный формат правила — ожидается ТИП,ЗНАЧЕНИЕ,ЦЕЛЬ (например, DOMAIN-SUFFIX,example.com,DIRECT)",
+                                    body.take(44)
+                                )
+                            )
                         } else {
-                            val tailRaw = parts.drop(2).filterNot { it.equals("no-resolve", true) || it.equals("src", true) }
+                            val tailRaw = parts.drop(2).filterNot { it.lowercase(Locale.US) in RULE_TRAILING_MODIFIERS }
+                            val explicitMode = DesktopRuleMultiHopMode.fromTokenOrNull(tailRaw.firstOrNull())
+                            val rawHops = if (explicitMode != null) tailRaw.drop(1) else tailRaw
                             val (rMode, hops) = parseTargetWithMode(tailRaw.joinToString(","))
                             if (hops.isEmpty()) {
-                                issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "После режима не указана цель в правиле «$body»"))
+                                issues.add(
+                                    DesktopYamlValidationIssue(
+                                        lineNo,
+                                        DesktopYamlIssueSeverity.ERROR,
+                                        "После режима маршрута не указан прокси (например, ...,PRIO,DIRECT,Proxy1)",
+                                        ruleLabel
+                                    )
+                                )
                             } else {
-                                checkMultiHopSemantics(rMode, hops)
+                                checkMultiHopSemantics(rMode, rawHops, hops)
                                 hops.forEach { hop ->
-                                    if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, body, hop))
+                                    if (hop.isNotBlank()) ruleRefs.add(Triple(lineNo, ruleLabel, hop))
                                 }
                             }
                         }
                     }
                 } else if (!codePart.startsWith("#")) {
-                    issues.add(DesktopYamlValidationIssue(lineNo, DesktopYamlIssueSeverity.ERROR, "В блоке rules каждая строка должна начинаться с «- »"))
+                    issues.add(
+                        DesktopYamlValidationIssue(
+                            lineNo,
+                            DesktopYamlIssueSeverity.ERROR,
+                            "В разделе «rules» каждая строка правила должна начинаться с «- »",
+                            codePart.take(40)
+                        )
+                    )
                 }
             }
         }
 
         val knownLower = (definedProxies + definedGroups + builtins).map { it.lowercase(Locale.US) }.toSet()
-        for ((lineNo, _, target) in ruleRefs) {
+        for ((lineNo, ruleLabel, target) in ruleRefs) {
             if (target.lowercase(Locale.US) !in knownLower) {
                 issues.add(
                     DesktopYamlValidationIssue(
                         lineNo,
                         DesktopYamlIssueSeverity.WARNING,
-                        "Цель «$target» не найдена в proxies / proxy-groups — при запуске будет использован DIRECT"
+                        "Прокси или группа «$target» не найдены в разделах «2. Прокси» и «3. Группы» — при запуске пойдёт через DIRECT",
+                        ruleLabel
                     )
                 )
             }
@@ -9850,8 +10051,9 @@ object DesktopYamlHelper {
         val firstErr = validateYaml(userYaml).firstOrNull { it.severity == DesktopYamlIssueSeverity.ERROR }
         return if (firstErr != null) {
             val sec = sectionTitleForLine(userLines, firstErr.line)
+            val subj = if (firstErr.subject.isNotBlank()) "[${firstErr.subject}] " else ""
             DesktopMihomoErrorDiagnosis(
-                userMessage = "$stripped · вероятная причина: стр. ${firstErr.line} ($sec) — ${firstErr.message}",
+                userMessage = "$stripped · вероятная причина: стр. ${firstErr.line} ($sec) — $subj${firstErr.message}",
                 primaryLine = firstErr.line,
                 detail = cleanRaw
             )
@@ -10482,7 +10684,8 @@ enum class DesktopYamlIssueSeverity { ERROR, WARNING }
 data class DesktopYamlValidationIssue(
     val line: Int,
     val severity: DesktopYamlIssueSeverity,
-    val message: String
+    val message: String,
+    val subject: String = ""
 )
 
 data class DesktopMihomoErrorDiagnosis(
@@ -10674,9 +10877,13 @@ object DesktopAnonymizedSimulator {
         }
 
         // 1. Базовая проверка синтаксиса YAML (отступы, табы, незакрытые кавычки)
-        DesktopYamlHelper.validateYaml(yaml).forEach { issue ->
+        DesktopYamlHelper.validateYaml(
+            yaml,
+            globalPriorityMode = settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY
+        ).forEach { issue ->
             val lvl = if (issue.severity == DesktopYamlIssueSeverity.ERROR) "ERROR" else "WARN"
-            diagnostics.add(DesktopSimDiagnostic(lvl, "YAML", "Строка ${issue.line}: ${issue.message}"))
+            val subj = if (issue.subject.isNotBlank()) "[${issue.subject}] " else ""
+            diagnostics.add(DesktopSimDiagnostic(lvl, "YAML", "Строка ${issue.line}: $subj${issue.message}"))
         }
 
         val lines = yaml.lines()

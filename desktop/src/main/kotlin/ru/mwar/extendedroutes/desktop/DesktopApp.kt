@@ -16923,10 +16923,11 @@ private fun DesktopYamlTab(
     LaunchedEffect(currentFullYaml) {
         jumpedIssueHighlight = null
     }
+    val isGlobalPriorityMode = controller.settings.multiProxyMode == DesktopMultiProxyMode.PRIORITY
     var yamlValidationIssues by remember { mutableStateOf<List<DesktopYamlValidationIssue>>(emptyList()) }
-    LaunchedEffect(currentFullYaml) {
+    LaunchedEffect(currentFullYaml, isGlobalPriorityMode) {
         delay(220)
-        yamlValidationIssues = DesktopYamlHelper.validateYaml(currentFullYaml)
+        yamlValidationIssues = DesktopYamlHelper.validateYaml(currentFullYaml, isGlobalPriorityMode)
         if (yamlValidationIssues.isEmpty()) showValidationIssues = false
     }
     val yamlErrorCount = remember(yamlValidationIssues) {
@@ -16936,21 +16937,44 @@ private fun DesktopYamlTab(
         yamlValidationIssues.count { it.severity == DesktopYamlIssueSeverity.WARNING }
     }
 
+    /**
+     * Точное отображение 1-based номера строки в склеенном YAML (mergeYaml3Parts: trim + "\n\n")
+     * обратно в (индекс секции 0..2, 0-based индекс строки в сыром тексте этой секции).
+     */
+    fun mapGlobalLineToSplitLocation(oneBasedGlobalLine: Int, parts: List<String>): Pair<Int, Int> {
+        val targetIdx = (oneBasedGlobalLine - 1).coerceAtLeast(0)
+        var globalCursor = 0
+        var seenNonEmpty = false
+        var lastSec = 0
+        var lastLine = 0
+        for (sec in 0..2) {
+            val raw = parts[sec].replace("\r\n", "\n").replace("\r", "\n")
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            val firstNonWs = raw.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+            val leadingBlankLines = raw.substring(0, firstNonWs).count { it == '\n' }
+            val trimmedLineCount = trimmed.count { it == '\n' } + 1
+            if (seenNonEmpty) {
+                if (targetIdx == globalCursor) return sec to leadingBlankLines
+                globalCursor += 1 // пустая строка-разделитель от joinToString("\n\n")
+            }
+            seenNonEmpty = true
+            lastSec = sec
+            lastLine = leadingBlankLines + trimmedLineCount - 1
+            if (targetIdx < globalCursor + trimmedLineCount) {
+                return sec to (leadingBlankLines + (targetIdx - globalCursor))
+            }
+            globalCursor += trimmedLineCount
+        }
+        return lastSec to lastLine
+    }
+
     fun formatYamlIssueLocation(oneBasedGlobalLine: Int): String {
-        val targetLineIdx = (oneBasedGlobalLine - 1).coerceAtLeast(0)
         if (!splitBlocks) return "стр. $oneBasedGlobalLine"
         val parts = listOf(yamlState.part1, yamlState.part2, yamlState.part3)
         val labels = listOf("1. Основной", "2. Прокси", "3. Группы и правила")
-        var remaining = targetLineIdx
-        for (sec in 0..2) {
-            val linesInSec = if (parts[sec].isEmpty()) 0 else parts[sec].count { it == '\n' } + 1
-            if (remaining < linesInSec || sec == 2) {
-                val localLine = (remaining + 1).coerceAtLeast(1)
-                return "${labels[sec]} · стр. $localLine"
-            }
-            remaining -= linesInSec
-        }
-        return "стр. $oneBasedGlobalLine"
+        val (sec, localZeroBased) = mapGlobalLineToSplitLocation(oneBasedGlobalLine, parts)
+        return "${labels[sec]} · стр. ${localZeroBased + 1}"
     }
 
     fun jumpToYamlLine(oneBasedLine: Int, isError: Boolean = false) {
@@ -16977,18 +17001,7 @@ private fun DesktopYamlTab(
             activeScrollJob = scope.launch { scrollToOffsetInSection(0, start) }
         } else {
             val parts = listOf(yamlState.part1, yamlState.part2, yamlState.part3)
-            var remaining = targetLineIdx
-            var targetSec = 2
-            var localLine = 0
-            for (sec in 0..2) {
-                val linesInSec = if (parts[sec].isEmpty()) 0 else parts[sec].count { it == '\n' } + 1
-                if (remaining < linesInSec || sec == 2) {
-                    targetSec = sec
-                    localLine = remaining.coerceAtLeast(0)
-                    break
-                }
-                remaining -= linesInSec
-            }
+            val (targetSec, localLine) = mapGlobalLineToSplitLocation(oneBasedLine, parts)
             val wasCollapsed = when (targetSec) {
                 0 -> !expand1
                 1 -> !expand2
@@ -17041,7 +17054,7 @@ private fun DesktopYamlTab(
         if (!yamlState.hasRealChanges(controller.configYaml, splitBlocks)) {
             yamlFeedbackMsg = "Изменений нет — сохранять нечего"
         } else {
-            val freshIssues = DesktopYamlHelper.validateYaml(yamlState.composeFullYaml(splitBlocks))
+            val freshIssues = DesktopYamlHelper.validateYaml(yamlState.composeFullYaml(splitBlocks), isGlobalPriorityMode)
             yamlValidationIssues = freshIssues
             if (freshIssues.any { it.severity == DesktopYamlIssueSeverity.ERROR }) {
                 showValidationIssues = true
@@ -17800,18 +17813,22 @@ private fun DesktopYamlTab(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 132.dp)
+                        .heightIn(max = 186.dp)
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val summaryParts = buildList {
+                            if (yamlErrorCount > 0) add("ошибок: $yamlErrorCount")
+                            if (yamlWarnCount > 0) add("предупреждений: $yamlWarnCount")
+                        }.joinToString(", ")
                         Text(
-                            "Проверка YAML (${yamlValidationIssues.size}) — кликните для перехода к строке",
+                            "Проверка YAML ($summaryParts) — кликните для перехода к строке",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary
@@ -17830,32 +17847,47 @@ private fun DesktopYamlTab(
                         val isErr = issue.severity == DesktopYamlIssueSeverity.ERROR
                         val icColor = if (isErr) palette.danger else palette.warning
                         val locLabel = formatYamlIssueLocation(issue.line)
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(5.dp))
                                 .background(palette.editorBg)
                                 .clickable { jumpToYamlLine(issue.line, isErr) }
-                                .padding(horizontal = 7.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                if (isErr) "❌" else "⚠",
-                                fontSize = 10.sp
-                            )
-                            Text(
-                                locLabel,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                color = icColor
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    if (isErr) "❌" else "⚠",
+                                    fontSize = 10.sp
+                                )
+                                Text(
+                                    locLabel,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = icColor
+                                )
+                                if (issue.subject.isNotBlank()) {
+                                    Text(
+                                        "· ${issue.subject}",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.textPrimary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
                             Text(
                                 issue.message,
                                 fontSize = 11.sp,
-                                color = palette.textPrimary,
-                                modifier = Modifier.weight(1f)
+                                color = palette.textSecondary,
+                                lineHeight = 14.5.sp
                             )
                         }
                     }

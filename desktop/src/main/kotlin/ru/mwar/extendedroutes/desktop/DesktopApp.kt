@@ -929,13 +929,15 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
     fun startAppUpdate(rel: DesktopReleaseInfo) {
         if (updateBusy) return
         updateBusy = true
+        val wasRouterRunning = running && !simModeActive
         updateStatusMsg = "Подготовка обновления v${rel.cleanVersion}..."
         addLog("INFO", "Updater", "Запуск обновления до v${rel.cleanVersion} (${rel.assetName})")
         appUpdateJob?.cancel()
         appUpdateJob = controllerScope.launch(Dispatchers.IO) {
             DesktopUpdateManager.downloadAndApplyUpdate(
                 info = rel,
-                beforeLaunchInstaller = { stopForAppUpdateSync() }
+                beforeLaunchInstaller = { stopForAppUpdateSync() },
+                resumeRouter = wasRouterRunning
             ) { pct, msg ->
                 updateProgressPct = pct
                 updateStatusMsg = msg

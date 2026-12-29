@@ -342,9 +342,9 @@ if [[ -n "$BAK_ZAPRET" && -d "$BAK_ZAPRET" ]]; then
   fi
   rm -rf "$BAK_ZAPRET"
 fi
-find "$INSTALL_DIR" -type f \( -name "mwExtendedRoutes" -o -name "mwcore-desktop" -o -name "ciadpi" -o -name "pwdtt" \) -exec chmod +x {} + 2>/dev/null || true
+find "$INSTALL_DIR" -type f \( -iname "mwExtendedRoutes" -o -name "mwcore-desktop" -o -name "ciadpi" -o -name "pwdtt" \) -exec chmod +x {} + 2>/dev/null || true
 
-EXE_PATH="$(find "$INSTALL_DIR" -type f -name "mwExtendedRoutes" | head -n1 || true)"
+EXE_PATH="$(find "$INSTALL_DIR" -type f -iname "mwExtendedRoutes" | head -n1 || true)"
 APP_DIR="$(if [[ -n "$EXE_PATH" ]]; then dirname "$(dirname "$EXE_PATH")"; else printf "%s" "$INSTALL_DIR"; fi)"
 CORE_BIN="$APP_DIR/bin/mwcore-desktop"
 if [[ -f "$CORE_BIN" ]]; then
@@ -432,14 +432,14 @@ fi
 
 ---
 
-## Текущий статус — v1.3.6
+## Текущий статус — v1.3.7
 - [x] Этапы 1–5: VpnService, `libmwcore.so`, Non-Root `PROCESS-NAME`, ByeDPI + тестеры + тест скорости, PWDTT, цепочки прокси, живая топология/использование (`v0.1.0`–`v0.4.8`)
 - [x] Этап 6: Профили по устройствам/сетям, JSON v1 синхронизация, подписки, Geo-базы, 5-вкладочный UI, тональные акцентные темы с ползунками 0–100%, адаптивная топология, нумерованный конструктор цепочек (`v0.5.0`–`v0.5.4`)
-- [x] Этап 7: **Windows x64 & Linux x64 Desktop** (Compose Multiplatform + `mwcore-desktop`), единый блок **ByeDPI + Zapret v2.0.0** с общим прокси `ByeDPI` и фильтром стратегий по сайтам, встроенный **TG-WS-Proxy v1.12.0** (~70 мс), мобильная вертикальная вёрстка на ПК, нативные шрифты ОС, Mitchell-Netravali мультиразмерная иконка, 3-секционный экспорт/импорт YAML с подсветкой синтаксиса, точечный патч прокси по профилям, автозапуск на ПК с правами админа без UAC и полный паритет Android ↔ ПК (`v0.6.0`–`v1.3.6`)
+- [x] Этап 7: **Windows x64 & Linux x64 Desktop** (Compose Multiplatform + `mwcore-desktop`), единый блок **ByeDPI + Zapret v2.0.0** с общим прокси `ByeDPI` и фильтром стратегий по сайтам, встроенный **TG-WS-Proxy v1.12.0** (~70 мс), мобильная вертикальная вёрстка на ПК, нативные шрифты ОС, Mitchell-Netravali мультиразмерная иконка, 3-секционный экспорт/импорт YAML с подсветкой синтаксиса, точечный патч прокси по профилям, автозапуск на ПК с правами админа без UAC и полный паритет Android ↔ ПК (`v0.6.0`–`v1.3.7`)
 
 ## Облачная сборка и релизы (GitHub Actions)
 При каждом push / теге `v*` автоматически собираются все 3 платформы:
 - **Android**: подписанный Release APK (`arm64-v8a` + `x86_64`)
-- **Windows x64**: портативный архив (`mwExtendedRoutes-windows-x64-v1.3.6.zip`, включая `mwcore-desktop.exe`, `ciadpi.exe`, `pwdtt.exe`, `wintun.dll` и рекомендуемый `zapret v2.0.0`)
-- **Linux x64**: портативный архив (`mwExtendedRoutes-linux-x64-v1.3.6.tar.gz`, включая `mwcore-desktop`, `ciadpi`, `pwdtt` и `zapret v2.0.0`)
+- **Windows x64**: портативный архив (`mwExtendedRoutes-windows-x64-v1.3.7.zip`, включая `mwcore-desktop.exe`, `ciadpi.exe`, `pwdtt.exe`, `wintun.dll` и рекомендуемый `zapret v2.0.0`)
+- **Linux x64**: портативный архив (`mwExtendedRoutes-linux-x64-v1.3.7.tar.gz`, включая `mwcore-desktop`, `ciadpi`, `pwdtt` и `zapret v2.0.0`)
 - [Actions](https://github.com/mwar-ru/mwExtendedRoutes/actions) · [Releases](https://github.com/mwar-ru/mwExtendedRoutes/releases)

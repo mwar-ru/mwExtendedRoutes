@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.3.6"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.3.7"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -117,7 +117,11 @@ object DesktopPlatform {
         }
         if (isLinux) {
             val candidates = listOf(
+                File(DesktopDirs.appDir, "bin/mwextendedroutes"),
                 File(DesktopDirs.appDir, "bin/mwExtendedRoutes"),
+                File(DesktopDirs.appDir, "mwextendedroutes"),
+                File(DesktopDirs.appDir, "mwExtendedRoutes"),
+                File("/opt/mwextendedroutes/bin/mwextendedroutes"),
                 File("/opt/mwextendedroutes/bin/mwExtendedRoutes")
             )
             val packagedBin = candidates.firstOrNull { it.isFile && it.canExecute() }
@@ -161,17 +165,32 @@ object DesktopPlatform {
      */
     fun relaunchSamePrivileges(extraArgs: List<String> = emptyList()): Boolean {
         return runCatching {
-            val cmd = resolveRelaunchCommand(extraArgs) ?: return@runCatching false
-            val pb = ProcessBuilder(cmd)
+            val baseCmd = resolveRelaunchCommand(extraArgs) ?: return@runCatching false
+            val finalCmd = if (isLinux) {
+                val setsid = resolveLinuxTool("setsid")
+                if (File(setsid).let { it.isFile && it.canExecute() }) {
+                    listOf(setsid) + baseCmd
+                } else {
+                    baseCmd
+                }
+            } else {
+                baseCmd
+            }
+            val pb = ProcessBuilder(finalCmd)
             if (DesktopDirs.appDir.isDirectory) {
                 pb.directory(DesktopDirs.appDir)
+            }
+            if (isLinux) {
+                runCatching { pb.redirectInput(ProcessBuilder.Redirect.from(File("/dev/null"))) }
+                runCatching { pb.redirectOutput(ProcessBuilder.Redirect.DISCARD) }
+                runCatching { pb.redirectError(ProcessBuilder.Redirect.DISCARD) }
             }
             pb.start()
             true
         }.getOrDefault(false)
     }
 
-    private fun resolveLinuxTool(name: String): String {
+    internal fun resolveLinuxTool(name: String): String {
         val candidates = listOf("/usr/sbin/$name", "/sbin/$name", "/usr/bin/$name", "/bin/$name")
         return candidates.firstOrNull { File(it).let { f -> f.exists() && f.canExecute() } } ?: name
     }
@@ -180,7 +199,7 @@ object DesktopPlatform {
     private const val LINUX_RESOLVED_PKLA_RULE = "/etc/polkit-1/localauthority/50-local.d/49-mwextendedroutes-resolved.pkla"
     private const val LINUX_RESOLVED_POLKIT_STAMP = "/etc/polkit-1/mwextendedroutes-resolved.ok"
 
-    private fun linuxPolkitLocalStampFile(): File = File(DesktopDirs.dataDir, "linux_resolved_polkit.ok")
+    internal fun linuxPolkitLocalStampFile(): File = File(DesktopDirs.dataDir, "linux_resolved_polkit.ok")
 
     fun currentLinuxUserName(): String {
         val raw = System.getProperty("user.name").orEmpty().ifBlank { System.getenv("USER").orEmpty() }
@@ -370,8 +389,9 @@ object DesktopPlatform {
             )
         } else {
             listOf(
-                File(DesktopDirs.appDir, "bin/mwExtendedRoutes"),
                 File(DesktopDirs.appDir, "bin/mwextendedroutes"),
+                File(DesktopDirs.appDir, "bin/mwExtendedRoutes"),
+                File(DesktopDirs.appDir, "mwextendedroutes"),
                 File(DesktopDirs.appDir, "mwExtendedRoutes")
             )
         }
@@ -765,6 +785,7 @@ object DesktopDirs {
                 File(dir, "bin").exists() ||
                 File(dir, "zapret").exists() ||
                 File(dir, "mwExtendedRoutes.exe").exists() ||
+                File(dir, "bin/mwextendedroutes").exists() ||
                 File(dir, "bin/mwExtendedRoutes").exists()
             )
             when {

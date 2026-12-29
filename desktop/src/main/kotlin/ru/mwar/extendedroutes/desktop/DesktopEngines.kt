@@ -460,6 +460,7 @@ object DesktopUpdateManager {
     fun downloadAndApplyUpdate(
         info: DesktopReleaseInfo,
         beforeLaunchInstaller: () -> Unit = {},
+        resumeRouter: Boolean = false,
         onProgress: (Int, String) -> Unit
     ): Result<String> = runCatching {
         val url = info.downloadUrl ?: error("В релизе ${info.tagName} не найден архив для вашей ОС")
@@ -904,7 +905,7 @@ object DesktopUpdateManager {
                 if (Test-Path -LiteralPath ${'$'}exe) {
                     ${'$'}exeInfo = Get-Item -LiteralPath ${'$'}exe -ErrorAction SilentlyContinue
                     LogMsg ("Запуск приложения: " + ${'$'}exe + " (ver=" + ${'$'}exeInfo.VersionInfo.FileVersion + ", size=" + ${'$'}exeInfo.Length + ")")
-                    Start-Process -FilePath ${'$'}exe -ArgumentList '--replace-instance' -WorkingDirectory ${'$'}dst
+                    Start-Process -FilePath ${'$'}exe -ArgumentList ${if (resumeRouter) "@('--replace-instance', '--resume-router')" else "'--replace-instance'"} -WorkingDirectory ${'$'}dst
                 } else {
                     LogMsg ("ERROR: Не найден исполняемый файл: " + ${'$'}exe)
                 }
@@ -963,138 +964,327 @@ object DesktopUpdateManager {
             }
         } else {
             val shScript = File(updatesDir, "apply-update.sh")
-            val binCandidate = File(targetAppDir, "bin/mwExtendedRoutes")
+            val binHintFile = DesktopPlatform.resolveLauncherExecutable()
+                ?: listOf(
+                    File(targetAppDir, "bin/mwextendedroutes"),
+                    File(targetAppDir, "bin/mwExtendedRoutes")
+                ).firstOrNull { it.exists() }
+                ?: File(targetAppDir, "bin/mwextendedroutes")
             val coreCandidate = File(targetAppDir, "bin/mwcore-desktop")
             val desktopFile = DesktopLinuxMenuIntegration.desktopEntryFile()
             val desktopFileName = desktopFile.name
             val iconFile = DesktopLinuxMenuIntegration.ensureIconsExtracted()
             val iconVal = iconFile?.absolutePath ?: File(targetAppDir, "mwextendedroutes.png").absolutePath
-            val hadTunCaps = DesktopPlatform.hasLinuxFileCapabilitiesOnly() && !DesktopPlatform.isAdmin
-            val needsPolkit = !DesktopPlatform.hasLinuxResolvedPolkitRule() && !DesktopPlatform.isAdmin
-            val polkitBlockIndented = DesktopPlatform.buildLinuxPolkitInstallSnippet()
-                .lines()
-                .joinToString("\n") { "                $it" }
+            val isRootNow = DesktopPlatform.isAdmin
+            val needsWriteElevation = !isRootNow && runCatching {
+                val probe = File(targetAppDir, ".mw-update-write-test-${System.currentTimeMillis()}")
+                val ok = probe.createNewFile()
+                if (ok) probe.delete()
+                !ok
+            }.getOrDefault(true)
+            val hadTunCaps = DesktopPlatform.hasLinuxFileCapabilitiesOnly() && !isRootNow
+            val needsPolkit = !DesktopPlatform.hasLinuxResolvedPolkitRule() && !isRootNow
+            val curLinuxUser = DesktopPlatform.currentLinuxUserName()
+            val localPolkitStamp = DesktopPlatform.linuxPolkitLocalStampFile()
+            val polkitSnippet = DesktopPlatform.buildLinuxPolkitInstallSnippet(curLinuxUser)
+            val launchArgsStr = if (resumeRouter) "--replace-instance --resume-router" else "--replace-instance"
             fun shEsc(s: String): String = s.replace("'", "'\\''")
-            shScript.writeText(
-                """
-                #!/usr/bin/env sh
-                LOG='${shEsc(updateLogFile.absolutePath)}'
-                log_msg() {
-                    echo "[$(date '+%H:%M:%S')] $*" >> "${'$'}LOG" 2>/dev/null || true
-                }
-                PARENT_PID="$currentPid"
-                SRC='${shEsc(unpackedRoot.absolutePath)}'
-                DST='${shEsc(targetAppDir.absolutePath)}'
-                BIN='${shEsc(binCandidate.absolutePath)}'
-                CORE='${shEsc(coreCandidate.absolutePath)}'
-                log_msg "Старт apply-update.sh (v${info.cleanVersion}, parentPid=${'$'}PARENT_PID)"
-                if [ ! -d "${'$'}SRC" ]; then
-                    log_msg "ERROR: Не найден каталог источника: ${'$'}SRC"
-                    exit 2
-                fi
-                if [ -n "${'$'}PARENT_PID" ] && [ "${'$'}PARENT_PID" -gt 0 ] 2>/dev/null; then
-                    i=0
-                    while [ "${'$'}i" -lt 40 ]; do
-                        kill -0 "${'$'}PARENT_PID" 2>/dev/null || break
-                        sleep 0.4
-                        i=$((i + 1))
-                    done
-                else
-                    sleep 2
-                fi
-                for pname in mwcore-desktop ciadpi pwdtt tg-ws-proxy; do
-                    pkill -f "${'$'}DST/.*/${'$'}pname" 2>/dev/null || true
-                done
-                sleep 0.4
-                if [ -d "${'$'}SRC/lib/app" ] && [ -d "${'$'}DST/lib/app" ]; then
-                    for oldjar in "${'$'}DST/lib/app"/desktop-*.jar; do
-                        [ -f "${'$'}oldjar" ] || continue
-                        bn="$(basename "${'$'}oldjar")"
-                        if [ ! -f "${'$'}SRC/lib/app/${'$'}bn" ]; then
-                            rm -f "${'$'}oldjar" 2>/dev/null && log_msg "Удалён старый JAR: ${'$'}bn" || log_msg "WARN: Не удалось удалить ${'$'}bn"
-                        fi
-                    done
-                fi
-                COPIED=0
-                if cp -rf "${'$'}SRC/." "${'$'}DST/" >> "${'$'}LOG" 2>&1; then
-                    COPIED=1
-                    log_msg "Копирование cp -rf завершено успешно"
-                else
-                    RC=$?
-                    log_msg "ERROR: cp -rf завершился с кодом ${'$'}RC"
-                fi
-                chmod +x "${'$'}BIN" "${'$'}DST/bin/"* 2>/dev/null || true
-                if [ "${if (hadTunCaps || needsPolkit) "1" else "0"}" = "1" ] && [ -f "${'$'}CORE" ]; then
-                    SETCAP_BIN="$(command -v setcap 2>/dev/null || ([ -x /usr/sbin/setcap ] && echo /usr/sbin/setcap) || ([ -x /sbin/setcap ] && echo /sbin/setcap) || true)"
-                    if [ -n "${'$'}SETCAP_BIN" ]; then
-                        TMP_PRIV='${shEsc(updatesDir.absolutePath)}/grant-tun-once.sh'
-                        cat > "${'$'}TMP_PRIV" << 'EOF_GRANT_PRIV'
-                #!/usr/bin/env sh
-                set -e
-                "$1" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "$2"
-                $polkitBlockIndented
-                EOF_GRANT_PRIV
-                        chmod 755 "${'$'}TMP_PRIV" 2>/dev/null || true
-                        pkexec /bin/sh "${'$'}TMP_PRIV" "${'$'}SETCAP_BIN" "${'$'}CORE" >> "${'$'}LOG" 2>&1 || log_msg "WARN: pkexec setcap не выполнен"
-                        rm -f "${'$'}TMP_PRIV" 2>/dev/null || true
-                    fi
-                fi
-                if [ "${'$'}COPIED" = "1" ]; then
-                    rm -f '${shEsc(archiveFile.absolutePath)}' 2>/dev/null || true
-                    rm -rf '${shEsc(stageDir.absolutePath)}' 2>/dev/null || true
-                fi
-                DESK_DIR='${shEsc(desktopFile.parentFile.absolutePath)}'
-                mkdir -p "${'$'}DESK_DIR" 2>/dev/null || true
-                for f in "${'$'}DESK_DIR"/*.desktop; do
-                    [ -f "${'$'}f" ] || continue
-                    bn="$(basename "${'$'}f")"
-                    [ "${'$'}bn" = '${shEsc(desktopFileName)}' ] && continue
-                    if grep -qiE '^(Name|StartupWMClass)=mwExtendedRoutes|mwExtendedRoutes' "${'$'}f" 2>/dev/null; then
-                        rm -f "${'$'}f" 2>/dev/null || true
-                    fi
-                done
-                cat > '${shEsc(desktopFile.absolutePath)}' << 'EOF_DESKTOP'
-                [Desktop Entry]
-                Type=Application
-                Version=1.0
-                Name=mwExtendedRoutes
-                GenericName=Proxy & DPI Router
-                Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + WDTT
-                Exec="${binCandidate.absolutePath}"
-                TryExec=${binCandidate.absolutePath}
-                Path=${targetAppDir.absolutePath}
-                Icon=$iconVal
-                Terminal=false
-                Categories=Network;Security;Utility;
-                Keywords=proxy;vpn;mihomo;byedpi;zapret;routing;mwextendedroutes;
-                StartupNotify=true
-                StartupWMClass=${DesktopLinuxMenuIntegration.resolvedWmClass}
-                EOF_DESKTOP
-                chmod +x '${shEsc(desktopFile.absolutePath)}' 2>/dev/null || true
-                update-desktop-database "${'$'}DESK_DIR" 2>/dev/null || true
-                xdg-desktop-menu forceupdate 2>/dev/null || true
-                kbuildsycoca6 --noincremental 2>/dev/null || kbuildsycoca5 --noincremental 2>/dev/null || true
-                if [ -x "${'$'}BIN" ]; then
-                    log_msg "Запуск приложения: ${'$'}BIN"
-                    if command -v setsid >/dev/null 2>&1; then
-                        setsid "${'$'}BIN" --replace-instance >/dev/null 2>&1 < /dev/null &
-                    else
-                        nohup "${'$'}BIN" --replace-instance >/dev/null 2>&1 < /dev/null &
-                    fi
-                else
-                    log_msg "ERROR: Не найден исполняемый файл: ${'$'}BIN"
-                fi
-                """.trimIndent(),
-                Charsets.UTF_8
-            )
+
+            val scriptContent = buildString {
+                appendLine("#!/usr/bin/env sh")
+                appendLine("LOG='${shEsc(updateLogFile.absolutePath)}'")
+                appendLine("log_msg() {")
+                appendLine("    echo "[\$(date '+%H:%M:%S')] \$*" >> "\$LOG" 2>/dev/null || true")
+                appendLine("}")
+                appendLine("PARENT_PID="$currentPid"")
+                appendLine("SRC='${shEsc(unpackedRoot.absolutePath)}'")
+                appendLine("DST='${shEsc(targetAppDir.absolutePath)}'")
+                appendLine("BIN_HINT='${shEsc(binHintFile.absolutePath)}'")
+                appendLine("CORE='${shEsc(coreCandidate.absolutePath)}'")
+                appendLine("UPDATES_DIR='${shEsc(updatesDir.absolutePath)}'")
+                appendLine("ARCHIVE='${shEsc(archiveFile.absolutePath)}'")
+                appendLine("STAGE_DIR='${shEsc(stageDir.absolutePath)}'")
+                appendLine("IS_ROOT="${if (isRootNow) "1" else "0"}"")
+                appendLine("NEEDS_WRITE_ELEV="${if (needsWriteElevation) "1" else "0"}"")
+                appendLine("HAD_TUN_CAPS="${if (hadTunCaps) "1" else "0"}"")
+                appendLine("NEEDS_POLKIT="${if (needsPolkit) "1" else "0"}"")
+                appendLine("CUR_USER='${shEsc(curLinuxUser)}'")
+                appendLine("LOCAL_POLKIT_STAMP='${shEsc(localPolkitStamp.absolutePath)}'")
+                appendLine("LAUNCH_ARGS='$launchArgsStr'")
+                appendLine("log_msg "Старт apply-update.sh (v${info.cleanVersion}, parentPid=\$PARENT_PID, root=\$IS_ROOT, writeElev=\$NEEDS_WRITE_ELEV, hadCaps=\$HAD_TUN_CAPS, needsPolkit=\$NEEDS_POLKIT)"")
+                appendLine("if [ ! -d "\$SRC" ]; then")
+                appendLine("    log_msg "ERROR: Не найден каталог источника: \$SRC"")
+                appendLine("    exit 2")
+                appendLine("fi")
+                // 1. Ждём завершения родительского процесса (и принудительно завершаем при зависании, как на Windows)
+                appendLine("if [ -n "\$PARENT_PID" ] && [ "\$PARENT_PID" -gt 0 ] 2>/dev/null; then")
+                appendLine("    i=0")
+                appendLine("    while [ "\$i" -lt 40 ]; do")
+                appendLine("        kill -0 "\$PARENT_PID" 2>/dev/null || break")
+                appendLine("        sleep 0.4")
+                appendLine("        i=\$((i + 1))")
+                appendLine("    done")
+                appendLine("    if kill -0 "\$PARENT_PID" 2>/dev/null; then")
+                appendLine("        log_msg "Завершение родительского процесса PID \$PARENT_PID"")
+                appendLine("        kill -TERM "\$PARENT_PID" 2>/dev/null || true")
+                appendLine("        sleep 1")
+                appendLine("        kill -KILL "\$PARENT_PID" 2>/dev/null || true")
+                appendLine("        sleep 0.4")
+                appendLine("    fi")
+                appendLine("else")
+                appendLine("    sleep 2")
+                appendLine("fi")
+                appendLine("for pname in mwcore-desktop ciadpi pwdtt tg-ws-proxy nfqws nfqws2; do")
+                appendLine("    pkill -f "\$DST/.*/\$pname" 2>/dev/null || true")
+                appendLine("done")
+                appendLine("sleep 0.4")
+                // 2. Считываем все ранее выданные Linux capabilities на бинарниках ДО перезаписи
+                //    Если бинарник не изменился (совпадает SHA256), не перезаписываем его — setcap сохранится без пароля!
+                appendLine("GETCAP_BIN="\$(command -v getcap 2>/dev/null || ([ -x /usr/sbin/getcap ] && echo /usr/sbin/getcap) || ([ -x /sbin/getcap ] && echo /sbin/getcap) || true)"")
+                appendLine("SETCAP_BIN="\$(command -v setcap 2>/dev/null || ([ -x /usr/sbin/setcap ] && echo /usr/sbin/setcap) || ([ -x /sbin/setcap ] && echo /sbin/setcap) || true)"")
+                appendLine("CAPS_FILE="\$UPDATES_DIR/saved-caps.list"")
+                appendLine("rm -f "\$CAPS_FILE" 2>/dev/null || true")
+                appendLine("NEED_REAPPLY_CAPS=0")
+                appendLine("CORE_HAD_CAPS="\$HAD_TUN_CAPS"")
+                appendLine("CORE_PRESERVED=0")
+                appendLine("sha256_of() {")
+                appendLine("    if command -v sha256sum >/dev/null 2>&1; then")
+                appendLine("        sha256sum "\$1" 2>/dev/null | awk '{print \$1}'")
+                appendLine("    elif command -v shasum >/dev/null 2>&1; then")
+                appendLine("        shasum -a 256 "\$1" 2>/dev/null | awk '{print \$1}'")
+                appendLine("    else")
+                appendLine("        echo """)
+                appendLine("    fi")
+                appendLine("}")
+                appendLine("scan_caps_dir() {")
+                appendLine("    rel_dir="\$1"")
+                appendLine("    [ -n "\$GETCAP_BIN" ] && [ -d "\$DST/\$rel_dir" ] || return 0")
+                appendLine("    for f in "\$DST/\$rel_dir"/*; do")
+                appendLine("        [ -f "\$f" ] || continue")
+                appendLine("        bn="\$(basename "\$f")"")
+                appendLine("        cap_line="\$("\$GETCAP_BIN" "\$f" 2>/dev/null || true)"")
+                appendLine("        if [ -n "\$cap_line" ]; then")
+                appendLine("            cap_val="\$(printf '%s' "\$cap_line" | sed -E 's/^.* ([a-z0-9_,+=-]+)\$/\\1/' | sed 's/^=//')"")
+                appendLine("            if [ "\$rel_dir" = "bin" ] && [ "\$bn" = "mwcore-desktop" ]; then CORE_HAD_CAPS=1; fi")
+                appendLine("            src_f="\$SRC/\$rel_dir/\$bn"")
+                appendLine("            if [ -f "\$src_f" ]; then")
+                appendLine("                h_old="\$(sha256_of "\$f")"")
+                appendLine("                h_new="\$(sha256_of "\$src_f")"")
+                appendLine("                if [ -n "\$h_old" ] && [ "\$h_old" = "\$h_new" ]; then")
+                appendLine("                    rm -f "\$src_f" 2>/dev/null || true")
+                appendLine("                    if [ "\$rel_dir" = "bin" ] && [ "\$bn" = "mwcore-desktop" ]; then CORE_PRESERVED=1; fi")
+                appendLine("                    log_msg "Сохранены прежние права (setcap) на неизменившемся бинарнике: \$rel_dir/\$bn"")
+                appendLine("                else")
+                appendLine("                    printf '%s|%s\\n' "\$f" "\$cap_val" >> "\$CAPS_FILE"")
+                appendLine("                    NEED_REAPPLY_CAPS=1")
+                appendLine("                fi")
+                appendLine("            fi")
+                appendLine("        fi")
+                appendLine("    done")
+                appendLine("}")
+                appendLine("scan_caps_dir bin")
+                appendLine("scan_caps_dir zapret/bin")
+                // Сохраняем пользовательские списки zapret (*-user.txt), чтобы архив релиза их не затёр
+                appendLine("if [ -d "\$DST/zapret/lists" ] && [ -d "\$SRC/zapret/lists" ]; then")
+                appendLine("    for ulist in "\$DST/zapret/lists"/*-user.txt; do")
+                appendLine("        [ -f "\$ulist" ] || continue")
+                appendLine("        bn="\$(basename "\$ulist")"")
+                appendLine("        rm -f "\$SRC/zapret/lists/\$bn" 2>/dev/null || true")
+                appendLine("    done")
+                appendLine("fi")
+                appendLine("if [ "\$CORE_HAD_CAPS" = "1" ] && [ "\$CORE_PRESERVED" = "0" ]; then")
+                appendLine("    NEED_REAPPLY_CAPS=1")
+                appendLine("fi")
+                appendLine("if [ "\$CORE_HAD_CAPS" = "1" ] && [ "\$NEEDS_POLKIT" = "1" ]; then")
+                appendLine("    NEED_REAPPLY_CAPS=1")
+                appendLine("fi")
+                // 3. Обычное копирование файлов (если каталог доступен на запись текущему пользователю или мы уже root)
+                appendLine("COPIED=0")
+                appendLine("if [ "\$IS_ROOT" = "1" ] || [ "\$NEEDS_WRITE_ELEV" = "0" ]; then")
+                appendLine("    if [ -d "\$SRC/lib/app" ] && [ -d "\$DST/lib/app" ]; then")
+                appendLine("        for oldjar in "\$DST/lib/app"/desktop-*.jar; do")
+                appendLine("            [ -f "\$oldjar" ] || continue")
+                appendLine("            bn="\$(basename "\$oldjar")"")
+                appendLine("            if [ ! -f "\$SRC/lib/app/\$bn" ]; then")
+                appendLine("                rm -f "\$oldjar" 2>/dev/null && log_msg "Удалён старый JAR: \$bn" || log_msg "WARN: Не удалось удалить \$bn"")
+                appendLine("            fi")
+                appendLine("        done")
+                appendLine("    fi")
+                appendLine("    if cp -af --remove-destination "\$SRC/." "\$DST/" >> "\$LOG" 2>&1 || cp -rf "\$SRC/." "\$DST/" >> "\$LOG" 2>&1; then")
+                appendLine("        COPIED=1")
+                appendLine("        log_msg "Копирование файлов завершено успешно"")
+                appendLine("    else")
+                appendLine("        RC=\$?")
+                appendLine("        log_msg "ERROR: Копирование завершилось с кодом \$RC"")
+                appendLine("    fi")
+                appendLine("    chmod +x "\$DST/bin/"* "\$DST/lib/runtime/bin/"* "\$DST/lib/runtime/lib/jspawnhelper" 2>/dev/null || true")
+                appendLine("fi")
+                // 4. Привилегированный шаг (копирование в /opt при необходимости + восстановление setcap и Polkit за 1 подтверждение)
+                appendLine("NEED_PRIV=0")
+                appendLine("if [ "\$NEEDS_WRITE_ELEV" = "1" ] || [ "\$NEED_REAPPLY_CAPS" = "1" ]; then NEED_PRIV=1; fi")
+                appendLine("if [ "\$NEED_PRIV" = "1" ]; then")
+                appendLine("    TMP_PRIV="\$UPDATES_DIR/apply-priv-once.sh"")
+                appendLine("    cat > "\$TMP_PRIV" << 'EOF_PRIV_HEAD'")
+                appendLine("#!/usr/bin/env sh")
+                appendLine("set -e")
+                appendLine("EOF_PRIV_HEAD")
+                appendLine("    if [ "\$NEEDS_WRITE_ELEV" = "1" ]; then")
+                appendLine("        printf "SRC='%s'\\nDST='%s'\\n" '${shEsc(unpackedRoot.absolutePath)}' '${shEsc(targetAppDir.absolutePath)}' >> "\$TMP_PRIV"")
+                appendLine("        cat >> "\$TMP_PRIV" << 'EOF_PRIV_COPY'")
+                appendLine("if [ -d "\$SRC/lib/app" ] && [ -d "\$DST/lib/app" ]; then")
+                appendLine("    for oldjar in "\$DST/lib/app"/desktop-*.jar; do")
+                appendLine("        [ -f "\$oldjar" ] || continue")
+                appendLine("        bn="\$(basename "\$oldjar")"")
+                appendLine("        if [ ! -f "\$SRC/lib/app/\$bn" ]; then rm -f "\$oldjar" 2>/dev/null || true; fi")
+                appendLine("    done")
+                appendLine("fi")
+                appendLine("cp -af --remove-destination "\$SRC/." "\$DST/" || cp -rf "\$SRC/." "\$DST/"")
+                appendLine("chmod +x "\$DST/bin/"* "\$DST/lib/runtime/bin/"* "\$DST/lib/runtime/lib/jspawnhelper" 2>/dev/null || true")
+                appendLine("EOF_PRIV_COPY")
+                appendLine("    fi")
+                appendLine("    if [ "\$NEED_REAPPLY_CAPS" = "1" ]; then")
+                appendLine("        if [ -n "\$SETCAP_BIN" ] && [ "\$CORE_HAD_CAPS" = "1" ] && [ "\$CORE_PRESERVED" = "0" ]; then")
+                appendLine("            printf '"%s" cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "%s" || true\\n' "\$SETCAP_BIN" "\$CORE" >> "\$TMP_PRIV"")
+                appendLine("        fi")
+                appendLine("        if [ -n "\$SETCAP_BIN" ] && [ -s "\$CAPS_FILE" ]; then")
+                appendLine("            while IFS='|' read -r cap_path cap_spec; do")
+                appendLine("                [ -n "\$cap_path" ] && [ -n "\$cap_spec" ] || continue")
+                appendLine("                [ "\$cap_path" = "\$CORE" ] && continue")
+                appendLine("                printf '"%s" "%s" "%s" || true\\n' "\$SETCAP_BIN" "\$cap_spec" "\$cap_path" >> "\$TMP_PRIV"")
+                appendLine("            done < "\$CAPS_FILE"")
+                appendLine("        fi")
+                appendLine("        if [ "\$CORE_HAD_CAPS" = "1" ] || [ "\$NEEDS_POLKIT" = "1" ]; then")
+                appendLine("            cat >> "\$TMP_PRIV" << 'EOF_PRIV_POLKIT'")
+                polkitSnippet.lines().forEach { appendLine(it) }
+                appendLine("EOF_PRIV_POLKIT")
+                appendLine("        fi")
+                appendLine("    fi")
+                appendLine("    chmod 755 "\$TMP_PRIV" 2>/dev/null || true")
+                appendLine("    if [ "\$IS_ROOT" = "1" ]; then")
+                appendLine("        if /bin/sh "\$TMP_PRIV" >> "\$LOG" 2>&1; then")
+                appendLine("            [ "\$NEEDS_WRITE_ELEV" = "1" ] && COPIED=1")
+                appendLine("            log_msg "Привилегированный шаг выполнен напрямую (root)"")
+                appendLine("        else")
+                appendLine("            log_msg "WARN: Ошибка привилегированного шага (root)"")
+                appendLine("        fi")
+                appendLine("    elif command -v pkexec >/dev/null 2>&1; then")
+                appendLine("        log_msg "Запрос pkexec для сохранения прав TUN / обновления файлов..."")
+                appendLine("        if pkexec /bin/sh "\$TMP_PRIV" >> "\$LOG" 2>&1; then")
+                appendLine("            [ "\$NEEDS_WRITE_ELEV" = "1" ] && COPIED=1")
+                appendLine("            if [ "\$CORE_HAD_CAPS" = "1" ] || [ "\$NEEDS_POLKIT" = "1" ]; then")
+                appendLine("                mkdir -p "\$(dirname "\$LOCAL_POLKIT_STAMP")" 2>/dev/null || true")
+                appendLine("                printf 'user=%s\\nv=2\\n' "\$CUR_USER" > "\$LOCAL_POLKIT_STAMP" 2>/dev/null || true")
+                appendLine("            fi")
+                appendLine("            log_msg "Права TUN (setcap) и Polkit успешно восстановлены через pkexec"")
+                appendLine("        else")
+                appendLine("            log_msg "WARN: pkexec не выполнен (отменён или недоступен агент авторизации)"")
+                appendLine("        fi")
+                appendLine("    else")
+                appendLine("        log_msg "WARN: pkexec не найден, пропуск восстановления прав"")
+                appendLine("    fi")
+                appendLine("    rm -f "\$TMP_PRIV" 2>/dev/null || true")
+                appendLine("fi")
+                appendLine("rm -f "\$CAPS_FILE" 2>/dev/null || true")
+                // 5. Находим фактический исполняемый бинарник после обновления (учитывая регистр mwextendedroutes / mwExtendedRoutes!)
+                appendLine("BIN=""")
+                appendLine("for cand in "\$BIN_HINT" "\$DST/bin/mwextendedroutes" "\$DST/bin/mwExtendedRoutes" "\$DST/mwextendedroutes" "\$DST/mwExtendedRoutes"; do")
+                appendLine("    if [ -f "\$cand" ]; then")
+                appendLine("        BIN="\$cand"")
+                appendLine("        break")
+                appendLine("    fi")
+                appendLine("done")
+                appendLine("if [ -z "\$BIN" ] && [ -d "\$DST/bin" ]; then")
+                appendLine("    BIN="\$(find "\$DST/bin" -maxdepth 1 -type f -iname 'mwextendedroutes' 2>/dev/null | head -n 1 || true)"")
+                appendLine("fi")
+                appendLine("if [ -n "\$BIN" ]; then")
+                appendLine("    chmod +x "\$BIN" 2>/dev/null || true")
+                appendLine("fi")
+                appendLine("if [ "\$COPIED" = "1" ]; then")
+                appendLine("    rm -f "\$ARCHIVE" 2>/dev/null || true")
+                appendLine("    rm -rf "\$STAGE_DIR" 2>/dev/null || true")
+                appendLine("fi")
+                // 6. Обновляем ярлык .desktop на фактический путь BIN (не затирая сломанным регистром!)
+                appendLine("if [ -n "\$BIN" ] && [ "\$IS_ROOT" = "0" ]; then")
+                appendLine("    DESK_DIR='${shEsc(desktopFile.parentFile.absolutePath)}'")
+                appendLine("    DESK_FILE='${shEsc(desktopFile.absolutePath)}'")
+                appendLine("    mkdir -p "\$DESK_DIR" 2>/dev/null || true")
+                appendLine("    for f in "\$DESK_DIR"/*.desktop; do")
+                appendLine("        [ -f "\$f" ] || continue")
+                appendLine("        bn="\$(basename "\$f")"")
+                appendLine("        [ "\$bn" = '${shEsc(desktopFileName)}' ] && continue")
+                appendLine("        if grep -qiE '^(Name|StartupWMClass)=mwExtendedRoutes|mwExtendedRoutes' "\$f" 2>/dev/null; then")
+                appendLine("            rm -f "\$f" 2>/dev/null || true")
+                appendLine("        fi")
+                appendLine("    done")
+                appendLine("    cat > "\$DESK_FILE" << EOF_DESKTOP")
+                appendLine("[Desktop Entry]")
+                appendLine("Type=Application")
+                appendLine("Version=1.0")
+                appendLine("Name=mwExtendedRoutes")
+                appendLine("GenericName=Proxy & DPI Router")
+                appendLine("Comment=Маршрутизатор Mihomo + ByeDPI + Zapret + TG-WS + WDTT")
+                appendLine("Exec="\$BIN"")
+                appendLine("TryExec=\$BIN")
+                appendLine("Path=\$DST")
+                appendLine("Icon=${iconVal}")
+                appendLine("Terminal=false")
+                appendLine("Categories=Network;Security;Utility;")
+                appendLine("Keywords=proxy;vpn;mihomo;byedpi;zapret;routing;mwextendedroutes;")
+                appendLine("StartupNotify=true")
+                appendLine("StartupWMClass=${DesktopLinuxMenuIntegration.resolvedWmClass}")
+                appendLine("EOF_DESKTOP")
+                appendLine("    chmod +x "\$DESK_FILE" 2>/dev/null || true")
+                appendLine("    update-desktop-database "\$DESK_DIR" 2>/dev/null || true")
+                appendLine("    xdg-desktop-menu forceupdate 2>/dev/null || true")
+                appendLine("    kbuildsycoca6 --noincremental 2>/dev/null || kbuildsycoca5 --noincremental 2>/dev/null || true")
+                appendLine("fi")
+                // 7. Гарантированный запуск обновлённого приложения с теми же правами пользователя и GUI-окружением
+                appendLine("if [ -n "\$BIN" ] && [ -x "\$BIN" ]; then")
+                appendLine("    cd "\$DST" 2>/dev/null || true")
+                appendLine("    LAUNCH_LOG="\$UPDATES_DIR/last-relaunch.log"")
+                appendLine("    rm -f "\$LAUNCH_LOG" 2>/dev/null || true")
+                appendLine("    log_msg "Запуск приложения: \$BIN \$LAUNCH_ARGS (cwd=\$(pwd), user=\$(id -un 2>/dev/null || true), DISPLAY=\$DISPLAY, WAYLAND=\$WAYLAND_DISPLAY)"")
+                appendLine("    nohup "\$BIN" \$LAUNCH_ARGS >"\$LAUNCH_LOG" 2>&1 </dev/null &")
+                appendLine("    NEW_PID=\$!")
+                appendLine("    sleep 1.5")
+                appendLine("    if kill -0 "\$NEW_PID" 2>/dev/null || pgrep -f "\$BIN" >/dev/null 2>&1; then")
+                appendLine("        log_msg "Приложение успешно запущено после обновления (PID \$NEW_PID)"")
+                appendLine("    else")
+                appendLine("        log_msg "WARN: Первый запуск завершился слишком быстро (PID \$NEW_PID), повторный запуск..."")
+                appendLine("        [ -s "\$LAUNCH_LOG" ] && cat "\$LAUNCH_LOG" >> "\$LOG" 2>/dev/null || true")
+                appendLine("        if command -v setsid >/dev/null 2>&1; then")
+                appendLine("            setsid "\$BIN" \$LAUNCH_ARGS >>"\$LOG" 2>&1 </dev/null &")
+                appendLine("        else")
+                appendLine("            "\$BIN" \$LAUNCH_ARGS >>"\$LOG" 2>&1 </dev/null &")
+                appendLine("        fi")
+                appendLine("        RETRY_PID=\$!")
+                appendLine("        sleep 1.5")
+                appendLine("        if kill -0 "\$RETRY_PID" 2>/dev/null || pgrep -f "\$BIN" >/dev/null 2>&1; then")
+                appendLine("            log_msg "Повторный запуск успешен (PID \$RETRY_PID)"")
+                appendLine("        else")
+                appendLine("            log_msg "ERROR: Не удалось запустить приложение после обновления: \$BIN"")
+                appendLine("        fi")
+                appendLine("    fi")
+                appendLine("else")
+                appendLine("    log_msg "ERROR: Не найден исполняемый файл приложения в \$DST (binHint=\$BIN_HINT)"")
+                appendLine("fi")
+            }
+
+            shScript.writeText(scriptContent, Charsets.UTF_8)
             shScript.setExecutable(true)
-            ProcessBuilder("/bin/sh", shScript.absolutePath)
+            val setsidBin = DesktopPlatform.resolveLinuxTool("setsid")
+            val launcherCmd = if (File(setsidBin).let { it.isFile && it.canExecute() }) {
+                listOf(setsidBin, "/bin/sh", shScript.absolutePath)
+            } else {
+                listOf("/bin/sh", shScript.absolutePath)
+            }
+            ProcessBuilder(launcherCmd)
                 .directory(updatesDir)
                 .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(updateLogFile))
                 .redirectErrorStream(true)
                 .start()
-            DesktopSessionLogger.appendUpdateTrace("[launcher] apply-update.sh запущен")
+            DesktopSessionLogger.appendUpdateTrace("[launcher] apply-update.sh запущен (${launcherCmd.first()})")
         }
 
         onProgress(100, "Перезапуск в v${info.cleanVersion}...")

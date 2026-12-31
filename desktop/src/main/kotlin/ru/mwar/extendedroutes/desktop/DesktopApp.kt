@@ -4553,13 +4553,10 @@ fun DesktopAppRoot(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "mwExtendedRoutes",
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                DesktopFestiveBrandTitle(
+                                    isDark = isDark,
+                                    textColor = palette.textPrimary,
+                                    fontSizeSp = 12.5f
                                 )
                                 if (s.profilesEnabled) {
                                 Box(modifier = Modifier.weight(1f, fill = false)) {
@@ -4794,24 +4791,22 @@ fun DesktopAppRoot(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                    Text(
-                                        text = "mwExtendedRoutes",
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "v${DesktopPlatform.appVersion} · ${DesktopPlatform.os.name}",
-                                        fontSize = 10.sp,
-                                        fontFamily = DesktopMonoFont,
-                                        color = if (anyUpdateAvailable) palette.warning else palette.textMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                DesktopFestiveBrandTitle(
+                                    isDark = isDark,
+                                    textColor = palette.textPrimary,
+                                    fontSizeSp = 13.5f,
+                                    modifier = Modifier.weight(1f),
+                                    subtitle = {
+                                        Text(
+                                            text = "v${DesktopPlatform.appVersion} · ${DesktopPlatform.os.name}",
+                                            fontSize = 10.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            color = if (anyUpdateAvailable) palette.warning else palette.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                )
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
@@ -5192,6 +5187,204 @@ fun DesktopAppRoot(
                         palette = palette,
                         onDismiss = { controller.showWhoAmIDialog = false }
                     )
+                }
+            }
+        }
+    }
+}
+
+private fun isDesktopNewYearSeasonNow(): Boolean {
+    val cal = java.util.Calendar.getInstance()
+    val month = cal.get(java.util.Calendar.MONTH) + 1 // 1..12
+    val day = cal.get(java.util.Calendar.DAY_OF_MONTH)
+    return (month == 12 && day >= 20) || (month == 1 && day <= 10)
+}
+
+@Composable
+private fun DesktopFestiveBrandTitle(
+    isDark: Boolean,
+    textColor: Color,
+    fontSizeSp: Float = 13.5f,
+    modifier: Modifier = Modifier,
+    subtitle: (@Composable () -> Unit)? = null
+) {
+    val festive = remember { isDesktopNewYearSeasonNow() }
+    if (!festive) {
+        if (subtitle != null) {
+            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = "mwExtendedRoutes",
+                    fontSize = fontSizeSp.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                subtitle()
+            }
+        } else {
+            Text(
+                text = "mwExtendedRoutes",
+                fontSize = fontSizeSp.sp,
+                fontWeight = FontWeight.Bold,
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = modifier
+            )
+        }
+        return
+    }
+    val transition = rememberInfiniteTransition(label = "desktopNewYearBrand")
+    val progress by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 11_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "desktopSnowProgress"
+    )
+    val flakes = remember {
+        listOf(
+            floatArrayOf(0.04f, 0.10f, 2f, 1f, 3.0f, 1.3f, 0.78f),
+            floatArrayOf(0.12f, 0.62f, 1f, 1f, 2.5f, 1.0f, 0.56f),
+            floatArrayOf(0.20f, 0.30f, 3f, 2f, 3.6f, 1.7f, 0.86f),
+            floatArrayOf(0.29f, 0.80f, 2f, 1f, 2.4f, 1.1f, 0.64f),
+            floatArrayOf(0.38f, 0.16f, 1f, 2f, 4.0f, 1.5f, 0.74f),
+            floatArrayOf(0.46f, 0.52f, 2f, 1f, 2.8f, 0.95f, 0.52f),
+            floatArrayOf(0.55f, 0.89f, 3f, 1f, 3.2f, 1.8f, 0.88f),
+            floatArrayOf(0.63f, 0.25f, 1f, 2f, 3.6f, 1.2f, 0.62f),
+            floatArrayOf(0.71f, 0.68f, 2f, 1f, 2.6f, 1.5f, 0.76f),
+            floatArrayOf(0.79f, 0.06f, 3f, 2f, 3.8f, 1.05f, 0.58f),
+            floatArrayOf(0.87f, 0.42f, 1f, 1f, 2.4f, 1.6f, 0.82f),
+            floatArrayOf(0.95f, 0.74f, 2f, 2f, 3.0f, 1.2f, 0.66f),
+            floatArrayOf(0.17f, 0.90f, 2f, 1f, 2.8f, 1.1f, 0.54f),
+            floatArrayOf(0.50f, 0.04f, 1f, 1f, 3.2f, 1.4f, 0.70f),
+            floatArrayOf(0.75f, 0.36f, 2f, 2f, 3.4f, 1.0f, 0.50f),
+            floatArrayOf(0.34f, 0.58f, 3f, 1f, 2.2f, 1.3f, 0.68f)
+        )
+    }
+
+    Box(
+        modifier = modifier.clip(RoundedCornerShape(6.dp))
+    ) {
+        // Анимация мягкого снегопада в области названия приложения
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+            if (w <= 1f || h <= 1f) return@Canvas
+            val twoPi = 2.0 * kotlin.math.PI
+            flakes.forEachIndexed { idx, f ->
+                val yFrac = (f[1] + progress * f[2]) % 1f
+                val swayPx = kotlin.math.sin(twoPi * (progress * f[3] + idx * 0.17)).toFloat() * f[4].dp.toPx()
+                val cx = ((f[0] * w + swayPx) % w + w) % w
+                val cy = yFrac * (h + 6.dp.toPx()) - 3.dp.toPx()
+                val r = f[5].dp.toPx()
+                val a = f[6]
+                if (isDark) {
+                    val col = if (idx % 3 == 0) Color(0xFFD8F0FF).copy(alpha = a) else Color.White.copy(alpha = a)
+                    drawCircle(color = col, radius = r, center = Offset(cx, cy))
+                    if (r >= 1.55.dp.toPx()) {
+                        val arm = r * 1.45f
+                        drawLine(col.copy(alpha = a * 0.65f), Offset(cx - arm, cy), Offset(cx + arm, cy), strokeWidth = 0.65.dp.toPx(), cap = StrokeCap.Round)
+                        drawLine(col.copy(alpha = a * 0.65f), Offset(cx, cy - arm), Offset(cx, cy + arm), strokeWidth = 0.65.dp.toPx(), cap = StrokeCap.Round)
+                    }
+                } else {
+                    val halo = Color(0xFF60A5FA).copy(alpha = a * 0.55f)
+                    val core = Color.White.copy(alpha = (a * 0.95f).coerceAtMost(1f))
+                    drawCircle(color = halo, radius = r * 1.25f, center = Offset(cx, cy))
+                    drawCircle(color = core, radius = r * 0.72f, center = Offset(cx, cy))
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.padding(top = 4.dp, bottom = 1.dp, start = 2.dp, end = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Box {
+                Text(
+                    text = "mwExtendedRoutes",
+                    fontSize = fontSizeSp.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp, start = 2.dp)
+                )
+                // Векторная шапка Санты поверх буквы «m»
+                val hatScale = (fontSizeSp / 12.5f).coerceIn(0.92f, 1.15f)
+                Canvas(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .size(width = (17f * hatScale).dp, height = (12f * hatScale).dp)
+                ) {
+                    val w = size.width
+                    val h = size.height
+                    val bob = kotlin.math.sin(progress * 2.0 * kotlin.math.PI * 2.0).toFloat() * 0.55.dp.toPx()
+
+                    val hatPath = Path().apply {
+                        moveTo(0.75f * w, 0.74f * h)
+                        cubicTo(
+                            0.66f * w, 0.14f * h,
+                            0.32f * w, 0.02f * h,
+                            0.12f * w, 0.44f * h + bob
+                        )
+                        cubicTo(
+                            0.17f * w, 0.52f * h + bob * 0.5f,
+                            0.21f * w, 0.62f * h,
+                            0.20f * w, 0.76f * h
+                        )
+                        close()
+                    }
+                    drawPath(
+                        path = hatPath,
+                        brush = Brush.linearGradient(
+                            colors = listOf(Color(0xFFEF4444), Color(0xFFD62828), Color(0xFF991B1B)),
+                            start = Offset(0.55f * w, 0.10f * h),
+                            end = Offset(0.15f * w, 0.78f * h)
+                        )
+                    )
+                    val shinePath = Path().apply {
+                        moveTo(0.62f * w, 0.56f * h)
+                        cubicTo(0.56f * w, 0.28f * h, 0.38f * w, 0.18f * h, 0.24f * w, 0.34f * h + bob * 0.6f)
+                    }
+                    drawPath(
+                        path = shinePath,
+                        color = Color(0xFFFFB4B4).copy(alpha = 0.52f),
+                        style = Stroke(width = 0.9.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                    drawLine(
+                        color = Color.Black.copy(alpha = if (isDark) 0.34f else 0.18f),
+                        start = Offset(0.20f * w, 0.85f * h),
+                        end = Offset(0.76f * w, 0.80f * h),
+                        strokeWidth = 1.3.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    val brimOutline = if (isDark) Color(0xFFE2E8F0) else Color(0xFF94A3B8)
+                    val puffs = listOf(
+                        Offset(0.24f * w, 0.76f * h) to 0.145f * h,
+                        Offset(0.37f * w, 0.75f * h) to 0.155f * h,
+                        Offset(0.50f * w, 0.74f * h) to 0.155f * h,
+                        Offset(0.63f * w, 0.73f * h) to 0.150f * h,
+                        Offset(0.73f * w, 0.73f * h) to 0.135f * h
+                    )
+                    puffs.forEach { (c, r) ->
+                        drawCircle(color = brimOutline, radius = r + 0.45.dp.toPx(), center = c)
+                    }
+                    puffs.forEach { (c, r) ->
+                        drawCircle(color = Color.White, radius = r, center = c)
+                    }
+                    val pomCenter = Offset(0.13f * w, 0.46f * h + bob)
+                    val pomR = 0.165f * h
+                    drawCircle(color = brimOutline, radius = pomR + 0.45.dp.toPx(), center = pomCenter)
+                    drawCircle(color = Color.White, radius = pomR, center = pomCenter)
+                }
+            }
+            if (subtitle != null) {
+                Box(modifier = Modifier.padding(start = 2.dp)) {
+                    subtitle()
                 }
             }
         }

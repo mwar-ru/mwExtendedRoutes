@@ -2556,6 +2556,184 @@ internal fun rememberUiPersistedString(key: String, default: String): MutableSta
 
 internal val LocalProxyColors = compositionLocalOf<Map<String, Color>> { emptyMap() }
 
+private fun isNewYearSeasonNow(): Boolean {
+    val cal = java.util.Calendar.getInstance()
+    val month = cal.get(java.util.Calendar.MONTH) + 1 // 1..12
+    val day = cal.get(java.util.Calendar.DAY_OF_MONTH)
+    return (month == 12 && day >= 20) || (month == 1 && day <= 10)
+}
+
+@Composable
+private fun AndroidFestiveBrandTitle(
+    isDark: Boolean,
+    textColor: Color,
+    fontSizeSp: Float = 12f,
+    modifier: Modifier = Modifier
+) {
+    val festive = remember { isNewYearSeasonNow() }
+    if (!festive) {
+        Text(
+            text = "mwExtendedRoutes",
+            fontSize = fontSizeSp.sp,
+            fontWeight = FontWeight.Bold,
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier
+        )
+        return
+    }
+    val transition = rememberInfiniteTransition(label = "newYearBrand")
+    val progress by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 11_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "snowProgress"
+    )
+    val flakes = remember {
+        listOf(
+            // (xSeed, ySeed, yCycles, swayCycles, swayDp, radiusDp, alpha)
+            floatArrayOf(0.05f, 0.12f, 2f, 1f, 3.0f, 1.3f, 0.78f),
+            floatArrayOf(0.14f, 0.65f, 1f, 1f, 2.5f, 1.0f, 0.55f),
+            floatArrayOf(0.22f, 0.34f, 3f, 2f, 3.5f, 1.7f, 0.85f),
+            floatArrayOf(0.31f, 0.82f, 2f, 1f, 2.2f, 1.1f, 0.62f),
+            floatArrayOf(0.40f, 0.18f, 1f, 2f, 4.0f, 1.5f, 0.72f),
+            floatArrayOf(0.48f, 0.55f, 2f, 1f, 2.8f, 0.9f, 0.50f),
+            floatArrayOf(0.56f, 0.91f, 3f, 1f, 3.2f, 1.8f, 0.88f),
+            floatArrayOf(0.64f, 0.27f, 1f, 2f, 3.6f, 1.2f, 0.60f),
+            floatArrayOf(0.72f, 0.70f, 2f, 1f, 2.6f, 1.5f, 0.75f),
+            floatArrayOf(0.80f, 0.08f, 3f, 2f, 3.8f, 1.0f, 0.58f),
+            floatArrayOf(0.88f, 0.44f, 1f, 1f, 2.4f, 1.6f, 0.80f),
+            floatArrayOf(0.95f, 0.76f, 2f, 2f, 3.0f, 1.2f, 0.66f),
+            floatArrayOf(0.18f, 0.92f, 2f, 1f, 2.8f, 1.1f, 0.52f),
+            floatArrayOf(0.52f, 0.05f, 1f, 1f, 3.2f, 1.4f, 0.70f),
+            floatArrayOf(0.76f, 0.38f, 2f, 2f, 3.4f, 1.0f, 0.48f),
+            floatArrayOf(0.36f, 0.60f, 3f, 1f, 2.2f, 1.3f, 0.68f)
+        )
+    }
+
+    Box(
+        modifier = modifier.clip(RoundedCornerShape(6.dp))
+    ) {
+        // Анимация мягкого снегопада в области названия приложения
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+            if (w <= 1f || h <= 1f) return@Canvas
+            val twoPi = 2.0 * kotlin.math.PI
+            flakes.forEachIndexed { idx, f ->
+                val yFrac = (f[1] + progress * f[2]) % 1f
+                val swayPx = kotlin.math.sin(twoPi * (progress * f[3] + idx * 0.17)).toFloat() * f[4].dp.toPx()
+                val cx = ((f[0] * w + swayPx) % w + w) % w
+                val cy = yFrac * (h + 6.dp.toPx()) - 3.dp.toPx()
+                val r = f[5].dp.toPx()
+                val a = f[6]
+                if (isDark) {
+                    val col = if (idx % 3 == 0) Color(0xFFD8F0FF).copy(alpha = a) else Color.White.copy(alpha = a)
+                    drawCircle(color = col, radius = r, center = Offset(cx, cy))
+                    if (r >= 1.55.dp.toPx()) {
+                        val arm = r * 1.45f
+                        drawLine(col.copy(alpha = a * 0.65f), Offset(cx - arm, cy), Offset(cx + arm, cy), strokeWidth = 0.65.dp.toPx(), cap = StrokeCap.Round)
+                        drawLine(col.copy(alpha = a * 0.65f), Offset(cx, cy - arm), Offset(cx, cy + arm), strokeWidth = 0.65.dp.toPx(), cap = StrokeCap.Round)
+                    }
+                } else {
+                    val halo = Color(0xFF60A5FA).copy(alpha = a * 0.55f)
+                    val core = Color.White.copy(alpha = (a * 0.95f).coerceAtMost(1f))
+                    drawCircle(color = halo, radius = r * 1.25f, center = Offset(cx, cy))
+                    drawCircle(color = core, radius = r * 0.72f, center = Offset(cx, cy))
+                }
+            }
+        }
+
+        // Название с шапкой Санты поверх буквы «m»
+        Box(modifier = Modifier.padding(top = 4.dp, bottom = 1.dp, start = 2.dp, end = 4.dp)) {
+            Text(
+                text = "mwExtendedRoutes",
+                fontSize = fontSizeSp.sp,
+                fontWeight = FontWeight.Bold,
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 4.dp, start = 2.dp)
+            )
+            Canvas(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .size(width = 17.dp, height = 12.dp)
+            ) {
+                val w = size.width
+                val h = size.height
+                val bob = kotlin.math.sin(progress * 2.0 * kotlin.math.PI * 2.0).toFloat() * 0.55.dp.toPx()
+
+                // Красный колпак Санты, слегка наклонённый влево на букву «m»
+                val hatPath = Path().apply {
+                    moveTo(0.75f * w, 0.74f * h)
+                    cubicTo(
+                        0.66f * w, 0.14f * h,
+                        0.32f * w, 0.02f * h,
+                        0.12f * w, 0.44f * h + bob
+                    )
+                    cubicTo(
+                        0.17f * w, 0.52f * h + bob * 0.5f,
+                        0.21f * w, 0.62f * h,
+                        0.20f * w, 0.76f * h
+                    )
+                    close()
+                }
+                drawPath(
+                    path = hatPath,
+                    brush = Brush.linearGradient(
+                        colors = listOf(Color(0xFFEF4444), Color(0xFFD62828), Color(0xFF991B1B)),
+                        start = Offset(0.55f * w, 0.10f * h),
+                        end = Offset(0.15f * w, 0.78f * h)
+                    )
+                )
+                // Тонкий блик на изгибе колпака
+                val shinePath = Path().apply {
+                    moveTo(0.62f * w, 0.56f * h)
+                    cubicTo(0.56f * w, 0.28f * h, 0.38f * w, 0.18f * h, 0.24f * w, 0.34f * h + bob * 0.6f)
+                }
+                drawPath(
+                    path = shinePath,
+                    color = Color(0xFFFFB4B4).copy(alpha = 0.52f),
+                    style = Stroke(width = 0.9.dp.toPx(), cap = StrokeCap.Round)
+                )
+                // Мягкая тень под меховой опушкой
+                drawLine(
+                    color = Color.Black.copy(alpha = if (isDark) 0.34f else 0.18f),
+                    start = Offset(0.20f * w, 0.85f * h),
+                    end = Offset(0.76f * w, 0.80f * h),
+                    strokeWidth = 1.3.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                // Пушистая белая меховая опушка (с лёгким контуром для читаемости на светлой теме)
+                val brimOutline = if (isDark) Color(0xFFE2E8F0) else Color(0xFF94A3B8)
+                val puffs = listOf(
+                    Offset(0.24f * w, 0.76f * h) to 0.145f * h,
+                    Offset(0.37f * w, 0.75f * h) to 0.155f * h,
+                    Offset(0.50f * w, 0.74f * h) to 0.155f * h,
+                    Offset(0.63f * w, 0.73f * h) to 0.150f * h,
+                    Offset(0.73f * w, 0.73f * h) to 0.135f * h
+                )
+                puffs.forEach { (c, r) ->
+                    drawCircle(color = brimOutline, radius = r + 0.45.dp.toPx(), center = c)
+                }
+                puffs.forEach { (c, r) ->
+                    drawCircle(color = Color.White, radius = r, center = c)
+                }
+                // Пушистый белый помпон на кончике колпака
+                val pomCenter = Offset(0.13f * w, 0.46f * h + bob)
+                val pomR = 0.165f * h
+                drawCircle(color = brimOutline, radius = pomR + 0.45.dp.toPx(), center = pomCenter)
+                drawCircle(color = Color.White, radius = pomR, center = pomCenter)
+            }
+        }
+    }
+}
+
 @Composable
 private fun AndroidTopStatusBar(
     palette: MwPalette,
@@ -2621,13 +2799,10 @@ private fun AndroidTopStatusBar(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "mwExtendedRoutes",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = palette.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            AndroidFestiveBrandTitle(
+                isDark = palette.isDark,
+                textColor = palette.textPrimary,
+                fontSizeSp = 12f,
                 modifier = Modifier.weight(1f)
             )
             // Кликабельный переключатель профиля (виден только если включена опция профилей)
@@ -13228,7 +13403,7 @@ private fun AndroidWhoAmIDialog(
                         val conn = (java.net.URL("https://ipwho.is/").openConnection() as java.net.HttpURLConnection).apply {
                             connectTimeout = 6000
                             readTimeout = 6000
-                            setRequestProperty("User-Agent", "mwExtendedRoutes-Android/1.3.8")
+                            setRequestProperty("User-Agent", "mwExtendedRoutes-Android/1.3.9")
                         }
                         val body = conn.inputStream.bufferedReader().use { it.readText() }
                         conn.disconnect()

@@ -181,6 +181,38 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"delay": ms})
 	}))
 
+	mux.HandleFunc("/api/proxies/speed", auth(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		url := r.URL.Query().Get("url")
+		maxBytes := 2500000
+		if rawB := strings.TrimSpace(r.URL.Query().Get("bytes")); rawB != "" {
+			var parsed int
+			if _, err := fmt.Sscanf(rawB, "%d", &parsed); err == nil && parsed > 0 {
+				maxBytes = parsed
+			}
+		}
+		timeoutMs := 12000
+		if rawT := strings.TrimSpace(r.URL.Query().Get("timeoutMs")); rawT != "" {
+			var parsed int
+			if _, err := fmt.Sscanf(rawT, "%d", &parsed); err == nil && parsed > 0 {
+				timeoutMs = parsed
+			}
+		}
+		_, _ = w.Write([]byte(mihomo_embed.TestProxySpeedJSON(name, url, maxBytes, timeoutMs)))
+	}))
+
+	mux.HandleFunc("/api/net/whoami", auth(func(w http.ResponseWriter, r *http.Request) {
+		proxyName := r.URL.Query().Get("proxy")
+		timeoutMs := 8000
+		if rawT := strings.TrimSpace(r.URL.Query().Get("timeoutMs")); rawT != "" {
+			var parsed int
+			if _, err := fmt.Sscanf(rawT, "%d", &parsed); err == nil && parsed > 0 {
+				timeoutMs = parsed
+			}
+		}
+		_, _ = w.Write([]byte(mihomo_embed.ProbeWhoAmIJSON(proxyName, timeoutMs)))
+	}))
+
 	mux.HandleFunc("/api/proxies/update-routes", auth(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(mihomo_embed.GetUpdateRouteCandidatesJSON()))
 	}))

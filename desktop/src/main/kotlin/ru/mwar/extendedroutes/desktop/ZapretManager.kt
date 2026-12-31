@@ -310,7 +310,9 @@ class ZapretManager {
         val hasBatHere = dir.listFiles { f ->
             f.isFile && f.name.lowercase().endsWith(".bat") && f.name.lowercase().startsWith("general")
         }?.isNotEmpty() == true
-        if (hasBatHere || File(dir, "bin/winws2.exe").exists() || File(dir, "bin/winws.exe").exists()) {
+        if (hasBatHere || File(dir, "bin/winws2.exe").exists() || File(dir, "bin/winws.exe").exists() ||
+            File(dir, "bin/nfqws").exists() || File(dir, "bin/nfqws2").exists()
+        ) {
             return dir
         }
         val child = dir.listFiles { f -> f.isDirectory }
@@ -318,7 +320,8 @@ class ZapretManager {
             ?.firstOrNull { sub ->
                 sub.listFiles { f ->
                     f.isFile && f.name.lowercase().endsWith(".bat") && f.name.lowercase().startsWith("general")
-                }?.isNotEmpty() == true || File(sub, "bin/winws2.exe").exists() || File(sub, "bin/winws.exe").exists()
+                }?.isNotEmpty() == true || File(sub, "bin/winws2.exe").exists() || File(sub, "bin/winws.exe").exists() ||
+                    File(sub, "bin/nfqws").exists() || File(sub, "bin/nfqws2").exists()
             }
         return child ?: dir
     }
@@ -880,16 +883,15 @@ class ZapretManager {
                 if (!skipConflictScan) {
                     stopConflictingZapretInstances(onLog, allowElevation = true)
                 }
-            } else if (!skipConflictScan) {
-                stopConflictingZapretInstances(onLog, allowElevation = true)
+            } else if (DesktopPlatform.isLinux) {
+                if (!skipConflictScan) {
+                    stopConflictingZapretInstances(onLog, allowElevation = true)
+                }
+                return startLinuxNfqws(effDir, strategy, onLog)
             }
             val cmd = buildLaunchCommand(effDir, strategy)
             if (cmd.isEmpty()) {
-                statusText = if (DesktopPlatform.isLinux) {
-                    "Установите nfqws (zapret) в системе"
-                } else {
-                    "winws.exe не найден в ${effDir.absolutePath}"
-                }
+                statusText = "winws.exe не найден в ${effDir.absolutePath}"
                 onLog("ERROR", "Zapret: $statusText")
                 return false
             }
@@ -924,6 +926,167 @@ class ZapretManager {
         }
     }
 
+    private fun resolveLinuxNfqwsBinary(dir: File): File? {
+        val candidates = listOf(
+            File(dir, "bin/nfqws2"),
+            File(dir, "bin/nfqws"),
+            File(DesktopDirs.appDir, "zapret/bin/nfqws2"),
+            File(DesktopDirs.appDir, "zapret/bin/nfqws"),
+            File(DesktopDirs.appDir, "bin/nfqws2"),
+            File(DesktopDirs.appDir, "bin/nfqws"),
+            File("/usr/bin/nfqws2"),
+            File("/usr/bin/nfqws"),
+            File("/usr/local/bin/nfqws2"),
+            File("/usr/local/bin/nfqws"),
+            File("/opt/zapret/nfq/nfqws")
+        )
+        val found = candidates.firstOrNull { it.isFile }
+        if (found != null && !found.canExecute()) {
+            runCatching { found.setExecutable(true) }
+        }
+        return found?.takeIf { it.isFile && it.canExecute() }
+    }
+
+    private fun parseLinuxQueuePorts(args: List<String>): Pair<List<String>, List<String>> {
+        val tcpPorts = LinkedHashSet<String>()
+        val udpPorts = LinkedHashSet<String>()
+        for (a in args) {
+            if (a.startsWith("--wf-tcp=", ignoreCase = true)) {
+                a.substringAfter("=").split(",").map { it.trim() }
+                    .filter { it.matches(Regex("^\\d+(-\\d+)?$")) }
+                    .forEach { tcpPorts.add(it) }
+            } else if (a.startsWith("--wf-udp=", ignoreCase = true)) {
+                a.substringAfter("=").split(",").map { it.trim() }
+                    .filter { it.matches(Regex("^\\d+(-\\d+)?$")) }
+                    .forEach { udpPorts.add(it) }
+            }
+        }
+        if (tcpPorts.isEmpty()) {
+            tcpPorts.add("80"); tcpPorts.add("443")
+        }
+        if (udpPorts.isEmpty()) {
+            udpPorts.add("443"); udpPorts.add("50000-50100")
+        }
+        return tcpPorts.toList() to udpPorts.toList()
+    }
+
+    private fun startLinuxNfqws(
+        effDir: File,
+        strategy: ZapretStrategyItem,
+        onLog: (String, String) -> Unit
+    ): Boolean {
+        val exe = resolveLinuxNfqwsBinary(effDir)
+        if (exe == null) {
+            statusText = "nfqws не найден (установите пакет zapret или обновите модуль)"
+            onLog("ERROR", "Zapret (Linux): $statusText")
+            return false
+        }
+        val (tcpPorts, udpPorts) = parseLinuxQueuePorts(strategy.winwsArgs)
+        val translatedArgs = strategy.winwsArgs
+            .filterNot { it.startsWith("--wf-", ignoreCase = true) }
+            .map { arg -> arg.replace('\\', '/') }
+        fun shQ(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+        val argsJoined = translatedArgs.joinToString(" ") { shQ(it) }
+        val nftTcpSet = tcpPorts.joinToString(", ")
+        val nftUdpSet = udpPorts.joinToString(", ")
+        val iptTcpSpec = tcpPorts.joinToString(",") { it.replace('-', ':') }
+        val iptUdpSpec = udpPorts.joinToString(",") { it.replace('-', ':') }
+        val runDir = File(DesktopDirs.dataDir, "zapret-linux").apply { mkdirs() }
+        val pidFile = File(runDir, "nfqws.pid")
+        val scriptFile = File(runDir, "run-nfqws.sh")
+        runCatching { pidFile.delete() }
+
+        val scriptBody = """
+            |#!/usr/bin/env sh
+            |set -u
+            |QNUM=200
+            |PID_FILE=${shQ(pidFile.absolutePath)}
+            |cleanup() {
+            |    if [ -n "${'$'}{NFQ_PID:-}" ]; then
+            |        kill -TERM "${'$'}NFQ_PID" 2>/dev/null || true
+            |        wait "${'$'}NFQ_PID" 2>/dev/null || true
+            |    fi
+            |    if command -v nft >/dev/null 2>&1; then
+            |        nft delete table inet mw_zapret 2>/dev/null || true
+            |    fi
+            |    if command -v iptables >/dev/null 2>&1; then
+            |        iptables -t mangle -D OUTPUT -j MW_ZAPRET 2>/dev/null || true
+            |        iptables -t mangle -F MW_ZAPRET 2>/dev/null || true
+            |        iptables -t mangle -X MW_ZAPRET 2>/dev/null || true
+            |    fi
+            |    rm -f "${'$'}PID_FILE" 2>/dev/null || true
+            |}
+            |trap cleanup EXIT INT TERM HUP
+            |if command -v nft >/dev/null 2>&1; then
+            |    nft delete table inet mw_zapret 2>/dev/null || true
+            |    nft -f - << 'EOF_NFT'
+            |table inet mw_zapret {
+            |    chain output {
+            |        type filter hook output priority mangle; policy accept;
+            |        oifname "lo" return
+            |        mark and 0x40000000 != 0 return
+            |        tcp dport { $nftTcpSet } ct original packets 1-12 queue num 200 bypass
+            |        udp dport { $nftUdpSet } ct original packets 1-12 queue num 200 bypass
+            |    }
+            |}
+            |EOF_NFT
+            |elif command -v iptables >/dev/null 2>&1; then
+            |    iptables -t mangle -D OUTPUT -j MW_ZAPRET 2>/dev/null || true
+            |    iptables -t mangle -F MW_ZAPRET 2>/dev/null || true
+            |    iptables -t mangle -X MW_ZAPRET 2>/dev/null || true
+            |    iptables -t mangle -N MW_ZAPRET
+            |    iptables -t mangle -A MW_ZAPRET -o lo -j RETURN
+            |    iptables -t mangle -A MW_ZAPRET -m mark --mark 0x40000000/0x40000000 -j RETURN
+            |    iptables -t mangle -A MW_ZAPRET -p tcp -m multiport --dports $iptTcpSpec -m connbytes --connbytes-dir=original --connbytes-mode=packets --connbytes 1:12 -j NFQUEUE --queue-num 200 --queue-bypass
+            |    iptables -t mangle -A MW_ZAPRET -p udp -m multiport --dports $iptUdpSpec -m connbytes --connbytes-dir=original --connbytes-mode=packets --connbytes 1:12 -j NFQUEUE --queue-num 200 --queue-bypass
+            |    iptables -t mangle -I OUTPUT 1 -j MW_ZAPRET
+            |else
+            |    echo "ERROR: Не найден nft или iptables для перехвата NFQUEUE" >&2
+            |    exit 3
+            |fi
+            |cd ${shQ(effDir.absolutePath)}
+            |${shQ(exe.absolutePath)} --qnum=200 --dpi-desync-fwmark=0x40000000 $argsJoined &
+            |NFQ_PID=${'$'}!
+            |echo "${'$'}NFQ_PID" > "${'$'}PID_FILE"
+            |wait "${'$'}NFQ_PID"
+        """.trimMargin("|") + "\n"
+
+        scriptFile.writeText(scriptBody, Charsets.UTF_8)
+        scriptFile.setExecutable(true)
+
+        val cmd = if (DesktopPlatform.isAdmin) {
+            listOf("/bin/sh", scriptFile.absolutePath)
+        } else {
+            listOf("pkexec", "/bin/sh", scriptFile.absolutePath)
+        }
+        val pb = ProcessBuilder(cmd).directory(effDir)
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        val deadline = System.currentTimeMillis() + (if (DesktopPlatform.isAdmin) 2500L else 25_000L)
+        while (System.currentTimeMillis() < deadline) {
+            if (!proc.isAlive) break
+            if (pidFile.exists() && pidFile.length() > 0L) break
+            Thread.sleep(100L)
+        }
+        if (!proc.isAlive) {
+            val errOut = runCatching { proc.inputStream.bufferedReader().readText().take(420) }.getOrDefault("")
+            statusText = "Ошибка запуска Zapret (Linux nfqws)"
+            onLog("ERROR", "Zapret (Linux) завершился сразу: $errOut")
+            return false
+        }
+        elevatedPid = runCatching { pidFile.readText().trim().toLongOrNull() }.getOrNull()
+        Thread {
+            runCatching { proc.inputStream.use { inp -> val buf = ByteArray(4096); while (inp.read(buf) >= 0) {} } }
+        }.apply { isDaemon = true; name = "zapret-linux-drain" }.start()
+        activeProcess = proc
+        activeSignature = "${effDir.absolutePath}|${strategy.fileName}"
+        isRunning = true
+        val ver = readInstalledVersion(effDir)
+        statusText = "Активен (Linux nfqws) · ${strategy.displayName} (v$ver)"
+        onLog("INFO", "Zapret (Linux nfqws + nftables/iptables) запущен: ${strategy.displayName} (v$ver)")
+        return true
+    }
+
     private fun buildLaunchCommand(dir: File, strategy: ZapretStrategyItem): List<String> {
         return if (DesktopPlatform.isWindows) {
             val winws2 = File(dir, "bin/winws2.exe")
@@ -935,16 +1098,9 @@ class ZapretManager {
             }
             listOf(exe.absolutePath) + strategy.winwsArgs
         } else {
-            val localNfqws = File(dir, "bin/nfqws")
-            val sysNfqws = listOf("/usr/bin/nfqws", "/usr/local/bin/nfqws", "/opt/zapret/nfq/nfqws")
-                .map(::File).firstOrNull { it.exists() && it.canExecute() }
-            val exe = when {
-                localNfqws.exists() -> localNfqws.absolutePath
-                sysNfqws != null -> sysNfqws.absolutePath
-                else -> return emptyList()
-            }
+            val exe = resolveLinuxNfqwsBinary(dir) ?: return emptyList()
             val translated = strategy.winwsArgs.filterNot { it.startsWith("--wf-") }
-            listOf("pkexec", exe, "--qnum=200") + translated
+            listOf("pkexec", exe.absolutePath, "--qnum=200") + translated
         }
     }
 
@@ -958,7 +1114,11 @@ class ZapretManager {
         isRunning = false
         if (p != null) {
             runCatching { p.destroy() }
-            runCatching { if (p.isAlive) p.destroyForcibly() }
+            runCatching {
+                if (!p.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS) && p.isAlive) {
+                    p.destroyForcibly()
+                }
+            }
         }
         if (ep != null) {
             runCatching {
@@ -970,6 +1130,11 @@ class ZapretManager {
                             "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
                             "-Command", "Start-Process taskkill -ArgumentList '/F','/PID','$ep' -Verb RunAs -WindowStyle Hidden -Wait"
                         ).start().waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+                    } else if (!killed && DesktopPlatform.isLinux) {
+                        val cleanupCmd = "kill -TERM $ep 2>/dev/null || true; nft delete table inet mw_zapret 2>/dev/null || true; iptables -t mangle -D OUTPUT -j MW_ZAPRET 2>/dev/null || true; iptables -t mangle -F MW_ZAPRET 2>/dev/null || true; iptables -t mangle -X MW_ZAPRET 2>/dev/null || true"
+                        val runner = if (DesktopPlatform.isAdmin) listOf("/bin/sh", "-c", cleanupCmd)
+                        else listOf("pkexec", "/bin/sh", "-c", cleanupCmd)
+                        ProcessBuilder(runner).redirectErrorStream(true).start().waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
                     }
                 }
             }
@@ -1007,13 +1172,15 @@ class ZapretManager {
         val fallback = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/$version/zapret-discord-youtube-$version.zip"
         return runCatching {
             val apiUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/tags/$version"
-            val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 10000
-                readTimeout = 12000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
-                setRequestProperty("Accept", "application/vnd.github+json")
-            }
+            val conn = DesktopNetHelper.openConnectionWithFallback(
+                startUrl = apiUrl,
+                headers = mapOf(
+                    "User-Agent" to "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}",
+                    "Accept" to "application/vnd.github+json"
+                ),
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 12_000
+            )
             if (conn.responseCode in 200..299) {
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 conn.disconnect()
@@ -1040,28 +1207,16 @@ class ZapretManager {
         for (attempt in 1..3) {
             try {
                 if (destFile.exists()) destFile.delete()
-                var currentUrl = url
-                var conn: HttpURLConnection? = null
-                for (hop in 0..8) {
-                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        instanceFollowRedirects = false
-                        connectTimeout = 15000
-                        readTimeout = 45000
-                        setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
-                        setRequestProperty("Accept", "application/octet-stream, */*")
-                    }
-                    val code = c.responseCode
-                    if (code in listOf(301, 302, 303, 307, 308)) {
-                        val loc = c.getHeaderField("Location")
-                        c.disconnect()
-                        if (loc.isNullOrBlank()) error("Пустой редирект при загрузке Zapret")
-                        currentUrl = URL(URL(currentUrl), loc).toString()
-                        continue
-                    }
-                    conn = c
-                    break
-                }
-                val activeConn = conn ?: error("Слишком много редиректов при загрузке Zapret")
+                val activeConn = DesktopNetHelper.openConnectionWithFallback(
+                    startUrl = url,
+                    headers = mapOf(
+                        "User-Agent" to "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}",
+                        "Accept" to "application/octet-stream, */*"
+                    ),
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 45_000,
+                    preferLocalProxy = attempt > 1
+                )
                 try {
                     if (activeConn.responseCode !in 200..299) {
                         error("HTTP ${activeConn.responseCode}")

@@ -430,31 +430,17 @@ object DesktopUpdateManager {
         rangeStart: Long,
         userAgent: String
     ): HttpURLConnection {
-        var currentUrl = startUrl
-        for (hop in 0 until 8) {
-            val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = false
-                connectTimeout = 20_000
-                readTimeout = 35_000
-                setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept-Encoding", "identity")
-                setRequestProperty("Connection", "close")
-                if (rangeStart > 0L) {
-                    setRequestProperty("Range", "bytes=$rangeStart-")
-                }
-            }
-            val code = c.responseCode
-            if (code in listOf(301, 302, 303, 307, 308)) {
-                val loc = c.getHeaderField("Location")
-                c.disconnect()
-                if (loc.isNullOrBlank()) error("Пустой redirect при загрузке обновления (HTTP $code)")
-                currentUrl = URL(URL(currentUrl), loc).toString()
-                continue
-            }
-            return c
-        }
-        error("Слишком много перенаправлений при скачивании обновления")
+        return DesktopNetHelper.openConnectionWithFallback(
+            startUrl = startUrl,
+            headers = mapOf(
+                "User-Agent" to userAgent,
+                "Accept-Encoding" to "identity"
+            ),
+            connectTimeoutMs = 20_000,
+            readTimeoutMs = 35_000,
+            rangeStart = rangeStart,
+            preferLocalProxy = DesktopNetHelper.activeLocalMixedPort > 0
+        )
     }
 
     fun downloadAndApplyUpdate(
@@ -4054,7 +4040,21 @@ data class DesktopSubscriptionEntry(
     val name: String,
     val url: String,
     val lastUpdated: Long = 0L,
-    val proxyCount: Int = 0
+    val proxyCount: Int = 0,
+    val uploadBytes: Long = 0L,
+    val downloadBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val expireEpochSec: Long = 0L,
+    val lastError: String = "",
+    val proxyNames: List<String> = emptyList()
+) {
+    val usedBytes: Long get() = (uploadBytes + downloadBytes).coerceAtLeast(0L)
+}
+
+data class DesktopSubscriptionApplyResult(
+    val subscription: DesktopSubscriptionEntry,
+    val mergedYaml: String,
+    val groupName: String
 )
 
 data class DesktopProxyPatchEntry(
@@ -4450,12 +4450,22 @@ object DesktopStoreManager {
             val arr = JSONArray(subsFile.readText(Charsets.UTF_8))
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val namesArr = o.optJSONArray("proxyNames")
+                val names = if (namesArr != null) {
+                    (0 until namesArr.length()).mapNotNull { idx -> namesArr.optString(idx).trim().takeIf(String::isNotBlank) }
+                } else emptyList()
                 DesktopSubscriptionEntry(
                     id = o.optString("id", UUID.randomUUID().toString()),
                     name = o.optString("name", "Подписка #${i + 1}"),
                     url = o.optString("url", ""),
                     lastUpdated = o.optLong("lastUpdated", 0L),
-                    proxyCount = o.optInt("proxyCount", 0)
+                    proxyCount = o.optInt("proxyCount", 0),
+                    uploadBytes = o.optLong("uploadBytes", 0L),
+                    downloadBytes = o.optLong("downloadBytes", 0L),
+                    totalBytes = o.optLong("totalBytes", 0L),
+                    expireEpochSec = o.optLong("expireEpochSec", 0L),
+                    lastError = o.optString("lastError", ""),
+                    proxyNames = names
                 )
             }
         }.getOrDefault(emptyList())
@@ -4470,50 +4480,238 @@ object DesktopStoreManager {
                 put("url", s.url)
                 put("lastUpdated", s.lastUpdated)
                 put("proxyCount", s.proxyCount)
+                put("uploadBytes", s.uploadBytes)
+                put("downloadBytes", s.downloadBytes)
+                put("totalBytes", s.totalBytes)
+                put("expireEpochSec", s.expireEpochSec)
+                put("lastError", s.lastError)
+                put("proxyNames", JSONArray(s.proxyNames))
             })
         }
         subsFile.writeText(arr.toString(2), Charsets.UTF_8)
     }
 
-    fun fetchAndMergeSubscription(sub: DesktopSubscriptionEntry, currentYaml: String): Result<Pair<String, Int>> = runCatching {
-        val conn = (URL(sub.url.trim()).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 12000
-            readTimeout = 15000
-            setRequestProperty("User-Agent", "ClashMetaForAndroid/2.11.2.Meta")
+    private fun subStartMarker(id: String): String = "# >>> mw-sub-start:$id"
+    private fun subEndMarker(id: String): String = "# <<< mw-sub-end:$id"
+
+    fun groupNameForSubscription(sub: DesktopSubscriptionEntry): String {
+        val safe = sub.name.trim().replace(Regex("[^A-Za-zА-Яа-я0-9_.-]"), "_").trim('_').ifBlank { "Sub" }
+        return if (safe.startsWith("Sub-", true)) safe else "Sub-$safe"
+    }
+
+    fun formatBytesShort(bytes: Long): String {
+        if (bytes <= 0L) return "0 Б"
+        val kb = 1024.0
+        val mb = kb * 1024.0
+        val gb = mb * 1024.0
+        val tb = gb * 1024.0
+        return when {
+            bytes >= tb -> String.format(Locale.US, "%.2f ТБ", bytes / tb)
+            bytes >= gb -> String.format(Locale.US, "%.1f ГБ", bytes / gb)
+            bytes >= mb -> String.format(Locale.US, "%.0f МБ", bytes / mb)
+            bytes >= kb -> String.format(Locale.US, "%.0f КБ", bytes / kb)
+            else -> "$bytes Б"
         }
+    }
+
+    fun formatExpireDate(epochSec: Long): String {
+        if (epochSec <= 0L) return ""
+        return runCatching {
+            SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(Date(epochSec * 1000L))
+        }.getOrDefault("")
+    }
+
+    fun formatSubUpdated(ms: Long): String {
+        if (ms <= 0L) return "не обновлялась"
+        return runCatching {
+            SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(ms))
+        }.getOrDefault("")
+    }
+
+    fun isSubscriptionExpiringSoon(sub: DesktopSubscriptionEntry): Boolean {
+        if (sub.expireEpochSec <= 0L) return false
+        val remainSec = sub.expireEpochSec - (System.currentTimeMillis() / 1000L)
+        return remainSec <= 3L * 86400L
+    }
+
+    fun isSubscriptionQuotaLow(sub: DesktopSubscriptionEntry): Boolean {
+        if (sub.totalBytes <= 0L) return false
+        return sub.usedBytes.toDouble() / sub.totalBytes.toDouble() >= 0.85
+    }
+
+    private fun stripMarkedSubBlock(lines: MutableList<String>, subId: String): Int {
+        val startM = subStartMarker(subId)
+        val endM = subEndMarker(subId)
+        val startIdx = lines.indexOfFirst { it.trim() == startM }
+        if (startIdx < 0) return -1
+        val endIdx = lines.indexOfFirst { it.trim() == endM }
+        val removeEnd = if (endIdx >= startIdx) endIdx else startIdx
+        for (i in removeEnd downTo startIdx) {
+            lines.removeAt(i)
+        }
+        return startIdx
+    }
+
+    private fun replaceManagedSectionInYaml(
+        fullYaml: String,
+        rootSectionKey: String,
+        subId: String,
+        newBlockLines: List<String>
+    ): String {
+        val lines = fullYaml.replace("\r\n", "\n").lines().toMutableList()
+        val startM = subStartMarker(subId)
+        val endM = subEndMarker(subId)
+
+        // Находим диапазон нужной корневой секции (proxies: или proxy-groups:)
+        var secStart = lines.indexOfFirst { l ->
+            l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && l.trim().startsWith("$rootSectionKey:")
+        }
+        if (secStart < 0) {
+            if (newBlockLines.isEmpty()) return fullYaml
+            if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
+            lines.add("$rootSectionKey:")
+            secStart = lines.lastIndex
+        }
+        var secEnd = lines.size
+        for (i in (secStart + 1) until lines.size) {
+            val l = lines[i]
+            val t = l.trim()
+            if (l.isNotEmpty() && l[0] != ' ' && l[0] != '\t' && !t.startsWith("#") && t.contains(":")) {
+                secEnd = i
+                break
+            }
+        }
+        // Удаляем старый управляемый блок именно внутри этой секции
+        var insertAt = -1
+        val subSliceStart = (secStart + 1 until secEnd).firstOrNull { lines[it].trim() == startM } ?: -1
+        if (subSliceStart >= 0) {
+            val subSliceEnd = (subSliceStart until secEnd).firstOrNull { lines[it].trim() == endM } ?: subSliceStart
+            for (i in subSliceEnd downTo subSliceStart) {
+                lines.removeAt(i)
+                secEnd--
+            }
+            insertAt = subSliceStart
+        }
+        if (newBlockLines.isNotEmpty()) {
+            val pos = if (insertAt >= 0) insertAt else {
+                var p = secEnd
+                while (p > secStart + 1 && lines[p - 1].isBlank()) p--
+                p
+            }
+            val wrapped = buildList {
+                add("  $startM")
+                addAll(newBlockLines)
+                add("  $endM")
+            }
+            lines.addAll(pos, wrapped)
+        }
+        return lines.joinToString("\n")
+    }
+
+    fun removeSubscriptionFromYaml(sub: DesktopSubscriptionEntry, currentYaml: String): String {
+        var next = replaceManagedSectionInYaml(currentYaml, "proxies", sub.id, emptyList())
+        next = replaceManagedSectionInYaml(next, "proxy-groups", sub.id, emptyList())
+        return next
+    }
+
+    fun fetchAndMergeSubscription(
+        sub: DesktopSubscriptionEntry,
+        currentYaml: String
+    ): Result<DesktopSubscriptionApplyResult> = runCatching {
+        val conn = DesktopNetHelper.openConnectionWithFallback(
+            startUrl = sub.url.trim(),
+            headers = mapOf(
+                "User-Agent" to "clash-verge/v2.0.0 mihomo/1.19",
+                "Accept" to "*/*"
+            ),
+            connectTimeoutMs = 15_000,
+            readTimeoutMs = 20_000
+        )
+        val userInfoHeader: String
         val body = try {
             val code = conn.responseCode
-            if (code !in 200..299) error("HTTP $code")
+            userInfoHeader = conn.getHeaderField("subscription-userinfo")
+                ?: conn.getHeaderField("Subscription-Userinfo")
+                ?: ""
+            if (code !in 200..299) error("HTTP $code при загрузке подписки")
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
         } finally {
             conn.disconnect()
+        }
+        require(body.isNotBlank()) { "Сервер вернул пустой ответ" }
+
+        var upload = sub.uploadBytes
+        var download = sub.downloadBytes
+        var total = sub.totalBytes
+        var expire = sub.expireEpochSec
+        if (userInfoHeader.isNotBlank()) {
+            userInfoHeader.split(";").forEach { part ->
+                val kv = part.trim().split("=", limit = 2)
+                if (kv.size == 2) {
+                    val v = kv[1].trim().toLongOrNull() ?: return@forEach
+                    when (kv[0].trim().lowercase(Locale.US)) {
+                        "upload" -> upload = v
+                        "download" -> download = v
+                        "total" -> total = v
+                        "expire" -> expire = v
+                    }
+                }
+            }
         }
 
         val decoded = if (!body.contains("proxies:") && !body.contains("://")) {
             runCatching { String(Base64.getDecoder().decode(body.replace("\\s".toRegex(), "")), Charsets.UTF_8) }.getOrDefault(body)
         } else body
 
-        var updated = currentYaml
-        var count = 0
-        if (decoded.contains("://")) {
-            decoded.lines().map { it.trim() }.filter { it.contains("://") }.forEach { uri ->
-                val res = DesktopYamlHelper.appendProxyFromUri(updated, uri)
-                if (res != null) {
-                    updated = res.first
-                    count++
-                }
-            }
-        } else if (decoded.contains("proxies:")) {
-            val remoteProxies = DesktopYamlHelper.parseProxyEntries(decoded)
-            remoteProxies.forEach { p ->
-                if (!DesktopYamlHelper.parseProxyEntries(updated).any { it.name.equals(p.name, true) }) {
-                    updated = DesktopYamlHelper.insertRawProxyBlock(updated, p.name, p.rawBlock)
-                    count++
+        val extracted = mutableListOf<Pair<String, String>>()
+        val seenNames = LinkedHashSet<String>()
+        if (decoded.contains("proxies:")) {
+            DesktopYamlHelper.parseProxyEntries(decoded).forEach { p ->
+                val baseName = p.name.trim().ifBlank { "${sub.name}-${extracted.size + 1}" }
+                if (seenNames.add(baseName.lowercase(Locale.US))) {
+                    extracted.add(baseName to p.rawBlock.trimEnd())
                 }
             }
         }
-        updated to count
+        if (extracted.isEmpty() && decoded.contains("://")) {
+            decoded.lines().map { it.trim() }.filter { it.contains("://") }.forEach { uri ->
+                val block = DesktopYamlHelper.buildProxyBlockFromUri(uri) ?: return@forEach
+                val baseName = DesktopYamlHelper.extractProxyBlockName(block).ifBlank { "${sub.name}-${extracted.size + 1}" }
+                if (seenNames.add(baseName.lowercase(Locale.US))) {
+                    extracted.add(baseName to block.trimEnd())
+                }
+            }
+        }
+        require(extracted.isNotEmpty()) { "Не удалось распознать ни одного прокси (поддерживаются Clash YAML и Base64 URI)" }
+
+        val proxyNames = extracted.map { it.first }
+        val proxyLines = extracted.flatMap { (_, rawBlock) -> rawBlock.lines() }
+        val grpName = groupNameForSubscription(sub)
+        val groupLines = buildList {
+            add("  - name: $grpName")
+            add("    type: select")
+            add("    proxies:")
+            proxyNames.forEach { pn -> add("      - $pn") }
+        }
+
+        var updatedYaml = replaceManagedSectionInYaml(currentYaml, "proxies", sub.id, proxyLines)
+        updatedYaml = replaceManagedSectionInYaml(updatedYaml, "proxy-groups", sub.id, groupLines)
+
+        val updatedSub = sub.copy(
+            lastUpdated = System.currentTimeMillis(),
+            proxyCount = proxyNames.size,
+            uploadBytes = upload,
+            downloadBytes = download,
+            totalBytes = total,
+            expireEpochSec = expire,
+            lastError = "",
+            proxyNames = proxyNames
+        )
+        DesktopSubscriptionApplyResult(
+            subscription = updatedSub,
+            mergedYaml = updatedYaml,
+            groupName = grpName
+        )
     }
 
     fun updateGeoDatabases(onProgress: (String) -> Unit): Result<String> = runCatching {
@@ -4524,12 +4722,13 @@ object DesktopStoreManager {
         )
         for ((name, url) in files) {
             onProgress("Скачивание $name...")
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 12000
-                readTimeout = 30000
-                setRequestProperty("User-Agent", "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}")
-            }
+            val conn = DesktopNetHelper.openConnectionWithFallback(
+                startUrl = url,
+                headers = mapOf("User-Agent" to "mwExtendedRoutes-Desktop/${DesktopPlatform.appVersion}"),
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 35_000,
+                preferLocalProxy = DesktopNetHelper.activeLocalMixedPort > 0
+            )
             val tmp = File(DesktopDirs.dataDir, "$name.tmp")
             val target = File(DesktopDirs.dataDir, name)
             try {

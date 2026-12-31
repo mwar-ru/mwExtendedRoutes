@@ -20,6 +20,8 @@ extern char* mwGetTgWsInfo(void);
 extern char* mwFlushDnsAndFakeIp(void);
 extern char* mwGetUpdateRoutesJson(void);
 extern char* mwFetchUrlViaProxy(char* proxyName, char* method, char* targetUrl, char* headersJson, int timeoutMs, bool followRedirects);
+extern char* mwTestProxySpeed(char* proxyName, char* testUrl, int maxBytes, int timeoutMs);
+extern char* mwProbeWhoAmI(char* proxyName, int timeoutMs);
 
 static JavaVM* g_jvm = NULL;
 static jclass g_bridge_cls = NULL;
@@ -261,6 +263,38 @@ Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeFetchUrlViaProxy(
     if (method && cMethod) (*env)->ReleaseStringUTFChars(env, method, cMethod);
     if (targetUrl && cUrl) (*env)->ReleaseStringUTFChars(env, targetUrl, cUrl);
     if (headersJson && cHeaders) (*env)->ReleaseStringUTFChars(env, headersJson, cHeaders);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeTestProxySpeed(
+    JNIEnv* env, jobject thiz, jstring proxyName, jstring testUrl, jint maxBytes, jint timeoutMs
+) {
+    (void)thiz;
+    const char* cProxy = proxyName ? (*env)->GetStringUTFChars(env, proxyName, NULL) : NULL;
+    const char* cUrl = testUrl ? (*env)->GetStringUTFChars(env, testUrl, NULL) : NULL;
+    char* res = mwTestProxySpeed(
+        (char*)(cProxy ? cProxy : ""),
+        (char*)(cUrl ? cUrl : ""),
+        (int)maxBytes,
+        (int)timeoutMs
+    );
+    if (proxyName && cProxy) (*env)->ReleaseStringUTFChars(env, proxyName, cProxy);
+    if (testUrl && cUrl) (*env)->ReleaseStringUTFChars(env, testUrl, cUrl);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_ru_mwar_extendedroutes_jni_CoreBridge_nativeProbeWhoAmI(
+    JNIEnv* env, jobject thiz, jstring proxyName, jint timeoutMs
+) {
+    (void)thiz;
+    const char* cProxy = proxyName ? (*env)->GetStringUTFChars(env, proxyName, NULL) : NULL;
+    char* res = mwProbeWhoAmI(
+        (char*)(cProxy ? cProxy : ""),
+        (int)timeoutMs
+    );
+    if (proxyName && cProxy) (*env)->ReleaseStringUTFChars(env, proxyName, cProxy);
     return cstr_to_jstring_and_free(env, res);
 }
 

@@ -8,6 +8,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -158,20 +160,90 @@ object SubscriptionManager {
         return "Sub-$clean"
     }
 
+    fun isExpiringSoon(expireEpochSec: Long): Boolean {
+        if (expireEpochSec <= 0L) return false
+        val remainSec = expireEpochSec - (System.currentTimeMillis() / 1000L)
+        return remainSec <= 3L * 86_400L
+    }
+
+    fun isExpired(expireEpochSec: Long): Boolean {
+        if (expireEpochSec <= 0L) return false
+        return expireEpochSec <= (System.currentTimeMillis() / 1000L)
+    }
+
+    fun isQuotaLow(usedBytes: Long, totalBytes: Long): Boolean {
+        if (totalBytes <= 0L) return false
+        return usedBytes.toDouble() / totalBytes.toDouble() >= 0.85
+    }
+
+    private fun openHttpConnection(
+        urlStr: String,
+        userAgent: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        proxyPort: Int
+    ): HttpURLConnection {
+        val url = URL(urlStr)
+        val conn = if (proxyPort in 1..65535) {
+            url.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort))) as HttpURLConnection
+        } else {
+            url.openConnection() as HttpURLConnection
+        }
+        return conn.apply {
+            requestMethod = "GET"
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", userAgent)
+            setRequestProperty("Accept", "*/*")
+        }
+    }
+
+    private fun resolveFallbackMixedPort(): Int {
+        return if (CoreState.state.value.running) 7897 else 0
+    }
+
+    private fun openWithFallback(
+        urlStr: String,
+        userAgent: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int
+    ): HttpURLConnection {
+        val localPort = resolveFallbackMixedPort()
+        var firstErr: Throwable? = null
+        // 1. Прямая попытка (быстро если ресурс доступен напрямую)
+        try {
+            val conn = openHttpConnection(urlStr, userAgent, connectTimeoutMs, readTimeoutMs, 0)
+            val code = conn.responseCode
+            if (code in 200..299 || localPort <= 0) return conn
+            conn.disconnect()
+            firstErr = IllegalStateException("HTTP $code")
+        } catch (t: Throwable) {
+            firstErr = t
+            if (localPort <= 0) throw t
+        }
+        // 2. Фоллбэк через локальный Mihomo mixed-port (само приложение исключено из TUN VPN)
+        return try {
+            openHttpConnection(urlStr, userAgent, connectTimeoutMs, readTimeoutMs, localPort).also {
+                it.responseCode // прогреваем соединение
+            }
+        } catch (proxyErr: Throwable) {
+            throw (firstErr ?: proxyErr)
+        }
+    }
+
     suspend fun fetchAndApplySubscription(
         sub: ProxySubscription,
         currentProxiesYaml: String,
         currentRulesYaml: String
     ): Result<SubscriptionApplyResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val conn = (URL(sub.url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 15_000
-                readTimeout = 20_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "clash-verge/v2.0.0 mihomo/1.19")
-                setRequestProperty("Accept", "*/*")
-            }
+            val conn = openWithFallback(
+                urlStr = sub.url,
+                userAgent = "clash-verge/v2.0.0 mihomo/1.19 mwExtendedRoutes/1.3.8",
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 20_000
+            )
             val code = conn.responseCode
             val userInfoHeader = conn.getHeaderField("subscription-userinfo")
                 ?: conn.getHeaderField("Subscription-Userinfo")
@@ -389,13 +461,12 @@ object SubscriptionManager {
             var downloaded = 0
             GEO_SPECS.forEachIndexed { idx, (fileName, url) ->
                 onProgress("[${idx + 1}/${GEO_SPECS.size}] Загрузка $fileName...")
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 15_000
-                    readTimeout = 45_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "mwExtendedRoutes-Android/1.3.7")
-                }
+                val conn = openWithFallback(
+                    urlStr = url,
+                    userAgent = "mwExtendedRoutes-Android/1.3.8",
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 45_000
+                )
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     conn.disconnect()

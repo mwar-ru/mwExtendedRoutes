@@ -2100,9 +2100,10 @@ private fun SettingsSubscriptionsAndGeoSubTab(
 
                         if (sub.totalBytes > 0L) {
                             val frac = (sub.usedBytes.toFloat() / sub.totalBytes.toFloat()).coerceIn(0f, 1f)
+                            val quotaLow = SubscriptionManager.isQuotaLow(sub.usedBytes, sub.totalBytes)
                             LinearProgressIndicator(
                                 progress = { frac },
-                                color = if (frac > 0.85f) palette.danger else palette.primary,
+                                color = if (quotaLow) palette.danger else palette.primary,
                                 trackColor = palette.divider,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2111,23 +2112,103 @@ private fun SettingsSubscriptionsAndGeoSubTab(
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "${SubscriptionManager.formatBytesShort(sub.usedBytes)} / ${SubscriptionManager.formatBytesShort(sub.totalBytes)}",
+                                    text = "${SubscriptionManager.formatBytesShort(sub.usedBytes)} / ${SubscriptionManager.formatBytesShort(sub.totalBytes)}" +
+                                        if (quotaLow) " · ⚠ лимит" else "",
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = palette.textSecondary
+                                    color = if (quotaLow) palette.danger else palette.textSecondary
                                 )
                                 val exp = SubscriptionManager.formatExpireDate(sub.expireEpochSec)
                                 if (exp.isNotEmpty()) {
-                                    Text("до $exp", fontSize = 10.sp, color = palette.textMuted)
+                                    val expired = SubscriptionManager.isExpired(sub.expireEpochSec)
+                                    val soon = SubscriptionManager.isExpiringSoon(sub.expireEpochSec)
+                                    Text(
+                                        text = when {
+                                            expired -> "истекла $exp"
+                                            soon -> "⚠ до $exp"
+                                            else -> "до $exp"
+                                        },
+                                        fontSize = 10.sp,
+                                        color = if (expired || soon) palette.danger else palette.textMuted
+                                    )
                                 }
+                            }
+                        } else {
+                            val exp = SubscriptionManager.formatExpireDate(sub.expireEpochSec)
+                            if (exp.isNotEmpty()) {
+                                val expired = SubscriptionManager.isExpired(sub.expireEpochSec)
+                                val soon = SubscriptionManager.isExpiringSoon(sub.expireEpochSec)
+                                Text(
+                                    text = when {
+                                        expired -> "Срок подписки истёк ($exp)"
+                                        soon -> "⚠ Подписка истекает $exp"
+                                        else -> "Активна до $exp"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = if (expired || soon) palette.danger else palette.textMuted
+                                )
                             }
                         }
                         if (sub.lastError.isNotBlank()) {
                             Text("⚠ ${sub.lastError}", fontSize = 10.sp, color = palette.danger)
                         }
+                    }
+                }
+            }
+        }
+
+        // Компактное расписание автообновления подписок
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                .padding(horizontal = 9.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Автообновление подписок",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = if (state.subsAutoUpdateHours > 0) "каждые ${state.subsAutoUpdateHours} ч" else "вручную",
+                    fontSize = 10.sp,
+                    color = palette.textMuted
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                listOf(0 to "Выкл", 12 to "12 ч", 24 to "24 ч", 72 to "72 ч").forEach { (hours, label) ->
+                    val selected = state.subsAutoUpdateHours == hours
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (selected) palette.primary else palette.surface)
+                            .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(7.dp))
+                            .clickable { CoreState.setSubsAutoUpdateHours(context, hours) }
+                            .padding(vertical = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) Color.White else palette.textPrimary
+                        )
                     }
                 }
             }

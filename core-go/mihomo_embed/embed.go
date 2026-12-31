@@ -916,6 +916,315 @@ func FetchURLViaProxyJSON(proxyName, method, targetURL, headersJSON string, time
 	})
 }
 
+// TestProxySpeedJSON измеряет реальную пропускную способность (Mbps) и задержку TTFB (мс)
+// через конкретный outbound/группу ядра mihomo, не затрагивая активные соединения пользователя.
+func TestProxySpeedJSON(proxyName, testURL string, maxBytes int, timeoutMs int) string {
+	type speedResp struct {
+		OK        bool    `json:"ok"`
+		ProxyUsed string  `json:"proxyUsed,omitempty"`
+		PingMs    int     `json:"pingMs"`
+		SpeedMbps float64 `json:"speedMbps"`
+		Bytes     int64   `json:"bytes"`
+		ElapsedMs int64   `json:"elapsedMs"`
+		Error     string  `json:"error,omitempty"`
+	}
+	marshalSpeed := func(r speedResp) string {
+		b, err := json.Marshal(r)
+		if err != nil {
+			return `{"ok":false,"error":"json marshal failed"}`
+		}
+		return string(b)
+	}
+
+	if maxBytes <= 0 {
+		maxBytes = 2500000
+	}
+	if maxBytes > 10*1024*1024 {
+		maxBytes = 10 * 1024 * 1024
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 12000
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+
+	mu.Lock()
+	running := desktopActive || activeTunFd > 0
+	mu.Unlock()
+
+	usedName := strings.TrimSpace(proxyName)
+	if usedName == "" {
+		usedName = "DIRECT"
+	}
+	var targetProxy constant.Proxy
+	if running {
+		if p, ok := tunnel.Proxies()[usedName]; ok && p != nil {
+			targetProxy = p
+		} else if !strings.EqualFold(usedName, "DIRECT") {
+			return marshalSpeed(speedResp{OK: false, ProxyUsed: usedName, Error: "proxy not found: " + usedName})
+		}
+	}
+
+	urls := []string{}
+	if strings.TrimSpace(testURL) != "" {
+		urls = append(urls, strings.TrimSpace(testURL))
+	} else {
+		urls = append(urls,
+			fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", maxBytes),
+			"https://cachefly.cachefly.net/1mb.test",
+		)
+	}
+
+	baseDialer := &net.Dialer{Timeout: 6 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if targetProxy != nil {
+				return dialViaProxy(ctx, targetProxy, addr)
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		},
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: 7 * time.Second,
+		ForceAttemptHTTP2:     false,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: timeout}
+
+	var lastErr string
+	for _, u := range urls {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			cancel()
+			lastErr = err.Error()
+			continue
+		}
+		req.Header.Set("User-Agent", "mwExtendedRoutes-SpeedTest/1.3.8")
+		req.Header.Set("Accept-Encoding", "identity")
+
+		t0 := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err.Error()
+			continue
+		}
+		ttfbMs := int(time.Since(t0).Milliseconds())
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			cancel()
+			lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		tRead := time.Now()
+		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(maxBytes)))
+		elapsed := time.Since(tRead)
+		resp.Body.Close()
+		cancel()
+
+		if n < 16384 && readErr != nil {
+			lastErr = readErr.Error()
+			continue
+		}
+		if n <= 0 {
+			lastErr = "empty payload"
+			continue
+		}
+		elapsedMs := elapsed.Milliseconds()
+		if elapsedMs < 1 {
+			elapsedMs = 1
+		}
+		mbps := (float64(n) * 8.0) / (float64(elapsedMs) * 1000.0)
+		return marshalSpeed(speedResp{
+			OK:        true,
+			ProxyUsed: usedName,
+			PingMs:    ttfbMs,
+			SpeedMbps: mbps,
+			Bytes:     n,
+			ElapsedMs: elapsedMs,
+		})
+	}
+	if lastErr == "" {
+		lastErr = "speed test failed"
+	}
+	return marshalSpeed(speedResp{OK: false, ProxyUsed: usedName, Error: lastErr})
+}
+
+// ProbeWhoAmIJSON определяет выходной IP, страну, город, провайдера (ASN) и DNS-резолвер
+// через конкретный outbound ядра mihomo (или напрямую, если proxyName пустой / DIRECT).
+func ProbeWhoAmIJSON(proxyName string, timeoutMs int) string {
+	type whoAmIResp struct {
+		OK          bool   `json:"ok"`
+		ProxyUsed   string `json:"proxyUsed,omitempty"`
+		IP          string `json:"ip,omitempty"`
+		Country     string `json:"country,omitempty"`
+		CountryCode string `json:"countryCode,omitempty"`
+		City        string `json:"city,omitempty"`
+		ISP         string `json:"isp,omitempty"`
+		ASN         string `json:"asn,omitempty"`
+		DnsIP       string `json:"dnsIp,omitempty"`
+		DnsGeo      string `json:"dnsGeo,omitempty"`
+		LatencyMs   int    `json:"latencyMs"`
+		Error       string `json:"error,omitempty"`
+	}
+	marshalWho := func(r whoAmIResp) string {
+		b, err := json.Marshal(r)
+		if err != nil {
+			return `{"ok":false,"error":"json marshal failed"}`
+		}
+		return string(b)
+	}
+
+	if timeoutMs <= 0 {
+		timeoutMs = 8000
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+
+	mu.Lock()
+	running := desktopActive || activeTunFd > 0
+	mu.Unlock()
+
+	usedName := strings.TrimSpace(proxyName)
+	var targetProxy constant.Proxy
+	if usedName != "" && running {
+		if p, ok := tunnel.Proxies()[usedName]; ok && p != nil {
+			targetProxy = p
+		} else if !strings.EqualFold(usedName, "DIRECT") {
+			return marshalWho(whoAmIResp{OK: false, ProxyUsed: usedName, Error: "proxy not found: " + usedName})
+		}
+	}
+	if usedName == "" {
+		usedName = "SYSTEM"
+	}
+
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if targetProxy != nil {
+				return dialViaProxy(ctx, targetProxy, addr)
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		},
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 6 * time.Second,
+		ForceAttemptHTTP2:     false,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: timeout}
+
+	doJSON := func(u string, perReqTimeout time.Duration) (map[string]any, int, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), perReqTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Header.Set("User-Agent", "mwExtendedRoutes/1.3.8")
+		req.Header.Set("Accept", "application/json")
+		t0 := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer resp.Body.Close()
+		ms := int(time.Since(t0).Milliseconds())
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, ms, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		if err != nil {
+			return nil, ms, err
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil, ms, err
+		}
+		return m, ms, nil
+	}
+	strOf := func(m map[string]any, key string) string {
+		if m == nil {
+			return ""
+		}
+		if v, ok := m[key]; ok && v != nil {
+			switch tv := v.(type) {
+			case string:
+				return strings.TrimSpace(tv)
+			case float64:
+				return strconv.FormatInt(int64(tv), 10)
+			}
+		}
+		return ""
+	}
+
+	res := whoAmIResp{ProxyUsed: usedName}
+	var lastErr string
+
+	// 1. ipwho.is (подробные IP/страна/город/ISP/ASN)
+	if m, ms, err := doJSON("https://ipwho.is/", 5*time.Second); err == nil && strOf(m, "ip") != "" {
+		res.OK = true
+		res.IP = strOf(m, "ip")
+		res.Country = strOf(m, "country")
+		res.CountryCode = strOf(m, "country_code")
+		res.City = strOf(m, "city")
+		res.LatencyMs = ms
+		if connMap, ok := m["connection"].(map[string]any); ok {
+			res.ISP = strOf(connMap, "isp")
+			if res.ISP == "" {
+				res.ISP = strOf(connMap, "org")
+			}
+			asn := strOf(connMap, "asn")
+			if asn != "" {
+				res.ASN = "AS" + strings.TrimPrefix(asn, "AS")
+			}
+		}
+	} else {
+		if err != nil {
+			lastErr = err.Error()
+		}
+		// 2. Резерв: ipinfo.io/json
+		if m2, ms2, err2 := doJSON("https://ipinfo.io/json", 5*time.Second); err2 == nil && strOf(m2, "ip") != "" {
+			res.OK = true
+			res.IP = strOf(m2, "ip")
+			res.CountryCode = strOf(m2, "country")
+			res.Country = res.CountryCode
+			res.City = strOf(m2, "city")
+			res.ISP = strOf(m2, "org")
+			res.LatencyMs = ms2
+		} else {
+			if err2 != nil {
+				lastErr = err2.Error()
+			}
+			// 3. Минимальный резерв: api.ipify.org
+			if m3, ms3, err3 := doJSON("https://api.ipify.org?format=json", 4*time.Second); err3 == nil && strOf(m3, "ip") != "" {
+				res.OK = true
+				res.IP = strOf(m3, "ip")
+				res.LatencyMs = ms3
+			} else if err3 != nil {
+				lastErr = err3.Error()
+			}
+		}
+	}
+
+	if !res.OK {
+		res.Error = lastErr
+		if res.Error == "" {
+			res.Error = "не удалось определить IP"
+		}
+		return marshalWho(res)
+	}
+
+	// Best-effort проверка DNS-резолвера (не блокирует основной результат)
+	if dnsMap, _, derr := doJSON("http://edns.ip-api.com/json", 3500*time.Millisecond); derr == nil && dnsMap != nil {
+		if dnsObj, ok := dnsMap["dns"].(map[string]any); ok {
+			res.DnsIP = strOf(dnsObj, "ip")
+			res.DnsGeo = strOf(dnsObj, "geo")
+		}
+	}
+
+	return marshalWho(res)
+}
+
 // injectAndroidTunBlock гарантирует корректный блок tun: с file-descriptor от Android VpnService.
 func injectAndroidTunBlock(yamlText string, tunFd int) string {
 	if tunFd <= 0 {

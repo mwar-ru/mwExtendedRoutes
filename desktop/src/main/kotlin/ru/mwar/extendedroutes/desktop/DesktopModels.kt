@@ -20,7 +20,7 @@ object DesktopPlatform {
     }
     val isWindows: Boolean get() = os == DesktopOs.WINDOWS
     val isLinux: Boolean get() = os == DesktopOs.LINUX
-    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.3.7"
+    val appVersion: String get() = System.getProperty("mw.app.version")?.takeIf { it.isNotBlank() } ?: "1.3.8"
     val githubOwner: String get() = System.getProperty("mw.github.owner")?.takeIf { it.isNotBlank() } ?: "mwar-ru"
     val githubRepo: String get() = System.getProperty("mw.github.repo")?.takeIf { it.isNotBlank() } ?: "mwExtendedRoutes"
     val exeSuffix: String get() = if (isWindows) ".exe" else ""
@@ -1183,6 +1183,7 @@ data class DesktopSettings(
     val topologySimEnabled: Boolean = true,
     val geoAutoUpdateDays: Int = 0,
     val geoLastUpdatedMs: Long = 0L,
+    val subsAutoUpdateHours: Int = 24,
     val renderApi: String = "AUTO",
     val minimalUiMode: Boolean = false,
     val minimalModeMigratedV0911: Boolean = false,
@@ -1780,6 +1781,7 @@ object DesktopSettingsStore {
                 topologySimEnabled = j.optBoolean("topologySimEnabled", true),
                 geoAutoUpdateDays = j.optInt("geoAutoUpdateDays", 0).coerceIn(0, 90),
                 geoLastUpdatedMs = j.optLong("geoLastUpdatedMs", 0L).coerceAtLeast(0L),
+                subsAutoUpdateHours = j.optInt("subsAutoUpdateHours", 24).coerceIn(0, 720),
                 renderApi = j.optString("renderApi", "AUTO").uppercase(Locale.US).takeIf {
                     it in setOf("AUTO", "DIRECT3D", "OPENGL", "SOFTWARE_FAST")
                 } ?: "AUTO",
@@ -1892,6 +1894,7 @@ object DesktopSettingsStore {
             put("topologySimEnabled", s.topologySimEnabled)
             put("geoAutoUpdateDays", s.geoAutoUpdateDays)
             put("geoLastUpdatedMs", s.geoLastUpdatedMs)
+            put("subsAutoUpdateHours", s.subsAutoUpdateHours)
             put("renderApi", s.renderApi)
             put("minimalUiMode", s.minimalUiMode)
             put("minimalModeMigratedV0911", s.minimalModeMigratedV0911)
@@ -2146,6 +2149,7 @@ object DesktopSettingsStore {
                     put("quicBlockDomains", JSONArray(settings.quicBlockDomains))
                     put("quicExcludeDomains", JSONArray(settings.quicExcludeDomains))
                     put("geoAutoUpdateDays", settings.geoAutoUpdateDays)
+                    put("subsAutoUpdateHours", settings.subsAutoUpdateHours)
                     put("dpiSmartMode", settings.dpiSmartMode)
                     put("dpiSmartAutoUpdateRules", settings.dpiSmartAutoUpdateRules)
                     put("smartPriorityGroups", JSONArray().apply {
@@ -2461,6 +2465,7 @@ object DesktopSettingsStore {
                 (0 until arr.length()).mapNotNull { arr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct()
             } ?: current.quicExcludeDomains,
             geoAutoUpdateDays = sys?.optInt("geoAutoUpdateDays", current.geoAutoUpdateDays)?.coerceIn(0, 90) ?: current.geoAutoUpdateDays,
+            subsAutoUpdateHours = sys?.optInt("subsAutoUpdateHours", current.subsAutoUpdateHours)?.coerceIn(0, 720) ?: current.subsAutoUpdateHours,
             tgWsEnabled = tg?.optBoolean("enabled", current.tgWsEnabled) ?: current.tgWsEnabled,
             tgWsPort = tg?.optInt("port", current.tgWsPort)?.coerceIn(1024, 65535) ?: current.tgWsPort,
             tgWsDcIps = tg?.optString("dcIps", current.tgWsDcIps)?.ifBlank { current.tgWsDcIps } ?: current.tgWsDcIps,

@@ -1,5 +1,6 @@
 package ru.mwar.extendedroutes.desktop
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -219,7 +220,7 @@ enum class DesktopTrayConnectionState(
     TUN_REDIR_HOST(0x00B4D8, "Подключено · TUN · redir-host"),
     SYS_PROXY_FAKE_IP(0x10B981, "Подключено · Системный прокси · fake-ip"),
     SYS_PROXY_REDIR_HOST(0xF59E0B, "Подключено · Системный прокси · redir-host"),
-    STANDALONE_ONLY(0x2AABEE, "Вспомогательные службы (Zapret / TG-WS)"),
+    STANDALONE_ONLY(0x2AABEE, "Вспомогательные службы (ByeDPI / TG-WS)"),
     DISCONNECTED(0x788296, "Отключено"),
     ERROR(0xEF4444, "Ошибка");
 
@@ -312,16 +313,22 @@ private fun loadBaseRawAwtIcons(
  */
 private fun renderTrayIconWithContourAndBadge(
     baseImg: java.awt.image.BufferedImage,
-    stateColorRgb: Int
+    stateColorRgb: Int,
+    isDarkTheme: Boolean = true
 ): java.awt.image.BufferedImage {
     val w = baseImg.width
     val h = baseImg.height
     val srcPixels = IntArray(w * h)
     baseImg.getRGB(0, 0, w, h, srcPixels, 0, w)
 
-    val cR = (stateColorRgb ushr 16) and 0xFF
-    val cG = (stateColorRgb ushr 8) and 0xFF
-    val cB = stateColorRgb and 0xFF
+    val rawR = (stateColorRgb ushr 16) and 0xFF
+    val rawG = (stateColorRgb ushr 8) and 0xFF
+    val rawB = stateColorRgb and 0xFF
+    // В светлой теме слегка углубляем оттенок контура и бейджа для высокого контраста на светлой панели задач
+    val themeScale = if (isDarkTheme) 1.0f else 0.72f
+    val cR = (rawR * themeScale).roundToInt().coerceIn(0, 255)
+    val cG = (rawG * themeScale).roundToInt().coerceIn(0, 255)
+    val cB = (rawB * themeScale).roundToInt().coerceIn(0, 255)
 
     // 1. Вычисляем мягкое контурное свечение на основе градиента альфа-канала иконки
     val radius = (w * 0.14).roundToInt().coerceIn(2, 12)
@@ -484,7 +491,8 @@ private fun renderTrayIconWithContourAndBadge(
  */
 private class LazyMultiResTrayIconPainter(
     private val rawBySizeProvider: () -> Map<Int, java.awt.image.BufferedImage>,
-    private val stateColorRgb: Int
+    private val stateColorRgb: Int,
+    private val isDarkTheme: Boolean
 ) : Painter() {
     private val renderedCache = java.util.concurrent.ConcurrentHashMap<Int, ImageBitmap>()
 
@@ -504,7 +512,7 @@ private class LazyMultiResTrayIconPainter(
         val bmp = bestSize?.let { sz ->
             renderedCache.computeIfAbsent(sz) {
                 val raw = rawMap[sz]!!
-                renderTrayIconWithContourAndBadge(raw, stateColorRgb).toComposeImageBitmap()
+                renderTrayIconWithContourAndBadge(raw, stateColorRgb, isDarkTheme).toComposeImageBitmap()
             }
         }
         if (bmp != null) {
@@ -528,7 +536,7 @@ private class LazyTrayPainterCache(
     @Volatile
     private var traySubset: Map<Int, java.awt.image.BufferedImage> =
         initialRawIcons.filterKeys { it <= 64 }.ifEmpty { initialRawIcons }
-    private val cache = mutableMapOf<DesktopTrayConnectionState, Painter>()
+    private val cache = mutableMapOf<Pair<DesktopTrayConnectionState, Boolean>, Painter>()
 
     fun updateRawIcons(allIcons: Map<Int, java.awt.image.BufferedImage>) {
         val next = allIcons.filterKeys { it <= 64 }.ifEmpty { allIcons }
@@ -537,12 +545,13 @@ private class LazyTrayPainterCache(
         }
     }
 
-    fun painterFor(state: DesktopTrayConnectionState): Painter {
+    fun painterFor(state: DesktopTrayConnectionState, isDarkTheme: Boolean): Painter {
         if (traySubset.isEmpty()) return MwTrayIconPainter
-        return cache.getOrPut(state) {
+        return cache.getOrPut(state to isDarkTheme) {
             LazyMultiResTrayIconPainter(
                 rawBySizeProvider = { traySubset },
-                stateColorRgb = state.colorRgb
+                stateColorRgb = state.colorRgb,
+                isDarkTheme = isDarkTheme
             )
         }
     }
@@ -644,7 +653,14 @@ fun main(args: Array<String>) {
         val trayPainterCache = remember { LazyTrayPainterCache(fastRawIcons) }
         val multiResAwtIcons: List<Image> = remember(fullRawIcons) { fullRawIcons.values.toList() }
         val currentTrayState = DesktopTrayConnectionState.resolve(controller)
-        val trayIconPainter = remember(trayPainterCache, currentTrayState) { trayPainterCache.painterFor(currentTrayState) }
+        val trayDarkTheme = when (controller.settings.themeMode) {
+            DesktopThemeMode.DARK -> true
+            DesktopThemeMode.LIGHT -> false
+            DesktopThemeMode.SYSTEM -> isSystemInDarkTheme()
+        }
+        val trayIconPainter = remember(trayPainterCache, currentTrayState, trayDarkTheme) {
+            trayPainterCache.painterFor(currentTrayState, trayDarkTheme)
+        }
         var windowVisible by remember {
             mutableStateOf(pendingRestoreOnUiReady.get() || !(launchedMinimized && isTraySupported))
         }
@@ -747,6 +763,41 @@ fun main(args: Array<String>) {
                         )
                     }
                 }
+                val subsHours = s.subsAutoUpdateHours
+                if (subsHours > 0) {
+                    val nowMs = System.currentTimeMillis()
+                    val intervalMs = subsHours.toLong() * 3_600_000L
+                    val currentSubs = controller.subscriptions.ifEmpty { DesktopStoreManager.loadSubscriptions() }
+                    val dueSubs = currentSubs.filter { it.enabled && (nowMs - it.lastUpdated >= intervalMs) }
+                    if (dueSubs.isNotEmpty()) {
+                        controller.addLog("INFO", "Subs", "Автообновление подписок (${dueSubs.size}, интервал $subsHours ч)...")
+                        var curYaml = controller.configYaml
+                        var nextSubs = currentSubs
+                        var okCnt = 0
+                        for (sub in dueSubs) {
+                            DesktopStoreManager.fetchAndMergeSubscription(sub, curYaml).fold(
+                                onSuccess = { applied ->
+                                    curYaml = applied.mergedYaml
+                                    nextSubs = nextSubs.map { if (it.id == sub.id) applied.subscription else it }
+                                    okCnt++
+                                },
+                                onFailure = { err ->
+                                    nextSubs = nextSubs.map {
+                                        if (it.id == sub.id) it.copy(lastError = err.message ?: "Ошибка") else it
+                                    }
+                                    controller.addLog("WARN", "Subs", "Автообновление «${sub.name}» не удалось: ${err.message}")
+                                }
+                            )
+                        }
+                        controller.subscriptions = nextSubs
+                        DesktopStoreManager.saveSubscriptions(nextSubs)
+                        if (okCnt > 0) {
+                            controller.saveConfigYaml(curYaml, "Автообновление подписок ($okCnt)")
+                            controller.addLog("INFO", "Subs", "Автоматически обновлено подписок: $okCnt")
+                            if (controller.running) controller.reloadIfRunning()
+                        }
+                    }
+                }
             }
         }
 
@@ -756,6 +807,7 @@ fun main(args: Array<String>) {
                 tooltip = "mwExtendedRoutes — ${currentTrayState.label} (${controller.statusText})",
                 onAction = { restoreAndFocusWindow() },
                 menu = {
+                    val st = controller.settings
                     Item("Режим: ${currentTrayState.label}") {
                         restoreAndFocusWindow()
                     }
@@ -767,10 +819,53 @@ fun main(args: Array<String>) {
                             restoreAndFocusWindow()
                         }
                     }
-                    Separator()
                     Item(if (controller.running) "Остановить маршрутизатор" else "Запустить маршрутизатор") {
                         scope.launch(Dispatchers.IO) {
                             if (controller.running) controller.stopAll() else controller.startAll()
+                        }
+                    }
+                    Separator()
+                    Menu("Маршрутизация (${st.routingMode.label})") {
+                        DesktopRoutingMode.entries.forEach { rm ->
+                            val prefix = if (st.routingMode == rm) "✓ " else "   "
+                            Item("$prefix${rm.label}") {
+                                val next = controller.settings.copy(routingMode = rm)
+                                controller.updateSettings(next)
+                                if (controller.running) {
+                                    scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                                }
+                            }
+                        }
+                    }
+                    if (controller.profiles.size > 1) {
+                        val activeProf = controller.profiles.firstOrNull { it.id == st.activeProfileId }
+                        Menu("Профиль (${activeProf?.name ?: "Основной"})") {
+                            controller.profiles.forEach { p ->
+                                val prefix = if (p.id == st.activeProfileId) "✓ " else "   "
+                                Item("$prefix${p.name}") {
+                                    controller.switchProfile(p.id)
+                                }
+                            }
+                        }
+                    }
+                    Item(if (st.byeDpiEnabled) "ByeDPI: Вкл ✓" else "ByeDPI: Выкл") {
+                        val nextEn = !controller.settings.byeDpiEnabled
+                        val next = controller.settings.copy(
+                            byeDpiEnabled = nextEn,
+                            zapretEnabled = nextEn && controller.settings.isZapretActiveStrategy
+                        )
+                        controller.updateSettings(next)
+                        scope.launch(Dispatchers.IO) {
+                            controller.syncDpiEngine(next)
+                            if (controller.running) controller.reloadIfRunning()
+                        }
+                    }
+                    Menu("Тема (${st.themeMode.label})") {
+                        DesktopThemeMode.entries.forEach { tm ->
+                            val prefix = if (st.themeMode == tm) "✓ " else "   "
+                            Item("$prefix${tm.label}") {
+                                controller.updateSettings(controller.settings.copy(themeMode = tm))
+                            }
                         }
                     }
                     Separator()

@@ -148,4 +148,22 @@ func mwFetchUrlViaProxy(proxyName *C.char, method *C.char, targetUrl *C.char, he
 	))
 }
 
+//export mwTestProxySpeed
+func mwTestProxySpeed(proxyName *C.char, testUrl *C.char, maxBytes C.int, timeoutMs C.int) *C.char {
+	return C.CString(mihomo_embed.TestProxySpeedJSON(
+		C.GoString(proxyName),
+		C.GoString(testUrl),
+		int(maxBytes),
+		int(timeoutMs),
+	))
+}
+
+//export mwProbeWhoAmI
+func mwProbeWhoAmI(proxyName *C.char, timeoutMs C.int) *C.char {
+	return C.CString(mihomo_embed.ProbeWhoAmIJSON(
+		C.GoString(proxyName),
+		int(timeoutMs),
+	))
+}
+
 func main() {}

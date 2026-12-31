@@ -237,6 +237,7 @@ data class CoreUiState(
     val quicExcludeDomains: List<String> = emptyList(),
     val geoAutoUpdateDays: Int = 0,
     val geoLastUpdatedMs: Long = 0L,
+    val subsAutoUpdateHours: Int = 24,
     val hasHotReloadChanges: Boolean = false,
     val hotReloadNotice: String = "",
     val smartRulesUpdateNotice: String = "",
@@ -282,6 +283,7 @@ object CoreState {
     private const val KEY_QUIC_EXCLUDE_DOMAINS = "quic_exclude_domains"
     private const val KEY_GEO_AUTO_UPDATE_DAYS = "geo_auto_update_days"
     private const val KEY_GEO_LAST_UPDATED_MS = "geo_last_updated_ms"
+    private const val KEY_SUBS_AUTO_UPDATE_HOURS = "subs_auto_update_hours"
     const val DEFAULT_MAX_LOGS = 300
     const val DEFAULT_EDITOR_FONT_SIZE = 12
     const val DEFAULT_ACCENT_BUTTONS_STRENGTH = 85
@@ -381,6 +383,7 @@ object CoreState {
             .distinct()
         val savedGeoAutoDays = prefs.getInt(KEY_GEO_AUTO_UPDATE_DAYS, 0).coerceIn(0, 90)
         val savedGeoLastMs = prefs.getLong(KEY_GEO_LAST_UPDATED_MS, 0L).coerceAtLeast(0L)
+        val savedSubsAutoHours = prefs.getInt(KEY_SUBS_AUTO_UPDATE_HOURS, 24).coerceIn(0, 720)
         val savedPendingChange = loadPendingChangeFromDisk(context)
         _state.update {
             it.copy(
@@ -417,6 +420,7 @@ object CoreState {
                 quicExcludeDomains = savedQuicExcludes,
                 geoAutoUpdateDays = savedGeoAutoDays,
                 geoLastUpdatedMs = savedGeoLastMs,
+                subsAutoUpdateHours = savedSubsAutoHours,
                 pendingChange = savedPendingChange,
                 hasHotReloadChanges = savedPendingChange != null && !savedPendingChange.requiresRestart,
                 configNeedsRestart = savedPendingChange?.requiresRestart == true || it.configNeedsRestart
@@ -594,6 +598,15 @@ object CoreState {
             .putLong(KEY_GEO_LAST_UPDATED_MS, clamped)
             .apply()
         _state.update { it.copy(geoLastUpdatedMs = clamped) }
+    }
+
+    fun setSubsAutoUpdateHours(context: Context, hours: Int) {
+        val clamped = hours.coerceIn(0, 720)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_SUBS_AUTO_UPDATE_HOURS, clamped)
+            .apply()
+        _state.update { it.copy(subsAutoUpdateHours = clamped) }
     }
 
     fun captureSessionBaseline(parts: ru.mwar.extendedroutes.data.ConfigParts, clearPendingNotice: Boolean = false) {

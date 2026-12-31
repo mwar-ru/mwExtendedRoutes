@@ -661,6 +661,67 @@ class DesktopCoreClient {
         j.optInt("delay", -1)
     }.getOrDefault(-1)
 
+    fun testProxySpeed(name: String, maxBytes: Int = 2_500_000, timeoutMs: Int = 12_000): DesktopProxySpeedResult = runCatching {
+        val enc = URLEncoder.encode(name, Charsets.UTF_8)
+        val raw = request(
+            method = "GET",
+            path = "/api/proxies/speed?name=$enc&bytes=$maxBytes&timeoutMs=$timeoutMs",
+            body = null,
+            readTimeoutMs = (timeoutMs + 4000).coerceAtLeast(15_000)
+        )
+        val j = JSONObject(raw)
+        DesktopProxySpeedResult(
+            ok = j.optBoolean("ok", false),
+            proxyUsed = j.optString("proxyUsed", name).ifBlank { name },
+            pingMs = j.optInt("pingMs", -1),
+            speedMbps = j.optDouble("speedMbps", 0.0),
+            bytes = j.optLong("bytes", 0L),
+            elapsedMs = j.optLong("elapsedMs", 0L),
+            error = j.optString("error", "")
+        )
+    }.getOrElse { err ->
+        DesktopProxySpeedResult(ok = false, proxyUsed = name, error = err.message ?: "Ошибка теста скорости")
+    }
+
+    fun probeWhoAmI(proxyName: String = "", timeoutMs: Int = 8_500): DesktopWhoAmIResult {
+        val cleanName = proxyName.trim()
+        // Если proxyName пустой и маршрутизатор активен — проверяем реальный выход через локальный mixed-port
+        // (показывает фактический Exit IP и DNS с учётом текущих правил маршрутизации).
+        if (cleanName.isEmpty() && DesktopNetHelper.activeLocalMixedPort > 0) {
+            return DesktopNetHelper.probeActiveRouteWhoAmI(DesktopNetHelper.activeLocalMixedPort, timeoutMs)
+        }
+        return runCatching {
+            val p = process
+            if (p != null && p.isAlive && cleanName.isNotEmpty()) {
+                val enc = URLEncoder.encode(cleanName, Charsets.UTF_8)
+                val raw = request(
+                    method = "GET",
+                    path = "/api/net/whoami?proxy=$enc&timeoutMs=$timeoutMs",
+                    body = null,
+                    readTimeoutMs = (timeoutMs + 3000).coerceAtLeast(11_000)
+                )
+                val j = JSONObject(raw)
+                return@runCatching DesktopWhoAmIResult(
+                    ok = j.optBoolean("ok", false),
+                    proxyUsed = j.optString("proxyUsed", cleanName).ifBlank { cleanName },
+                    ip = j.optString("ip", ""),
+                    country = j.optString("country", ""),
+                    countryCode = j.optString("countryCode", ""),
+                    city = j.optString("city", ""),
+                    isp = j.optString("isp", ""),
+                    asn = j.optString("asn", ""),
+                    dnsIp = j.optString("dnsIp", ""),
+                    dnsGeo = j.optString("dnsGeo", ""),
+                    latencyMs = j.optInt("latencyMs", 0),
+                    error = j.optString("error", "")
+                )
+            }
+            DesktopNetHelper.probeActiveRouteWhoAmI(0, timeoutMs)
+        }.getOrElse { err ->
+            DesktopWhoAmIResult(ok = false, proxyUsed = cleanName.ifBlank { "SYSTEM" }, error = err.message ?: "Ошибка проверки IP")
+        }
+    }
+
     fun getUpdateRouteCandidates(): Pair<Boolean, List<String>> = runCatching {
         val p = process
         if (p == null || !p.isAlive) return@runCatching false to listOf("DIRECT")
@@ -769,6 +830,202 @@ class DesktopCoreClient {
         } finally {
             conn.disconnect()
         }
+    }
+}
+
+data class DesktopProxySpeedResult(
+    val ok: Boolean,
+    val proxyUsed: String = "",
+    val pingMs: Int = -1,
+    val speedMbps: Double = 0.0,
+    val bytes: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val error: String = ""
+)
+
+data class DesktopWhoAmIResult(
+    val ok: Boolean,
+    val proxyUsed: String = "",
+    val ip: String = "",
+    val country: String = "",
+    val countryCode: String = "",
+    val city: String = "",
+    val isp: String = "",
+    val asn: String = "",
+    val dnsIp: String = "",
+    val dnsGeo: String = "",
+    val latencyMs: Int = 0,
+    val error: String = ""
+)
+
+/**
+ * Единый сетевой помощник для загрузок на ПК (обновления, подписки, Geo-базы, Zapret):
+ * автоматически использует локальный HTTP-прокси mihomo как фоллбэк (или приоритетный канал),
+ * если прямой доступ к GitHub / URL подписки заблокирован или замедлен провайдером.
+ */
+object DesktopNetHelper {
+    @Volatile
+    var activeLocalMixedPort: Int = 0
+
+    fun openConnectionWithFallback(
+        startUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        connectTimeoutMs: Int = 15_000,
+        readTimeoutMs: Int = 30_000,
+        rangeStart: Long = 0L,
+        preferLocalProxy: Boolean = false
+    ): HttpURLConnection {
+        val localPort = activeLocalMixedPort
+        val proxyCandidates = buildList<java.net.Proxy?> {
+            if (preferLocalProxy && localPort > 0) {
+                add(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", localPort)))
+                add(null)
+            } else {
+                add(null)
+                if (localPort > 0) {
+                    add(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", localPort)))
+                }
+            }
+        }
+        var lastErr: Throwable? = null
+        for ((idx, netProxy) in proxyCandidates.withIndex()) {
+            try {
+                val conn = openRedirected(startUrl, netProxy, headers, connectTimeoutMs, readTimeoutMs, rangeStart)
+                val code = conn.responseCode
+                val hasNext = idx + 1 < proxyCandidates.size
+                if (code in 200..299 || code == 206 || !hasNext) {
+                    return conn
+                }
+                conn.disconnect()
+                lastErr = IllegalStateException("HTTP $code")
+            } catch (t: Throwable) {
+                lastErr = t
+            }
+        }
+        throw (lastErr ?: IllegalStateException("Не удалось подключиться к $startUrl"))
+    }
+
+    private fun openRedirected(
+        startUrl: String,
+        netProxy: java.net.Proxy?,
+        headers: Map<String, String>,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        rangeStart: Long
+    ): HttpURLConnection {
+        var currentUrl = startUrl
+        for (hop in 0 until 8) {
+            val u = URL(currentUrl)
+            val c = (if (netProxy != null) u.openConnection(netProxy) else u.openConnection()) as HttpURLConnection
+            c.requestMethod = "GET"
+            c.instanceFollowRedirects = false
+            c.connectTimeout = connectTimeoutMs
+            c.readTimeout = readTimeoutMs
+            c.setRequestProperty("Connection", "close")
+            headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+            if (rangeStart > 0L) {
+                c.setRequestProperty("Range", "bytes=$rangeStart-")
+            }
+            val code = c.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank()) error("Пустой redirect (HTTP $code)")
+                currentUrl = URL(u, loc).toString()
+                continue
+            }
+            return c
+        }
+        error("Слишком много перенаправлений")
+    }
+
+    fun probeActiveRouteWhoAmI(mixedPort: Int, timeoutMs: Int = 8500): DesktopWhoAmIResult {
+        val netProxy = if (mixedPort > 0) {
+            java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", mixedPort))
+        } else null
+        val routeLabel = if (mixedPort > 0) "Текущие правила (:$mixedPort)" else "Напрямую (без роутера)"
+        fun fetchJson(urlStr: String, tMs: Int): Pair<JSONObject?, Int> {
+            return runCatching {
+                val t0 = System.currentTimeMillis()
+                val u = URL(urlStr)
+                val c = (if (netProxy != null) u.openConnection(netProxy) else u.openConnection()) as HttpURLConnection
+                c.connectTimeout = tMs.coerceAtMost(5000)
+                c.readTimeout = tMs
+                c.instanceFollowRedirects = true
+                c.setRequestProperty("User-Agent", "mwExtendedRoutes/${DesktopPlatform.appVersion}")
+                c.setRequestProperty("Accept", "application/json")
+                try {
+                    if (c.responseCode !in 200..299) return@runCatching null to 0
+                    val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    JSONObject(body) to (System.currentTimeMillis() - t0).toInt()
+                } finally {
+                    c.disconnect()
+                }
+            }.getOrDefault(null to 0)
+        }
+
+        var ip = ""
+        var country = ""
+        var countryCode = ""
+        var city = ""
+        var isp = ""
+        var asn = ""
+        var latency = 0
+
+        val (j1, ms1) = fetchJson("https://ipwho.is/", timeoutMs.coerceAtMost(6000))
+        if (j1 != null && j1.optString("ip").isNotBlank()) {
+            ip = j1.optString("ip").trim()
+            country = j1.optString("country").trim()
+            countryCode = j1.optString("country_code").trim()
+            city = j1.optString("city").trim()
+            val connObj = j1.optJSONObject("connection")
+            isp = connObj?.optString("isp").orEmpty().ifBlank { connObj?.optString("org").orEmpty() }.trim()
+            val rawAsn = connObj?.opt("asn")?.toString().orEmpty().trim()
+            if (rawAsn.isNotBlank() && rawAsn != "null") {
+                asn = if (rawAsn.startsWith("AS", true)) rawAsn.uppercase(Locale.US) else "AS$rawAsn"
+            }
+            latency = ms1
+        } else {
+            val (j2, ms2) = fetchJson("https://ipinfo.io/json", timeoutMs.coerceAtMost(5500))
+            if (j2 != null && j2.optString("ip").isNotBlank()) {
+                ip = j2.optString("ip").trim()
+                countryCode = j2.optString("country").trim()
+                country = countryCode
+                city = j2.optString("city").trim()
+                isp = j2.optString("org").trim()
+                latency = ms2
+            } else {
+                val (j3, ms3) = fetchJson("https://api.ipify.org?format=json", 4500)
+                if (j3 != null && j3.optString("ip").isNotBlank()) {
+                    ip = j3.optString("ip").trim()
+                    latency = ms3
+                }
+            }
+        }
+        if (ip.isBlank()) {
+            return DesktopWhoAmIResult(ok = false, proxyUsed = routeLabel, error = "Не удалось определить выходной IP")
+        }
+        var dnsIp = ""
+        var dnsGeo = ""
+        val (jdns, _) = fetchJson("http://edns.ip-api.com/json", 3500)
+        val dnsObj = jdns?.optJSONObject("dns")
+        if (dnsObj != null) {
+            dnsIp = dnsObj.optString("ip").trim()
+            dnsGeo = dnsObj.optString("geo").trim()
+        }
+        return DesktopWhoAmIResult(
+            ok = true,
+            proxyUsed = routeLabel,
+            ip = ip,
+            country = country,
+            countryCode = countryCode,
+            city = city,
+            isp = isp,
+            asn = asn,
+            dnsIp = dnsIp,
+            dnsGeo = dnsGeo,
+            latencyMs = latency
+        )
     }
 }
 

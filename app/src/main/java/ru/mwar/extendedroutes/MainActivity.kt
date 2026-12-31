@@ -217,6 +217,7 @@ import ru.mwar.extendedroutes.data.CoreUiState
 import ru.mwar.extendedroutes.data.DnsEnhancedMode
 import ru.mwar.extendedroutes.data.EditableRuleEntry
 import ru.mwar.extendedroutes.data.ExternalSyncCheckResult
+import org.json.JSONObject
 import ru.mwar.extendedroutes.data.MihomoMonitor
 import ru.mwar.extendedroutes.data.MihomoMonitorState
 import ru.mwar.extendedroutes.data.MultiProxyMode
@@ -3630,6 +3631,47 @@ private fun MwAppRoot(
                                 CoreState.appendLog("WARN", "GeoDB", "Автообновление Geo-баз не удалось (старые базы сохранены): ${err.message}")
                             }
                         )
+                    }
+                }
+            }
+            val subsHours = CoreState.state.value.subsAutoUpdateHours
+            if (subsHours > 0) {
+                val nowMs = System.currentTimeMillis()
+                val intervalMs = subsHours.toLong() * 3_600_000L
+                val existingSubs = ru.mwar.extendedroutes.data.SubscriptionManager.loadSubscriptions(context)
+                val dueSubs = existingSubs.filter { it.enabled && (nowMs - it.lastUpdatedMs >= intervalMs) }
+                if (dueSubs.isNotEmpty()) {
+                    rootScope.launch(Dispatchers.IO) {
+                        CoreState.appendLog("INFO", "Subs", "Автообновление подписок (${dueSubs.size}, интервал $subsHours ч)...")
+                        var curProxies = savedParts.proxies
+                        var curRules = savedParts.rules
+                        var curList = existingSubs
+                        var okCount = 0
+                        for (sub in dueSubs) {
+                            val res = ru.mwar.extendedroutes.data.SubscriptionManager.fetchAndApplySubscription(sub, curProxies, curRules)
+                            res.onSuccess { applied ->
+                                curProxies = applied.updatedProxiesYaml
+                                curRules = applied.updatedRulesYaml
+                                curList = curList.map { if (it.id == sub.id) applied.subscription else it }
+                                okCount++
+                            }.onFailure { err ->
+                                curList = curList.map {
+                                    if (it.id == sub.id) it.copy(lastError = err.message ?: "Ошибка") else it
+                                }
+                                CoreState.appendLog("WARN", "Subs", "Автообновление «${sub.name}» не удалось: ${err.message}")
+                            }
+                        }
+                        ru.mwar.extendedroutes.data.SubscriptionManager.saveSubscriptions(context, curList)
+                        if (okCount > 0) {
+                            withContext(Dispatchers.Main) {
+                                proxiesField = TextFieldValue(curProxies, TextRange(curProxies.length))
+                                rulesField = TextFieldValue(curRules, TextRange(curRules.length))
+                                val updatedParts = ConfigParts(baseField.text, curProxies, curRules)
+                                savedParts = updatedParts
+                                configVersions = onSaveParts(updatedParts, true, "Автообновление подписок ($okCount)", false)
+                            }
+                            CoreState.appendLog("INFO", "Subs", "Автоматически обновлено подписок: $okCount")
+                        }
                     }
                 }
             }
@@ -8222,7 +8264,7 @@ private fun DashboardTab(
                 onDeleteProxyAndGroup(
                     editingProfile.proxyName,
                     editingProfile.groupName,
-                    "Удалён WDTT-Plus: ${editingProfile.proxyName}"
+                    "Удалён WDTT: ${editingProfile.proxyName}"
                 )
                 editingPwdttProfile = null
                 unifiedProxyHint = "Профиль ${editingProfile.proxyName} удалён"
@@ -12227,7 +12269,7 @@ private fun AndroidEmbeddedComponentsCard(
                 AndroidComponentVersionRow("mihomo", "Mihomo (libmwcore)", "1.19.36", "MetaCubeX/mihomo"),
                 AndroidComponentVersionRow("byedpi", "ByeDPI (libciadpi)", "0.17.3", "hufrea/byedpi"),
                 AndroidComponentVersionRow("tgws", "TG-WS Proxy", "1.12.0", "Flowseal/tg-ws-proxy"),
-                AndroidComponentVersionRow("pwdtt", "WDTT-Plus (TARVIS)", "24", "Ivan4537/WDTT-Plus")
+                AndroidComponentVersionRow("pwdtt", "WDTT (TARVIS / WDTT-Plus)", "24", "Ivan4537/WDTT-Plus")
             )
         )
     }
@@ -12518,6 +12560,26 @@ private fun DashboardInlineProxiesCard(
                     modifier = Modifier.weight(1f)
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    var showWhoAmIDialog by remember { mutableStateOf(false) }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.editorBg)
+                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            .clickable { showWhoAmIDialog = true }
+                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "🌐 Кто я",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.primary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
@@ -12538,6 +12600,27 @@ private fun DashboardInlineProxiesCard(
                             softWrap = false
                         )
                     }
+                    if (showWhoAmIDialog) {
+                        val proxyTargets = remember(nonPwdttYamlProxies, pwdttProfiles, detailedProxyGroups) {
+                            buildList {
+                                add("" to "Текущий маршрут")
+                                add("DIRECT" to "DIRECT")
+                                pwdttProfiles.filter { it.enabled }.forEach { add(it.proxyName to it.proxyName) }
+                                detailedProxyGroups.filter { it.enabled }.forEach { g ->
+                                    if (none { it.first.equals(g.name, ignoreCase = true) }) add(g.name to g.name)
+                                }
+                                nonPwdttYamlProxies.filter { it.enabled }.forEach { p ->
+                                    if (none { it.first.equals(p.name, ignoreCase = true) }) add(p.name to p.name)
+                                }
+                            }
+                        }
+                        AndroidWhoAmIDialog(
+                            palette = palette,
+                            vpnRunning = state.running,
+                            targets = proxyTargets,
+                            onDismiss = { showWhoAmIDialog = false }
+                        )
+                    }
                 }
             }
 
@@ -12555,7 +12638,7 @@ private fun DashboardInlineProxiesCard(
                 )
             }
 
-            // Сегментированная навигация внутри карточки: Прокси | WDTT-Plus | Группы
+            // Сегментированная навигация внутри карточки: Прокси | WDTT | Группы
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -12566,7 +12649,7 @@ private fun DashboardInlineProxiesCard(
             ) {
                 listOf(
                     Triple(0, "Прокси", "$enabledYamlCount/${nonPwdttYamlProxies.size}"),
-                    Triple(1, "WDTT-Plus", "$enabledWdttCount/${pwdttProfiles.size}"),
+                    Triple(1, "WDTT", "$enabledWdttCount/${pwdttProfiles.size}"),
                     Triple(2, "Группы", "${activeProxyGroupPreview.size}/${detailedProxyGroups.size}")
                 ).forEach { (idx, label, countText) ->
                     val sel = activeSubTab == idx
@@ -13062,7 +13145,7 @@ private fun DashboardPendingWdttModal(
     }
     val parsedHashesList = PwdttPrefs.parseHashesInput(pendingWdttHashes)
     CompactModalDialog(
-        title = if (pendingWdttIsFirst) "Настройка WDTT (TARVIS)" else "Новое подключение WDTT",
+        title = if (pendingWdttIsFirst) "Настройка WDTT" else "Новое подключение WDTT",
         palette = palette,
         onDismiss = onDismiss,
         footer = {
@@ -13111,10 +13194,162 @@ private fun DashboardPendingWdttModal(
             )
             if (parsedHashesList.isEmpty()) {
                 Text(
-                    text = "Без хешей будет включён гостевой режим VK Teams (WDTT-Plus).",
+                    text = "Без хешей будет включён гостевой режим VK Teams (WDTT / TARVIS).",
                     fontSize = 11.sp,
                     color = palette.textSecondary
                 )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AndroidWhoAmIDialog(
+    palette: MwPalette,
+    vpnRunning: Boolean,
+    targets: List<Pair<String, String>>,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var selectedTarget by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var resultJson by remember { mutableStateOf<JSONObject?>(null) }
+
+    fun runProbe(target: String) {
+        selectedTarget = target
+        busy = true
+        scope.launch {
+            val parsed = withContext(Dispatchers.IO) {
+                val raw = if (vpnRunning) {
+                    CoreBridge.probeWhoAmI(target, 9000)
+                } else if (target.isEmpty() || target.equals("DIRECT", ignoreCase = true)) {
+                    runCatching {
+                        val t0 = System.currentTimeMillis()
+                        val conn = (java.net.URL("https://ipwho.is/").openConnection() as java.net.HttpURLConnection).apply {
+                            connectTimeout = 6000
+                            readTimeout = 6000
+                            setRequestProperty("User-Agent", "mwExtendedRoutes-Android/1.3.8")
+                        }
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        conn.disconnect()
+                        val o = JSONObject(body)
+                        val connObj = o.optJSONObject("connection")
+                        JSONObject().apply {
+                            put("ok", o.optString("ip").isNotBlank())
+                            put("ip", o.optString("ip"))
+                            put("country", o.optString("country"))
+                            put("country_code", o.optString("country_code"))
+                            put("city", o.optString("city"))
+                            put("isp", connObj?.optString("isp").orEmpty())
+                            put("asn", connObj?.optInt("asn", 0)?.takeIf { it > 0 }?.let { "AS$it" }.orEmpty())
+                            put("latency_ms", (System.currentTimeMillis() - t0).toInt())
+                        }.toString()
+                    }.getOrElse { err ->
+                        JSONObject().put("ok", false).put("error", err.message ?: "Нет сети").toString()
+                    }
+                } else {
+                    JSONObject().put("ok", false).put("error", "Включите VPN для проверки «$target»").toString()
+                }
+                runCatching { JSONObject(raw) }.getOrElse {
+                    JSONObject().put("ok", false).put("error", "Некорректный ответ")
+                }
+            }
+            resultJson = parsed
+            busy = false
+        }
+    }
+
+    LaunchedEffect(Unit) { runProbe("") }
+
+    CompactModalDialog(
+        title = "Кто я в сети",
+        palette = palette,
+        onDismiss = onDismiss,
+        footer = {
+            TextButton(enabled = !busy, onClick = { runProbe(selectedTarget) }) {
+                Text(if (busy) "Проверка…" else "↻ Обновить")
+            }
+            Button(
+                colors = ButtonDefaults.buttonColors(containerColor = palette.primary, contentColor = Color.White),
+                onClick = onDismiss
+            ) { Text("Закрыть", color = Color.White) }
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                targets.take(10).forEach { (key, label) ->
+                    val active = selectedTarget == key
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (active) palette.primary else palette.editorBg)
+                            .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                            .clickable(enabled = !busy) { runProbe(key) }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 10.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                            color = if (active) Color.White else palette.textPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.editorBg, RoundedCornerShape(9.dp))
+                    .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val obj = resultJson
+                when {
+                    busy -> Text("Определяем внешний IP и DNS…", fontSize = 11.5.sp, color = palette.primary)
+                    obj == null -> Text("Нажмите «Обновить»", fontSize = 11.5.sp, color = palette.textMuted)
+                    !obj.optBoolean("ok", false) -> Text(
+                        text = "⚠ " + obj.optString("error", "Не удалось определить IP"),
+                        fontSize = 11.sp,
+                        color = palette.danger
+                    )
+                    else -> {
+                        val ip = obj.optString("ip", "—")
+                        val cc = obj.optString("country_code", "")
+                        val country = obj.optString("country", "")
+                        val city = obj.optString("city", "")
+                        val isp = obj.optString("isp", "")
+                        val asn = obj.optString("asn", "")
+                        val dnsIp = obj.optString("dns_ip", "")
+                        val dnsGeo = obj.optString("dns_geo", "")
+                        val lat = obj.optInt("latency_ms", 0)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(ip, fontSize = 16.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = palette.primary)
+                            if (lat > 0) {
+                                Text("${lat}ms", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = palette.success)
+                            }
+                        }
+                        val loc = listOf(if (cc.isNotBlank()) "[$cc]" else "", country, city).filter { it.isNotBlank() }.joinToString(" ")
+                        if (loc.isNotBlank()) Text("Локация: $loc", fontSize = 11.sp, color = palette.textPrimary)
+                        val ispLine = listOf(isp, asn).filter { it.isNotBlank() }.joinToString(" · ")
+                        if (ispLine.isNotBlank()) Text("Провайдер: $ispLine", fontSize = 10.5.sp, color = palette.textSecondary)
+                        val dnsLine = listOf(dnsIp, dnsGeo).filter { it.isNotBlank() }.joinToString(" · ")
+                        if (dnsLine.isNotBlank()) {
+                            HorizontalDivider(color = palette.divider)
+                            Text("DNS: $dnsLine", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = palette.textSecondary)
+                        }
+                    }
+                }
             }
         }
     }
@@ -13212,7 +13447,12 @@ private fun DashboardEditPwdttModal(
                 fontFamily = FontFamily.Monospace,
                 color = palette.textMuted
             )
-            // Быстрые действия (Пинг, Ссылка, QR) внутри шестерёнки
+            val wdttProbeScope = rememberCoroutineScope()
+            var wdttTestingSpeed by remember { mutableStateOf(false) }
+            var wdttSpeedSummary by remember { mutableStateOf("") }
+            var wdttProbingIp by remember { mutableStateOf(false) }
+            var wdttIpSummary by remember { mutableStateOf("") }
+            // Быстрые действия (Пинг, Скорость, IP, Ссылка, QR) внутри шестерёнки
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -13238,6 +13478,85 @@ private fun DashboardEditPwdttModal(
                     modifier = Modifier.weight(0.75f).height(32.dp)
                 ) {
                     Text("QR", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.primary, maxLines = 1, softWrap = false)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    enabled = !wdttTestingSpeed,
+                    onClick = {
+                        wdttTestingSpeed = true
+                        wdttProbeScope.launch {
+                            val resStr = withContext(Dispatchers.IO) {
+                                if (!CoreState.state.value.running) {
+                                    "⚠ Включите VPN для замера скорости"
+                                } else {
+                                    val o = runCatching { JSONObject(CoreBridge.testProxySpeed(editingProfile.proxyName)) }.getOrNull()
+                                    if (o != null && o.optBoolean("ok", false)) {
+                                        String.format(Locale.US, "⚡ %.1f Mbps · TTFB %d ms", o.optDouble("mbps", 0.0), o.optInt("latency_ms", 0))
+                                    } else {
+                                        "⚠ " + (o?.optString("error").orEmpty().ifBlank { "Ошибка замера" })
+                                    }
+                                }
+                            }
+                            wdttSpeedSummary = resStr
+                            wdttTestingSpeed = false
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(30.dp)
+                ) {
+                    Text(if (wdttTestingSpeed) "Замер…" else "⚡ Скорость", fontSize = 10.5.sp, color = palette.primary, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    enabled = !wdttProbingIp,
+                    onClick = {
+                        wdttProbingIp = true
+                        wdttProbeScope.launch {
+                            val resStr = withContext(Dispatchers.IO) {
+                                if (!CoreState.state.value.running) {
+                                    "⚠ Включите VPN для проверки IP"
+                                } else {
+                                    val o = runCatching { JSONObject(CoreBridge.probeWhoAmI(editingProfile.proxyName)) }.getOrNull()
+                                    if (o != null && o.optBoolean("ok", false)) {
+                                        val cc = o.optString("country_code")
+                                        val city = o.optString("city")
+                                        val isp = o.optString("isp")
+                                        "🌐 ${o.optString("ip")}" +
+                                            (if (cc.isNotBlank() || city.isNotBlank()) " · " + listOf(cc, city).filter { it.isNotBlank() }.joinToString(", ") else "") +
+                                            (if (isp.isNotBlank()) " · $isp" else "")
+                                    } else {
+                                        "⚠ " + (o?.optString("error").orEmpty().ifBlank { "Не удалось определить IP" })
+                                    }
+                                }
+                            }
+                            wdttIpSummary = resStr
+                            wdttProbingIp = false
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(30.dp)
+                ) {
+                    Text(if (wdttProbingIp) "IP…" else "🌐 Кто я (IP)", fontSize = 10.5.sp, color = palette.textPrimary, maxLines = 1, softWrap = false)
+                }
+            }
+            if (wdttSpeedSummary.isNotBlank() || wdttIpSummary.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(7.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    if (wdttSpeedSummary.isNotBlank()) {
+                        Text(wdttSpeedSummary, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = if (wdttSpeedSummary.startsWith("⚠")) palette.danger else palette.success)
+                    }
+                    if (wdttIpSummary.isNotBlank()) {
+                        Text(wdttIpSummary, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = if (wdttIpSummary.startsWith("⚠")) palette.danger else palette.primary)
+                    }
                 }
             }
             Text(
@@ -13505,6 +13824,11 @@ private fun DashboardProxyEditorModal(
             verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             if (!isCreating && proxyEditorOldName != null) {
+                val probeScope = rememberCoroutineScope()
+                var testingSpeed by remember(proxyEditorOldName) { mutableStateOf(false) }
+                var speedSummary by remember(proxyEditorOldName) { mutableStateOf("") }
+                var probingIp by remember(proxyEditorOldName) { mutableStateOf(false) }
+                var ipSummary by remember(proxyEditorOldName) { mutableStateOf("") }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -13530,6 +13854,85 @@ private fun DashboardProxyEditorModal(
                         modifier = Modifier.weight(0.75f).height(32.dp)
                     ) {
                         Text("QR", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.primary, maxLines = 1, softWrap = false)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        enabled = !testingSpeed,
+                        onClick = {
+                            testingSpeed = true
+                            probeScope.launch {
+                                val resStr = withContext(Dispatchers.IO) {
+                                    if (!CoreState.state.value.running) {
+                                        "⚠ Включите VPN для замера скорости"
+                                    } else {
+                                        val o = runCatching { JSONObject(CoreBridge.testProxySpeed(proxyEditorOldName)) }.getOrNull()
+                                        if (o != null && o.optBoolean("ok", false)) {
+                                            String.format(Locale.US, "⚡ %.1f Mbps · TTFB %d ms", o.optDouble("mbps", 0.0), o.optInt("latency_ms", 0))
+                                        } else {
+                                            "⚠ " + (o?.optString("error").orEmpty().ifBlank { "Ошибка замера" })
+                                        }
+                                    }
+                                }
+                                speedSummary = resStr
+                                testingSpeed = false
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(30.dp)
+                    ) {
+                        Text(if (testingSpeed) "Замер…" else "⚡ Скорость", fontSize = 10.5.sp, color = palette.primary, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        enabled = !probingIp,
+                        onClick = {
+                            probingIp = true
+                            probeScope.launch {
+                                val resStr = withContext(Dispatchers.IO) {
+                                    if (!CoreState.state.value.running) {
+                                        "⚠ Включите VPN для проверки IP"
+                                    } else {
+                                        val o = runCatching { JSONObject(CoreBridge.probeWhoAmI(proxyEditorOldName)) }.getOrNull()
+                                        if (o != null && o.optBoolean("ok", false)) {
+                                            val cc = o.optString("country_code")
+                                            val city = o.optString("city")
+                                            val isp = o.optString("isp")
+                                            "🌐 ${o.optString("ip")}" +
+                                                (if (cc.isNotBlank() || city.isNotBlank()) " · " + listOf(cc, city).filter { it.isNotBlank() }.joinToString(", ") else "") +
+                                                (if (isp.isNotBlank()) " · $isp" else "")
+                                        } else {
+                                            "⚠ " + (o?.optString("error").orEmpty().ifBlank { "Не удалось определить IP" })
+                                        }
+                                    }
+                                }
+                                ipSummary = resStr
+                                probingIp = false
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(30.dp)
+                    ) {
+                        Text(if (probingIp) "IP…" else "🌐 Кто я (IP)", fontSize = 10.5.sp, color = palette.textPrimary, maxLines = 1, softWrap = false)
+                    }
+                }
+                if (speedSummary.isNotBlank() || ipSummary.isNotBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(7.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        if (speedSummary.isNotBlank()) {
+                            Text(speedSummary, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = if (speedSummary.startsWith("⚠")) palette.danger else palette.success)
+                        }
+                        if (ipSummary.isNotBlank()) {
+                            Text(ipSummary, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = if (ipSummary.startsWith("⚠")) palette.danger else palette.primary)
+                        }
                     }
                 }
             }

@@ -858,9 +858,86 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
     var snapshot by mutableStateOf(DesktopConnectionsSnapshot())
     var liveProxyGroups by mutableStateOf<List<DesktopProxyGroupLive>>(emptyList())
     var proxyDelays by mutableStateOf<Map<String, Int>>(emptyMap())
+    var proxySpeeds by mutableStateOf<Map<String, DesktopProxySpeedResult>>(emptyMap())
+    var proxyWhoAmIs by mutableStateOf<Map<String, DesktopWhoAmIResult>>(emptyMap())
+    var testingSpeedProxyName by mutableStateOf<String?>(null)
+    var probingWhoAmIProxyName by mutableStateOf<String?>(null)
+    var showWhoAmIDialog by mutableStateOf(false)
+    var whoAmITarget by mutableStateOf("ACTIVE")
+    var whoAmIResult by mutableStateOf<DesktopWhoAmIResult?>(null)
+    var whoAmIBusy by mutableStateOf(false)
     var speedHistory by mutableStateOf<List<Pair<Long, Long>>>(emptyList())
     var speedHistoryPaused by mutableStateOf(false)
     var logs by mutableStateOf<List<DesktopLogEntry>>(emptyList())
+
+    fun testProxySpeedNow(proxyName: String) {
+        if (testingSpeedProxyName != null) return
+        testingSpeedProxyName = proxyName
+        controllerScope.launch(Dispatchers.IO) {
+            try {
+                val res = if (running) {
+                    coreClient.testProxySpeed(proxyName)
+                } else {
+                    DesktopProxySpeedResult(
+                        proxy = proxyName,
+                        ok = false,
+                        error = "Запустите маршрутизатор для замера скорости через ядро"
+                    )
+                }
+                proxySpeeds = proxySpeeds + (proxyName to res)
+                if (res.ok && res.latencyMs > 0 && (proxyDelays[proxyName] ?: -1) <= 0) {
+                    proxyDelays = proxyDelays + (proxyName to res.latencyMs)
+                }
+            } finally {
+                testingSpeedProxyName = null
+            }
+        }
+    }
+
+    fun probeProxyWhoAmINow(proxyName: String) {
+        if (probingWhoAmIProxyName != null) return
+        probingWhoAmIProxyName = proxyName
+        controllerScope.launch(Dispatchers.IO) {
+            try {
+                val res = if (running) {
+                    coreClient.probeWhoAmI(proxyName)
+                } else {
+                    DesktopWhoAmIResult(
+                        proxy = proxyName,
+                        ok = false,
+                        error = "Запустите маршрутизатор для проверки IP через прокси"
+                    )
+                }
+                proxyWhoAmIs = proxyWhoAmIs + (proxyName to res)
+            } finally {
+                probingWhoAmIProxyName = null
+            }
+        }
+    }
+
+    fun probeWhoAmIDialogNow(target: String = whoAmITarget) {
+        whoAmITarget = target
+        whoAmIBusy = true
+        controllerScope.launch(Dispatchers.IO) {
+            try {
+                val res = when {
+                    target == "ACTIVE" -> DesktopNetHelper.probeActiveRouteWhoAmI()
+                    running -> coreClient.probeWhoAmI(target)
+                    else -> DesktopWhoAmIResult(
+                        proxy = target,
+                        ok = false,
+                        error = "Запустите маршрутизатор для проверки «$target» (либо выберите «Текущий маршрут»)"
+                    )
+                }
+                whoAmIResult = res
+                if (target != "ACTIVE" && res.ok) {
+                    proxyWhoAmIs = proxyWhoAmIs + (target to res)
+                }
+            } finally {
+                whoAmIBusy = false
+            }
+        }
+    }
     var releaseInfo by mutableStateOf<DesktopReleaseInfo?>(null)
     var updateBusy by mutableStateOf(false)
     var updateProgressPct by mutableIntStateOf(0)
@@ -3554,6 +3631,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
                 pendingTopologyReroutes = emptyMap()
                 topologyRerouteNotice = ""
                 syncBannerMsg = ""
+                DesktopNetHelper.activeLocalMixedPort = effMixedPort
                 running = true
                 connectedSinceMs = System.currentTimeMillis()
                 startSmartWatchdogLoop()
@@ -3575,6 +3653,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
                 byeDpiStatus = "Остановлен"
                 appliedRuntimeFingerprint = null
                 configNeedsRestart = false
+                DesktopNetHelper.activeLocalMixedPort = 0
                 running = false
                 connectedSinceMs = 0L
                 statusText = "Ошибка запуска"
@@ -3669,6 +3748,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
         pendingTopologyReroutes = emptyMap()
         topologyRerouteNotice = ""
         if (!forRestart) syncBannerMsg = ""
+        DesktopNetHelper.activeLocalMixedPort = 0
         running = false
         connectedSinceMs = 0L
         if (!forRestart) {
@@ -5106,9 +5186,172 @@ fun DesktopAppRoot(
                         }
                     )
                 }
+                if (controller.showWhoAmIDialog) {
+                    DesktopWhoAmIDialog(
+                        controller = controller,
+                        palette = palette,
+                        onDismiss = { controller.showWhoAmIDialog = false }
+                    )
+                }
             }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DesktopWhoAmIDialog(
+    controller: DesktopAppController,
+    palette: DesktopPalette,
+    onDismiss: () -> Unit
+) {
+    val parsedProxies = remember(controller.configYaml) {
+        DesktopYamlHelper.parseProxies(controller.configYaml).filter { !it.commented }.map { it.name }
+    }
+    val parsedGroups = remember(controller.configYaml) {
+        DesktopYamlHelper.parseProxyGroups(controller.configYaml).filter { !it.commented }.map { it.name }
+    }
+    val targetOptions = remember(parsedProxies, parsedGroups, controller.settings.pwdttEnabled) {
+        buildList {
+            add("ACTIVE" to "Текущий маршрут")
+            add("DIRECT" to "DIRECT")
+            if (controller.settings.pwdttEnabled) add(DesktopPwdttManager.PROXY_NAME to DesktopPwdttManager.PROXY_NAME)
+            parsedGroups.forEach { g -> if (none { it.first.equals(g, ignoreCase = true) }) add(g to g) }
+            parsedProxies.forEach { p -> if (none { it.first.equals(p, ignoreCase = true) }) add(p to p) }
+        }
+    }
+    LaunchedEffect(Unit) {
+        if (controller.whoAmIResult == null && !controller.whoAmIBusy) {
+            controller.probeWhoAmIDialogNow(controller.whoAmITarget)
+        }
+    }
+    val res = controller.whoAmIResult
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("Кто я в сети", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text("Внешний IP, страна, провайдер и DNS-резолвер", fontSize = 10.5.sp, color = palette.textMuted)
+                }
+                OutlinedButton(
+                    enabled = !controller.whoAmIBusy,
+                    onClick = { controller.probeWhoAmIDialogNow(controller.whoAmITarget) }
+                ) {
+                    Text(if (controller.whoAmIBusy) "Проверка…" else "↻ Обновить", fontSize = 11.sp)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 420.dp, max = 560.dp)
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    targetOptions.take(14).forEach { (key, label) ->
+                        val active = controller.whoAmITarget == key
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) palette.primary else palette.editorBg)
+                                .border(1.dp, if (active) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                .clickable(enabled = !controller.whoAmIBusy) {
+                                    controller.probeWhoAmIDialogNow(key)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) palette.primaryContent else palette.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.editorBg, RoundedCornerShape(10.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                        .padding(12.dp)
+                ) {
+                    when {
+                        controller.whoAmIBusy -> {
+                            Text("Определяем внешний IP и DNS…", fontSize = 12.sp, color = palette.primary)
+                        }
+                        res == null -> {
+                            Text("Нажмите «Обновить» для проверки", fontSize = 12.sp, color = palette.textMuted)
+                        }
+                        !res.ok -> {
+                            Text("⚠ ${res.error.ifBlank { "Не удалось определить внешний IP" }}", fontSize = 11.5.sp, color = palette.danger)
+                        }
+                        else -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = res.ip.ifBlank { "—" },
+                                            fontSize = 17.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = DesktopMonoFont,
+                                            color = palette.primary
+                                        )
+                                    }
+                                    if (res.latencyMs > 0) {
+                                        Text(
+                                            text = "${res.latencyMs} ms",
+                                            fontSize = 11.sp,
+                                            fontFamily = DesktopMonoFont,
+                                            color = palette.success
+                                        )
+                                    }
+                                }
+                                val geoText = buildString {
+                                    if (res.countryCode.isNotBlank()) append("[${res.countryCode}] ")
+                                    if (res.country.isNotBlank()) append(res.country)
+                                    if (res.city.isNotBlank()) {
+                                        if (isNotEmpty()) append(", ")
+                                        append(res.city)
+                                    }
+                                }.ifBlank { "Не определено" }
+                                Text("Локация: $geoText", fontSize = 11.5.sp, color = palette.textPrimary)
+                                if (res.isp.isNotBlank() || res.asn.isNotBlank()) {
+                                    val ispLine = listOf(res.isp, res.asn).filter { it.isNotBlank() }.joinToString(" · ")
+                                    Text("Провайдер: $ispLine", fontSize = 11.sp, color = palette.textSecondary)
+                                }
+                                if (res.dnsIp.isNotBlank() || res.dnsGeo.isNotBlank()) {
+                                    HorizontalDivider(color = palette.divider)
+                                    val dnsLine = listOf(res.dnsIp, res.dnsGeo).filter { it.isNotBlank() }.joinToString(" · ")
+                                    Text("DNS-резолвер: $dnsLine", fontSize = 11.sp, fontFamily = DesktopMonoFont, color = palette.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Закрыть", fontSize = 11.sp) }
+        }
+    )
 }
 
 @Composable
@@ -6757,12 +7000,12 @@ private fun DesktopDashboardRoutingCard(
         }
         val modDpiActive = s.byeDpiEnabled
         val modDpiRunningNow = controller.byeDpiRunning || controller.zapretRunning
-        val modDpiTitle = if (s.isZapretActiveStrategy) "Zapret" else "ByeDPI"
+        val modDpiTitle = "ByeDPI"
         val modDpiSub = when {
             controller.dpiTesting -> "Тест ${controller.dpiProgressDone}/${controller.dpiProgressTotal.coerceAtLeast(1)}"
             controller.dpiSpeedTestingKey != null -> "Замер…"
             !modDpiActive -> "Выкл"
-            s.isZapretActiveStrategy -> s.zapretStrategy.removeSuffix(".bat").take(14)
+            s.isZapretActiveStrategy -> "Zapret · ${s.zapretStrategy.removeSuffix(".bat").take(12)}"
             s.dpiSmartMode -> "Умный"
             else -> ":${s.byeDpiPort}"
         }
@@ -8081,6 +8324,20 @@ private fun DesktopDashboardProxiesCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                OutlinedButton(
+                    onClick = {
+                        controller.whoAmITarget = "ACTIVE"
+                        controller.showWhoAmIDialog = true
+                        controller.probeWhoAmIDialogNow("ACTIVE")
+                    }
+                ) {
+                    Text(
+                        text = "🌐 Кто я",
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
                 if (controller.homeProxiesCardExpanded && parsedProxies.isNotEmpty()) {
                     OutlinedButton(
                         enabled = !pingingAll,
@@ -8311,6 +8568,7 @@ private fun DesktopDashboardProxiesCard(
                             DesktopProxyItemRow(
                                 entry = p,
                                 delayMs = controller.proxyDelays[p.name],
+                                speedResult = controller.proxySpeeds[p.name],
                                 pingingThis = pingingSingleName == p.name,
                                 memberOfGroups = memberOfGroups,
                                 rulesCount = rulesCount,
@@ -8324,7 +8582,7 @@ private fun DesktopDashboardProxiesCard(
                 }
             }
 
-            // Вкладка 1: WDTT-Plus (единый стиль строки как у обычных «Прокси», настройки по шестерёнке ⚙)
+            // Вкладка 1: WDTT (единый стиль строки как у обычных «Прокси», настройки по шестерёнке ⚙)
             if (activeSectionTab == 1) {
                 if (s.pwdttLink.isBlank() && !s.pwdttEnabled && s.pwdttLastWorkingLink.isBlank()) {
                     Text(
@@ -8336,6 +8594,7 @@ private fun DesktopDashboardProxiesCard(
                     DesktopWdttItemRow(
                         controller = controller,
                         delayMs = controller.proxyDelays[DesktopPwdttManager.PROXY_NAME],
+                        speedResult = controller.proxySpeeds[DesktopPwdttManager.PROXY_NAME],
                         pingingThis = pingingWdtt,
                         palette = palette,
                         onPingClick = { pingWdttNow() },
@@ -8434,7 +8693,11 @@ private fun DesktopDashboardProxiesCard(
         DesktopProxySettingsModal(
             entry = freshProxy,
             delayMs = controller.proxyDelays[freshProxy.name],
+            speedResult = controller.proxySpeeds[freshProxy.name],
+            whoAmIResult = controller.proxyWhoAmIs[freshProxy.name],
             pinging = pingingSingleName == freshProxy.name,
+            testingSpeed = controller.testingSpeedProxyName == freshProxy.name,
+            probingWhoAmI = controller.probingWhoAmIProxyName == freshProxy.name,
             memberOfGroups = memberOfGroups,
             rules = rulesForProxy,
             newRuleType = newRuleType,
@@ -8442,6 +8705,8 @@ private fun DesktopDashboardProxiesCard(
             palette = palette,
             onDismiss = { settingsProxyEntry = null },
             onPing = { pingSingleEntry(freshProxy) },
+            onTestSpeed = { controller.testProxySpeedNow(freshProxy.name) },
+            onProbeWhoAmI = { controller.probeProxyWhoAmINow(freshProxy.name) },
             onCopyLink = {
                 val uri = DesktopYamlHelper.buildProxyShareUri(freshProxy)
                 runCatching {
@@ -9553,6 +9818,25 @@ private fun DesktopDashboardByeDpiCard(
                             }
                         }
                     }) { Text("🛡 Права адм.", fontSize = 10.sp) }
+                }
+            }
+
+            if (DesktopPlatform.isLinux && s.isZapretActiveStrategy && !controller.isAdmin) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.primarySoftBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Linux: движок Zapret (nfqws) применяет временные правила nftables/iptables через pkexec (очищаются автоматически при остановке).",
+                        fontSize = 10.sp,
+                        color = palette.primarySoftText,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
 
@@ -12024,6 +12308,7 @@ private fun DesktopSniSummaryCard(
 private fun DesktopProxyItemRow(
     entry: DesktopProxyEntry,
     delayMs: Int?,
+    speedResult: DesktopProxySpeedResult? = null,
     pingingThis: Boolean,
     memberOfGroups: List<String>,
     rulesCount: Int = 0,
@@ -12067,6 +12352,27 @@ private fun DesktopProxyItemRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+        if (speedResult != null && speedResult.ok && speedResult.mbps > 0.0) {
+            val spdStr = String.format(Locale.US, "%.1f Mbps", speedResult.mbps)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.primarySoftBg)
+                    .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = spdStr,
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
         // Пинг — строго без переноса строк (нажатие перепроверяет этот прокси, даже если он выключен)
         val pingBg = when {
@@ -12131,7 +12437,11 @@ private fun DesktopProxyItemRow(
 private fun DesktopProxySettingsModal(
     entry: DesktopProxyEntry,
     delayMs: Int?,
+    speedResult: DesktopProxySpeedResult? = null,
+    whoAmIResult: DesktopWhoAmIResult? = null,
     pinging: Boolean,
+    testingSpeed: Boolean = false,
+    probingWhoAmI: Boolean = false,
     memberOfGroups: List<String>,
     rules: List<DesktopTargetRuleItem>,
     newRuleType: String,
@@ -12139,6 +12449,8 @@ private fun DesktopProxySettingsModal(
     palette: DesktopPalette,
     onDismiss: () -> Unit,
     onPing: () -> Unit,
+    onTestSpeed: () -> Unit = {},
+    onProbeWhoAmI: () -> Unit = {},
     onCopyLink: () -> Unit,
     onShowQr: () -> Unit,
     onEditYaml: () -> Unit,
@@ -12168,7 +12480,7 @@ private fun DesktopProxySettingsModal(
             Column(
                 modifier = Modifier
                     .widthIn(min = 460.dp, max = 640.dp)
-                    .heightIn(max = 520.dp)
+                    .heightIn(max = 540.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -12189,24 +12501,85 @@ private fun DesktopProxySettingsModal(
                             pinging -> "Пинг…"
                             delayMs != null && delayMs > 0 -> "Пинг (${delayMs} ms)"
                             delayMs != null -> "Пинг (timeout)"
-                            else -> "Проверить пинг"
+                            else -> "Пинг"
                         }
                         Text(pingText, fontSize = 11.sp, maxLines = 1, softWrap = false)
                     }
+                    OutlinedButton(enabled = !testingSpeed, onClick = onTestSpeed) {
+                        val spdText = when {
+                            testingSpeed -> "Замер…"
+                            speedResult != null && speedResult.ok -> String.format(Locale.US, "⚡ %.1f Mbps", speedResult.mbps)
+                            else -> "⚡ Скорость"
+                        }
+                        Text(spdText, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(enabled = !probingWhoAmI, onClick = onProbeWhoAmI) {
+                        val ipText = when {
+                            probingWhoAmI -> "IP…"
+                            whoAmIResult != null && whoAmIResult.ok -> "🌐 ${whoAmIResult.countryCode.ifBlank { whoAmIResult.ip }}"
+                            else -> "🌐 Кто я (IP)"
+                        }
+                        Text(ipText, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
                     OutlinedButton(onClick = onCopyLink) {
-                        Text("Скопировать ссылку", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                        Text("Ссылка", fontSize = 11.sp, maxLines = 1, softWrap = false)
                     }
                     OutlinedButton(onClick = onShowQr) {
-                        Text("QR-код", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                        Text("QR", fontSize = 11.sp, maxLines = 1, softWrap = false)
                     }
                     OutlinedButton(onClick = onEditYaml) {
-                        Text("Редактировать YAML", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                        Text("YAML", fontSize = 11.sp, maxLines = 1, softWrap = false)
                     }
                     OutlinedButton(
                         onClick = onDelete,
                         border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.55f))
                     ) {
-                        Text("Удалить прокси", fontSize = 11.sp, color = palette.danger, maxLines = 1, softWrap = false)
+                        Text("Удалить", fontSize = 11.sp, color = palette.danger, maxLines = 1, softWrap = false)
+                    }
+                }
+                if (speedResult != null || whoAmIResult != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        speedResult?.let { sr ->
+                            if (sr.ok) {
+                                Text(
+                                    text = String.format(Locale.US, "⚡ Скорость: %.2f Mbps · TTFB: %d ms · %s", sr.mbps, sr.latencyMs, DesktopStoreManager.formatBytesShort(sr.bytes)),
+                                    fontSize = 11.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.success
+                                )
+                            } else {
+                                Text("⚠ Скорость: ${sr.error.ifBlank { "ошибка замера" }}", fontSize = 10.5.sp, color = palette.danger)
+                            }
+                        }
+                        whoAmIResult?.let { w ->
+                            if (w.ok) {
+                                val loc = listOf(w.countryCode, w.country, w.city).filter { it.isNotBlank() }.joinToString(", ")
+                                val isp = listOf(w.isp, w.asn).filter { it.isNotBlank() }.joinToString(" · ")
+                                Text(
+                                    text = "🌐 IP: ${w.ip}" + (if (loc.isNotBlank()) " · $loc" else "") + (if (isp.isNotBlank()) " · $isp" else ""),
+                                    fontSize = 11.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.primary
+                                )
+                                if (w.dnsIp.isNotBlank() || w.dnsGeo.isNotBlank()) {
+                                    Text(
+                                        text = "DNS: ${listOf(w.dnsIp, w.dnsGeo).filter { it.isNotBlank() }.joinToString(" · ")}",
+                                        fontSize = 10.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = palette.textMuted
+                                    )
+                                }
+                            } else {
+                                Text("⚠ IP: ${w.error.ifBlank { "не удалось определить" }}", fontSize = 10.5.sp, color = palette.danger)
+                            }
+                        }
                     }
                 }
                 HorizontalDivider(color = palette.divider)
@@ -12441,6 +12814,7 @@ private fun DesktopProxyGroupSettingsModal(
 private fun DesktopWdttItemRow(
     controller: DesktopAppController,
     delayMs: Int?,
+    speedResult: DesktopProxySpeedResult? = null,
     pingingThis: Boolean,
     palette: DesktopPalette,
     onPingClick: () -> Unit,
@@ -12509,6 +12883,27 @@ private fun DesktopWdttItemRow(
                 )
             }
         }
+        if (speedResult != null && speedResult.ok && speedResult.mbps > 0.0) {
+            val spdStr = String.format(Locale.US, "%.1f Mbps", speedResult.mbps)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.primarySoftBg)
+                    .border(1.dp, palette.primary.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = spdStr,
+                    fontSize = 10.sp,
+                    fontFamily = DesktopMonoFont,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.primary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
         val pingBg = when {
             pingingThis -> palette.primarySoftBg
             delayMs == null -> palette.surface
@@ -12566,6 +12961,7 @@ private fun DesktopWdttItemRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DesktopWdttSettingsModal(
     controller: DesktopAppController,
@@ -12576,13 +12972,18 @@ private fun DesktopWdttSettingsModal(
     onDismiss: () -> Unit
 ) {
     val s = controller.settings
+    val wdttName = DesktopPwdttManager.PROXY_NAME
+    val speedRes = controller.proxySpeeds[wdttName]
+    val whoRes = controller.proxyWhoAmIs[wdttName]
+    val testingSpeed = controller.testingSpeedProxyName == wdttName
+    val probingWho = controller.probingWhoAmIProxyName == wdttName
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("Прокси: ${DesktopPwdttManager.PROXY_NAME} (TARVIS)", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("Прокси: $wdttName", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    text = "WDTT · 127.0.0.1:${s.pwdttPort}" +
+                    text = "WDTT (TARVIS / VK Teams) · 127.0.0.1:${s.pwdttPort}" +
                         (if (controller.pwdttRunning) " · активен" else if (s.pwdttEnabled) " · включён" else " · выключен"),
                     fontSize = 11.sp,
                     fontFamily = DesktopMonoFont,
@@ -12598,6 +12999,63 @@ private fun DesktopWdttSettingsModal(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(enabled = !testingSpeed, onClick = { controller.testProxySpeedNow(wdttName) }) {
+                        val txt = when {
+                            testingSpeed -> "Замер…"
+                            speedRes != null && speedRes.ok -> String.format(Locale.US, "⚡ %.1f Mbps", speedRes.mbps)
+                            else -> "⚡ Скорость"
+                        }
+                        Text(txt, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(enabled = !probingWho, onClick = { controller.probeProxyWhoAmINow(wdttName) }) {
+                        val txt = when {
+                            probingWho -> "IP…"
+                            whoRes != null && whoRes.ok -> "🌐 ${whoRes.countryCode.ifBlank { whoRes.ip }}"
+                            else -> "🌐 Кто я (IP)"
+                        }
+                        Text(txt, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                }
+                if (speedRes != null || whoRes != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        speedRes?.let { sr ->
+                            if (sr.ok) {
+                                Text(
+                                    text = String.format(Locale.US, "⚡ Скорость: %.2f Mbps · TTFB: %d ms", sr.mbps, sr.latencyMs),
+                                    fontSize = 11.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.success
+                                )
+                            } else {
+                                Text("⚠ Скорость: ${sr.error.ifBlank { "ошибка" }}", fontSize = 10.5.sp, color = palette.danger)
+                            }
+                        }
+                        whoRes?.let { w ->
+                            if (w.ok) {
+                                val loc = listOf(w.countryCode, w.country, w.city).filter { it.isNotBlank() }.joinToString(", ")
+                                Text(
+                                    text = "🌐 IP: ${w.ip}" + (if (loc.isNotBlank()) " · $loc" else "") + (if (w.isp.isNotBlank()) " · ${w.isp}" else ""),
+                                    fontSize = 11.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.primary
+                                )
+                            } else {
+                                Text("⚠ IP: ${w.error.ifBlank { "ошибка" }}", fontSize = 10.5.sp, color = palette.danger)
+                            }
+                        }
+                    }
+                }
                 DesktopWdttSettingsContent(
                     controller = controller,
                     palette = palette,
@@ -13006,7 +13464,7 @@ private fun DesktopWdttSettingsContent(
 
     if (showPwdttQrDialog && linkInput.isNotBlank()) {
         DesktopShareProxyQrDialog(
-            title = "WDTT (TARVIS)",
+            title = "WDTT",
             shareLink = linkInput.trim(),
             palette = palette,
             onCopy = {
@@ -19953,6 +20411,18 @@ private fun DesktopLogAndTopologyTab(
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary) }
                     }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                            .clickable {
+                                controller.whoAmITarget = "ACTIVE"
+                                controller.showWhoAmIDialog = true
+                                controller.probeWhoAmIDialogNow("ACTIVE")
+                            }
+                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                    ) { Text("🌐 Кто я", fontSize = 11.sp, color = palette.primary) }
                 }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -19980,6 +20450,18 @@ private fun DesktopLogAndTopologyTab(
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) { Text(lbl, fontSize = 11.sp, color = if (active) palette.secondaryActionContent else palette.textPrimary) }
                 }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.surface)
+                        .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                        .clickable {
+                            controller.whoAmITarget = "ACTIVE"
+                            controller.showWhoAmIDialog = true
+                            controller.probeWhoAmIDialogNow("ACTIVE")
+                        }
+                        .padding(horizontal = 9.dp, vertical = 6.dp)
+                ) { Text("🌐 Кто я", fontSize = 11.sp, color = palette.primary) }
                 Spacer(modifier = Modifier.weight(1f))
                 Text(
                     text = "↓ ${formatBytesDesktop(snap.downloadTotal)} · ↑ ${formatBytesDesktop(snap.uploadTotal)} · Активных: ${snap.connections.size} · Недавних: ${snap.closedConnections.size} · RAM: ${formatBytesDesktop(snap.memoryBytes)}",
@@ -23679,7 +24161,7 @@ private fun DesktopSettingsSubsAndGeoSection(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Подписки прокси (Clash YAML / Base64 vless, hy2, trojan, ss)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary, modifier = Modifier.weight(1f, fill = false))
+                            Text("Подписки (${controller.subscriptions.size})", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(10.dp))
@@ -23697,6 +24179,39 @@ private fun DesktopSettingsSubsAndGeoSection(
                                 )
                             }
                         }
+                        if (controller.subscriptions.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch(Dispatchers.IO) {
+                                        var curYaml = controller.configYaml
+                                        var curList = controller.subscriptions
+                                        var okCnt = 0
+                                        for (sub in controller.subscriptions) {
+                                            subStatusMsg = "Обновление «${sub.name}»…"
+                                            DesktopStoreManager.fetchAndMergeSubscription(sub, curYaml).fold(
+                                                onSuccess = { applied ->
+                                                    curYaml = applied.mergedYaml
+                                                    curList = curList.map { if (it.id == sub.id) applied.subscription else it }
+                                                    okCnt++
+                                                },
+                                                onFailure = { err ->
+                                                    curList = curList.map {
+                                                        if (it.id == sub.id) it.copy(lastError = err.message ?: "Ошибка") else it
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        controller.subscriptions = curList
+                                        DesktopStoreManager.saveSubscriptions(curList)
+                                        if (okCnt > 0) {
+                                            controller.saveConfigYaml(curYaml, "Обновлены подписки ($okCnt)")
+                                            if (controller.running) controller.reloadIfRunning()
+                                        }
+                                        subStatusMsg = "Обновлено подписок: $okCnt/${curList.size}"
+                                    }
+                                }
+                            ) { Text("↻ Все", fontSize = 11.sp) }
+                        }
                     }
                     if (showSubHelp) {
                         Column(
@@ -23709,9 +24224,9 @@ private fun DesktopSettingsSubsAndGeoSection(
                         ) {
                             Text("Как работают подписки и зачем они нужны:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.primarySoftText)
                             Text(
-                                text = "• Подписка — это единая HTTPS-ссылка от вашего VPN-провайдера, по которой загружается актуальный список серверов (форматы Clash/Mihomo YAML или Base64 со строками vless://, hy2://, trojan://, ss://, wg://).\n" +
-                                    "• Введите произвольное название и вставьте URL подписки, затем нажмите «+ Добавить и обновить» — все серверы автоматически добавятся в секцию proxies: конфига и объединятся в отдельную группу «Sub-Имя».\n" +
-                                    "• Эту группу можно выбрать на вкладке Главная или назначить в правилах маршрутизации (rules:). Если провайдер сменит серверы или ключи, достаточно нажать «Обновить» напротив подписки.",
+                                text = "• Подписка — это единая HTTPS-ссылка от вашего VPN-провайдера (Clash/Mihomo YAML или Base64 URI: vless://, hy2://, trojan://, ss://, wg://).\n" +
+                                    "• При добавлении или обновлении старые узлы этой подписки аккуратно заменяются на актуальные, а в proxy-groups создаётся группа «Sub-Имя». При удалении подписки её узлы и группа удаляются автоматически.\n" +
+                                    "• Если провайдер отдаёт заголовок subscription-userinfo, отображается остаток трафика и срок действия. Загрузка автоматически пробует локальный прокси при блокировке.",
                                 fontSize = 11.sp,
                                 color = palette.textSecondary,
                                 lineHeight = 15.sp
@@ -23728,13 +24243,12 @@ private fun DesktopSettingsSubsAndGeoSection(
                         scope.launch(Dispatchers.IO) {
                             subStatusMsg = "Загрузка подписки ${sub.name}..."
                             DesktopStoreManager.fetchAndMergeSubscription(sub, controller.configYaml).fold(
-                                onSuccess = { (mergedYaml, count) ->
-                                    val updatedSub = sub.copy(lastUpdated = System.currentTimeMillis(), proxyCount = count)
-                                    val nextList = controller.subscriptions + updatedSub
+                                onSuccess = { applied ->
+                                    val nextList = controller.subscriptions + applied.subscription
                                     controller.subscriptions = nextList
                                     DesktopStoreManager.saveSubscriptions(nextList)
-                                    controller.saveConfigYaml(mergedYaml, "Подписка ${sub.name} (+$count)")
-                                    subStatusMsg = "Добавлено прокси из «${sub.name}»: $count"
+                                    controller.saveConfigYaml(applied.mergedYaml, "Подписка ${sub.name} (+${applied.subscription.proxyCount})")
+                                    subStatusMsg = "Добавлено узлов из «${sub.name}»: ${applied.subscription.proxyCount} (группа ${applied.groupName})"
                                     if (controller.running) controller.reloadIfRunning()
                                 },
                                 onFailure = { err ->
@@ -23795,65 +24309,154 @@ private fun DesktopSettingsSubsAndGeoSection(
                             scope.launch(Dispatchers.IO) {
                                 subStatusMsg = "Обновление ${sub.name}..."
                                 DesktopStoreManager.fetchAndMergeSubscription(sub, controller.configYaml).fold(
-                                    onSuccess = { (mergedYaml, count) ->
+                                    onSuccess = { applied ->
                                         val nextList = controller.subscriptions.map {
-                                            if (it.id == sub.id) it.copy(lastUpdated = System.currentTimeMillis(), proxyCount = count) else it
+                                            if (it.id == sub.id) applied.subscription else it
                                         }
                                         controller.subscriptions = nextList
                                         DesktopStoreManager.saveSubscriptions(nextList)
-                                        controller.saveConfigYaml(mergedYaml, "Обновлена подписка ${sub.name}")
-                                        subStatusMsg = "Подписка «${sub.name}» обновлена (новых узлов: $count)"
+                                        controller.saveConfigYaml(applied.mergedYaml, "Обновлена подписка ${sub.name}")
+                                        subStatusMsg = "Подписка «${sub.name}» обновлена (узлов: ${applied.subscription.proxyCount})"
                                         if (controller.running) controller.reloadIfRunning()
                                     },
                                     onFailure = { err ->
-                                        subStatusMsg = "Ошибка: ${err.message}"
+                                        val errTxt = err.message ?: "Ошибка"
+                                        val nextList = controller.subscriptions.map {
+                                            if (it.id == sub.id) it.copy(lastError = errTxt) else it
+                                        }
+                                        controller.subscriptions = nextList
+                                        DesktopStoreManager.saveSubscriptions(nextList)
+                                        subStatusMsg = "Ошибка: $errTxt"
                                     }
                                 )
                             }
                         }
-                        if (isCompact) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Column {
-                                    Text("${sub.name} (узлов: ${sub.proxyCount})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                                    Text(sub.url, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    OutlinedButton(onClick = { refreshSub() }) { Text("Обновить", fontSize = 11.sp) }
-                                    TextButton(onClick = {
-                                        val nextList = controller.subscriptions.filterNot { it.id == sub.id }
-                                        controller.subscriptions = nextList
-                                        DesktopStoreManager.saveSubscriptions(nextList)
-                                    }) { Text("✕ Удалить", fontSize = 11.sp, color = palette.danger) }
-                                }
-                            }
-                        } else {
+                        val deleteSub = {
+                            val cleanedYaml = DesktopStoreManager.removeSubscriptionFromYaml(sub, controller.configYaml)
+                            val nextList = controller.subscriptions.filterNot { it.id == sub.id }
+                            controller.subscriptions = nextList
+                            DesktopStoreManager.saveSubscriptions(nextList)
+                            controller.saveConfigYaml(cleanedYaml, "Удалена подписка ${sub.name}")
+                            subStatusMsg = "Подписка «${sub.name}» и её узлы удалены"
+                            if (controller.running) scope.launch(Dispatchers.IO) { controller.reloadIfRunning() }
+                        }
+                        val grpName = DesktopStoreManager.groupNameForSubscription(sub)
+                        val expStr = DesktopStoreManager.formatExpireDate(sub.expireEpochSec)
+                        val expSoon = DesktopStoreManager.isSubscriptionExpiringSoon(sub)
+                        val quotaLow = DesktopStoreManager.isSubscriptionQuotaLow(sub)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.editorBg, RoundedCornerShape(8.dp))
+                                .border(1.dp, if (expSoon || quotaLow) palette.danger.copy(alpha = 0.55f) else palette.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(palette.editorBg, RoundedCornerShape(8.dp))
-                                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${sub.name} (узлов: ${sub.proxyCount})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                                    Text(sub.url, fontSize = 10.sp, fontFamily = DesktopMonoFont, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = sub.name,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Узлов: ${sub.proxyCount} · группа $grpName · ${DesktopStoreManager.formatSubUpdated(sub.lastUpdated)}",
+                                        fontSize = 10.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = palette.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    OutlinedButton(onClick = { refreshSub() }) { Text("Обновить", fontSize = 11.sp) }
-                                    TextButton(onClick = {
-                                        val nextList = controller.subscriptions.filterNot { it.id == sub.id }
-                                        controller.subscriptions = nextList
-                                        DesktopStoreManager.saveSubscriptions(nextList)
-                                    }) { Text("✕", fontSize = 11.sp, color = palette.danger) }
+                                    OutlinedButton(onClick = { refreshSub() }) { Text("↻", fontSize = 11.sp) }
+                                    TextButton(onClick = { deleteSub() }) { Text("✕", fontSize = 11.sp, color = palette.danger) }
+                                }
+                            }
+                            if (sub.totalBytes > 0L) {
+                                val frac = (sub.usedBytes.toFloat() / sub.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                LinearProgressIndicator(
+                                    progress = { frac },
+                                    color = if (quotaLow) palette.danger else palette.primary,
+                                    trackColor = palette.divider,
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${DesktopStoreManager.formatBytesShort(sub.usedBytes)} / ${DesktopStoreManager.formatBytesShort(sub.totalBytes)}" +
+                                            if (quotaLow) " · ⚠ лимит" else "",
+                                        fontSize = 10.sp,
+                                        fontFamily = DesktopMonoFont,
+                                        color = if (quotaLow) palette.danger else palette.textSecondary
+                                    )
+                                    if (expStr.isNotEmpty()) {
+                                        Text(
+                                            text = if (expSoon) "⚠ до $expStr" else "до $expStr",
+                                            fontSize = 10.sp,
+                                            color = if (expSoon) palette.danger else palette.textMuted
+                                        )
+                                    }
+                                }
+                            } else if (expStr.isNotEmpty()) {
+                                Text(
+                                    text = if (expSoon) "⚠ Срок подписки: до $expStr" else "Активна до $expStr",
+                                    fontSize = 10.sp,
+                                    color = if (expSoon) palette.danger else palette.textMuted
+                                )
+                            }
+                            if (sub.lastError.isNotBlank()) {
+                                Text("⚠ ${sub.lastError}", fontSize = 10.sp, color = palette.danger)
+                            }
+                        }
+                    }
+                    // Компактное расписание автообновления подписок
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.editorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Автообновление подписок", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text(
+                                text = if (controller.settings.subsAutoUpdateHours > 0) "Каждые ${controller.settings.subsAutoUpdateHours} ч при запуске" else "Отключено (только вручную)",
+                                fontSize = 10.sp,
+                                color = palette.textMuted
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            listOf(0 to "Выкл", 12 to "12 ч", 24 to "24 ч", 72 to "72 ч").forEach { (hours, label) ->
+                                val selected = controller.settings.subsAutoUpdateHours == hours
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (selected) palette.primary else palette.surface)
+                                        .border(1.dp, if (selected) palette.primary else palette.border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            controller.updateSettings(controller.settings.copy(subsAutoUpdateHours = hours))
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) palette.primaryContent else palette.textPrimary
+                                    )
                                 }
                             }
                         }

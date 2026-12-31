@@ -79,6 +79,16 @@ object CoreBridge {
         timeoutMs: Int,
         followRedirects: Boolean
     ): String
+    external fun nativeTestProxySpeed(
+        proxyName: String,
+        testUrl: String,
+        maxBytes: Int,
+        timeoutMs: Int
+    ): String
+    external fun nativeProbeWhoAmI(
+        proxyName: String,
+        timeoutMs: Int
+    ): String
 
     fun flushDnsAndFakeIp(): String {
         if (!isNativeLoaded()) return "libmwcore.so не загружен"
@@ -151,6 +161,34 @@ object CoreBridge {
         if (!isNativeLoaded()) return """{"ok":false,"error":"libmwcore.so не загружен"}"""
         return runCatching {
             nativeFetchUrlViaProxy(proxyName, method, targetUrl, headersJson, timeoutMs, followRedirects)
+        }.getOrElse { err ->
+            val safe = (err.message ?: "Ошибка JNI").replace("\\", "\\\\").replace("\"", "\\\"")
+            """{"ok":false,"error":"$safe"}"""
+        }
+    }
+
+    fun testProxySpeed(
+        proxyName: String,
+        testUrl: String = "",
+        maxBytes: Int = 2_500_000,
+        timeoutMs: Int = 12_000
+    ): String {
+        if (!isNativeLoaded()) return """{"ok":false,"error":"libmwcore.so не загружен"}"""
+        return runCatching {
+            nativeTestProxySpeed(proxyName, testUrl, maxBytes, timeoutMs)
+        }.getOrElse { err ->
+            val safe = (err.message ?: "Ошибка JNI").replace("\\", "\\\\").replace("\"", "\\\"")
+            """{"ok":false,"error":"$safe"}"""
+        }
+    }
+
+    fun probeWhoAmI(
+        proxyName: String = "",
+        timeoutMs: Int = 8_000
+    ): String {
+        if (!isNativeLoaded()) return """{"ok":false,"error":"libmwcore.so не загружен"}"""
+        return runCatching {
+            nativeProbeWhoAmI(proxyName, timeoutMs)
         }.getOrElse { err ->
             val safe = (err.message ?: "Ошибка JNI").replace("\\", "\\\\").replace("\"", "\\\"")
             """{"ok":false,"error":"$safe"}"""

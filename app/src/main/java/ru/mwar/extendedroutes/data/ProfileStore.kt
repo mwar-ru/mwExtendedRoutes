@@ -1166,6 +1166,7 @@ object ProfileStore {
                     put("quicBlockDomains", JSONArray(uiState.quicBlockDomains))
                     put("quicExcludeDomains", JSONArray(uiState.quicExcludeDomains))
                     put("geoAutoUpdateDays", uiState.geoAutoUpdateDays)
+                    put("subsAutoUpdateHours", uiState.subsAutoUpdateHours)
                     put("dpiSmartMode", ByeDpiPrefs.loadSmartModeEnabled(context))
                     put("dpiSmartAutoUpdateRules", ByeDpiPrefs.loadSmartAutoUpdateRules(context))
                     put("smartPriorityGroups", JSONArray().apply {
@@ -1466,6 +1467,9 @@ object ProfileStore {
                     }
                     if (sys.has("geoAutoUpdateDays")) {
                         CoreState.setGeoAutoUpdateDays(context, sys.optInt("geoAutoUpdateDays", 0))
+                    }
+                    if (sys.has("subsAutoUpdateHours")) {
+                        CoreState.setSubsAutoUpdateHours(context, sys.optInt("subsAutoUpdateHours", 24))
                     }
                     if (sys.has("dpiSmartMode")) {
                         ByeDpiPrefs.saveSmartModeEnabled(

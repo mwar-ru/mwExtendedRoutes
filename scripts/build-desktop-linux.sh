@@ -77,6 +77,26 @@ else
 fi
 printf "%s\n" "$ZAPRET_VER" > "$OUT_DIR/zapret/zapret.version"
 
+echo "[4b/4] Загрузка нативного бинарника nfqws (bol-van/zapret) для linux/amd64..."
+NFQWS_URL=$(curl -fsSL "https://api.github.com/repos/bol-van/zapret/releases/latest" 2>/dev/null | grep -oE 'https://github\.com/bol-van/zapret/releases/download/[^"]+\.tar\.gz' | grep -v 'openwrt' | head -n 1 || true)
+if [[ -n "$NFQWS_URL" ]]; then
+  NFQWS_ARC="$BUILD_DIR/bol-van-zapret.tar.gz"
+  NFQWS_TMP="$BUILD_DIR/bol-van-zapret"
+  mkdir -p "$NFQWS_TMP" "$OUT_DIR/zapret/bin"
+  if curl -fsSL "$NFQWS_URL" -o "$NFQWS_ARC" && tar -xzf "$NFQWS_ARC" -C "$NFQWS_TMP" 2>/dev/null; then
+    NFQWS_BIN=$(find "$NFQWS_TMP" -type f -path '*/binaries/linux-x86_64/nfqws' | head -n 1 || true)
+    if [[ -n "$NFQWS_BIN" && -f "$NFQWS_BIN" ]]; then
+      cp -f "$NFQWS_BIN" "$OUT_DIR/zapret/bin/nfqws"
+      chmod +x "$OUT_DIR/zapret/bin/nfqws"
+      echo "Встроен Linux nfqws: $NFQWS_BIN"
+    else
+      echo "::warning::В архиве bol-van/zapret не найден binaries/linux-x86_64/nfqws"
+    fi
+  else
+    echo "::warning::Не удалось скачать или распаковать bol-van/zapret для Linux nfqws"
+  fi
+fi
+
 MIHOMO_BUILT_VER=$(cd "$ROOT_DIR/core-go" && GOTOOLCHAIN=auto go list -m -f '{{.Version}}' github.com/metacubex/mihomo 2>/dev/null || echo "v1.19.36")
 cat > "$OUT_DIR/bin/modules.version.json" <<EOF
 {

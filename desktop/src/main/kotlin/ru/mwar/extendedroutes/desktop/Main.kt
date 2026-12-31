@@ -768,7 +768,7 @@ fun main(args: Array<String>) {
                     val nowMs = System.currentTimeMillis()
                     val intervalMs = subsHours.toLong() * 3_600_000L
                     val currentSubs = controller.subscriptions.ifEmpty { DesktopStoreManager.loadSubscriptions() }
-                    val dueSubs = currentSubs.filter { it.enabled && (nowMs - it.lastUpdated >= intervalMs) }
+                    val dueSubs = currentSubs.filter { it.url.isNotBlank() && (nowMs - it.lastUpdated >= intervalMs) }
                     if (dueSubs.isNotEmpty()) {
                         controller.addLog("INFO", "Subs", "Автообновление подписок (${dueSubs.size}, интервал $subsHours ч)...")
                         var curYaml = controller.configYaml

@@ -3603,6 +3603,7 @@ private fun MwAppRoot(
     var appsShowSystem by rememberSaveable { mutableStateOf(false) }
     var appsSortMode by rememberUiPersistedInt(UiPersistPrefs.KEY_APPS_SORT_MODE, 2)
     var hasAutoCheckedUpdate by remember { mutableStateOf(false) }
+    var configVersions by remember { mutableStateOf(initialVersions) }
 
     LaunchedEffect(Unit) {
         if (!hasAutoCheckedUpdate) {
@@ -3687,8 +3688,6 @@ private fun MwAppRoot(
     var lastEditTimestampMs by remember { mutableLongStateOf(0L) }
     var undoRedoHighlight by remember { mutableStateOf<HighlightedChange?>(null) }
     var highlightSeq by remember { mutableLongStateOf(0L) }
-
-    var configVersions by remember { mutableStateOf(initialVersions) }
 
     // Состояние Поиска и Замены
     var searchVisible by rememberSaveable { mutableStateOf(false) }
@@ -13239,11 +13238,11 @@ private fun AndroidWhoAmIDialog(
                             put("ok", o.optString("ip").isNotBlank())
                             put("ip", o.optString("ip"))
                             put("country", o.optString("country"))
-                            put("country_code", o.optString("country_code"))
+                            put("countryCode", o.optString("country_code"))
                             put("city", o.optString("city"))
                             put("isp", connObj?.optString("isp").orEmpty())
                             put("asn", connObj?.optInt("asn", 0)?.takeIf { it > 0 }?.let { "AS$it" }.orEmpty())
-                            put("latency_ms", (System.currentTimeMillis() - t0).toInt())
+                            put("latencyMs", (System.currentTimeMillis() - t0).toInt())
                         }.toString()
                     }.getOrElse { err ->
                         JSONObject().put("ok", false).put("error", err.message ?: "Нет сети").toString()
@@ -13321,14 +13320,14 @@ private fun AndroidWhoAmIDialog(
                     )
                     else -> {
                         val ip = obj.optString("ip", "—")
-                        val cc = obj.optString("country_code", "")
+                        val cc = obj.optString("countryCode").ifBlank { obj.optString("country_code", "") }
                         val country = obj.optString("country", "")
                         val city = obj.optString("city", "")
                         val isp = obj.optString("isp", "")
                         val asn = obj.optString("asn", "")
-                        val dnsIp = obj.optString("dns_ip", "")
-                        val dnsGeo = obj.optString("dns_geo", "")
-                        val lat = obj.optInt("latency_ms", 0)
+                        val dnsIp = obj.optString("dnsIp").ifBlank { obj.optString("dns_ip", "") }
+                        val dnsGeo = obj.optString("dnsGeo").ifBlank { obj.optString("dns_geo", "") }
+                        val lat = obj.optInt("latencyMs", obj.optInt("latency_ms", 0))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -13495,7 +13494,9 @@ private fun DashboardEditPwdttModal(
                                 } else {
                                     val o = runCatching { JSONObject(CoreBridge.testProxySpeed(editingProfile.proxyName)) }.getOrNull()
                                     if (o != null && o.optBoolean("ok", false)) {
-                                        String.format(Locale.US, "⚡ %.1f Mbps · TTFB %d ms", o.optDouble("mbps", 0.0), o.optInt("latency_ms", 0))
+                                        val spd = o.optDouble("speedMbps", o.optDouble("mbps", 0.0))
+                                        val pMs = o.optInt("pingMs", o.optInt("latency_ms", 0))
+                                        String.format(Locale.US, "⚡ %.1f Mbps · TTFB %d ms", spd, pMs)
                                     } else {
                                         "⚠ " + (o?.optString("error").orEmpty().ifBlank { "Ошибка замера" })
                                     }
@@ -13521,7 +13522,7 @@ private fun DashboardEditPwdttModal(
                                 } else {
                                     val o = runCatching { JSONObject(CoreBridge.probeWhoAmI(editingProfile.proxyName)) }.getOrNull()
                                     if (o != null && o.optBoolean("ok", false)) {
-                                        val cc = o.optString("country_code")
+                                        val cc = o.optString("countryCode").ifBlank { o.optString("country_code") }
                                         val city = o.optString("city")
                                         val isp = o.optString("isp")
                                         "🌐 ${o.optString("ip")}" +
@@ -13871,7 +13872,9 @@ private fun DashboardProxyEditorModal(
                                     } else {
                                         val o = runCatching { JSONObject(CoreBridge.testProxySpeed(proxyEditorOldName)) }.getOrNull()
                                         if (o != null && o.optBoolean("ok", false)) {
-                                            String.format(Locale.US, "⚡ %.1f Mbps · TTFB %d ms", o.optDouble("mbps", 0.0), o.optInt("latency_ms", 0))
+                                            val spd = o.optDouble("speedMbps", o.optDouble("mbps", 0.0))
+                                            val pMs = o.optInt("pingMs", o.optInt("latency_ms", 0))
+                                            String.format(Locale.US, "⚡ %.1f Mbps · TTFB %d ms", spd, pMs)
                                         } else {
                                             "⚠ " + (o?.optString("error").orEmpty().ifBlank { "Ошибка замера" })
                                         }
@@ -13897,7 +13900,7 @@ private fun DashboardProxyEditorModal(
                                     } else {
                                         val o = runCatching { JSONObject(CoreBridge.probeWhoAmI(proxyEditorOldName)) }.getOrNull()
                                         if (o != null && o.optBoolean("ok", false)) {
-                                            val cc = o.optString("country_code")
+                                            val cc = o.optString("countryCode").ifBlank { o.optString("country_code") }
                                             val city = o.optString("city")
                                             val isp = o.optString("isp")
                                             "🌐 ${o.optString("ip")}" +

@@ -939,7 +939,7 @@ object DesktopNetHelper {
         error("Слишком много перенаправлений")
     }
 
-    fun probeActiveRouteWhoAmI(mixedPort: Int, timeoutMs: Int = 8500): DesktopWhoAmIResult {
+    fun probeActiveRouteWhoAmI(mixedPort: Int = activeLocalMixedPort, timeoutMs: Int = 8500): DesktopWhoAmIResult {
         val netProxy = if (mixedPort > 0) {
             java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", mixedPort))
         } else null

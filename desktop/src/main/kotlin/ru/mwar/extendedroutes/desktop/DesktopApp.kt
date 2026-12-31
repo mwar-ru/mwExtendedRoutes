@@ -879,14 +879,14 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
                     coreClient.testProxySpeed(proxyName)
                 } else {
                     DesktopProxySpeedResult(
-                        proxy = proxyName,
+                        proxyUsed = proxyName,
                         ok = false,
                         error = "Запустите маршрутизатор для замера скорости через ядро"
                     )
                 }
                 proxySpeeds = proxySpeeds + (proxyName to res)
-                if (res.ok && res.latencyMs > 0 && (proxyDelays[proxyName] ?: -1) <= 0) {
-                    proxyDelays = proxyDelays + (proxyName to res.latencyMs)
+                if (res.ok && res.pingMs > 0 && (proxyDelays[proxyName] ?: -1) <= 0) {
+                    proxyDelays = proxyDelays + (proxyName to res.pingMs)
                 }
             } finally {
                 testingSpeedProxyName = null
@@ -903,7 +903,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
                     coreClient.probeWhoAmI(proxyName)
                 } else {
                     DesktopWhoAmIResult(
-                        proxy = proxyName,
+                        proxyUsed = proxyName,
                         ok = false,
                         error = "Запустите маршрутизатор для проверки IP через прокси"
                     )
@@ -924,7 +924,7 @@ class DesktopAppController(initialSettings: DesktopSettings? = null) {
                     target == "ACTIVE" -> DesktopNetHelper.probeActiveRouteWhoAmI()
                     running -> coreClient.probeWhoAmI(target)
                     else -> DesktopWhoAmIResult(
-                        proxy = target,
+                        proxyUsed = target,
                         ok = false,
                         error = "Запустите маршрутизатор для проверки «$target» (либо выберите «Текущий маршрут»)"
                     )
@@ -5206,10 +5206,10 @@ private fun DesktopWhoAmIDialog(
     onDismiss: () -> Unit
 ) {
     val parsedProxies = remember(controller.configYaml) {
-        DesktopYamlHelper.parseProxies(controller.configYaml).filter { !it.commented }.map { it.name }
+        DesktopYamlHelper.parseProxyEntries(controller.configYaml).filter { !it.commented }.map { it.name }
     }
     val parsedGroups = remember(controller.configYaml) {
-        DesktopYamlHelper.parseProxyGroups(controller.configYaml).filter { !it.commented }.map { it.name }
+        DesktopYamlHelper.parseProxyGroupEntries(controller.configYaml).filter { !it.commented }.map { it.name }
     }
     val targetOptions = remember(parsedProxies, parsedGroups, controller.settings.pwdttEnabled) {
         buildList {
@@ -12353,8 +12353,8 @@ private fun DesktopProxyItemRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        if (speedResult != null && speedResult.ok && speedResult.mbps > 0.0) {
-            val spdStr = String.format(Locale.US, "%.1f Mbps", speedResult.mbps)
+        if (speedResult != null && speedResult.ok && speedResult.speedMbps > 0.0) {
+            val spdStr = String.format(Locale.US, "%.1f Mbps", speedResult.speedMbps)
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -12508,7 +12508,7 @@ private fun DesktopProxySettingsModal(
                     OutlinedButton(enabled = !testingSpeed, onClick = onTestSpeed) {
                         val spdText = when {
                             testingSpeed -> "Замер…"
-                            speedResult != null && speedResult.ok -> String.format(Locale.US, "⚡ %.1f Mbps", speedResult.mbps)
+                            speedResult != null && speedResult.ok -> String.format(Locale.US, "⚡ %.1f Mbps", speedResult.speedMbps)
                             else -> "⚡ Скорость"
                         }
                         Text(spdText, fontSize = 11.sp, maxLines = 1, softWrap = false)
@@ -12549,7 +12549,7 @@ private fun DesktopProxySettingsModal(
                         speedResult?.let { sr ->
                             if (sr.ok) {
                                 Text(
-                                    text = String.format(Locale.US, "⚡ Скорость: %.2f Mbps · TTFB: %d ms · %s", sr.mbps, sr.latencyMs, DesktopStoreManager.formatBytesShort(sr.bytes)),
+                                    text = String.format(Locale.US, "⚡ Скорость: %.2f Mbps · TTFB: %d ms · %s", sr.speedMbps, sr.pingMs, DesktopStoreManager.formatBytesShort(sr.bytes)),
                                     fontSize = 11.sp,
                                     fontFamily = DesktopMonoFont,
                                     color = palette.success
@@ -12883,8 +12883,8 @@ private fun DesktopWdttItemRow(
                 )
             }
         }
-        if (speedResult != null && speedResult.ok && speedResult.mbps > 0.0) {
-            val spdStr = String.format(Locale.US, "%.1f Mbps", speedResult.mbps)
+        if (speedResult != null && speedResult.ok && speedResult.speedMbps > 0.0) {
+            val spdStr = String.format(Locale.US, "%.1f Mbps", speedResult.speedMbps)
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -13006,7 +13006,7 @@ private fun DesktopWdttSettingsModal(
                     OutlinedButton(enabled = !testingSpeed, onClick = { controller.testProxySpeedNow(wdttName) }) {
                         val txt = when {
                             testingSpeed -> "Замер…"
-                            speedRes != null && speedRes.ok -> String.format(Locale.US, "⚡ %.1f Mbps", speedRes.mbps)
+                            speedRes != null && speedRes.ok -> String.format(Locale.US, "⚡ %.1f Mbps", speedRes.speedMbps)
                             else -> "⚡ Скорость"
                         }
                         Text(txt, fontSize = 11.sp, maxLines = 1, softWrap = false)
@@ -13032,7 +13032,7 @@ private fun DesktopWdttSettingsModal(
                         speedRes?.let { sr ->
                             if (sr.ok) {
                                 Text(
-                                    text = String.format(Locale.US, "⚡ Скорость: %.2f Mbps · TTFB: %d ms", sr.mbps, sr.latencyMs),
+                                    text = String.format(Locale.US, "⚡ Скорость: %.2f Mbps · TTFB: %d ms", sr.speedMbps, sr.pingMs),
                                     fontSize = 11.sp,
                                     fontFamily = DesktopMonoFont,
                                     color = palette.success

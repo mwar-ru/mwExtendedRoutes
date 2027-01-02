@@ -20533,6 +20533,83 @@ private data class DesktopTopologyRuleChoiceState(
     val matchedRules: List<DesktopYamlHelper.DesktopMatchedTopologyRule>
 )
 
+private data class DesktopTopologyRuleHit(
+    val rule: String,
+    val chainPath: String,
+    val activeCount: Int,
+    val totalCount: Int,
+    val totalBytes: Long,
+    val samplePeers: List<String> = emptyList()
+)
+
+private data class DesktopTopologyRuleInspectState(
+    val rightKey: String,
+    val title: String,
+    val isProcess: Boolean,
+    val isSimulated: Boolean,
+    val observedRules: List<String>,
+    val hits: List<DesktopTopologyRuleHit>
+)
+
+private fun isDesktopFallbackMatchRule(rule: String): Boolean {
+    val clean = rule.trim().uppercase(Locale.US)
+    return clean == "MATCH" ||
+        clean == "FINAL" ||
+        clean.startsWith("MATCH,") ||
+        clean.startsWith("FINAL,") ||
+        clean.startsWith("MATCH ") ||
+        clean.startsWith("MATCH(")
+}
+
+private fun formatDesktopTopologyRuleChip(rule: String): String {
+    val clean = rule.trim()
+    if (clean.equals("Match", ignoreCase = true) || clean.equals("FINAL", ignoreCase = true)) {
+        return "MATCH (по умолчанию)"
+    }
+    return clean
+}
+
+private fun buildDesktopTopologyRuleBreakdown(
+    conns: List<DesktopConnectionItem>,
+    isProcessMode: Boolean
+): List<DesktopTopologyRuleHit> {
+    if (conns.isEmpty()) return emptyList()
+    return conns
+        .groupBy { (it.rule.trim().ifBlank { "—" }) to it.chainPath }
+        .entries
+        .map { (key, sub) ->
+            val peers = if (isProcessMode) {
+                sub.groupBy { it.displayHost }
+                    .entries
+                    .sortedByDescending { e ->
+                        e.value.count { it.isActive } * 1_000_000L + e.value.sumOf { it.download + it.upload }
+                    }
+                    .map { it.key }
+                    .filter { it.isNotBlank() && it != "—" }
+                    .take(5)
+            } else {
+                sub.map { it.process.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .take(5)
+            }
+            DesktopTopologyRuleHit(
+                rule = key.first,
+                chainPath = key.second,
+                activeCount = sub.count { it.isActive },
+                totalCount = sub.size,
+                totalBytes = sub.sumOf { it.download + it.upload },
+                samplePeers = peers
+            )
+        }
+        .sortedWith(
+            compareByDescending<DesktopTopologyRuleHit> { it.rule != "—" }
+                .thenByDescending { it.activeCount }
+                .thenByDescending { it.totalBytes }
+                .thenByDescending { it.totalCount }
+        )
+}
+
 @Composable
 private fun DesktopLogAndTopologyTab(
     controller: DesktopAppController,
@@ -20549,6 +20626,7 @@ private fun DesktopLogAndTopologyTab(
     var connSearchText by remember { mutableStateOf("") }
     var pendingRuleChoice by remember { mutableStateOf<DesktopTopologyRuleChoiceState?>(null) }
     var selectedChoiceRuleIdx by remember { mutableIntStateOf(0) }
+    var inspectedTopologyRules by remember { mutableStateOf<DesktopTopologyRuleInspectState?>(null) }
     var usageSlice by rememberPersistedInt("usage_slice_tab", 0) // 0: Цепочки, 1: Приложения, 2: Хосты, 3: Правила, 4: Все соединения
     val snap = controller.snapshot
     val combinedConns = remember(snap.connections, snap.closedConnections, includeRecentClosed) {
@@ -21522,6 +21600,221 @@ private fun DesktopLogAndTopologyTab(
                     )
                 }
 
+                inspectedTopologyRules?.let { inspected ->
+                    var copiedYamlIdx by remember(inspected.rightKey) { mutableIntStateOf(-1) }
+                    val yamlMatchedRules = remember(inspected.rightKey, inspected.title, inspected.observedRules, controller.configYaml) {
+                        if (controller.configYaml.isNotBlank() && inspected.title.isNotBlank() && inspected.title != "Система" && inspected.title != "Система / DNS") {
+                            DesktopYamlHelper.findMatchingRulesForTopologyTarget(
+                                yaml = controller.configYaml,
+                                targetValue = inspected.title,
+                                isProcess = inspected.isProcess,
+                                observedRules = inspected.observedRules
+                            )
+                        } else emptyList()
+                    }
+                    val dialogProxyColors = LocalDesktopProxyColors.current
+                    AlertDialog(
+                        onDismissRequest = { inspectedTopologyRules = null },
+                        containerColor = palette.surface,
+                        title = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "⚖ Сработавшие правила",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary
+                                )
+                                val kindLabel = when {
+                                    inspected.isSimulated -> "Симуляция"
+                                    inspected.isProcess -> "Приложение"
+                                    else -> "Адрес"
+                                }
+                                Text(
+                                    text = "$kindLabel: ${inspected.title}",
+                                    fontSize = 11.sp,
+                                    fontFamily = DesktopMonoFont,
+                                    color = palette.textSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .widthIn(min = 380.dp, max = 520.dp)
+                                    .heightIn(max = 420.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (inspected.hits.isNotEmpty()) {
+                                    Text(
+                                        text = if (inspected.isSimulated) "Результат проверки маршрута" else "Правила в трафике (${inspected.hits.size})",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textSecondary
+                                    )
+                                    inspected.hits.forEach { hit ->
+                                        val isFallback = isDesktopFallbackMatchRule(hit.rule)
+                                        val chainLeaf = hit.chainPath.substringAfterLast("→").trim().ifBlank { hit.chainPath }
+                                        val chainCol = DesktopProxyColorPalette.colorFor(chainLeaf, dialogProxyColors, palette.isDark)
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(palette.editorBg)
+                                                .border(
+                                                    1.dp,
+                                                    if (isFallback) palette.border else palette.primary.copy(alpha = 0.35f),
+                                                    RoundedCornerShape(7.dp)
+                                                )
+                                                .padding(horizontal = 9.dp, vertical = 7.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = formatDesktopTopologyRuleChip(hit.rule),
+                                                    fontSize = 11.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isFallback) palette.textSecondary else palette.primary,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (!inspected.isSimulated && hit.rule.isNotBlank() && hit.rule != "—") {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .padding(start = 8.dp)
+                                                            .clip(RoundedCornerShape(5.dp))
+                                                            .background(palette.primarySoftBg)
+                                                            .border(0.8.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(5.dp))
+                                                            .clickable {
+                                                                topoFilterText = hit.rule
+                                                                inspectedTopologyRules = null
+                                                            }
+                                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    ) {
+                                                        Text("Фильтр", fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+                                                    }
+                                                }
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "→ ${hit.chainPath}",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = chainCol,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (!inspected.isSimulated) {
+                                                    Text(
+                                                        text = "Акт: ${hit.activeCount} / Всего: ${hit.totalCount} · ${formatBytesDesktop(hit.totalBytes)}",
+                                                        fontSize = 9.5.sp,
+                                                        fontFamily = DesktopMonoFont,
+                                                        color = palette.textMuted,
+                                                        modifier = Modifier.padding(start = 8.dp)
+                                                    )
+                                                }
+                                            }
+                                            if (hit.samplePeers.isNotEmpty()) {
+                                                Text(
+                                                    text = (if (inspected.isProcess) "Адреса: " else "Процессы: ") + hit.samplePeers.joinToString(", "),
+                                                    fontSize = 9.5.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = palette.textMuted,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = palette.border)
+
+                                Text(
+                                    text = "Строки в config.yaml",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textSecondary
+                                )
+                                if (yamlMatchedRules.isEmpty()) {
+                                    Text(
+                                        text = "Точечная строка в rules: не найдена — сработало правило по умолчанию (MATCH), внешний rule-set или режим Global/Direct.",
+                                        fontSize = 10.5.sp,
+                                        color = palette.textMuted
+                                    )
+                                } else {
+                                    yamlMatchedRules.take(8).forEachIndexed { idx, mr ->
+                                        val cleanRuleLine = mr.rawLine.trim().removePrefix("-").trim().trim('"', '\'')
+                                        val isCopied = copiedYamlIdx == idx
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(palette.editorBg)
+                                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = cleanRuleLine,
+                                                    fontSize = 10.sp,
+                                                    fontFamily = DesktopMonoFont,
+                                                    color = palette.textPrimary
+                                                )
+                                                Text(
+                                                    text = "Строка #${mr.lineIndex + 1} · цель: ${mr.currentTarget}",
+                                                    fontSize = 9.sp,
+                                                    color = palette.textMuted
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(start = 8.dp)
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(if (isCopied) palette.successSoftBg else palette.surface)
+                                                    .border(
+                                                        0.8.dp,
+                                                        if (isCopied) palette.success else palette.border,
+                                                        RoundedCornerShape(5.dp)
+                                                    )
+                                                    .clickable {
+                                                        DesktopTgWsManager.copyLinkToClipboard(cleanRuleLine)
+                                                        copiedYamlIdx = idx
+                                                    }
+                                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (isCopied) "✓ Скопир." else "Копир.",
+                                                    fontSize = 9.5.sp,
+                                                    color = if (isCopied) palette.success else palette.textSecondary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { inspectedTopologyRules = null }) {
+                                Text("Закрыть", fontSize = 11.sp)
+                            }
+                        }
+                    )
+                }
+
                 Column(
                     modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -22462,6 +22755,84 @@ private fun DesktopLogAndTopologyTab(
                                                             )
                                                         }
                                                     }
+                                                    val cardRuleHits = remember(list, simRoute, isProcRow) {
+                                                        if (simRoute != null) {
+                                                            val sr = simRoute.ruleText.trim()
+                                                            if (sr.isNotBlank()) {
+                                                                listOf(
+                                                                    DesktopTopologyRuleHit(
+                                                                        rule = sr,
+                                                                        chainPath = simRoute.resolvedChain.joinToString(" → "),
+                                                                        activeCount = 0,
+                                                                        totalCount = 1,
+                                                                        totalBytes = 0L
+                                                                    )
+                                                                )
+                                                            } else emptyList()
+                                                        } else {
+                                                            buildDesktopTopologyRuleBreakdown(list, isProcessMode = isProcRow)
+                                                        }
+                                                    }
+                                                    val distinctCardRules = cardRuleHits
+                                                        .map { it.rule }
+                                                        .filter { it.isNotBlank() && it != "—" }
+                                                        .distinct()
+                                                    val primaryCardRule = distinctCardRules.firstOrNull()
+                                                    val extraCardRules = (distinctCardRules.size - 1).coerceAtLeast(0)
+                                                    if (primaryCardRule != null && !isPinnedDragSim && !isPendingRestart) {
+                                                        val isFallback = isDesktopFallbackMatchRule(primaryCardRule)
+                                                        val ruleTint = when {
+                                                            isSim || isAppliedHot -> simAccent
+                                                            isFallback -> palette.textSecondary
+                                                            else -> palette.primary
+                                                        }
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(4.dp))
+                                                                .background(
+                                                                    if (isFallback) palette.surface
+                                                                    else ruleTint.copy(alpha = if (palette.isDark) 0.14f else 0.09f)
+                                                                )
+                                                                .border(
+                                                                    0.7.dp,
+                                                                    if (isFallback) palette.border else ruleTint.copy(alpha = 0.36f),
+                                                                    RoundedCornerShape(4.dp)
+                                                                )
+                                                                .clickable {
+                                                                    inspectedTopologyRules = DesktopTopologyRuleInspectState(
+                                                                        rightKey = rKey,
+                                                                        title = title,
+                                                                        isProcess = isProcRow,
+                                                                        isSimulated = isSim,
+                                                                        observedRules = distinctCardRules,
+                                                                        hits = cardRuleHits
+                                                                    )
+                                                                }
+                                                                .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = "⚖ ${formatDesktopTopologyRuleChip(primaryCardRule)}",
+                                                                fontSize = 9.sp,
+                                                                fontFamily = DesktopMonoFont,
+                                                                fontWeight = if (isFallback) FontWeight.Normal else FontWeight.SemiBold,
+                                                                color = ruleTint,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f, fill = false)
+                                                            )
+                                                            if (extraCardRules > 0) {
+                                                                Text(
+                                                                    text = "+$extraCardRules",
+                                                                    fontSize = 8.5.sp,
+                                                                    fontFamily = DesktopMonoFont,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = if (isFallback) palette.textPrimary else ruleTint
+                                                                )
+                                                            }
+                                                        }
+                                                    }
                                                     val protoBadge = list.map { it.network.trim().uppercase(Locale.US) }
                                                         .filter { it.isNotEmpty() }
                                                         .distinct()
@@ -22469,7 +22840,7 @@ private fun DesktopLogAndTopologyTab(
                                                         .joinToString("+")
                                                     Text(
                                                         text = if (simRoute != null) {
-                                                            if (isPinnedDragSim) "Удерживается как симулированный узел" else "Правило: ${simRoute.ruleText}"
+                                                            if (isPinnedDragSim) "Удерживается как симулированный узел" else "Симуляция маршрута"
                                                         } else {
                                                             buildString {
                                                                 if (protoBadge.isNotEmpty()) {

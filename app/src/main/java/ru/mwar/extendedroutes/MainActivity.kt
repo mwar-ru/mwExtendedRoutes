@@ -13403,7 +13403,7 @@ private fun AndroidWhoAmIDialog(
                         val conn = (java.net.URL("https://ipwho.is/").openConnection() as java.net.HttpURLConnection).apply {
                             connectTimeout = 6000
                             readTimeout = 6000
-                            setRequestProperty("User-Agent", "mwExtendedRoutes-Android/1.3.9")
+                            setRequestProperty("User-Agent", "mwExtendedRoutes-Android/1.3.10")
                         }
                         val body = conn.inputStream.bufferedReader().use { it.readText() }
                         conn.disconnect()

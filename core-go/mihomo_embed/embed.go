@@ -999,7 +999,7 @@ func TestProxySpeedJSON(proxyName, testURL string, maxBytes int, timeoutMs int) 
 			lastErr = err.Error()
 			continue
 		}
-		req.Header.Set("User-Agent", "mwExtendedRoutes-SpeedTest/1.3.9")
+		req.Header.Set("User-Agent", "mwExtendedRoutes-SpeedTest/1.3.10")
 		req.Header.Set("Accept-Encoding", "identity")
 
 		t0 := time.Now()
@@ -1120,7 +1120,7 @@ func ProbeWhoAmIJSON(proxyName string, timeoutMs int) string {
 		if err != nil {
 			return nil, 0, err
 		}
-		req.Header.Set("User-Agent", "mwExtendedRoutes/1.3.9")
+		req.Header.Set("User-Agent", "mwExtendedRoutes/1.3.10")
 		req.Header.Set("Accept", "application/json")
 		t0 := time.Now()
 		resp, err := client.Do(req)

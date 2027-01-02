@@ -1386,6 +1386,76 @@ internal fun NetworkTopologyView(
     }
 }
 
+private data class TopologyRuleHit(
+    val rule: String,
+    val chainPath: String,
+    val activeCount: Int,
+    val totalCount: Int,
+    val speedBps: Long,
+    val totalBytes: Long,
+    val samplePeers: List<String> = emptyList()
+)
+
+private fun isFallbackMatchRule(rule: String): Boolean {
+    val clean = rule.trim().uppercase(Locale.US)
+    return clean == "MATCH" ||
+        clean == "FINAL" ||
+        clean.startsWith("MATCH,") ||
+        clean.startsWith("FINAL,") ||
+        clean.startsWith("MATCH ") ||
+        clean.startsWith("MATCH(")
+}
+
+private fun formatTopologyRuleChip(rule: String): String {
+    val clean = rule.trim()
+    if (clean.equals("Match", ignoreCase = true) || clean.equals("FINAL", ignoreCase = true)) {
+        return "MATCH (по умолчанию)"
+    }
+    return clean
+}
+
+private fun buildTopologyRuleBreakdown(
+    conns: List<MihomoConnection>,
+    isProcessMode: Boolean
+): List<TopologyRuleHit> {
+    if (conns.isEmpty()) return emptyList()
+    return conns
+        .groupBy { (it.ruleDisplay.ifBlank { "—" }) to it.chainPath }
+        .entries
+        .map { (key, sub) ->
+            val peers = if (isProcessMode) {
+                sub.groupBy { it.displayHost }
+                    .entries
+                    .sortedByDescending { e -> e.value.sumOf { it.totalSpeed * 4 + it.totalBytes } }
+                    .map { it.key }
+                    .filter { it.isNotBlank() && it != "—" }
+                    .take(4)
+            } else {
+                sub.map { it.process }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .map { shortProcessLabel(it) }
+                    .take(4)
+            }
+            TopologyRuleHit(
+                rule = key.first,
+                chainPath = key.second,
+                activeCount = sub.count { it.active },
+                totalCount = sub.size,
+                speedBps = sub.sumOf { it.totalSpeed },
+                totalBytes = sub.sumOf { it.totalBytes },
+                samplePeers = peers
+            )
+        }
+        .sortedWith(
+            compareByDescending<TopologyRuleHit> { it.rule != "—" }
+                .thenByDescending { it.activeCount }
+                .thenByDescending { it.speedBps }
+                .thenByDescending { it.totalBytes }
+                .thenByDescending { it.totalCount }
+        )
+}
+
 private data class TopologyRightItem(
     val key: String,
     val title: String,
@@ -1399,7 +1469,8 @@ private data class TopologyRightItem(
     val simRoute: SimulatedRouteResult? = null,
     val isPinnedDragSim: Boolean = false,
     val appliedReroute: AndroidTopologyPendingReroute? = null,
-    val observedRules: List<String> = emptyList()
+    val observedRules: List<String> = emptyList(),
+    val ruleBreakdown: List<TopologyRuleHit> = emptyList()
 )
 
 private data class AndroidTopologyRuleChoiceState(
@@ -1450,6 +1521,7 @@ private fun LiveTopologyCanvasCard(
     var showAllTargets by remember { mutableStateOf(false) }
     var pendingRuleChoice by remember { mutableStateOf<AndroidTopologyRuleChoiceState?>(null) }
     var selectedChoiceRuleIdx by remember { mutableIntStateOf(0) }
+    var inspectedRuleItem by remember { mutableStateOf<TopologyRightItem?>(null) }
 
     // Состояние перетаскивания по стабильному ключу (не по индексу!)
     var dragFromSide by remember { mutableIntStateOf(-1) } // -1 none, 0 left, 1 right
@@ -1627,18 +1699,31 @@ private fun LiveTopologyCanvasCard(
         }
         val simItems = filteredSims.map { sim ->
             val chainLabel = sim.resolvedChain.joinToString(" → ")
+            val simRule = sim.ruleText.trim()
             TopologyRightItem(
                 key = "sim:${sim.address}",
                 title = sim.address,
                 rawValue = sim.address,
-                subtitle = "→ $chainLabel · ${sim.ruleText}",
+                subtitle = "→ $chainLabel",
                 filterQuery = sim.address,
                 activeCount = 0,
                 speedBps = 0L,
                 totalBytes = 0L,
                 chainPaths = setOf(chainLabel),
                 simRoute = sim,
-                observedRules = listOf(sim.ruleText)
+                observedRules = listOfNotNull(simRule.takeIf { it.isNotBlank() }),
+                ruleBreakdown = if (simRule.isNotBlank()) {
+                    listOf(
+                        TopologyRuleHit(
+                            rule = simRule,
+                            chainPath = chainLabel,
+                            activeCount = 0,
+                            totalCount = 1,
+                            speedBps = 0L,
+                            totalBytes = 0L
+                        )
+                    )
+                } else emptyList()
             )
         }
 
@@ -1669,6 +1754,7 @@ private fun LiveTopologyCanvasCard(
                 }
                 val protoText = list.map { it.network.trim().uppercase(Locale.US) }.filter { it.isNotEmpty() }.distinct().sorted().joinToString("+")
                 val speed = list.sumOf { it.totalSpeed }
+                val breakdown = buildTopologyRuleBreakdown(list, isProcessMode = false)
                 TopologyRightItem(
                     key = "h:$host",
                     title = host,
@@ -1679,7 +1765,8 @@ private fun LiveTopologyCanvasCard(
                     speedBps = speed,
                     totalBytes = list.sumOf { it.totalBytes },
                     chainPaths = list.map { it.chainPath }.toSet(),
-                    observedRules = list.map { it.ruleDisplay }.filter { it.isNotBlank() && it != "—" }.distinct()
+                    observedRules = breakdown.map { it.rule }.filter { it.isNotBlank() && it != "—" }.distinct(),
+                    ruleBreakdown = breakdown
                 ) to list
             }
         } else {
@@ -1695,6 +1782,7 @@ private fun LiveTopologyCanvasCard(
                 }
                 val protoText = list.map { it.network.trim().uppercase(Locale.US) }.filter { it.isNotEmpty() }.distinct().sorted().joinToString("+")
                 val speed = list.sumOf { it.totalSpeed }
+                val breakdown = buildTopologyRuleBreakdown(list, isProcessMode = true)
                 TopologyRightItem(
                     key = "p:$proc",
                     title = shortProcessLabel(proc),
@@ -1705,7 +1793,8 @@ private fun LiveTopologyCanvasCard(
                     speedBps = speed,
                     totalBytes = list.sumOf { it.totalBytes },
                     chainPaths = list.map { it.chainPath }.toSet(),
-                    observedRules = list.map { it.ruleDisplay }.filter { it.isNotBlank() && it != "—" }.distinct()
+                    observedRules = breakdown.map { it.rule }.filter { it.isNotBlank() && it != "—" }.distinct(),
+                    ruleBreakdown = breakdown
                 ) to list
             }
         }.sortedWith(
@@ -2102,6 +2191,234 @@ private fun LiveTopologyCanvasCard(
             dismissButton = {
                 TextButton(onClick = { pendingRuleChoice = null }) {
                     Text("Отмена", fontSize = 11.sp)
+                }
+            }
+        )
+    }
+
+    inspectedRuleItem?.let { inspected ->
+        val ctx = LocalContext.current
+        val isProcTarget = inspected.key.startsWith("p:")
+        val isSimTarget = inspected.simRoute != null
+        val yamlMatchedRules = remember(inspected.key, inspected.rawValue, inspected.observedRules, combinedYaml) {
+            if (combinedYaml.isNotBlank() && inspected.rawValue.isNotBlank()) {
+                ProxyLinkParser.findMatchingRulesForTopologyTarget(
+                    yamlOrRules = combinedYaml,
+                    targetValue = inspected.rawValue,
+                    isProcess = isProcTarget,
+                    observedRules = inspected.observedRules
+                )
+            } else emptyList()
+        }
+        val hits = remember(inspected.key, inspected.ruleBreakdown, inspected.observedRules, inspected.chainPaths) {
+            if (inspected.ruleBreakdown.isNotEmpty()) {
+                inspected.ruleBreakdown
+            } else {
+                inspected.observedRules.map { r ->
+                    TopologyRuleHit(
+                        rule = r,
+                        chainPath = inspected.chainPaths.firstOrNull().orEmpty().ifBlank { "DIRECT" },
+                        activeCount = inspected.activeCount,
+                        totalCount = inspected.activeCount.coerceAtLeast(1),
+                        speedBps = inspected.speedBps,
+                        totalBytes = inspected.totalBytes
+                    )
+                }
+            }
+        }
+        val proxyColorsDialog = LocalProxyColors.current
+        AlertDialog(
+            onDismissRequest = { inspectedRuleItem = null },
+            containerColor = palette.surface,
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "⚖ Сработавшие правила",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    val targetKind = when {
+                        isSimTarget -> "Симуляция"
+                        isProcTarget -> "Приложение"
+                        else -> "Адрес"
+                    }
+                    Text(
+                        text = "$targetKind: ${inspected.title}" +
+                            if (inspected.rawValue.isNotBlank() && !inspected.rawValue.equals(inspected.title, ignoreCase = true)) {
+                                " (${inspected.rawValue})"
+                            } else "",
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hits.isNotEmpty()) {
+                        Text(
+                            text = if (isSimTarget) "Результат проверки маршрута" else "Правила в активном трафике (${hits.size})",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textSecondary
+                        )
+                        hits.forEach { hit ->
+                            val isFallback = isFallbackMatchRule(hit.rule)
+                            val chainLeaf = hit.chainPath.substringAfterLast("→").trim().ifBlank { hit.chainPath }
+                            val chainAccent = nodeAccentColor(chainLeaf, palette, proxyColorsDialog)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(palette.editorBg)
+                                    .border(
+                                        1.dp,
+                                        if (isFallback) palette.border else palette.primary.copy(alpha = 0.35f),
+                                        RoundedCornerShape(7.dp)
+                                    )
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = formatTopologyRuleChip(hit.rule),
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isFallback) palette.textSecondary else palette.primary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (!isSimTarget && hit.rule.isNotBlank() && hit.rule != "—") {
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(start = 6.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(palette.primarySoftBg)
+                                                .border(0.8.dp, palette.primary.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                                .clickable {
+                                                    onSelectTargetFilter(hit.rule)
+                                                    inspectedRuleItem = null
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("Фильтр", fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "→ ${hit.chainPath}",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = chainAccent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (!isSimTarget) {
+                                        Text(
+                                            text = "${hit.totalCount} соед. · ${MihomoMonitor.formatBytes(hit.totalBytes)}",
+                                            fontSize = 9.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = palette.textMuted,
+                                            modifier = Modifier.padding(start = 6.dp)
+                                        )
+                                    }
+                                }
+                                if (hit.samplePeers.isNotEmpty()) {
+                                    Text(
+                                        text = (if (isProcTarget) "Адреса: " else "Процессы: ") + hit.samplePeers.joinToString(", "),
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.textMuted,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = palette.divider)
+
+                    Text(
+                        text = "Строки в config.yaml",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textSecondary
+                    )
+                    if (yamlMatchedRules.isEmpty()) {
+                        Text(
+                            text = "Точечная строка в rules: не найдена — сработало правило по умолчанию (MATCH), внешний rule-set или режим Global/Direct.",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
+                    } else {
+                        yamlMatchedRules.take(8).forEach { mr ->
+                            val cleanRuleLine = mr.rawLine.trim().removePrefix("-").trim().trim('"', '\'')
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.editorBg)
+                                    .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = cleanRuleLine,
+                                        fontSize = 9.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = palette.textPrimary
+                                    )
+                                    Text(
+                                        text = "Строка #${mr.lineIndex + 1} · цель: ${mr.currentTarget}",
+                                        fontSize = 8.5.sp,
+                                        color = palette.textMuted
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 6.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(palette.surface)
+                                        .border(0.8.dp, palette.border, RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("rule", cleanRuleLine))
+                                            android.widget.Toast.makeText(ctx, "Правило скопировано", android.widget.Toast.LENGTH_SHORT).show()
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Копир.", fontSize = 9.sp, color = palette.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { inspectedRuleItem = null }) {
+                    Text("Закрыть", fontSize = 11.sp)
                 }
             }
         )
@@ -2915,10 +3232,62 @@ private fun LiveTopologyCanvasCard(
                                                 )
                                             }
                                         }
+                                        val distinctRules = item.ruleBreakdown
+                                            .map { it.rule }
+                                            .filter { it.isNotBlank() && it != "—" }
+                                            .distinct()
+                                            .ifEmpty { item.observedRules.filter { it.isNotBlank() && it != "—" }.distinct() }
+                                        val primaryRule = distinctRules.firstOrNull()
+                                        val extraRulesCount = (distinctRules.size - 1).coerceAtLeast(0)
+                                        if (primaryRule != null && !item.isPinnedDragSim && !isPendingRestart) {
+                                            val isFallback = isFallbackMatchRule(primaryRule)
+                                            val ruleTint = when {
+                                                isSim || isAppliedHot -> simAccent
+                                                isFallback -> palette.textSecondary
+                                                else -> palette.primary
+                                            }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .background(
+                                                        if (isFallback) palette.editorBg
+                                                        else ruleTint.copy(alpha = if (palette.isDark) 0.14f else 0.09f)
+                                                    )
+                                                    .border(
+                                                        0.7.dp,
+                                                        if (isFallback) palette.border else ruleTint.copy(alpha = 0.36f),
+                                                        RoundedCornerShape(4.dp)
+                                                    )
+                                                    .clickable { inspectedRuleItem = item }
+                                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                                            ) {
+                                                Text(
+                                                    text = "⚖ ${formatTopologyRuleChip(primaryRule)}",
+                                                    fontSize = 7.8.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = if (isFallback) FontWeight.Normal else FontWeight.SemiBold,
+                                                    color = ruleTint,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                if (extraRulesCount > 0) {
+                                                    Text(
+                                                        text = "+$extraRulesCount",
+                                                        fontSize = 7.5.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (isFallback) palette.textPrimary else ruleTint
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Text(
                                             text = when {
                                                 pending != null -> (if (pending.appliedHot) "✓ → " else "→ ") + pending.newTargetProxy
-                                                isSim && prioDisplays.isNotEmpty() -> "Правило: ${item.simRoute?.ruleText.orEmpty()}"
+                                                isSim && prioDisplays.isNotEmpty() -> "Симуляция маршрута"
                                                 else -> item.subtitle
                                             },
                                             fontSize = 8.sp,

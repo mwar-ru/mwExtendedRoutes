@@ -240,7 +240,7 @@ object SubscriptionManager {
         runCatching {
             val conn = openWithFallback(
                 urlStr = sub.url,
-                userAgent = "clash-verge/v2.0.0 mihomo/1.19 mwExtendedRoutes/1.3.9",
+                userAgent = "clash-verge/v2.0.0 mihomo/1.19 mwExtendedRoutes/1.3.10",
                 connectTimeoutMs = 15_000,
                 readTimeoutMs = 20_000
             )
@@ -463,7 +463,7 @@ object SubscriptionManager {
                 onProgress("[${idx + 1}/${GEO_SPECS.size}] Загрузка $fileName...")
                 val conn = openWithFallback(
                     urlStr = url,
-                    userAgent = "mwExtendedRoutes-Android/1.3.9",
+                    userAgent = "mwExtendedRoutes-Android/1.3.10",
                     connectTimeoutMs = 15_000,
                     readTimeoutMs = 45_000
                 )
